@@ -1,0 +1,1011 @@
+use crate::actions::*;
+use crate::editor_view::{EditorEvent, MarkdownEditor};
+use crate::text_input::{SimpleInputEvent, SimpleTextInput};
+use crate::theme_ext::RgbaExt;
+use gpui::{
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Subscription, Timer, Window,
+    div, prelude::*,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use zeroview_core::{Document, FindMatch, FindOptions, ViewMode, format_open_error};
+use zeroview_export::{
+    PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
+    pandoc_available,
+};
+use zeroview_theme::{Theme, find_theme};
+use zeroview_workspace::{AppConfig, SidebarTab, WorkspaceTree, WorkspaceWatcher};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePopover {
+    MainMenu,
+    Themes,
+    WordCount,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotice {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+    pub duration: Duration,
+}
+
+const WELCOME_MARKDOWN: &str = r#"# Welcome to ZeroView
+
+> **ZeroView** — A lightweight, ultra-fast, pure-Rust Markdown editor & reader built with **GPUI** to bring Typora's calm elegance to Windows, macOS, and Linux.
+
+## Seamless Instant Rendering
+
+Move your cursor into any **bold**, *italic*, ~~strikethrough~~, `inline code`, ==highlight==, or [hyperlink](https://www.rust-lang.org) span to edit its syntax markers in place. Move the cursor away, and syntax dissolves cleanly into formatted typography.
+
+- [x] **Instant Rendering** & one-click **Source Code Mode** (`Ctrl+/`)
+- [x] **Focus Mode (`F8`)** & **Typewriter Mode (`F9`)**
+- [x] **Collapsible Sidebar** with Files Explorer & Live Outline (`Ctrl+Shift+L`)
+- [ ] Click this checkbox or press `Ctrl+Shift+X` to toggle tasks
+
+## Code Blocks with Syntax Highlighting
+
+```rust
+fn main() {
+    let editor = "ZeroView";
+    println!("Hello from pure Rust + GPUI: {editor}");
+}
+```
+
+## GFM Tables & Visual Toolbar
+
+| Feature | Shortcut | Mode |
+| :--- | :---: | ---: |
+| Bold / Italic | `Ctrl+B` / `Ctrl+I` | Live Preview |
+| Headings 1–6 | `Ctrl+1` .. `Ctrl+6` | Instant |
+| Find & Replace | `Ctrl+F` / `Ctrl+H` | Regex / Case |
+| Export | Titlebar → Export | HTML / PDF / DOCX |
+
+## Math Blocks
+
+$$
+E = mc^2 \quad \Longrightarrow \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$
+
+---
+
+Drag & drop any `.md` file or image directly into the editor, or paste a screenshot with `Ctrl+V`!
+"#;
+
+pub struct ZeroViewApp {
+    pub tabs: Vec<Entity<MarkdownEditor>>,
+    pub active_tab: usize,
+    pub next_doc_id: u64,
+    pub config: AppConfig,
+    pub theme: Theme,
+    pub workspace_tree: WorkspaceTree,
+    pub watcher: Option<WorkspaceWatcher>,
+    pub show_find_bar: bool,
+    pub show_replace_row: bool,
+    pub find_input: Entity<SimpleTextInput>,
+    pub replace_input: Entity<SimpleTextInput>,
+    pub find_options: FindOptions,
+    pub find_matches: Vec<FindMatch>,
+    pub current_match_idx: Option<usize>,
+    pub show_quick_open: bool,
+    pub quick_open_input: Entity<SimpleTextInput>,
+    pub show_preferences: bool,
+    pub active_popover: Option<ActivePopover>,
+    pub toast: Option<ToastNotice>,
+    pub focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl ZeroViewApp {
+    pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = AppConfig::load();
+        let custom_dir = AppConfig::custom_themes_dir();
+        let theme = find_theme(&config.theme_id, Some(&custom_dir));
+
+        let find_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("Find in document...", cx);
+            inp.apply_theme(&theme);
+            inp
+        });
+        let replace_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("Replace with...", cx);
+            inp.apply_theme(&theme);
+            inp
+        });
+        let quick_open_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("Quick Open file...", cx);
+            inp.apply_theme(&theme);
+            inp
+        });
+
+        let mut workspace_tree = WorkspaceTree::default();
+        let mut watcher = None;
+        if let Some(root) = config.last_workspace.clone().filter(|p| p.is_dir()) {
+            workspace_tree.set_root(root.clone());
+            watcher = WorkspaceWatcher::watch(&root).ok();
+        }
+
+        let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
+            SimpleInputEvent::Changed(_) => this.refresh_find(cx),
+            SimpleInputEvent::Submitted(_) => this.find_next(cx),
+        });
+        let s2 = cx.subscribe(&replace_input, |this, _, event, cx| {
+            if let SimpleInputEvent::Submitted(_) = event {
+                this.replace_one(cx);
+            }
+        });
+        let s3 = cx.subscribe(&quick_open_input, |_, _, _, cx| {
+            cx.notify();
+        });
+
+        let mut app = Self {
+            tabs: Vec::new(),
+            active_tab: 0,
+            next_doc_id: 1,
+            config,
+            theme,
+            workspace_tree,
+            watcher,
+            show_find_bar: false,
+            show_replace_row: false,
+            find_input,
+            replace_input,
+            find_options: FindOptions::default(),
+            find_matches: Vec::new(),
+            current_match_idx: None,
+            show_quick_open: false,
+            quick_open_input,
+            show_preferences: false,
+            active_popover: None,
+            toast: None,
+            focus_handle: cx.focus_handle(),
+            _subs: vec![s1, s2, s3],
+        };
+
+        for path in initial_paths {
+            if path.is_dir() {
+                app.set_workspace_root(path, cx);
+            } else if path.is_file() {
+                app.open_path(path, window, cx);
+            }
+        }
+        if app.tabs.is_empty() {
+            let doc = Document::new(app.alloc_doc_id(), WELCOME_MARKDOWN, None);
+            app.push_tab(doc, cx);
+        }
+
+        // Background task: auto-save, watcher refresh, and toast expiration
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    Timer::after(Duration::from_millis(1200)).await;
+                    let alive = cx
+                        .update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| this.background_tick(cx));
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+        app
+    }
+
+    fn alloc_doc_id(&mut self) -> u64 {
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        id
+    }
+
+    fn background_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = &self.toast {
+            if t.created_at.elapsed() >= t.duration {
+                self.toast = None;
+                cx.notify();
+            }
+        }
+
+        if self.config.auto_save {
+            for tab in &self.tabs {
+                tab.update(cx, |ed, _| {
+                    if ed.doc.dirty && ed.doc.path.is_some() {
+                        let _ = ed.doc.save();
+                    }
+                });
+            }
+        }
+
+        let mut fs_changed = false;
+        if let Some(w) = &self.watcher {
+            while w.events.try_recv().is_ok() {
+                fs_changed = true;
+            }
+        }
+        if fs_changed {
+            self.workspace_tree.refresh();
+            cx.notify();
+        }
+    }
+
+    pub fn notify_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(ToastNotice {
+            text: msg.into(),
+            is_error: false,
+            created_at: Instant::now(),
+            duration: Duration::from_secs(3),
+        });
+        cx.notify();
+    }
+
+    pub fn notify_error_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(ToastNotice {
+            text: msg.into(),
+            is_error: true,
+            created_at: Instant::now(),
+            duration: Duration::from_secs(10),
+        });
+        cx.notify();
+    }
+
+    pub fn active_editor(&self) -> Option<Entity<MarkdownEditor>> {
+        self.tabs.get(self.active_tab).cloned()
+    }
+
+    pub fn focus_active_editor(&self, window: &mut Window, cx: &App) {
+        if let Some(ed) = self.active_editor() {
+            window.focus(&ed.read(cx).focus_handle);
+        }
+    }
+
+    fn push_tab(&mut self, doc: Document, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        let config = self.config.clone();
+        let editor = cx.new(|cx| MarkdownEditor::new(doc, theme, config, cx));
+        let sub = cx.subscribe(&editor, |this, _, event, cx| match event {
+            EditorEvent::DocumentChanged => {
+                if this.show_find_bar {
+                    this.refresh_find(cx);
+                }
+                cx.notify();
+            }
+            EditorEvent::OpenExternalFile(path) => {
+                this.open_path_no_window(path.clone(), cx);
+            }
+            EditorEvent::Notify(msg) => {
+                this.notify_toast(msg.clone(), cx);
+            }
+        });
+        self._subs.push(sub);
+        self.tabs.push(editor);
+        self.active_tab = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    pub fn new_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let doc = Document::new(self.alloc_doc_id(), "", None);
+        self.push_tab(doc, cx);
+        self.focus_active_editor(window, cx);
+    }
+
+    pub fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active_tab = ix;
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(ix);
+        if self.tabs.is_empty() {
+            let doc = Document::new(self.alloc_doc_id(), "", None);
+            self.push_tab(doc, cx);
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_no_window(path, cx);
+        self.focus_active_editor(window, cx);
+    }
+
+    fn open_path_no_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .position(|e| e.read(cx).doc.path.as_ref() == Some(&path))
+        {
+            self.active_tab = existing;
+            cx.notify();
+            return;
+        }
+        let id = self.alloc_doc_id();
+        match Document::open_file(id, &path) {
+            Ok(doc) => {
+                self.config.record_recent_file(&path);
+                let _ = self.config.save();
+                if self.workspace_tree.root.is_none() {
+                    if let Some(parent) = path.parent() {
+                        self.set_workspace_root(parent.to_path_buf(), cx);
+                    }
+                }
+                self.push_tab(doc, cx);
+            }
+            Err(err) => {
+                self.notify_error_toast(format_open_error(&path, &err), cx);
+            }
+        }
+    }
+
+    pub fn set_workspace_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.workspace_tree.set_root(root.clone());
+        self.watcher = WorkspaceWatcher::watch(&root).ok();
+        self.config.record_recent_folder(&root);
+        self.config.show_sidebar = true;
+        self.config.sidebar_tab = SidebarTab::Files;
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_theme_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let custom_dir = AppConfig::custom_themes_dir();
+        let theme = find_theme(id, Some(&custom_dir));
+        self.theme = theme.clone();
+        self.config.theme_id = theme.id.clone();
+        let _ = self.config.save();
+        self.sync_config_to_tabs(cx);
+    }
+
+    pub fn sync_config_to_tabs(&mut self, cx: &mut Context<Self>) {
+        let _ = self.config.save();
+        let theme = self.theme.clone();
+        let cfg = self.config.clone();
+        for tab in &self.tabs {
+            tab.update(cx, |ed, cx| {
+                ed.apply_theme(theme.clone(), cfg.clone());
+                cx.notify();
+            });
+        }
+        self.find_input.update(cx, |i, _| i.apply_theme(&theme));
+        self.replace_input.update(cx, |i, _| i.apply_theme(&theme));
+        self.quick_open_input.update(cx, |i, _| i.apply_theme(&theme));
+        cx.notify();
+    }
+
+    pub fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
+        if self.active_popover == Some(target) {
+            self.active_popover = None;
+        } else {
+            self.active_popover = Some(target);
+        }
+        cx.notify();
+    }
+
+    // --- File Dialogs ---
+
+    pub fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start_dir = self
+            .active_editor()
+            .and_then(|e| {
+                e.read(cx)
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            })
+            .or_else(|| self.workspace_tree.root.clone());
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Open Markdown File")
+                    .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
+                    .add_filter("All Files", &["*"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(files) = dialog.pick_files().await {
+                    let paths: Vec<PathBuf> =
+                        files.into_iter().map(|f| f.path().to_path_buf()).collect();
+                    let _ = cx.update(|window, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                for p in paths {
+                                    this.open_path(p, window, cx);
+                                }
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    pub fn prompt_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start_dir = self.workspace_tree.root.clone();
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new().set_title("Open Workspace Folder");
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(folder) = dialog.pick_folder().await {
+                    let dir = folder.path().to_path_buf();
+                    let _ = cx.update(|_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.set_workspace_root(dir, cx);
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        if ed.read(cx).doc.path.is_some() {
+            let res = ed.update(cx, |e, _| e.doc.save());
+            match res {
+                Ok(()) => self.notify_toast("Saved", cx),
+                Err(err) => self.notify_toast(format!("Save failed: {err}"), cx),
+            }
+            cx.notify();
+        } else {
+            self.prompt_save_as(window, cx);
+        }
+    }
+
+    pub fn prompt_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let (dir, title) = {
+            let r = ed.read(cx);
+            let dir = r
+                .doc
+                .path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .or_else(|| self.workspace_tree.root.clone());
+            (dir, r.doc.title())
+        };
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Save Markdown As")
+                    .set_file_name(&title)
+                    .add_filter("Markdown", &["md", "markdown"])
+                    .add_filter("All Files", &["*"]);
+                if let Some(d) = dir {
+                    dialog = dialog.set_directory(d);
+                }
+                if let Some(file) = dialog.save_file().await {
+                    let dest = file.path().to_path_buf();
+                    let _ = cx.update(|_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                let res = ed.update(cx, |e, _| e.doc.save_as(dest.clone()));
+                                match res {
+                                    Ok(()) => {
+                                        this.config.record_recent_file(&dest);
+                                        let _ = this.config.save();
+                                        this.workspace_tree.refresh();
+                                        this.notify_toast(format!("Saved {}", dest.display()), cx);
+                                    }
+                                    Err(err) => {
+                                        this.notify_toast(format!("Save failed: {err}"), cx)
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    // --- Export Actions ---
+
+    pub fn export_html_action(&mut self, _: &ExportHtml, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let (title, md, dir, suggested) = {
+            let r = ed.read(cx);
+            let dir = r
+                .doc
+                .path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .or_else(|| self.workspace_tree.root.clone());
+            let stem = r.doc.title().trim_end_matches(".md").to_string();
+            (r.doc.title(), r.doc.buffer.text(), dir, format!("{stem}.html"))
+        };
+        let theme = self.theme.clone();
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Export HTML")
+                    .set_file_name(&suggested)
+                    .add_filter("HTML Document", &["html", "htm"]);
+                if let Some(d) = dir {
+                    dialog = dialog.set_directory(d);
+                }
+                if let Some(file) = dialog.save_file().await {
+                    let dest = file.path().to_path_buf();
+                    let res = export_html_file(&dest, &title, &md, &theme);
+                    let _ = cx.update(|_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| match res {
+                                Ok(()) => {
+                                    this.notify_toast(format!("Exported HTML: {}", dest.display()), cx)
+                                }
+                                Err(err) => this.notify_toast(format!("Export error: {err}"), cx),
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    pub fn export_pdf_action(&mut self, _: &ExportPdf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let doc_clone = ed.read(cx).doc.clone();
+        let dir = doc_clone
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.workspace_tree.root.clone());
+        let suggested = format!("{}.pdf", doc_clone.title().trim_end_matches(".md"));
+        let theme = self.theme.clone();
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Export PDF")
+                    .set_file_name(&suggested)
+                    .add_filter("PDF Document", &["pdf"]);
+                if let Some(d) = dir {
+                    dialog = dialog.set_directory(d);
+                }
+                if let Some(file) = dialog.save_file().await {
+                    let dest = file.path().to_path_buf();
+                    let res = export_pdf_file(&dest, &doc_clone, &theme);
+                    let _ = cx.update(|_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| match res {
+                                Ok(info) => this.notify_toast(
+                                    format!("Exported PDF ({:?}, {} bytes)", info.backend, info.bytes_written),
+                                    cx,
+                                ),
+                                Err(err) => this.notify_toast(format!("PDF export failed: {err}"), cx),
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    pub fn export_pandoc_format(
+        &mut self,
+        fmt: PandocFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !pandoc_available() {
+            self.notify_toast("Pandoc is not installed in PATH", cx);
+            return;
+        }
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let (md, dir, suggested) = {
+            let r = ed.read(cx);
+            let dir = r
+                .doc
+                .path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .or_else(|| self.workspace_tree.root.clone());
+            let suggested = format!(
+                "{}.{}",
+                r.doc.title().trim_end_matches(".md"),
+                fmt.extension()
+            );
+            (r.doc.buffer.text(), dir, suggested)
+        };
+        let ext = fmt.extension();
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Export via Pandoc")
+                    .set_file_name(&suggested)
+                    .add_filter("Document", &[ext]);
+                if let Some(d) = dir {
+                    dialog = dialog.set_directory(d);
+                }
+                if let Some(file) = dialog.save_file().await {
+                    let dest = file.path().to_path_buf();
+                    let tmp_md = std::env::temp_dir().join(format!(
+                        "zeroview_pandoc_{}.md",
+                        std::process::id()
+                    ));
+                    let res = std::fs::write(&tmp_md, md)
+                        .map_err(|e| e.to_string())
+                        .and_then(|_| export_with_pandoc(&tmp_md, &dest, fmt));
+                    let _ = std::fs::remove_file(&tmp_md);
+                    let _ = cx.update(|_, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| match res {
+                                Ok(()) => {
+                                    this.notify_toast(format!("Exported {}", dest.display()), cx)
+                                }
+                                Err(err) => this.notify_toast(format!("Pandoc error: {err}"), cx),
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    // --- Find & Replace ---
+
+    pub fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find_bar = true;
+        self.show_replace_row = with_replace;
+        window.focus(&self.find_input.read(cx).focus_handle);
+        self.refresh_find(cx);
+        cx.notify();
+    }
+
+    pub fn clear_find_highlights(&mut self, cx: &mut Context<Self>) {
+        self.find_matches.clear();
+        self.current_match_idx = None;
+        if let Some(ed) = self.active_editor() {
+            ed.update(cx, |e, cx| {
+                e.find_matches.clear();
+                e.active_find_idx = None;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let query = self.find_input.read(cx).text().to_string();
+        self.find_options.query = query;
+        let opts = self.find_options.clone();
+        let matches = ed.read(cx).doc.find_all(&opts).unwrap_or_default();
+        self.find_matches = matches.clone();
+        let idx = ed.update(cx, |e, cx| {
+            let idx = e.doc.jump_next_match(&matches);
+            e.find_matches = matches;
+            e.active_find_idx = idx;
+            cx.notify();
+            idx
+        });
+        self.current_match_idx = idx;
+        cx.notify();
+    }
+
+    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let matches = self.find_matches.clone();
+        let idx = ed.update(cx, |e, cx| {
+            let idx = e.doc.jump_next_match(&matches);
+            e.active_find_idx = idx;
+            cx.notify();
+            idx
+        });
+        self.current_match_idx = idx;
+        cx.notify();
+    }
+
+    pub fn find_prev(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let matches = self.find_matches.clone();
+        let idx = ed.update(cx, |e, cx| {
+            let idx = e.doc.jump_prev_match(&matches);
+            e.active_find_idx = idx;
+            cx.notify();
+            idx
+        });
+        self.current_match_idx = idx;
+        cx.notify();
+    }
+
+    pub fn replace_one(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let rep = self.replace_input.read(cx).text().to_string();
+        let opts = self.find_options.clone();
+        ed.update(cx, |e, cx| {
+            e.doc.replace_current_match(&opts, &rep);
+            cx.notify();
+        });
+        self.refresh_find(cx);
+    }
+
+    pub fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let rep = self.replace_input.read(cx).text().to_string();
+        let opts = self.find_options.clone();
+        let count = ed.update(cx, |e, cx| {
+            let c = e.doc.replace_all_matches(&opts, &rep);
+            cx.notify();
+            c
+        });
+        self.notify_toast(format!("Replaced {count} matches"), cx);
+        self.refresh_find(cx);
+    }
+
+    // --- Top-level Action Handlers ---
+
+    pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_sidebar = !self.config.show_sidebar;
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn toggle_source_mode(
+        &mut self,
+        _: &ToggleSourceMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = self.active_editor() {
+            let label = ed.update(cx, |e, cx| {
+                e.doc.toggle_view_mode();
+                cx.notify();
+                match e.doc.view_mode {
+                    ViewMode::LivePreview => "Live Preview Mode",
+                    ViewMode::Source => "Source Code Mode",
+                }
+            });
+            self.notify_toast(label, cx);
+        }
+    }
+
+    pub fn toggle_focus_mode(&mut self, _: &ToggleFocusMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.focus_mode = !self.config.focus_mode;
+        let on = self.config.focus_mode;
+        self.sync_config_to_tabs(cx);
+        self.notify_toast(if on { "Focus Mode: On" } else { "Focus Mode: Off" }, cx);
+    }
+
+    pub fn toggle_typewriter_mode(
+        &mut self,
+        _: &ToggleTypewriterMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.typewriter_mode = !self.config.typewriter_mode;
+        let on = self.config.typewriter_mode;
+        self.sync_config_to_tabs(cx);
+        self.notify_toast(
+            if on {
+                "Typewriter Mode: On"
+            } else {
+                "Typewriter Mode: Off"
+            },
+            cx,
+        );
+    }
+
+    fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_empty_tab(window, cx);
+    }
+    fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_empty_tab(window, cx);
+    }
+    fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_open_file(window, cx);
+    }
+    fn on_open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_open_folder(window, cx);
+    }
+    fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(window, cx);
+    }
+    fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_save_as(window, cx);
+    }
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab(self.active_tab, window, cx);
+    }
+    fn on_export_docx(&mut self, _: &ExportDocx, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_pandoc_format(PandocFormat::Docx, window, cx);
+    }
+    fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(false, window, cx);
+    }
+    fn on_replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(true, window, cx);
+    }
+    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_quick_open = !self.show_quick_open;
+        if self.show_quick_open {
+            window.focus(&self.quick_open_input.read(cx).focus_handle);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+    fn on_toggle_prefs(&mut self, _: &TogglePreferences, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_preferences = !self.show_preferences;
+        cx.notify();
+    }
+    fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_sidebar = true;
+        self.config.sidebar_tab = SidebarTab::Files;
+        let _ = self.config.save();
+        cx.notify();
+    }
+    fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_sidebar = true;
+        self.config.sidebar_tab = SidebarTab::Outline;
+        let _ = self.config.save();
+        cx.notify();
+    }
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            t.update(cx, |e, cx| {
+                e.zoom_scale = (e.zoom_scale + 0.1).min(2.0);
+                cx.notify();
+            });
+        }
+    }
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            t.update(cx, |e, cx| {
+                e.zoom_scale = (e.zoom_scale - 0.1).max(0.7);
+                cx.notify();
+            });
+        }
+    }
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            t.update(cx, |e, cx| {
+                e.zoom_scale = 1.0;
+                cx.notify();
+            });
+        }
+    }
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_quick_open {
+            self.show_quick_open = false;
+            self.focus_active_editor(window, cx);
+        } else if self.show_preferences {
+            self.show_preferences = false;
+            self.focus_active_editor(window, cx);
+        } else if self.active_popover.is_some() {
+            self.active_popover = None;
+        } else if self.show_find_bar {
+            self.show_find_bar = false;
+            self.clear_find_highlights(cx);
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for ZeroViewApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ZeroViewApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor_area = if let Some(ed) = self.active_editor() {
+            div().flex_1().h_full().min_w_0().min_h_0().child(ed)
+        } else {
+            div().flex_1().h_full()
+        };
+
+        div()
+            .id("zeroview-app")
+            .track_focus(&self.focus_handle(cx))
+            .size_full()
+            .bg(self.theme.colors.window_bg.gpui())
+            .text_color(self.theme.colors.text_primary.gpui())
+            .flex()
+            .flex_col()
+            .relative()
+            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::export_html_action))
+            .on_action(cx.listener(Self::export_pdf_action))
+            .on_action(cx.listener(Self::on_export_docx))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_replace))
+            .on_action(cx.listener(Self::on_quick_open))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_source_mode))
+            .on_action(cx.listener(Self::toggle_focus_mode))
+            .on_action(cx.listener(Self::toggle_typewriter_mode))
+            .on_action(cx.listener(Self::on_toggle_prefs))
+            .on_action(cx.listener(Self::on_show_files))
+            .on_action(cx.listener(Self::on_show_outline))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_escape))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                for p in paths.paths() {
+                    if p.is_dir() {
+                        this.set_workspace_root(p.clone(), cx);
+                    } else if !is_image_path(p) {
+                        this.open_path(p.clone(), window, cx);
+                    }
+                }
+            }))
+            .child(self.render_titlebar(window, cx))
+            .when(self.tabs.len() > 1, |d| d.child(self.render_tabbar(window, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .when(self.config.show_sidebar, |d| {
+                        d.child(self.render_sidebar(window, cx))
+                    })
+                    .child(editor_area),
+            )
+            .child(self.render_statusbar(window, cx))
+            .when(self.show_find_bar, |d| {
+                d.child(self.render_find_bar(window, cx))
+            })
+            .child(self.render_popovers_and_modals(window, cx))
+    }
+}

@@ -1,0 +1,37 @@
+id = "night"
+name = "Night"
+is_dark = true
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 860.0
+
+[colors]
+window_bg = "#282C34"
+editor_bg = "#282C34"
+sidebar_bg = "#21252B"
+titlebar_bg = "#21252B"
+statusbar_bg = "#21252B"
+popup_bg = "#2C313A"
+text_primary = "#D8DEE9"
+text_secondary = "#ABB2BF"
+text_muted = "#6B7280"
+accent = "#61AFEF"
+accent_soft = "#2C4257"
+link = "#61AFEF"
+border = "#3B4048"
+border_subtle = "#2F343D"
+code_bg = "#21252B"
+code_inline_bg = "#353B45"
+quote_border = "#4B5263"
+quote_text = "#9CA3AF"
+selection_bg = "#3E4451AA"
+active_line_bg = "#2C313C88"
+table_header_bg = "#21252B"
+table_stripe_bg = "#2C313A"
+syntax_marker = "#636D83"
+highlight_bg = "#E5C07B33"
+danger = "#E06C75"
+success = "#98C379"
+syntax_theme = "base16-ocean.dark"

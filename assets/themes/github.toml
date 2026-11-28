@@ -1,0 +1,37 @@
+id = "github"
+name = "GitHub"
+is_dark = false
+sans_font = "Microsoft YaHei UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.6
+max_content_width = 860.0
+
+[colors]
+window_bg = "#FFFFFF"
+editor_bg = "#FFFFFF"
+sidebar_bg = "#FAFAFA"
+titlebar_bg = "#FFFFFF"
+statusbar_bg = "#FFFFFF"
+popup_bg = "#FFFFFF"
+text_primary = "#333333"
+text_secondary = "#555555"
+text_muted = "#8C8C8C"
+accent = "#4183C4"
+accent_soft = "#EBF3FA"
+link = "#4183C4"
+border = "#DFE2E5"
+border_subtle = "#EEEEEE"
+code_bg = "#F8F8F8"
+code_inline_bg = "#F3F4F4"
+quote_border = "#DFE2E5"
+quote_text = "#777777"
+selection_bg = "#B5D5FF88"
+active_line_bg = "#F8F9FA66"
+table_header_bg = "#FFFFFF"
+table_stripe_bg = "#F8F8F8"
+syntax_marker = "#B0B7C0"
+highlight_bg = "#FFF3A3"
+danger = "#D73A49"
+success = "#28A745"
+syntax_theme = "InspiredGitHub"

@@ -1,0 +1,401 @@
+use ropey::Rope;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn collapsed(offset: usize) -> Self {
+        Self {
+            anchor: offset,
+            head: offset,
+        }
+    }
+
+    pub fn new(anchor: usize, head: usize) -> Self {
+        Self { anchor, head }
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        if self.anchor <= self.head {
+            self.anchor..self.head
+        } else {
+            self.head..self.anchor
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EditOperation {
+    range: Range<usize>,
+    old_text: String,
+    new_text: String,
+    before_selection: Selection,
+    after_selection: Selection,
+    timestamp: Instant,
+    coalesce_kind: CoalesceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceKind {
+    None,
+    InsertWord,
+    DeleteBackward,
+}
+
+/// Rope-backed UTF-8 text buffer with lossless byte/char/UTF-16/line indexing and undo/redo.
+#[derive(Debug, Clone)]
+pub struct TextBuffer {
+    rope: Rope,
+    undo_stack: Vec<EditOperation>,
+    redo_stack: Vec<EditOperation>,
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextBuffer {
+    pub fn new() -> Self {
+        Self {
+            rope: Rope::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn from_str(text: &str) -> Self {
+        Self {
+            rope: Rope::from_str(text),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_bytes() == 0
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn slice_string(&self, range: Range<usize>) -> String {
+        let clamped = self.clamp_range_to_char_boundary(range);
+        let c_start = self.rope.byte_to_char(clamped.start);
+        let c_end = self.rope.byte_to_char(clamped.end);
+        self.rope.slice(c_start..c_end).to_string()
+    }
+
+    pub fn line_text(&self, line_idx: usize) -> String {
+        if line_idx >= self.len_lines() {
+            return String::new();
+        }
+        let s = self.rope.line(line_idx).to_string();
+        s.trim_end_matches(['\r', '\n']).to_string()
+    }
+
+    pub fn line_byte_range(&self, line_idx: usize) -> Range<usize> {
+        if line_idx >= self.len_lines() {
+            let end = self.len_bytes();
+            return end..end;
+        }
+        let start = self.rope.line_to_byte(line_idx);
+        let line_str = self.rope.line(line_idx);
+        let mut raw_len = line_str.len_bytes();
+        // Exclude trailing \r\n or \n from the editable content range of a line.
+        let s = line_str.to_string();
+        if s.ends_with("\r\n") {
+            raw_len = raw_len.saturating_sub(2);
+        } else if s.ends_with('\n') || s.ends_with('\r') {
+            raw_len = raw_len.saturating_sub(1);
+        }
+        start..(start + raw_len)
+    }
+
+    pub fn line_full_byte_range(&self, line_idx: usize) -> Range<usize> {
+        if line_idx >= self.len_lines() {
+            let end = self.len_bytes();
+            return end..end;
+        }
+        let start = self.rope.line_to_byte(line_idx);
+        let end = if line_idx + 1 < self.len_lines() {
+            self.rope.line_to_byte(line_idx + 1)
+        } else {
+            self.len_bytes()
+        };
+        start..end
+    }
+
+    pub fn byte_to_line(&self, byte_idx: usize) -> usize {
+        let clamped = byte_idx.min(self.len_bytes());
+        self.rope.byte_to_line(clamped)
+    }
+
+    pub fn byte_to_line_col(&self, byte_idx: usize) -> (usize, usize) {
+        let clamped = self.clamp_byte_to_char_boundary(byte_idx);
+        let line = self.rope.byte_to_line(clamped);
+        let line_start = self.rope.line_to_byte(line);
+        let col_chars = self.rope.byte_to_char(clamped) - self.rope.byte_to_char(line_start);
+        (line, col_chars)
+    }
+
+    pub fn byte_to_utf16(&self, byte_idx: usize) -> usize {
+        let clamped = self.clamp_byte_to_char_boundary(byte_idx);
+        let char_idx = self.rope.byte_to_char(clamped);
+        self.rope.char_to_utf16_cu(char_idx)
+    }
+
+    pub fn utf16_to_byte(&self, utf16_idx: usize) -> usize {
+        let clamped = utf16_idx.min(self.rope.len_utf16_cu());
+        let char_idx = self.rope.utf16_cu_to_char(clamped);
+        self.rope.char_to_byte(char_idx)
+    }
+
+    pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.byte_to_utf16(range.start)..self.byte_to_utf16(range.end)
+    }
+
+    pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        self.utf16_to_byte(range_utf16.start)..self.utf16_to_byte(range_utf16.end)
+    }
+
+    pub fn clamp_byte_to_char_boundary(&self, byte_idx: usize) -> usize {
+        let mut idx = byte_idx.min(self.len_bytes());
+        while idx > 0 && !self.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    pub fn clamp_range_to_char_boundary(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.clamp_byte_to_char_boundary(range.start.min(range.end));
+        let end = self.clamp_byte_to_char_boundary(range.start.max(range.end));
+        start..end
+    }
+
+    pub fn is_char_boundary(&self, byte_idx: usize) -> bool {
+        if byte_idx >= self.len_bytes() {
+            return byte_idx == self.len_bytes();
+        }
+        let char_idx = self.rope.byte_to_char(byte_idx);
+        self.rope.char_to_byte(char_idx) == byte_idx
+    }
+
+    pub fn prev_grapheme(&self, byte_idx: usize) -> usize {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        if idx == 0 {
+            return 0;
+        }
+        let line_idx = self.rope.byte_to_line(idx);
+        let line_start = self.rope.line_to_byte(line_idx);
+        if idx == line_start && line_idx > 0 {
+            return self.line_byte_range(line_idx - 1).end;
+        }
+        let line_str = self.slice_string(line_start..idx);
+        if let Some((rel, _)) = line_str.grapheme_indices(true).next_back() {
+            line_start + rel
+        } else {
+            idx.saturating_sub(1)
+        }
+    }
+
+    pub fn next_grapheme(&self, byte_idx: usize) -> usize {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        if idx >= self.len_bytes() {
+            return self.len_bytes();
+        }
+        let line_idx = self.rope.byte_to_line(idx);
+        let line_range = self.line_byte_range(line_idx);
+        if idx >= line_range.end {
+            let full_end = self.line_full_byte_range(line_idx).end;
+            return full_end;
+        }
+        let tail = self.slice_string(idx..line_range.end);
+        if let Some(first) = tail.graphemes(true).next() {
+            idx + first.len()
+        } else {
+            line_range.end
+        }
+    }
+
+    pub fn prev_word(&self, byte_idx: usize) -> usize {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        if idx == 0 {
+            return 0;
+        }
+        let line_idx = self.rope.byte_to_line(idx);
+        let line_start = self.rope.line_to_byte(line_idx);
+        if idx == line_start {
+            return self.prev_grapheme(idx);
+        }
+        let prefix = self.slice_string(line_start..idx);
+        let mut last_start = 0;
+        for (offset, word) in prefix.split_word_bound_indices() {
+            if !word.chars().all(|c| c.is_whitespace()) {
+                last_start = offset;
+            }
+        }
+        line_start + last_start
+    }
+
+    pub fn next_word(&self, byte_idx: usize) -> usize {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        if idx >= self.len_bytes() {
+            return self.len_bytes();
+        }
+        let line_idx = self.rope.byte_to_line(idx);
+        let line_end = self.line_byte_range(line_idx).end;
+        if idx >= line_end {
+            return self.next_grapheme(idx);
+        }
+        let suffix = self.slice_string(idx..line_end);
+        for (offset, word) in suffix.split_word_bound_indices() {
+            let end = offset + word.len();
+            if end > 0 && !word.chars().all(|c| c.is_whitespace()) {
+                return idx + end;
+            }
+        }
+        line_end
+    }
+
+    /// Applies an edit, returning the new cursor byte offset after `new_text`.
+    pub fn apply_edit(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        before_selection: Selection,
+        coalesce_kind: CoalesceKind,
+    ) -> Selection {
+        let range = self.clamp_range_to_char_boundary(range);
+        let old_text = self.slice_string(range.clone());
+        if old_text == new_text {
+            return Selection::collapsed(range.start + new_text.len());
+        }
+
+        self.replace_raw(range.clone(), new_text);
+        let after_offset = range.start + new_text.len();
+        let after_selection = Selection::collapsed(after_offset);
+        let now = Instant::now();
+
+        self.redo_stack.clear();
+
+        let can_coalesce = if let Some(prev) = self.undo_stack.last_mut() {
+            now.duration_since(prev.timestamp) <= Duration::from_millis(800)
+                && prev.coalesce_kind == coalesce_kind
+                && match coalesce_kind {
+                    CoalesceKind::InsertWord => {
+                        range.is_empty()
+                            && range.start == prev.range.start + prev.new_text.len()
+                            && !new_text.contains(['\n', '\r'])
+                            && new_text.chars().count() == 1
+                            && !new_text.chars().all(|c| c.is_whitespace())
+                    }
+                    CoalesceKind::DeleteBackward => {
+                        new_text.is_empty() && range.end == prev.range.start
+                    }
+                    CoalesceKind::None => false,
+                }
+        } else {
+            false
+        };
+
+        if can_coalesce {
+            if let Some(prev) = self.undo_stack.last_mut() {
+                match coalesce_kind {
+                    CoalesceKind::InsertWord => {
+                        prev.new_text.push_str(new_text);
+                        prev.after_selection = after_selection.clone();
+                        prev.timestamp = now;
+                        return after_selection;
+                    }
+                    CoalesceKind::DeleteBackward => {
+                        let mut combined = old_text;
+                        combined.push_str(&prev.old_text);
+                        prev.old_text = combined;
+                        prev.range.start = range.start;
+                        prev.after_selection = after_selection.clone();
+                        prev.timestamp = now;
+                        return after_selection;
+                    }
+                    CoalesceKind::None => {}
+                }
+            }
+        }
+
+        self.undo_stack.push(EditOperation {
+            range,
+            old_text,
+            new_text: new_text.to_string(),
+            before_selection,
+            after_selection: after_selection.clone(),
+            timestamp: now,
+            coalesce_kind,
+        });
+        after_selection
+    }
+
+    pub fn undo(&mut self) -> Option<Selection> {
+        let op = self.undo_stack.pop()?;
+        let new_end = op.range.start + op.new_text.len();
+        self.replace_raw(op.range.start..new_end, &op.old_text);
+        let sel = op.before_selection.clone();
+        self.redo_stack.push(op);
+        Some(sel)
+    }
+
+    pub fn redo(&mut self) -> Option<Selection> {
+        let op = self.redo_stack.pop()?;
+        let old_end = op.range.start + op.old_text.len();
+        self.replace_raw(op.range.start..old_end, &op.new_text);
+        let sel = op.after_selection.clone();
+        self.undo_stack.push(op);
+        Some(sel)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn replace_raw(&mut self, range: Range<usize>, new_text: &str) {
+        let c_start = self.rope.byte_to_char(range.start);
+        let c_end = self.rope.byte_to_char(range.end);
+        if c_start != c_end {
+            self.rope.remove(c_start..c_end);
+        }
+        if !new_text.is_empty() {
+            self.rope.insert(c_start, new_text);
+        }
+    }
+}

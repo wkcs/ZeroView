@@ -1,0 +1,50 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod actions;
+mod app_state;
+mod editor_view;
+mod panels;
+mod sidebar;
+mod syntax;
+mod text_input;
+mod theme_ext;
+
+use actions::{Quit, bind_keymaps, build_app_menus};
+use app_state::ZeroViewApp;
+use gpui::{
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
+use std::path::PathBuf;
+use text_input::bind_simple_input_keys;
+
+fn main() {
+    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
+    Application::new().run(move |cx: &mut App| {
+        bind_keymaps(cx);
+        bind_simple_input_keys(cx);
+        cx.set_menus(build_app_menus());
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("ZeroView".into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(|cx| ZeroViewApp::new(initial_paths, window, cx)),
+            )
+            .expect("failed to open ZeroView window");
+
+        let _ = window.update(cx, |app, window, cx| {
+            app.focus_active_editor(window, cx);
+            cx.activate(true);
+        });
+    });
+}

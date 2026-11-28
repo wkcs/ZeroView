@@ -1,0 +1,37 @@
+id = "gothic"
+name = "Gothic"
+is_dark = false
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 15.5
+line_height = 1.68
+max_content_width = 840.0
+
+[colors]
+window_bg = "#FCFCFC"
+editor_bg = "#FCFCFC"
+sidebar_bg = "#F3F4F6"
+titlebar_bg = "#FCFCFC"
+statusbar_bg = "#FCFCFC"
+popup_bg = "#FFFFFF"
+text_primary = "#2E3440"
+text_secondary = "#4C566A"
+text_muted = "#8892A2"
+accent = "#5E81AC"
+accent_soft = "#E5EBF3"
+link = "#5E81AC"
+border = "#E2E6EC"
+border_subtle = "#EDF0F4"
+code_bg = "#F2F4F8"
+code_inline_bg = "#ECEFF4"
+quote_border = "#5E81AC"
+quote_text = "#4C566A"
+selection_bg = "#5E81AC30"
+active_line_bg = "#F2F4F888"
+table_header_bg = "#F2F4F8"
+table_stripe_bg = "#F8F9FB"
+syntax_marker = "#9AA5B4"
+highlight_bg = "#EBCB8B66"
+danger = "#BF616A"
+success = "#A3BE8C"
+syntax_theme = "InspiredGitHub"

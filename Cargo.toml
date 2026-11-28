@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zeroview-core",
+    "crates/zeroview-theme",
+    "crates/zeroview-workspace",
+    "crates/zeroview-export",
+    "crates/zeroview-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+arboard = "3"
+directories = "6"
+encoding_rs = "0.8"
+futures = "0.3"
+gpui = "0.2.2"
+image = "0.25"
+notify = "8"
+pulldown-cmark = "0.13"
+regex = "1"
+rfd = "0.15"
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+smallvec = "1"
+smol = "2"
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+thiserror = "2"
+toml = "0.8"
+unicode-segmentation = "1"
+unicode-width = "0.2"

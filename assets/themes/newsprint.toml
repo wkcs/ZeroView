@@ -1,0 +1,37 @@
+id = "newsprint"
+name = "Newsprint"
+is_dark = false
+sans_font = "Georgia"
+mono_font = "Consolas"
+base_font_size = 16.5
+line_height = 1.72
+max_content_width = 820.0
+
+[colors]
+window_bg = "#F3F2EE"
+editor_bg = "#F3F2EE"
+sidebar_bg = "#EAE8E2"
+titlebar_bg = "#F3F2EE"
+statusbar_bg = "#F3F2EE"
+popup_bg = "#F7F6F2"
+text_primary = "#1F0909"
+text_secondary = "#59524C"
+text_muted = "#8F8A82"
+accent = "#8B3A3A"
+accent_soft = "#E8D9D5"
+link = "#8B3A3A"
+border = "#DAD7CF"
+border_subtle = "#E5E2DA"
+code_bg = "#EAE8E2"
+code_inline_bg = "#E5E2DA"
+quote_border = "#C9C4B8"
+quote_text = "#5E574E"
+selection_bg = "#8B3A3A2E"
+active_line_bg = "#EAE8E280"
+table_header_bg = "#EAE8E2"
+table_stripe_bg = "#EFECE6"
+syntax_marker = "#9A9389"
+highlight_bg = "#FDE68A"
+danger = "#B91C1C"
+success = "#15803D"
+syntax_theme = "InspiredGitHub"

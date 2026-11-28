@@ -1,0 +1,37 @@
+id = "vue"
+name = "Vue"
+is_dark = false
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.65
+max_content_width = 860.0
+
+[colors]
+window_bg = "#FFFFFF"
+editor_bg = "#FFFFFF"
+sidebar_bg = "#FAFAFA"
+titlebar_bg = "#FFFFFF"
+statusbar_bg = "#FFFFFF"
+popup_bg = "#FFFFFF"
+text_primary = "#34495E"
+text_secondary = "#5E6D82"
+text_muted = "#99A9BF"
+accent = "#42B983"
+accent_soft = "#E8F8F0"
+link = "#42B983"
+border = "#E6ECF1"
+border_subtle = "#F0F4F8"
+code_bg = "#F8F8F8"
+code_inline_bg = "#F0F4F3"
+quote_border = "#42B983"
+quote_text = "#6E7E8C"
+selection_bg = "#42B98330"
+active_line_bg = "#F5FBF8"
+table_header_bg = "#F7F9FA"
+table_stripe_bg = "#FAFCFD"
+syntax_marker = "#9FB3C8"
+highlight_bg = "#FEF3C7"
+danger = "#E53935"
+success = "#42B983"
+syntax_theme = "InspiredGitHub"

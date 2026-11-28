@@ -1,0 +1,26 @@
+[package]
+name = "zeroview-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zeroview"
+path = "src/main.rs"
+
+[dependencies]
+zeroview-core = { path = "../zeroview-core" }
+zeroview-theme = { path = "../zeroview-theme" }
+zeroview-workspace = { path = "../zeroview-workspace" }
+zeroview-export = { path = "../zeroview-export" }
+
+anyhow.workspace = true
+arboard.workspace = true
+futures.workspace = true
+gpui.workspace = true
+image.workspace = true
+rfd.workspace = true
+smallvec.workspace = true
+smol.workspace = true
+syntect.workspace = true
+unicode-segmentation.workspace = true
