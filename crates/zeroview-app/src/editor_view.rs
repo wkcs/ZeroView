@@ -841,6 +841,7 @@ impl MarkdownEditor {
 
     // --- Rendering helpers ---
 
+    #[allow(clippy::too_many_arguments)]
     fn make_live_line(
         &self,
         line_index: usize,
@@ -854,10 +855,72 @@ impl MarkdownEditor {
         placeholder: Option<SharedString>,
         cx: &Context<Self>,
     ) -> LiveLineElement {
+        self.make_live_line_opts(
+            line_index,
+            prefix_len,
+            hide_prefix,
+            inline_parse_rel,
+            font,
+            font_size,
+            base_color,
+            code_hl,
+            placeholder,
+            false,
+            true,
+            false,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_raw_line(
+        &self,
+        line_index: usize,
+        font: Font,
+        font_size: f32,
+        base_color: Hsla,
+        code_hl: Option<Vec<(Range<usize>, Hsla)>>,
+        placeholder: Option<SharedString>,
+        cx: &Context<Self>,
+    ) -> LiveLineElement {
+        self.make_live_line_opts(
+            line_index,
+            0,
+            false,
+            0,
+            font,
+            font_size,
+            base_color,
+            code_hl,
+            placeholder,
+            false,
+            false,
+            true,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_live_line_opts(
+        &self,
+        line_index: usize,
+        prefix_len: usize,
+        hide_prefix: bool,
+        inline_parse_rel: usize,
+        font: Font,
+        font_size: f32,
+        base_color: Hsla,
+        code_hl: Option<Vec<(Range<usize>, Hsla)>>,
+        placeholder: Option<SharedString>,
+        reveal_prefix_on_cursor: bool,
+        reveal_inline_on_cursor: bool,
+        force_source: bool,
+        cx: &Context<Self>,
+    ) -> LiveLineElement {
         let line_range = self.doc.buffer.line_byte_range(line_index);
         let line_text = self.doc.buffer.line_text(line_index);
-        let source_mode = self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project_with_mode(
+        let source_mode = force_source || self.doc.view_mode == ViewMode::Source;
+        let projected = ProjectedLine::project_live(
             &line_text,
             line_range.start,
             prefix_len,
@@ -865,7 +928,8 @@ impl MarkdownEditor {
             &self.doc.selection,
             source_mode,
             inline_parse_rel,
-            false,
+            reveal_prefix_on_cursor,
+            reveal_inline_on_cursor,
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == line_index;
@@ -1028,11 +1092,8 @@ impl MarkdownEditor {
                                 ),
                         );
                     for line_idx in block.line_range.clone() {
-                        box_el = box_el.child(self.make_live_line(
+                        box_el = box_el.child(self.make_raw_line(
                             line_idx,
-                            0,
-                            false,
-                            0,
                             mono_font.clone(),
                             base_sz * 0.85,
                             self.theme.colors.text_secondary.gpui(),
@@ -1100,7 +1161,7 @@ impl MarkdownEditor {
                     .when(show_border, |d| {
                         d.border_b_1().border_color(self.theme.colors.border_subtle.gpui())
                     })
-                    .child(self.make_live_line(
+                    .child(self.make_live_line_opts(
                         line_idx,
                         prefix_len,
                         true,
@@ -1114,6 +1175,9 @@ impl MarkdownEditor {
                         },
                         None,
                         None,
+                        true,
+                        true,
+                        false,
                         cx,
                     ))
                     .into_any_element()
@@ -1298,7 +1362,10 @@ impl MarkdownEditor {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("code")
                     .to_string();
-                let show_fences = self.active_source_block == Some(block_ix);
+                let doc_cursor_line = self.doc.cursor_line();
+                let show_fences = self.active_source_block == Some(block_ix)
+                    || doc_cursor_line == start_line
+                    || (*closed && end_line > inner_start && doc_cursor_line == end_line - 1);
 
                 let mut card = div()
                     .w_full()
@@ -1393,11 +1460,8 @@ impl MarkdownEditor {
                     .gap(px(1.0));
 
                 if show_fences {
-                    body = body.child(self.make_live_line(
+                    body = body.child(self.make_raw_line(
                         start_line,
-                        0,
-                        false,
-                        0,
                         mono_font.clone(),
                         base_sz * 0.86,
                         self.theme.colors.syntax_marker.gpui(),
@@ -1409,11 +1473,8 @@ impl MarkdownEditor {
 
                 if inner_start >= inner_end && !show_fences {
                     let placeholder = Some(SharedString::from(" "));
-                    body = body.child(self.make_live_line(
+                    body = body.child(self.make_raw_line(
                         start_line,
-                        0,
-                        false,
-                        0,
                         mono_font.clone(),
                         base_sz * 0.90,
                         text_primary,
@@ -1424,11 +1485,8 @@ impl MarkdownEditor {
                 } else {
                     for (offset, li) in (inner_start..inner_end).enumerate() {
                         let hl = highlights.get(offset).cloned();
-                        body = body.child(self.make_live_line(
+                        body = body.child(self.make_raw_line(
                             li,
-                            0,
-                            false,
-                            0,
                             mono_font.clone(),
                             base_sz * 0.90,
                             text_primary,
@@ -1440,11 +1498,8 @@ impl MarkdownEditor {
                 }
 
                 if show_fences && *closed && end_line > inner_start {
-                    body = body.child(self.make_live_line(
+                    body = body.child(self.make_raw_line(
                         end_line - 1,
-                        0,
-                        false,
-                        0,
                         mono_font,
                         base_sz * 0.86,
                         self.theme.colors.syntax_marker.gpui(),
@@ -1476,11 +1531,8 @@ impl MarkdownEditor {
                         .flex_col()
                         .gap_1();
                     for li in block.line_range.clone() {
-                        box_el = box_el.child(self.make_live_line(
+                        box_el = box_el.child(self.make_raw_line(
                             li,
-                            0,
-                            false,
-                            0,
                             mono_font.clone(),
                             base_sz * 0.9,
                             text_primary,
@@ -1589,11 +1641,8 @@ impl MarkdownEditor {
                         );
 
                     for li in block.line_range.clone() {
-                        container = container.child(self.make_live_line(
+                        container = container.child(self.make_raw_line(
                             li,
-                            0,
-                            false,
-                            0,
                             mono_font.clone(),
                             base_sz * 0.88,
                             text_primary,
@@ -1745,11 +1794,8 @@ impl MarkdownEditor {
                                 })),
                         );
                     for li in block.line_range.clone() {
-                        container = container.child(self.make_live_line(
+                        container = container.child(self.make_raw_line(
                             li,
-                            0,
-                            false,
-                            0,
                             mono_font.clone(),
                             base_sz * 0.88,
                             text_primary,
@@ -1840,11 +1886,8 @@ impl MarkdownEditor {
                         .flex()
                         .flex_col()
                         .py_1()
-                        .child(self.make_live_line(
+                        .child(self.make_raw_line(
                             line_idx,
-                            0,
-                            false,
-                            0,
                             mono_font,
                             base_sz,
                             self.theme.colors.syntax_marker.gpui(),
@@ -1875,13 +1918,10 @@ impl MarkdownEditor {
                 let resolved = resolve_image_path(self.doc.path.as_deref(), url);
                 let exists_local = resolved.as_ref().is_some_and(|p| p.is_file());
 
-                if self.active_source_block == Some(block_ix) || !exists_local {
+                if is_active || self.active_source_block == Some(block_ix) || !exists_local {
                     let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
-                    col = col.child(self.make_live_line(
+                    col = col.child(self.make_raw_line(
                         line_idx,
-                        0,
-                        false,
-                        0,
                         mono_font,
                         base_sz * 0.9,
                         self.theme.colors.link.gpui(),
@@ -1921,7 +1961,6 @@ impl MarkdownEditor {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
                             this.doc.set_cursor(jump_offset, false);
-                            this.active_source_block = Some(block_ix);
                             cx.notify();
                         }))
                         .child(
@@ -1999,17 +2038,33 @@ impl MarkdownEditor {
 
         let mut col_widths = Vec::with_capacity(cols);
         for col_ix in 0..cols {
-            let mut max_w_chars = model.headers.get(col_ix).map(|s| s.width()).unwrap_or(4);
+            let hdr_chars = model.headers.get(col_ix).map(|s| s.width() + 2).unwrap_or(4);
+            let mut max_w_chars = hdr_chars;
             for row in &model.rows {
                 if let Some(c) = row.get(col_ix) {
                     max_w_chars = max_w_chars.max(c.width());
                 }
             }
-            let est = (max_w_chars.max(4) as f32 * (base_sz * 0.62) + 28.0).clamp(96.0, 280.0);
+            let est =
+                (max_w_chars.clamp(4, 52) as f32 * (base_sz * 0.65) + 36.0).clamp(84.0, 340.0);
             col_widths.push(est);
         }
-        let total_est: f32 = col_widths.iter().sum();
-        let use_horizontal_scroll = cols >= 4 || total_est > 760.0;
+        let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
+        let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
+        let use_horizontal_scroll = cols >= 7 && (cols as f32 * 84.0) > max_w;
+
+        fn size_table_cell<E: Styled>(
+            cell: E,
+            col_w: f32,
+            total_w: f32,
+            horizontal_scroll: bool,
+        ) -> E {
+            if horizontal_scroll {
+                cell.w(px(col_w)).flex_shrink_0()
+            } else {
+                cell.w(relative(col_w / total_w)).min_w(px(48.0))
+            }
+        }
 
         let mut table_grid = div()
             .w_full()
@@ -2078,7 +2133,7 @@ impl MarkdownEditor {
                 )
             };
 
-            let mut cell_box = div()
+            let cell_box = div()
                 .id(("tbl-hdr-cell", (block_ix << 10) ^ col_ix))
                 .flex()
                 .flex_col()
@@ -2094,11 +2149,12 @@ impl MarkdownEditor {
                     this.focus_table_cell(cell_id, window, cx);
                 }))
                 .child(cell_body);
-            cell_box = if use_horizontal_scroll {
-                cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
-            } else {
-                cell_box.flex_1().min_w(px(80.0))
-            };
+            let cell_box = size_table_cell(
+                cell_box,
+                col_widths[col_ix],
+                total_est,
+                use_horizontal_scroll,
+            );
             header_row = header_row.child(cell_box);
         }
         table_grid = table_grid.child(header_row);
@@ -2165,7 +2221,7 @@ impl MarkdownEditor {
                     )
                 };
 
-                let mut cell_box = div()
+                let cell_box = div()
                     .id(("tbl-cell-box", unique_ix))
                     .flex()
                     .flex_col()
@@ -2180,11 +2236,12 @@ impl MarkdownEditor {
                         this.focus_table_cell(cell_id, window, cx);
                     }))
                     .child(cell_body);
-                cell_box = if use_horizontal_scroll {
-                    cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
-                } else {
-                    cell_box.flex_1().min_w(px(80.0))
-                };
+                let cell_box = size_table_cell(
+                    cell_box,
+                    col_widths[col_ix],
+                    total_est,
+                    use_horizontal_scroll,
+                );
                 r = r.child(cell_box);
             }
             table_grid = table_grid.child(r);
@@ -2198,7 +2255,8 @@ impl MarkdownEditor {
             .rounded(px(6.0))
             .border_1()
             .border_color(border)
-            .overflow_x_scroll()
+            .when(use_horizontal_scroll, |d| d.overflow_x_scroll())
+            .when(!use_horizontal_scroll, |d| d.overflow_hidden())
             .child(table_grid)
             .into_any_element()
     }

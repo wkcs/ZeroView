@@ -73,6 +73,31 @@ impl ProjectedLine {
         inline_parse_start_rel: usize,
         reveal_on_cursor: bool,
     ) -> Self {
+        Self::project_live(
+            line_text,
+            line_start_byte,
+            prefix_marker_len,
+            hide_prefix_when_inactive,
+            selection,
+            source_mode,
+            inline_parse_start_rel,
+            reveal_on_cursor,
+            reveal_on_cursor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_live(
+        line_text: &str,
+        line_start_byte: usize,
+        prefix_marker_len: usize,
+        hide_prefix_when_inactive: bool,
+        selection: &Selection,
+        source_mode: bool,
+        inline_parse_start_rel: usize,
+        reveal_prefix_on_cursor: bool,
+        reveal_inline_on_cursor: bool,
+    ) -> Self {
         let line_end_byte = line_start_byte + line_text.len();
         let buffer_range = line_start_byte..line_end_byte;
         let sel_range = selection.range();
@@ -100,11 +125,11 @@ impl ProjectedLine {
             let prefix_range = line_start_byte..(line_start_byte + prefix_marker_len);
             let show_prefix = source_mode
                 || !hide_prefix_when_inactive
-                || (reveal_on_cursor && cursor_on_line);
+                || (reveal_prefix_on_cursor && cursor_on_line);
             if !show_prefix {
                 hidden_ranges.push(prefix_range);
             } else {
-                if !source_mode && cursor_on_line && reveal_on_cursor {
+                if !source_mode && cursor_on_line && reveal_prefix_on_cursor {
                     any_revealed = true;
                 }
                 marker_ranges.push(prefix_range);
@@ -114,7 +139,7 @@ impl ProjectedLine {
         // Inline spans (`**bold**`, `[link](url)`, `` `code` ``, inline HTML tags, etc.)
         for span in &spans {
             let span_active = source_mode
-                || (reveal_on_cursor
+                || (reveal_inline_on_cursor
                     && selection_touches_range(
                         &sel_range,
                         selection.is_collapsed(),

@@ -269,4 +269,35 @@ mod tests {
         );
         assert_eq!(active.display_text, line);
     }
+
+    #[test]
+    fn cursor_and_selection_reveal_inline_and_heading_markdown() {
+        let heading = "## Title **bold**";
+        let off_line = Selection::collapsed(heading.len() + 5);
+        let h_inactive = ProjectedLine::project_live(heading, 0, 3, true, &off_line, false, 3, true, true);
+        assert_eq!(h_inactive.display_text, "Title bold");
+
+        let caret_on_title = Selection::collapsed(5);
+        let h_line_active =
+            ProjectedLine::project_live(heading, 0, 3, true, &caret_on_title, false, 3, true, true);
+        assert_eq!(h_line_active.display_text, "## Title bold");
+
+        let caret_on_bold = Selection::collapsed(heading.find("bold").unwrap() + 1);
+        let h_span_active =
+            ProjectedLine::project_live(heading, 0, 3, true, &caret_on_bold, false, 3, true, true);
+        assert_eq!(h_span_active.display_text, "## Title **bold**");
+
+        let list_line = "- item [link](https://example.com) and **strong**";
+        let caret_in_link = Selection::collapsed(list_line.find("link").unwrap() + 1);
+        let l_active =
+            ProjectedLine::project_live(list_line, 0, 2, true, &caret_in_link, false, 2, false, true);
+        assert_eq!(l_active.display_text, "item [link](https://example.com) and strong");
+
+        let sel_both = Selection {
+            anchor: list_line.find("link").unwrap(),
+            head: list_line.len(),
+        };
+        let l_sel = ProjectedLine::project_live(list_line, 0, 2, true, &sel_both, false, 2, false, true);
+        assert_eq!(l_sel.display_text, "item [link](https://example.com) and **strong**");
+    }
 }

@@ -538,7 +538,8 @@ impl<'a> HtmlRenderer<'a> {
                     });
                 }
                 div()
-                    .whitespace_nowrap()
+                    .w_full()
+                    .min_w_0()
                     .font(mono.clone())
                     .text_size(px(font_sz))
                     .line_height(px(line_h))
@@ -582,7 +583,7 @@ impl<'a> HtmlRenderer<'a> {
                 .min_w_0()
                 .px_4()
                 .py_3()
-                .overflow_x_scroll()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
@@ -1186,9 +1187,43 @@ impl<'a> HtmlRenderer<'a> {
         let header_bg = self.theme.colors.table_header_bg.gpui();
         let stripe_bg = self.theme.colors.table_stripe_bg.gpui();
         let text_primary = self.theme.colors.text_primary.gpui();
-        let wide_table = max_cols >= 4;
 
-        let mut table_box = div().w_full().min_w_0().flex().flex_col();
+        fn html_nodes_char_len(nodes: &[HtmlNode]) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    HtmlNode::Text(s) => s
+                        .chars()
+                        .map(|c| if c.is_ascii() { 1 } else { 2 })
+                        .sum::<usize>(),
+                    HtmlNode::Element { children, .. } => html_nodes_char_len(children),
+                    HtmlNode::Comment => 0,
+                })
+                .sum()
+        }
+
+        let mut col_widths = vec![84.0f32; max_cols];
+        for row in &rows {
+            for col_ix in 0..max_cols {
+                if let Some(cell) = row.get(col_ix) {
+                    let w = html_nodes_char_len(cell.nodes) + if cell.is_header { 2 } else { 0 };
+                    let est = (w.clamp(4, 52) as f32 * (self.base_sz * 0.64) + 34.0)
+                        .clamp(84.0, 340.0);
+                    if est > col_widths[col_ix] {
+                        col_widths[col_ix] = est;
+                    }
+                }
+            }
+        }
+        let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
+        let wide_table = max_cols >= 7;
+
+        let mut table_box = div()
+            .w_full()
+            .when(wide_table, |d| d.min_w(px(total_est)))
+            .min_w_0()
+            .flex()
+            .flex_col();
         let mut row_idx = 0usize;
         for row in rows {
             let row_is_header = row.iter().all(|c| c.is_header);
@@ -1244,15 +1279,20 @@ impl<'a> HtmlRenderer<'a> {
                 } else {
                     div().child(" ").into_any_element()
                 };
-                row_div = row_div.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(if wide_table { 120.0 } else { 64.0 }))
-                        .px_3()
-                        .py_2()
-                        .when(col_ix > 0, |d| d.border_l_1().border_color(border))
-                        .child(cell_el),
-                );
+                let cell_box = div()
+                    .px_3()
+                    .py_2()
+                    .overflow_hidden()
+                    .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                    .child(cell_el);
+                let cell_box = if wide_table {
+                    cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
+                } else {
+                    cell_box
+                        .w(gpui::relative(col_widths[col_ix] / total_est))
+                        .min_w(px(48.0))
+                };
+                row_div = row_div.child(cell_box);
             }
             table_box = table_box.child(row_div);
         }
@@ -1268,7 +1308,8 @@ impl<'a> HtmlRenderer<'a> {
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(border)
-                .overflow_x_scroll()
+                .when(wide_table, |d| d.overflow_x_scroll())
+                .when(!wide_table, |d| d.overflow_hidden())
                 .child(table_box)
                 .into_any_element(),
         )
