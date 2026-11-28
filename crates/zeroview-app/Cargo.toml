@@ -24,3 +24,4 @@ smallvec.workspace = true
 smol.workspace = true
 syntect.workspace = true
 unicode-segmentation.workspace = true
+unicode-width.workspace = true

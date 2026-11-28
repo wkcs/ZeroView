@@ -1,12 +1,16 @@
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, point, prelude::*, px, relative, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgba,
+    size,
 };
+use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroview_theme::Theme;
 
@@ -68,7 +72,10 @@ pub struct SimpleTextInput {
     pub selected_range: Range<usize>,
     pub selection_reversed: bool,
     pub marked_range: Option<Range<usize>>,
+    pub multiline_wrap: bool,
     last_layout: Option<ShapedLine>,
+    last_wrapped: SmallVec<[WrappedLine; 1]>,
+    last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     accent_color: Hsla,
@@ -85,13 +92,20 @@ impl SimpleTextInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            multiline_wrap: false,
             last_layout: None,
+            last_wrapped: SmallVec::new(),
+            last_line_height: px(20.0),
             last_bounds: None,
             is_selecting: false,
             accent_color: rgba(0x0969DAFF).into(),
             text_color: rgba(0x24292FFF).into(),
             muted_color: rgba(0x6E7781FF).into(),
         }
+    }
+
+    pub fn set_multiline_wrap(&mut self, wrap: bool) {
+        self.multiline_wrap = wrap;
     }
 
     pub fn apply_theme(&mut self, theme: &Theme) {
@@ -193,11 +207,22 @@ impl SimpleTextInput {
         if self.content.is_empty() {
             return 0;
         }
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
-        else {
+        let Some(bounds) = self.last_bounds.as_ref() else {
             return 0;
         };
-        line.closest_index_for_x(position.x - bounds.left())
+        if self.multiline_wrap {
+            if let Some(wl) = self.last_wrapped.first() {
+                let local = position - bounds.origin;
+                return match wl.closest_index_for_position(local, self.last_line_height) {
+                    Ok(i) | Err(i) => i.min(self.content.len()),
+                };
+            }
+        }
+        if let Some(line) = self.last_layout.as_ref() {
+            line.closest_index_for_x(position.x - bounds.left())
+        } else {
+            0
+        }
     }
 
     fn left(&mut self, _: &InputLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -399,8 +424,18 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        if self.multiline_wrap {
+            let wl = self.last_wrapped.first()?;
+            let lh = self.last_line_height;
+            let p1 = wl.position_for_index(range.start, lh).unwrap_or_default();
+            let p2 = wl.position_for_index(range.end, lh).unwrap_or(p1);
+            return Some(Bounds::from_corners(
+                bounds.origin + p1,
+                bounds.origin + point(p2.x + px(2.0), p2.y + lh),
+            ));
+        }
+        let last_layout = self.last_layout.as_ref()?;
         Some(Bounds::from_corners(
             point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
             point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
@@ -414,6 +449,13 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let line_pt = self.last_bounds?.localize(&pt)?;
+        if self.multiline_wrap {
+            let wl = self.last_wrapped.first()?;
+            let utf8_idx = match wl.closest_index_for_position(line_pt, self.last_line_height) {
+                Ok(i) | Err(i) => i.min(self.content.len()),
+            };
+            return Some(self.offset_to_utf16(utf8_idx));
+        }
         let last_layout = self.last_layout.as_ref()?;
         let utf8_idx = last_layout.index_for_x(pt.x - line_pt.x)?;
         Some(self.offset_to_utf16(utf8_idx))
@@ -424,10 +466,28 @@ struct SimpleInputElement {
     input: Entity<SimpleTextInput>,
 }
 
+#[derive(Default)]
+struct SimpleInputShared {
+    wrapped: SmallVec<[WrappedLine; 1]>,
+    wrap_width: Option<Pixels>,
+}
+
+struct SimpleInputLayoutState {
+    multiline: bool,
+    is_empty: bool,
+    display_text: SharedString,
+    runs: Vec<TextRun>,
+    font_size: Pixels,
+    line_height: Pixels,
+    shared: Rc<RefCell<SimpleInputShared>>,
+}
+
 struct SimpleInputPrepaint {
     line: Option<ShapedLine>,
+    wrapped: SmallVec<[WrappedLine; 1]>,
+    line_height: Pixels,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selection_quads: Vec<PaintQuad>,
 }
 
 impl IntoElement for SimpleInputElement {
@@ -438,7 +498,7 @@ impl IntoElement for SimpleInputElement {
 }
 
 impl Element for SimpleInputElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = SimpleInputLayoutState;
     type PrepaintState = SimpleInputPrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -456,42 +516,29 @@ impl Element for SimpleInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
         let input = self.input.read(cx);
+        let multiline = input.multiline_wrap;
         let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
-        let style = window.text_style();
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
             (input.placeholder.clone(), input.muted_color)
         } else {
             (content, input.text_color)
         };
+        let marked_range = input.marked_range.clone();
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
         let run = TextRun {
             len: display_text.len(),
-            font: style.font(),
+            font: text_style.font(),
             color: text_color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let runs = if !is_empty {
-            if let Some(marked) = input.marked_range.as_ref() {
+        let runs: Vec<TextRun> = if !is_empty {
+            if let Some(marked) = marked_range.as_ref() {
                 vec![
                     TextRun { len: marked.start, ..run.clone() },
                     TextRun {
@@ -518,44 +565,230 @@ impl Element for SimpleInputElement {
             vec![run]
         };
 
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let shaped = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-        let cursor_x = if is_empty {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.min_size.width = relative(0.).into();
+
+        let shared = Rc::new(RefCell::new(SimpleInputShared::default()));
+        let layout_id = if multiline {
+            let shared_clone = shared.clone();
+            let dt = display_text.clone();
+            let runs_clone = runs.clone();
+            window.request_measured_layout(style, move |known_dims, available, window, _| {
+                if known_dims.width.is_some_and(|w| w <= px(2.0))
+                    || (known_dims.width.is_none()
+                        && (available.width == AvailableSpace::MinContent
+                            || matches!(available.width, AvailableSpace::Definite(w) if w <= px(2.0))))
+                {
+                    return size(px(1.0), line_height);
+                }
+                let wrap_width = known_dims
+                    .width
+                    .or(match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .map(|w| w.max(px(1.0)));
+
+                if dt.is_empty() {
+                    return size(wrap_width.unwrap_or(px(1.0)), line_height);
+                }
+
+                let wrapped = window
+                    .text_system()
+                    .shape_text(dt.clone(), font_size, &runs_clone, wrap_width, None)
+                    .unwrap_or_default();
+                let mut total_h = px(0.0);
+                let mut max_w = px(0.0);
+                for wl in &wrapped {
+                    let lsz = wl.size(line_height);
+                    total_h += lsz.height;
+                    max_w = max_w.max(lsz.width);
+                }
+                let final_h = total_h.max(line_height);
+                {
+                    let mut guard = shared_clone.borrow_mut();
+                    guard.wrapped = wrapped;
+                    guard.wrap_width = wrap_width;
+                }
+                size(wrap_width.unwrap_or_else(|| max_w.max(px(1.0))), final_h)
+            })
+        } else {
+            style.size.height = line_height.into();
+            window.request_layout(style, [], cx)
+        };
+
+        (
+            layout_id,
+            SimpleInputLayoutState {
+                multiline,
+                is_empty,
+                display_text,
+                runs,
+                font_size,
+                line_height,
+                shared,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let input = self.input.read(cx);
+        let selected_range = input.selected_range.clone();
+        let cursor = input.cursor_offset();
+        let accent_color = input.accent_color;
+        let line_height = layout.line_height;
+
+        if layout.multiline {
+            let target_w = bounds.size.width.max(px(1.0));
+            let (mut wrapped, cached_w) = {
+                let mut guard = layout.shared.borrow_mut();
+                (std::mem::take(&mut guard.wrapped), guard.wrap_width)
+            };
+            let width_matches =
+                cached_w.is_some_and(|w| (f32::from(w) - f32::from(target_w)).abs() <= 0.5);
+            if !layout.display_text.is_empty() && (wrapped.is_empty() || !width_matches) {
+                wrapped = window
+                    .text_system()
+                    .shape_text(
+                        layout.display_text.clone(),
+                        layout.font_size,
+                        &layout.runs,
+                        Some(target_w),
+                        None,
+                    )
+                    .unwrap_or_default();
+            }
+
+            let mut selection_quads = Vec::new();
+            let mut cursor_quad = None;
+
+            if selected_range.is_empty() || layout.is_empty {
+                let pos = if !layout.is_empty {
+                    wrapped
+                        .first()
+                        .and_then(|wl| wl.position_for_index(cursor, line_height))
+                        .unwrap_or_default()
+                } else {
+                    Point::default()
+                };
+                cursor_quad = Some(fill(
+                    Bounds::new(
+                        point(bounds.left() + pos.x, bounds.top() + pos.y + px(1.5)),
+                        size(px(1.5), (line_height - px(3.0)).max(px(12.0))),
+                    ),
+                    accent_color,
+                ));
+            } else if let Some(wl) = wrapped.first() {
+                let p1 = wl
+                    .position_for_index(selected_range.start, line_height)
+                    .unwrap_or_default();
+                let p2 = wl
+                    .position_for_index(selected_range.end, line_height)
+                    .unwrap_or(p1);
+                let sel_bg = accent_color.opacity(0.22);
+                if f32::from(p1.y - p2.y).abs() < 1.0 {
+                    selection_quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p1.x, bounds.top() + p1.y),
+                            point(bounds.left() + p2.x, bounds.top() + p1.y + line_height),
+                        ),
+                        sel_bg,
+                    ));
+                } else {
+                    selection_quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p1.x, bounds.top() + p1.y),
+                            point(bounds.right(), bounds.top() + p1.y + line_height),
+                        ),
+                        sel_bg,
+                    ));
+                    let mut y = p1.y + line_height;
+                    while y + px(1.0) < p2.y {
+                        selection_quads.push(fill(
+                            Bounds::from_corners(
+                                point(bounds.left(), bounds.top() + y),
+                                point(bounds.right(), bounds.top() + y + line_height),
+                            ),
+                            sel_bg,
+                        ));
+                        y += line_height;
+                    }
+                    selection_quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left(), bounds.top() + p2.y),
+                            point(bounds.left() + p2.x, bounds.top() + p2.y + line_height),
+                        ),
+                        sel_bg,
+                    ));
+                }
+            }
+
+            return SimpleInputPrepaint {
+                line: None,
+                wrapped,
+                line_height,
+                cursor: cursor_quad,
+                selection_quads,
+            };
+        }
+
+        let shaped = window.text_system().shape_line(
+            layout.display_text.clone(),
+            layout.font_size,
+            &layout.runs,
+            None,
+        );
+        let cursor_x = if layout.is_empty {
             px(0.)
         } else {
             shaped.x_for_index(cursor)
         };
 
-        let (selection, cursor_quad) = if selected_range.is_empty() || is_empty {
+        let (selection_quads, cursor_quad) = if selected_range.is_empty() || layout.is_empty {
             (
-                None,
+                Vec::new(),
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_x, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    input.accent_color,
+                    accent_color,
                 )),
             )
         } else {
             (
-                Some(fill(
+                vec![fill(
                     Bounds::from_corners(
-                        point(bounds.left() + shaped.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + shaped.x_for_index(selected_range.end), bounds.bottom()),
+                        point(
+                            bounds.left() + shaped.x_for_index(selected_range.start),
+                            bounds.top(),
+                        ),
+                        point(
+                            bounds.left() + shaped.x_for_index(selected_range.end),
+                            bounds.bottom(),
+                        ),
                     ),
-                    input.accent_color.opacity(0.22),
-                )),
+                    accent_color.opacity(0.22),
+                )],
                 None,
             )
         };
 
         SimpleInputPrepaint {
             line: Some(shaped),
+            wrapped: SmallVec::new(),
+            line_height,
             cursor: cursor_quad,
-            selection,
+            selection_quads,
         }
     }
 
@@ -564,7 +797,7 @@ impl Element for SimpleInputElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
@@ -575,20 +808,50 @@ impl Element for SimpleInputElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(sel) = prepaint.selection.take() {
+        for sel in prepaint.selection_quads.drain(..) {
             window.paint_quad(sel);
         }
-        let line = prepaint.line.take().unwrap();
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        if layout.multiline {
+            let mut origin = bounds.origin;
+            for wl in &prepaint.wrapped {
+                let _ = wl.paint(
+                    origin,
+                    prepaint.line_height,
+                    TextAlign::Left,
+                    Some(bounds),
+                    window,
+                    cx,
+                );
+                origin.y += wl.size(prepaint.line_height).height;
             }
+            if focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+            let wrapped = std::mem::take(&mut prepaint.wrapped);
+            let lh = prepaint.line_height;
+            self.input.update(cx, |input, _| {
+                input.last_layout = None;
+                input.last_wrapped = wrapped;
+                input.last_line_height = lh;
+                input.last_bounds = Some(bounds);
+            });
+        } else {
+            let line = prepaint.line.take().unwrap();
+            let _ = line.paint(bounds.origin, prepaint.line_height, window, cx);
+            if focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+            self.input.update(cx, |input, _| {
+                input.last_layout = Some(line);
+                input.last_wrapped.clear();
+                input.last_line_height = prepaint.line_height;
+                input.last_bounds = Some(bounds);
+            });
         }
-        self.input.update(cx, |input, _| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
     }
 }
 
@@ -615,9 +878,13 @@ impl Render for SimpleTextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .flex()
+            .flex_col()
             .w_full()
-            .text_size(px(13.))
-            .line_height(px(20.))
+            .min_w_0()
+            .when(!self.multiline_wrap, |d| {
+                d.text_size(px(13.)).line_height(px(20.))
+            })
             .child(SimpleInputElement { input: cx.entity() })
     }
 }

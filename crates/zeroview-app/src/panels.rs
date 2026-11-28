@@ -2,7 +2,8 @@ use crate::actions::*;
 use crate::app_state::{ActivePopover, ZeroViewApp};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window, div, prelude::*, px,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window, WindowControlArea,
+    div, prelude::*, px,
 };
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -25,17 +26,21 @@ impl ZeroViewApp {
             .unwrap_or_else(|| "ZeroView".to_string());
 
         let drag_region = |id: &'static str| {
-            div()
-                .id(id)
-                .flex_1()
-                .h_full()
-                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+            let d = div().id(id).flex_1().h_full();
+            #[cfg(target_os = "windows")]
+            {
+                d.window_control_area(WindowControlArea::Drag)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                d.on_mouse_down(MouseButton::Left, |ev, window, _| {
                     if ev.click_count >= 2 {
                         window.zoom_window();
                     } else {
                         window.start_window_move();
                     }
                 })
+            }
         };
 
         let mut bar = div()
@@ -67,8 +72,8 @@ impl ZeroViewApp {
                     .child("≡"),
             )
             .child(drag_region("drag-left"))
-            .child(
-                div()
+            .child({
+                let title_el = div()
                     .id("tb-title")
                     .px_2()
                     .h_full()
@@ -77,71 +82,87 @@ impl ZeroViewApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text_secondary.gpui())
-                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    .child(doc_title);
+                #[cfg(target_os = "windows")]
+                {
+                    title_el.window_control_area(WindowControlArea::Drag)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    title_el.on_mouse_down(MouseButton::Left, |ev, window, _| {
                         if ev.click_count >= 2 {
                             window.zoom_window();
                         } else {
                             window.start_window_move();
                         }
                     })
-                    .child(doc_title),
-            )
+                }
+            })
             .child(drag_region("drag-right"));
 
         #[cfg(not(target_os = "macos"))]
         {
             let is_max = window.is_maximized();
+            let min_btn = div()
+                .id("win-min")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(c.text_secondary.gpui())
+                .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                .cursor_pointer()
+                .child("─");
+            #[cfg(target_os = "windows")]
+            let min_btn = min_btn.window_control_area(WindowControlArea::Min);
+            #[cfg(not(target_os = "windows"))]
+            let min_btn = min_btn.on_click(|_, window, _| window.minimize_window());
+
+            let max_btn = div()
+                .id("win-max")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(c.text_secondary.gpui())
+                .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                .cursor_pointer()
+                .child(if is_max { "❐" } else { "□" });
+            #[cfg(target_os = "windows")]
+            let max_btn = max_btn.window_control_area(WindowControlArea::Max);
+            #[cfg(not(target_os = "windows"))]
+            let max_btn = max_btn.on_click(|_, window, _| window.zoom_window());
+
+            let close_btn = div()
+                .id("win-close")
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(c.text_secondary.gpui())
+                .hover(|s| s.bg(c.danger.gpui()).text_color(gpui::white()))
+                .cursor_pointer()
+                .child("✕");
+            #[cfg(target_os = "windows")]
+            let close_btn = close_btn.window_control_area(WindowControlArea::Close);
+            #[cfg(not(target_os = "windows"))]
+            let close_btn = close_btn.on_click(|_, window, _| window.remove_window());
+
             bar = bar.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .h_full()
-                    .child(
-                        div()
-                            .id("win-min")
-                            .w(px(44.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(c.text_secondary.gpui())
-                            .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child("─"),
-                    )
-                    .child(
-                        div()
-                            .id("win-max")
-                            .w(px(44.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(c.text_secondary.gpui())
-                            .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child(if is_max { "❐" } else { "□" }),
-                    )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .w(px(46.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(c.text_secondary.gpui())
-                            .hover(|s| s.bg(c.danger.gpui()).text_color(gpui::white()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.remove_window())
-                            .child("✕"),
-                    ),
+                    .child(min_btn)
+                    .child(max_btn)
+                    .child(close_btn),
             );
         }
 
@@ -812,6 +833,10 @@ impl ZeroViewApp {
                                 )
                                 .child(
                                     div()
+                                        .id("qo-list-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))

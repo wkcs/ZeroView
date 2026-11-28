@@ -1,5 +1,9 @@
 use crate::actions::*;
+use crate::html_render::{HtmlRenderer, render_inline_markup_text};
+use crate::image_fast::fast_local_img;
+use crate::math_render::{MathElement, math_serif_font};
 use crate::syntax::SyntaxEngine;
+use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element,
@@ -7,21 +11,33 @@ use gpui::{
     FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, div, fill, img, point, prelude::*, px, relative, size,
+    StrikethroughStyle, Style, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Window, WrappedLine, div, fill, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockKind, CoalesceKind, Document, FindMatch, InlineStyle, MarkdownBlock, ProjectedLine,
-    TableAlign, TableModel, ViewMode,
+    BlockKind, CoalesceKind, Document, FindMatch, HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock,
+    ProjectedLine, TableAlign, TableModel, ViewMode, parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
 use zeroview_workspace::AppConfig;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTableCell {
+    pub block_ix: usize,
+    pub is_header: bool,
+    pub row_ix: usize,
+    pub col_ix: usize,
+}
 
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
@@ -55,10 +71,31 @@ pub struct MarkdownEditor {
     pub find_matches: Vec<FindMatch>,
     pub active_find_idx: Option<usize>,
     pub zoom_scale: f32,
+    pub active_table_cell: Option<ActiveTableCell>,
+    pub table_cell_input: Entity<SimpleTextInput>,
+    pub active_source_block: Option<usize>,
+    pub toggled_html_details: HashSet<u64>,
+    html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
+    live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
+    _sub: Subscription,
 }
 
 impl MarkdownEditor {
     pub fn new(doc: Document, theme: Theme, config: AppConfig, cx: &mut Context<Self>) -> Self {
+        let table_cell_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("", cx);
+            inp.set_multiline_wrap(true);
+            inp.apply_theme(&theme);
+            inp
+        });
+        let sub = cx.subscribe(&table_cell_input, |this, _, event, cx| match event {
+            SimpleInputEvent::Changed(new_text) => {
+                this.commit_active_table_cell(new_text, cx);
+            }
+            SimpleInputEvent::Submitted(_) => {
+                this.advance_table_cell_row(cx);
+            }
+        });
         Self {
             doc,
             focus_handle: cx.focus_handle(),
@@ -72,12 +109,167 @@ impl MarkdownEditor {
             find_matches: Vec::new(),
             active_find_idx: None,
             zoom_scale: 1.0,
+            active_table_cell: None,
+            table_cell_input,
+            active_source_block: None,
+            toggled_html_details: HashSet::new(),
+            html_ast_cache: RefCell::new(HashMap::new()),
+            live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
+            _sub: sub,
         }
     }
 
-    pub fn apply_theme(&mut self, theme: Theme, config: AppConfig) {
-        self.theme = theme;
+    fn cached_html_nodes(&self, raw: &str) -> Rc<Vec<HtmlNode>> {
+        let mut hasher = DefaultHasher::new();
+        raw.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((cached_raw, nodes)) = self.html_ast_cache.borrow().get(&key) {
+            if cached_raw == raw {
+                return Rc::clone(nodes);
+            }
+        }
+        let nodes = Rc::new(parse_html_nodes(raw));
+        let mut cache = self.html_ast_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, (raw.to_string(), Rc::clone(&nodes)));
+        nodes
+    }
+
+    pub fn apply_theme(&mut self, theme: Theme, config: AppConfig, cx: &mut Context<Self>) {
+        self.theme = theme.clone();
         self.config = config;
+        self.table_cell_input
+            .update(cx, |i, _| i.apply_theme(&theme));
+    }
+
+    fn commit_active_table_cell(&mut self, new_text: &str, cx: &mut Context<Self>) {
+        let Some(cell) = self.active_table_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let sanitized = new_text.replace(['\r', '\n'], " ").replace('|', "\\|");
+            if cell.is_header {
+                if let Some(slot) = model.headers.get_mut(cell.col_ix) {
+                    *slot = sanitized;
+                }
+            } else if let Some(row) = model.rows.get_mut(cell.row_ix) {
+                if let Some(slot) = row.get_mut(cell.col_ix) {
+                    *slot = sanitized;
+                }
+            }
+            if self.doc.update_table_block(cell.block_ix, &model) {
+                cx.emit(EditorEvent::DocumentChanged);
+                cx.notify();
+            }
+        }
+    }
+
+    fn focus_table_cell(
+        &mut self,
+        cell: ActiveTableCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { model, .. } = block.kind {
+            let text = if cell.is_header {
+                model.headers.get(cell.col_ix).cloned().unwrap_or_default()
+            } else {
+                model
+                    .rows
+                    .get(cell.row_ix)
+                    .and_then(|r| r.get(cell.col_ix))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            self.active_table_cell = Some(cell);
+            self.doc.set_cursor(block.range.start, false);
+            self.table_cell_input.update(cx, |i, cx| {
+                i.set_text(text.replace("\\|", "|"), cx);
+            });
+            window.focus(&self.table_cell_input.read(cx).focus_handle);
+            cx.notify();
+        }
+    }
+
+    fn advance_table_cell_row(&mut self, cx: &mut Context<Self>) {
+        let Some(mut cell) = self.active_table_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            if cell.is_header {
+                if model.rows.is_empty() {
+                    model.insert_row(0);
+                    let _ = self.doc.update_table_block(cell.block_ix, &model);
+                }
+                cell.is_header = false;
+                cell.row_ix = 0;
+            } else if cell.row_ix + 1 < model.rows.len() {
+                cell.row_ix += 1;
+            } else {
+                model.insert_row(model.rows.len());
+                let _ = self.doc.update_table_block(cell.block_ix, &model);
+                cell.row_ix = model.rows.len().saturating_sub(1);
+            }
+            let text = model
+                .rows
+                .get(cell.row_ix)
+                .and_then(|r| r.get(cell.col_ix))
+                .cloned()
+                .unwrap_or_default();
+            self.active_table_cell = Some(cell);
+            self.table_cell_input
+                .update(cx, |i, cx| i.set_text(text.replace("\\|", "|"), cx));
+            cx.emit(EditorEvent::DocumentChanged);
+            cx.notify();
+        }
+    }
+
+    fn move_table_cell_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.active_table_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let cols = model.col_count().max(1);
+            let total_rows = 1 + model.rows.len();
+            let cur_row = if cell.is_header { 0 } else { cell.row_ix + 1 };
+            let flat = cur_row * cols + cell.col_ix;
+            let total_cells = total_rows * cols;
+            let next_flat = if forward {
+                if flat + 1 < total_cells {
+                    flat + 1
+                } else {
+                    model.insert_row(model.rows.len());
+                    let _ = self.doc.update_table_block(cell.block_ix, &model);
+                    cx.emit(EditorEvent::DocumentChanged);
+                    flat + 1
+                }
+            } else {
+                flat.saturating_sub(1)
+            };
+            let nr = next_flat / cols;
+            let nc = next_flat % cols;
+            let next_cell = ActiveTableCell {
+                block_ix: cell.block_ix,
+                is_header: nr == 0,
+                row_ix: nr.saturating_sub(1),
+                col_ix: nc,
+            };
+            self.focus_table_cell(next_cell, window, cx);
+        }
     }
 
     pub fn jump_to_byte(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
@@ -369,7 +561,11 @@ impl MarkdownEditor {
         self.emit_changed(cx);
     }
 
-    fn on_tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            self.move_table_cell_tab(true, window, cx);
+            return;
+        }
         let line_idx = self.doc.cursor_line();
         if let Some(block) = self.doc.active_block_index().and_then(|i| self.doc.blocks.get(i)) {
             if matches!(block.kind, BlockKind::ListItem { .. }) {
@@ -386,7 +582,11 @@ impl MarkdownEditor {
         self.emit_changed(cx);
     }
 
-    fn on_shift_tab(&mut self, _: &ShiftTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_shift_tab(&mut self, _: &ShiftTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            self.move_table_cell_tab(false, window, cx);
+            return;
+        }
         let line_idx = self.doc.cursor_line();
         let line_start = self.doc.buffer.line_byte_range(line_idx).start;
         let text = self.doc.buffer.line_text(line_idx);
@@ -593,6 +793,8 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.active_table_cell = None;
+        self.active_source_block = None;
         window.focus(&self.focus_handle);
         if event.modifiers.control || event.modifiers.platform {
             if let Some(url) = self.link_at_point(event.position) {
@@ -655,7 +857,7 @@ impl MarkdownEditor {
         let line_range = self.doc.buffer.line_byte_range(line_index);
         let line_text = self.doc.buffer.line_text(line_index);
         let source_mode = self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project(
+        let projected = ProjectedLine::project_with_mode(
             &line_text,
             line_range.start,
             prefix_len,
@@ -663,6 +865,7 @@ impl MarkdownEditor {
             &self.doc.selection,
             source_mode,
             inline_parse_rel,
+            false,
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == line_index;
@@ -701,6 +904,7 @@ impl MarkdownEditor {
             find_highlights,
             placeholder,
             records: self.line_records.clone(),
+            shape_cache: self.live_shape_cache.clone(),
         }
     }
 
@@ -738,6 +942,9 @@ impl MarkdownEditor {
                 container = container.child(
                     div()
                         .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
                         .when(self.doc.cursor_line() == line_idx, |d| {
                             d.bg(self.theme.colors.active_line_bg.gpui())
                         })
@@ -763,6 +970,9 @@ impl MarkdownEditor {
                 let line_idx = block.line_range.start;
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
                     .child(self.make_live_line(
                         line_idx,
                         0,
@@ -779,9 +989,10 @@ impl MarkdownEditor {
             }
 
             BlockKind::Frontmatter { .. } => {
-                if is_active {
+                if self.active_source_block == Some(block_ix) {
                     let mut box_el = div()
                         .w_full()
+                        .min_w_0()
                         .my_2()
                         .p_3()
                         .rounded_md()
@@ -789,7 +1000,33 @@ impl MarkdownEditor {
                         .border_1()
                         .border_color(self.theme.colors.border.gpui())
                         .flex()
-                        .flex_col();
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(self.theme.colors.text_muted.gpui())
+                                .child("YAML Frontmatter")
+                                .child(
+                                    div()
+                                        .id(("fm-done", block_ix))
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.colors.border_subtle.gpui()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_source_block = None;
+                                            cx.notify();
+                                        }))
+                                        .child("收起"),
+                                ),
+                        );
                     for line_idx in block.line_range.clone() {
                         box_el = box_el.child(self.make_live_line(
                             line_idx,
@@ -809,6 +1046,8 @@ impl MarkdownEditor {
                     let first_byte = block.range.start;
                     div()
                         .id(("frontmatter", block_ix))
+                        .w_full()
+                        .min_w_0()
                         .my_2()
                         .px_3()
                         .py_1()
@@ -819,12 +1058,14 @@ impl MarkdownEditor {
                         .text_xs()
                         .text_color(self.theme.colors.text_muted.gpui())
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
+                            this.active_source_block = Some(block_ix);
                             this.doc.set_cursor(first_byte, false);
                             cx.notify();
                         }))
-                        .child("YAML Frontmatter (click to edit)")
+                        .child("YAML Frontmatter (点击编辑)")
                         .into_any_element()
                 }
             }
@@ -850,6 +1091,9 @@ impl MarkdownEditor {
 
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
                     .pt(px(if *level == 1 { 20.0 } else if *level == 2 { 16.0 } else { 12.0 }))
                     .pb(px(if show_border { 6.0 } else { 2.0 }))
                     .mb(px(8.0))
@@ -884,6 +1128,9 @@ impl MarkdownEditor {
                 };
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
                     .py(px(3.0))
                     .mb(px(4.0))
                     .child(self.make_live_line(
@@ -906,6 +1153,9 @@ impl MarkdownEditor {
                 let prefix_len = marker_range.len();
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
                     .my(px(4.0))
                     .pl_4()
                     .pr_2()
@@ -995,13 +1245,14 @@ impl MarkdownEditor {
 
                 div()
                     .w_full()
+                    .min_w_0()
                     .pl(px(indent_px + 4.0))
                     .py(px(2.0))
                     .flex()
                     .flex_row()
                     .items_start()
                     .child(marker_widget)
-                    .child(div().flex_1().min_w_0().child(self.make_live_line(
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(self.make_live_line(
                         line_idx,
                         prefix_len,
                         true,
@@ -1045,63 +1296,110 @@ impl MarkdownEditor {
                 let lang_label = lang
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("")
+                    .unwrap_or("code")
                     .to_string();
+                let show_fences = self.active_source_block == Some(block_ix);
 
                 let mut card = div()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .my_3()
-                    .px_4()
-                    .py_3()
-                    .rounded(px(4.0))
+                    .rounded(px(6.0))
                     .bg(self.theme.colors.code_bg.gpui())
                     .border_1()
                     .border_color(self.theme.colors.border_subtle.gpui())
-                    .relative()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
-                        // Quiet Typora top-right language/copy overlay inside the code box
                         div()
-                            .absolute()
-                            .top(px(6.0))
-                            .right(px(10.0))
+                            .w_full()
+                            .min_w_0()
+                            .px_3p5()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(self.theme.colors.border_subtle.gpui())
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
+                            .justify_between()
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
-                            .when(!lang_label.is_empty(), |d| d.child(lang_label))
+                            .child(lang_label)
                             .child(
                                 div()
-                                    .id(("copy-code", block_ix))
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(self.theme.colors.border_subtle.gpui())
-                                            .text_color(self.theme.colors.text_primary.gpui())
-                                    })
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            code_to_copy.clone(),
-                                        ));
-                                        cx.emit(EditorEvent::Notify("已复制代码".into()));
-                                    }))
-                                    .child("复制"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("toggle-code-fence", block_ix))
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(self.theme.colors.border_subtle.gpui())
+                                                    .text_color(self.theme.colors.text_primary.gpui())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_source_block = if show_fences {
+                                                    None
+                                                } else {
+                                                    Some(block_ix)
+                                                };
+                                                cx.notify();
+                                            }))
+                                            .child(if show_fences { "收起标签" } else { "语言/围栏" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("copy-code", block_ix))
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(self.theme.colors.border_subtle.gpui())
+                                                    .text_color(self.theme.colors.text_primary.gpui())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code_to_copy.clone(),
+                                                ));
+                                                cx.emit(EditorEvent::Notify("已复制代码".into()));
+                                            }))
+                                            .child("复制"),
+                                    ),
                             ),
                     );
 
-                if is_active {
-                    card = card.child(self.make_live_line(
+                let mut body = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0));
+
+                if show_fences {
+                    body = body.child(self.make_live_line(
                         start_line,
                         0,
                         false,
                         0,
                         mono_font.clone(),
-                        base_sz * 0.85,
+                        base_sz * 0.86,
                         self.theme.colors.syntax_marker.gpui(),
                         None,
                         None,
@@ -1109,32 +1407,46 @@ impl MarkdownEditor {
                     ));
                 }
 
-                let mut body = div().flex().flex_col().w_full();
-                for (offset, li) in (inner_start..inner_end).enumerate() {
-                    let hl = highlights.get(offset).cloned();
+                if inner_start >= inner_end && !show_fences {
+                    let placeholder = Some(SharedString::from(" "));
                     body = body.child(self.make_live_line(
-                        li,
+                        start_line,
                         0,
                         false,
                         0,
                         mono_font.clone(),
-                        base_sz * 0.88,
+                        base_sz * 0.90,
                         text_primary,
-                        hl,
                         None,
+                        placeholder,
                         cx,
                     ));
+                } else {
+                    for (offset, li) in (inner_start..inner_end).enumerate() {
+                        let hl = highlights.get(offset).cloned();
+                        body = body.child(self.make_live_line(
+                            li,
+                            0,
+                            false,
+                            0,
+                            mono_font.clone(),
+                            base_sz * 0.90,
+                            text_primary,
+                            hl,
+                            None,
+                            cx,
+                        ));
+                    }
                 }
-                card = card.child(body);
 
-                if is_active && *closed && end_line > inner_start {
-                    card = card.child(self.make_live_line(
+                if show_fences && *closed && end_line > inner_start {
+                    body = body.child(self.make_live_line(
                         end_line - 1,
                         0,
                         false,
                         0,
                         mono_font,
-                        base_sz * 0.85,
+                        base_sz * 0.86,
                         self.theme.colors.syntax_marker.gpui(),
                         None,
                         None,
@@ -1142,21 +1454,27 @@ impl MarkdownEditor {
                     ));
                 }
 
+                card = card.child(body);
                 card.into_any_element()
             }
 
             BlockKind::MathBlock { content_range, .. } => {
+                let expr = self.doc.buffer.slice_string(content_range.clone());
+                let trimmed_expr = expr.trim().to_string();
                 if is_active {
                     let mut box_el = div()
                         .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .my_2()
                         .p_3()
-                        .rounded(px(4.0))
+                        .rounded(px(6.0))
                         .bg(self.theme.colors.code_bg.gpui())
                         .border_1()
                         .border_color(self.theme.colors.border.gpui())
                         .flex()
-                        .flex_col();
+                        .flex_col()
+                        .gap_1();
                     for li in block.line_range.clone() {
                         box_el = box_el.child(self.make_live_line(
                             li,
@@ -1171,18 +1489,45 @@ impl MarkdownEditor {
                             cx,
                         ));
                     }
+                    if !trimmed_expr.is_empty() {
+                        box_el = box_el.child(
+                            div()
+                                .id(("math-live-preview", block_ix))
+                                .w_full()
+                                .min_w_0()
+                                .mt_2()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(self.theme.colors.border_subtle.gpui())
+                                .overflow_x_scroll()
+                                .flex()
+                                .flex_row()
+                                .justify_center()
+                                .items_center()
+                                .child(MathElement {
+                                    expr: trimmed_expr,
+                                    font_size: base_sz * 1.18,
+                                    color: text_primary,
+                                    text_font: body_font.clone(),
+                                    mono_font: mono_font.clone(),
+                                    display_mode: true,
+                                }),
+                        );
+                    }
                     box_el.into_any_element()
                 } else {
-                    let expr = self.doc.buffer.slice_string(content_range.clone());
                     let jump_offset = content_range.start;
                     div()
                         .id(("math-block", block_ix))
                         .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .my_2()
                         .py_3()
                         .px_4()
-                        .rounded(px(4.0))
+                        .rounded(px(6.0))
                         .hover(|s| s.bg(self.theme.colors.code_bg.gpui()))
+                        .overflow_x_scroll()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1193,63 +1538,55 @@ impl MarkdownEditor {
                             this.doc.set_cursor(jump_offset, false);
                             cx.notify();
                         }))
-                        .child(
+                        .child(if trimmed_expr.is_empty() {
                             div()
                                 .text_center()
-                                .text_size(px(base_sz * 1.06))
-                                .italic()
-                                .text_color(text_primary)
-                                .child(if expr.trim().is_empty() {
-                                    "$$ ... $$".to_string()
-                                } else {
-                                    expr.trim().to_string()
-                                }),
-                        )
+                                .text_size(px(base_sz * 1.0))
+                                .text_color(self.theme.colors.text_muted.gpui())
+                                .child("$$ ... $$")
+                                .into_any_element()
+                        } else {
+                            MathElement {
+                                expr: trimmed_expr,
+                                font_size: base_sz * 1.24,
+                                color: text_primary,
+                                text_font: body_font.clone(),
+                                mono_font: mono_font.clone(),
+                                display_mode: true,
+                            }
+                            .into_any_element()
+                        })
                         .into_any_element()
                 }
             }
 
             BlockKind::Table { model, .. } => {
-                if is_active {
+                if self.active_source_block == Some(block_ix) {
                     let mut container = div()
                         .w_full()
+                        .min_w_0()
                         .my_2()
-                        .p_2()
-                        .rounded(px(4.0))
+                        .p_3()
+                        .rounded(px(6.0))
                         .bg(self.theme.colors.code_bg.gpui())
                         .border_1()
                         .border_color(self.theme.colors.border.gpui())
                         .flex()
                         .flex_col()
-                        .gap_1();
-
-                    let model_add_row = model.clone();
-                    let model_add_col = model.clone();
-                    let model_fmt = model.clone();
-
-                    container = container.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .pb_1()
-                            .text_xs()
-                            .text_color(self.theme.colors.text_muted.gpui())
-                            .child(self.table_btn("tbl-add-row", block_ix, "+ 行", cx, move |this, bx| {
-                                let mut m = model_add_row.clone();
-                                m.insert_row(m.rows.len());
-                                this.doc.update_table_block(bx, &m);
-                            }))
-                            .child(self.table_btn("tbl-add-col", block_ix, "+ 列", cx, move |this, bx| {
-                                let mut m = model_add_col.clone();
-                                m.insert_col(m.col_count());
-                                this.doc.update_table_block(bx, &m);
-                            }))
-                            .child(self.table_btn("tbl-fmt", block_ix, "对齐整理", cx, move |this, bx| {
-                                this.doc.update_table_block(bx, &model_fmt);
-                            })),
-                    );
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(self.theme.colors.text_muted.gpui())
+                                .child("表格源码")
+                                .child(self.table_btn("tbl-visual", block_ix, "← 表格视图", cx, |this, _| {
+                                    this.active_source_block = None;
+                                })),
+                        );
 
                     for li in block.line_range.clone() {
                         container = container.child(self.make_live_line(
@@ -1267,7 +1604,230 @@ impl MarkdownEditor {
                     }
                     container.into_any_element()
                 } else {
-                    self.render_visual_table(block_ix, block.range.start, model, base_sz, cx)
+                    let show_toolbar = is_active
+                        || self
+                            .active_table_cell
+                            .is_some_and(|c| c.block_ix == block_ix);
+                    let active_col = self
+                        .active_table_cell
+                        .filter(|c| c.block_ix == block_ix)
+                        .map(|c| c.col_ix)
+                        .unwrap_or(0);
+                    let active_row = self
+                        .active_table_cell
+                        .filter(|c| c.block_ix == block_ix && !c.is_header)
+                        .map(|c| c.row_ix);
+
+                    let m_add_row = model.clone();
+                    let m_del_row = model.clone();
+                    let m_add_col = model.clone();
+                    let m_del_col = model.clone();
+                    let m_align_l = model.clone();
+                    let m_align_c = model.clone();
+                    let m_align_r = model.clone();
+                    let m_fmt = model.clone();
+
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .my_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .when(show_toolbar, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .bg(self.theme.colors.code_bg.gpui())
+                                    .border_1()
+                                    .border_color(self.theme.colors.border_subtle.gpui())
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(self.theme.colors.text_muted.gpui())
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(self.table_btn("tbl-add-row", block_ix, "+ 行", cx, move |this, bx| {
+                                                let mut m = m_add_row.clone();
+                                                let insert_at = active_row.map(|r| r + 1).unwrap_or(m.rows.len());
+                                                m.insert_row(insert_at);
+                                                this.doc.update_table_block(bx, &m);
+                                            }))
+                                            .child(self.table_btn("tbl-del-row", block_ix, "- 删行", cx, move |this, bx| {
+                                                let mut m = m_del_row.clone();
+                                                let del_ix = active_row.unwrap_or_else(|| m.rows.len().saturating_sub(1));
+                                                m.remove_row(del_ix);
+                                                this.doc.update_table_block(bx, &m);
+                                                this.active_table_cell = None;
+                                            }))
+                                            .child(self.table_btn("tbl-add-col", block_ix, "+ 列", cx, move |this, bx| {
+                                                let mut m = m_add_col.clone();
+                                                m.insert_col((active_col + 1).min(m.col_count()));
+                                                this.doc.update_table_block(bx, &m);
+                                            }))
+                                            .child(self.table_btn("tbl-del-col", block_ix, "- 删列", cx, move |this, bx| {
+                                                let mut m = m_del_col.clone();
+                                                m.remove_col(active_col);
+                                                this.doc.update_table_block(bx, &m);
+                                                this.active_table_cell = None;
+                                            }))
+                                            .child(self.table_btn("tbl-al-l", block_ix, "左", cx, move |this, bx| {
+                                                let mut m = m_align_l.clone();
+                                                m.set_alignment(active_col, TableAlign::Left);
+                                                this.doc.update_table_block(bx, &m);
+                                            }))
+                                            .child(self.table_btn("tbl-al-c", block_ix, "中", cx, move |this, bx| {
+                                                let mut m = m_align_c.clone();
+                                                m.set_alignment(active_col, TableAlign::Center);
+                                                this.doc.update_table_block(bx, &m);
+                                            }))
+                                            .child(self.table_btn("tbl-al-r", block_ix, "右", cx, move |this, bx| {
+                                                let mut m = m_align_r.clone();
+                                                m.set_alignment(active_col, TableAlign::Right);
+                                                this.doc.update_table_block(bx, &m);
+                                            }))
+                                            .child(self.table_btn("tbl-fmt", block_ix, "对齐整理", cx, move |this, bx| {
+                                                this.doc.update_table_block(bx, &m_fmt);
+                                            })),
+                                    )
+                                    .child(self.table_btn("tbl-src", block_ix, "源码", cx, move |this, bx| {
+                                        this.active_table_cell = None;
+                                        this.active_source_block = Some(bx);
+                                    })),
+                            )
+                        })
+                        .child(self.render_visual_table(block_ix, block.range.start, model, base_sz, cx))
+                        .into_any_element()
+                }
+            }
+
+            BlockKind::HtmlBlock { raw } => {
+                if self.active_source_block == Some(block_ix) {
+                    let mut container = div()
+                        .w_full()
+                        .min_w_0()
+                        .my_2()
+                        .p_3()
+                        .rounded(px(6.0))
+                        .bg(self.theme.colors.code_bg.gpui())
+                        .border_1()
+                        .border_color(self.theme.colors.border.gpui())
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(self.theme.colors.text_muted.gpui())
+                                .child("HTML 源码")
+                                .child(self.table_btn("html-render", block_ix, "← 渲染视图", cx, |this, _| {
+                                    this.active_source_block = None;
+                                })),
+                        );
+                    for li in block.line_range.clone() {
+                        container = container.child(self.make_live_line(
+                            li,
+                            0,
+                            false,
+                            0,
+                            mono_font.clone(),
+                            base_sz * 0.88,
+                            text_primary,
+                            None,
+                            None,
+                            cx,
+                        ));
+                    }
+                    container.into_any_element()
+                } else {
+                    let html_nodes = self.cached_html_nodes(raw);
+                    let only_comments = html_nodes
+                        .iter()
+                        .all(|n| matches!(n, HtmlNode::Comment));
+                    if only_comments {
+                        div().w_full().h(px(2.0)).into_any_element()
+                    } else {
+                        let rendered = HtmlRenderer::render_block_nodes(
+                            &html_nodes,
+                            &self.theme,
+                            body_font.clone(),
+                            mono_font.clone(),
+                            base_sz,
+                            self.config.line_height,
+                            self.doc.path.as_deref(),
+                            block_ix,
+                            &self.toggled_html_details,
+                            cx,
+                            |this, key| {
+                                if !this.toggled_html_details.insert(key) {
+                                    this.toggled_html_details.remove(&key);
+                                }
+                            },
+                        );
+                        let start_byte = block.range.start;
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .id(("html-edit", block_ix))
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(self.theme.colors.code_bg.gpui())
+                                            .border_1()
+                                            .border_color(self.theme.colors.border_subtle.gpui())
+                                            .text_xs()
+                                            .text_color(self.theme.colors.text_muted.gpui())
+                                            .opacity(0.6)
+                                            .hover(|s| {
+                                                s.opacity(1.0)
+                                                    .text_color(self.theme.colors.text_primary.gpui())
+                                            })
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                window.focus(&this.focus_handle);
+                                                this.doc.set_cursor(start_byte, false);
+                                                this.active_source_block = Some(block_ix);
+                                                cx.notify();
+                                            }))
+                                            .child("HTML"),
+                                    ),
+                            )
+                            .child(rendered)
+                            .into_any_element()
+                    }
                 }
             }
 
@@ -1276,6 +1836,9 @@ impl MarkdownEditor {
                     let line_idx = block.line_range.start;
                     div()
                         .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
                         .py_1()
                         .child(self.make_live_line(
                             line_idx,
@@ -1312,8 +1875,8 @@ impl MarkdownEditor {
                 let resolved = resolve_image_path(self.doc.path.as_deref(), url);
                 let exists_local = resolved.as_ref().is_some_and(|p| p.is_file());
 
-                if is_active || !exists_local {
-                    let mut col = div().w_full().my_1().flex().flex_col().gap_1();
+                if self.active_source_block == Some(block_ix) || !exists_local {
+                    let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
                     col = col.child(self.make_live_line(
                         line_idx,
                         0,
@@ -1333,7 +1896,8 @@ impl MarkdownEditor {
                                 .rounded_md()
                                 .bg(self.theme.colors.code_bg.gpui())
                                 .child(
-                                    img(local_path)
+                                    fast_local_img(local_path)
+                                        .max_w_full()
                                         .max_h(px(220.0))
                                         .rounded_md(),
                                 ),
@@ -1346,19 +1910,22 @@ impl MarkdownEditor {
                     div()
                         .id(("img-block", block_ix))
                         .w_full()
+                        .min_w_0()
                         .my_3()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap_1()
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle);
                             this.doc.set_cursor(jump_offset, false);
+                            this.active_source_block = Some(block_ix);
                             cx.notify();
                         }))
                         .child(
-                            img(local_path)
+                            fast_local_img(local_path)
                                 .max_w_full()
                                 .max_h(px(460.0))
                                 .rounded(px(6.0)),
@@ -1380,7 +1947,7 @@ impl MarkdownEditor {
 
         let _ = window;
         if dim_opacity < 1.0 {
-            div().w_full().opacity(dim_opacity).child(el).into_any_element()
+            div().w_full().min_w_0().opacity(dim_opacity).child(el).into_any_element()
         } else {
             el
         }
@@ -1404,6 +1971,7 @@ impl MarkdownEditor {
             .bg(self.theme.colors.editor_bg.gpui())
             .cursor_pointer()
             .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 action(this, block_ix);
                 this.emit_changed(cx);
@@ -1420,28 +1988,40 @@ impl MarkdownEditor {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let border = self.theme.colors.border.gpui();
+        let accent = self.theme.colors.accent.gpui();
+        let editor_bg = self.theme.colors.editor_bg.gpui();
         let header_bg = self.theme.colors.table_header_bg.gpui();
         let stripe_bg = self.theme.colors.table_stripe_bg.gpui();
         let text_primary = self.theme.colors.text_primary.gpui();
+        let body_font = self.body_font();
+        let mono_font = self.mono_font();
+        let cols = model.col_count().max(1);
 
-        let mut table = div()
-            .id(("table-view", block_ix))
+        let mut col_widths = Vec::with_capacity(cols);
+        for col_ix in 0..cols {
+            let mut max_w_chars = model.headers.get(col_ix).map(|s| s.width()).unwrap_or(4);
+            for row in &model.rows {
+                if let Some(c) = row.get(col_ix) {
+                    max_w_chars = max_w_chars.max(c.width());
+                }
+            }
+            let est = (max_w_chars.max(4) as f32 * (base_sz * 0.62) + 28.0).clamp(96.0, 280.0);
+            col_widths.push(est);
+        }
+        let total_est: f32 = col_widths.iter().sum();
+        let use_horizontal_scroll = cols >= 4 || total_est > 760.0;
+
+        let mut table_grid = div()
             .w_full()
-            .my_3()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(border)
-            .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus_handle);
-                this.doc.set_cursor(start_byte, false);
-                cx.notify();
-            }));
+            .when(use_horizontal_scroll, |d| d.min_w(px(total_est)))
+            .min_w_0()
+            .flex()
+            .flex_col();
 
         // Header row
         let mut header_row = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .bg(header_bg)
@@ -1449,54 +2029,178 @@ impl MarkdownEditor {
             .border_color(border);
         for (col_ix, h) in model.headers.iter().enumerate() {
             let align = model.alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
-            header_row = header_row.child(
+            let html_align = match align {
+                TableAlign::Center => HtmlAlign::Center,
+                TableAlign::Right => HtmlAlign::Right,
+                TableAlign::Left => HtmlAlign::Left,
+                TableAlign::None => HtmlAlign::Default,
+            };
+            let cell_id = ActiveTableCell {
+                block_ix,
+                is_header: true,
+                row_ix: 0,
+                col_ix,
+            };
+            let is_editing = self.active_table_cell == Some(cell_id);
+            let mut hdr_font = body_font.clone();
+            hdr_font.weight = FontWeight::SEMIBOLD;
+
+            let cell_body: gpui::AnyElement = if is_editing {
                 div()
-                    .flex_1()
+                    .w_full()
                     .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                    .flex()
+                    .flex_col()
+                    .px_1p5()
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(editor_bg)
+                    .overflow_hidden()
+                    .font(hdr_font)
                     .text_size(px(base_sz * 0.92))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(text_primary)
-                    .when(align == TableAlign::Center, |d| d.text_center())
-                    .when(align == TableAlign::Right, |d| d.text_right())
-                    .child(h.clone()),
-            );
+                    .line_height(px(base_sz * 0.92 * 1.45))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.table_cell_input.clone())
+                    .into_any_element()
+            } else {
+                render_inline_markup_text(
+                    ("tbl-hdr", (block_ix << 10) ^ col_ix),
+                    h,
+                    hdr_font,
+                    mono_font.clone(),
+                    base_sz * 0.92,
+                    1.45,
+                    text_primary,
+                    &self.theme,
+                    html_align,
+                )
+            };
+
+            let mut cell_box = div()
+                .id(("tbl-hdr-cell", (block_ix << 10) ^ col_ix))
+                .flex()
+                .flex_col()
+                .px_3()
+                .py_2()
+                .overflow_hidden()
+                .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                .cursor_text()
+                .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.35)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let _ = start_byte;
+                    this.focus_table_cell(cell_id, window, cx);
+                }))
+                .child(cell_body);
+            cell_box = if use_horizontal_scroll {
+                cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
+            } else {
+                cell_box.flex_1().min_w(px(80.0))
+            };
+            header_row = header_row.child(cell_box);
         }
-        table = table.child(header_row);
+        table_grid = table_grid.child(header_row);
 
         // Body rows
         for (row_ix, row) in model.rows.iter().enumerate() {
             let mut r = div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .when(row_ix % 2 == 1, |d| d.bg(stripe_bg))
                 .when(row_ix + 1 < model.rows.len(), |d| {
                     d.border_b_1().border_color(border)
                 });
-            for col_ix in 0..model.col_count() {
+            for col_ix in 0..cols {
                 let cell = row.get(col_ix).cloned().unwrap_or_default();
                 let align = model.alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
-                r = r.child(
+                let html_align = match align {
+                    TableAlign::Center => HtmlAlign::Center,
+                    TableAlign::Right => HtmlAlign::Right,
+                    TableAlign::Left => HtmlAlign::Left,
+                    TableAlign::None => HtmlAlign::Default,
+                };
+                let cell_id = ActiveTableCell {
+                    block_ix,
+                    is_header: false,
+                    row_ix,
+                    col_ix,
+                };
+                let is_editing = self.active_table_cell == Some(cell_id);
+                let unique_ix = (block_ix << 16) ^ ((row_ix + 1) << 6) ^ col_ix;
+
+                let cell_body: gpui::AnyElement = if is_editing {
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .px_3()
-                        .py_2()
-                        .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                        .flex()
+                        .flex_col()
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(accent)
+                        .bg(editor_bg)
+                        .overflow_hidden()
+                        .font(body_font.clone())
                         .text_size(px(base_sz * 0.92))
-                        .text_color(text_primary)
-                        .when(align == TableAlign::Center, |d| d.text_center())
-                        .when(align == TableAlign::Right, |d| d.text_right())
-                        .child(if cell.is_empty() { " ".to_string() } else { cell }),
-                );
+                        .line_height(px(base_sz * 0.92 * 1.45))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.table_cell_input.clone())
+                        .into_any_element()
+                } else {
+                    render_inline_markup_text(
+                        ("tbl-cell", unique_ix),
+                        &cell,
+                        body_font.clone(),
+                        mono_font.clone(),
+                        base_sz * 0.92,
+                        1.45,
+                        text_primary,
+                        &self.theme,
+                        html_align,
+                    )
+                };
+
+                let mut cell_box = div()
+                    .id(("tbl-cell-box", unique_ix))
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .py_2()
+                    .overflow_hidden()
+                    .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                    .cursor_text()
+                    .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.28)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_table_cell(cell_id, window, cx);
+                    }))
+                    .child(cell_body);
+                cell_box = if use_horizontal_scroll {
+                    cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
+                } else {
+                    cell_box.flex_1().min_w(px(80.0))
+                };
+                r = r.child(cell_box);
             }
-            table = table.child(r);
+            table_grid = table_grid.child(r);
         }
 
-        table.into_any_element()
+        div()
+            .id(("table-scroll", block_ix))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(border)
+            .overflow_x_scroll()
+            .child(table_grid)
+            .into_any_element()
     }
 }
 
@@ -1732,13 +2436,17 @@ impl Render for MarkdownEditor {
                     .id("editor-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .track_scroll(&self.scroll_handle)
-                    .px(px(56.0))
+                    .px(px(48.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .child(
                         div()
-                            .mx_auto()
                             .w_full()
                             .max_w(px(max_w))
+                            .flex_shrink_0()
                             .pt(typewriter_pad)
                             .pb(bottom_pad)
                             .flex()
@@ -1747,6 +2455,73 @@ impl Render for MarkdownEditor {
                     ),
             )
     }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct LiveShapeKey {
+    text_hash: u64,
+    text_len: usize,
+    runs_sig: u64,
+    runs_len: usize,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    wrap_width_q: Option<u32>,
+}
+
+struct CachedShapedLine {
+    text: SharedString,
+    runs_sig: u64,
+    wrap_width: Option<Pixels>,
+    lines: SmallVec<[WrappedLine; 1]>,
+    size: gpui::Size<Pixels>,
+}
+
+#[inline]
+fn hash_hsla(c: Hsla, h: &mut DefaultHasher) {
+    c.h.to_bits().hash(h);
+    c.s.to_bits().hash(h);
+    c.l.to_bits().hash(h);
+    c.a.to_bits().hash(h);
+}
+
+fn runs_signature(runs: &[TextRun]) -> u64 {
+    let mut h = DefaultHasher::new();
+    runs.len().hash(&mut h);
+    for r in runs {
+        r.len.hash(&mut h);
+        r.font.family.as_ref().hash(&mut h);
+        r.font.weight.0.to_bits().hash(&mut h);
+        (r.font.style as u8).hash(&mut h);
+        hash_hsla(r.color, &mut h);
+        match r.background_color {
+            Some(bg) => {
+                1u8.hash(&mut h);
+                hash_hsla(bg, &mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+        match &r.underline {
+            Some(u) => {
+                1u8.hash(&mut h);
+                f32::from(u.thickness).to_bits().hash(&mut h);
+                if let Some(c) = u.color {
+                    1u8.hash(&mut h);
+                    hash_hsla(c, &mut h);
+                } else {
+                    0u8.hash(&mut h);
+                }
+            }
+            None => 0u8.hash(&mut h),
+        }
+        r.strikethrough.is_some().hash(&mut h);
+    }
+    h.finish()
+}
+
+#[derive(Default)]
+struct LiveLineShared {
+    lines: SmallVec<[WrappedLine; 1]>,
+    wrap_width: Option<Pixels>,
 }
 
 struct LiveLineElement {
@@ -1774,10 +2549,11 @@ struct LiveLineElement {
     find_highlights: Vec<Range<usize>>,
     placeholder: Option<SharedString>,
     records: Rc<RefCell<Vec<LineLayoutRecord>>>,
+    shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
 }
 
 struct LiveLineLayoutState {
-    shared_lines: Rc<RefCell<SmallVec<[WrappedLine; 1]>>>,
+    shared: Rc<RefCell<LiveLineShared>>,
     is_placeholder: bool,
 }
 
@@ -1847,8 +2623,12 @@ impl LiveLineElement {
                 continue;
             }
             let st: &InlineStyle = &prun.style;
-            let mut font = if st.code || st.math {
+            let mut font = if st.code {
                 self.mono_font.clone()
+            } else if st.math {
+                let mut mf = math_serif_font();
+                mf.style = FontStyle::Italic;
+                mf
             } else {
                 self.font.clone()
             };
@@ -1860,7 +2640,7 @@ impl LiveLineElement {
             }
             let color = if st.is_marker {
                 self.marker_color
-            } else if st.link_url.is_some() || st.math {
+            } else if st.link_url.is_some() {
                 self.link_color
             } else {
                 self.base_color
@@ -1872,7 +2652,7 @@ impl LiveLineElement {
                 Some(self.find_highlight_bg)
             } else if st.highlight {
                 Some(self.highlight_bg)
-            } else if st.code || st.math {
+            } else if st.code {
                 Some(self.inline_code_bg)
             } else {
                 None
@@ -1890,6 +2670,12 @@ impl LiveLineElement {
                 Some(UnderlineStyle {
                     thickness: px(1.0),
                     color: Some(self.link_color),
+                    wavy: false,
+                })
+            } else if st.underline {
+                Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(color),
                     wavy: false,
                 })
             } else {
@@ -1948,6 +2734,7 @@ impl Element for LiveLineElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        style.min_size.width = relative(0.).into();
 
         let (text, runs, is_placeholder) = if self.projected.display_text.is_empty() {
             if let Some(ph) = &self.placeholder {
@@ -1974,22 +2761,64 @@ impl Element for LiveLineElement {
 
         let line_height = self.line_height;
         let font_size = self.font_size;
-        let shared_lines = Rc::new(RefCell::new(SmallVec::<[WrappedLine; 1]>::new()));
-        let shared_clone = shared_lines.clone();
-
-        let text_for_prepaint = text.clone();
-        let runs_for_prepaint = runs.clone();
+        let shared = Rc::new(RefCell::new(LiveLineShared::default()));
+        let shared_clone = shared.clone();
+        let shape_cache = self.shape_cache.clone();
+        let runs_sig = runs_signature(&runs);
+        let mut text_hasher = DefaultHasher::new();
+        text.as_ref().hash(&mut text_hasher);
+        let text_hash = text_hasher.finish();
 
         let layout_id = window.request_measured_layout(
             style,
             move |known_dims, available, window, _| {
-                let wrap_width = known_dims.width.or(match available.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                });
+                // Skip Taffy zero-width / min-content probes without shaping at 1px width
+                if known_dims.width.is_some_and(|w| w <= px(2.0))
+                    || (known_dims.width.is_none()
+                        && (available.width == AvailableSpace::MinContent
+                            || matches!(available.width, AvailableSpace::Definite(w) if w <= px(2.0))))
+                {
+                    return size(px(1.0), line_height);
+                }
+
+                let wrap_width = known_dims
+                    .width
+                    .or(match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .map(|w| w.max(px(1.0)));
 
                 if text.is_empty() {
-                    return size(wrap_width.unwrap_or(px(400.0)), line_height);
+                    return size(wrap_width.unwrap_or(px(1.0)), line_height);
+                }
+
+                let wrap_width_q = wrap_width.map(|w| (f32::from(w) * 4.0).round() as u32);
+                let cache_key = LiveShapeKey {
+                    text_hash,
+                    text_len: text.len(),
+                    runs_sig,
+                    runs_len: runs.len(),
+                    font_size_bits: f32::from(font_size).to_bits(),
+                    line_height_bits: f32::from(line_height).to_bits(),
+                    wrap_width_q,
+                };
+
+                {
+                    let cache = shape_cache.borrow();
+                    if let Some(entry) = cache.get(&cache_key) {
+                        let width_ok = match (entry.wrap_width, wrap_width) {
+                            (Some(a), Some(b)) => (f32::from(a) - f32::from(b)).abs() <= 0.5,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if width_ok && entry.runs_sig == runs_sig && entry.text.as_ref() == text.as_ref() {
+                            let mut guard = shared_clone.borrow_mut();
+                            guard.lines = entry.lines.clone();
+                            guard.wrap_width = wrap_width;
+                            return entry.size;
+                        }
+                    }
                 }
 
                 let wrapped = window
@@ -1997,20 +2826,43 @@ impl Element for LiveLineElement {
                     .shape_text(text.clone(), font_size, &runs, wrap_width, None)
                     .unwrap_or_default();
                 let mut total_h = px(0.0);
+                let mut max_w = px(0.0);
                 for line in &wrapped {
-                    total_h += line.size(line_height).height;
+                    let lsz = line.size(line_height);
+                    total_h += lsz.height;
+                    max_w = max_w.max(lsz.width);
                 }
                 let final_h = total_h.max(line_height);
-                *shared_clone.borrow_mut() = wrapped;
-                size(wrap_width.unwrap_or(px(400.0)), final_h)
+                let out_sz = size(wrap_width.unwrap_or_else(|| max_w.max(px(1.0))), final_h);
+                {
+                    let mut cache = shape_cache.borrow_mut();
+                    if cache.len() >= 4096 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedShapedLine {
+                            text: text.clone(),
+                            runs_sig,
+                            wrap_width,
+                            lines: wrapped.clone(),
+                            size: out_sz,
+                        },
+                    );
+                }
+                {
+                    let mut guard = shared_clone.borrow_mut();
+                    guard.lines = wrapped;
+                    guard.wrap_width = wrap_width;
+                }
+                out_sz
             },
         );
 
-        let _ = (text_for_prepaint, runs_for_prepaint);
         (
             layout_id,
             LiveLineLayoutState {
-                shared_lines,
+                shared,
                 is_placeholder,
             },
         )
@@ -2025,8 +2877,14 @@ impl Element for LiveLineElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let mut wrapped_lines = std::mem::take(&mut *layout_state.shared_lines.borrow_mut());
-        if wrapped_lines.is_empty() {
+        let target_w = bounds.size.width.max(px(1.0));
+        let (mut wrapped_lines, cached_wrap_w) = {
+            let mut guard = layout_state.shared.borrow_mut();
+            (std::mem::take(&mut guard.lines), guard.wrap_width)
+        };
+        let width_matches = cached_wrap_w
+            .is_some_and(|w| (f32::from(w) - f32::from(target_w)).abs() <= 0.5);
+        if wrapped_lines.is_empty() || !width_matches {
             if layout_state.is_placeholder {
                 if let Some(ph) = &self.placeholder {
                     let runs = vec![TextRun {
@@ -2039,7 +2897,7 @@ impl Element for LiveLineElement {
                     }];
                     wrapped_lines = window
                         .text_system()
-                        .shape_text(ph.clone(), self.font_size, &runs, Some(bounds.size.width), None)
+                        .shape_text(ph.clone(), self.font_size, &runs, Some(target_w), None)
                         .unwrap_or_default();
                 }
             } else if !self.projected.display_text.is_empty() {
@@ -2047,7 +2905,7 @@ impl Element for LiveLineElement {
                 let r = self.build_runs(&self.projected.display_text);
                 wrapped_lines = window
                     .text_system()
-                    .shape_text(t, self.font_size, &r, Some(bounds.size.width), None)
+                    .shape_text(t, self.font_size, &r, Some(target_w), None)
                     .unwrap_or_default();
             }
         }

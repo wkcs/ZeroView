@@ -34,3 +34,6 @@ thiserror = "2"
 toml = "0.8"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+
+[profile.dev.package."*"]
+opt-level = 2

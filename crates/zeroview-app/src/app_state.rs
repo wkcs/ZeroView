@@ -378,7 +378,7 @@ impl ZeroViewApp {
         let cfg = self.config.clone();
         for tab in &self.tabs {
             tab.update(cx, |ed, cx| {
-                ed.apply_theme(theme.clone(), cfg.clone());
+                ed.apply_theme(theme.clone(), cfg.clone(), cx);
                 cx.notify();
             });
         }
@@ -927,6 +927,16 @@ impl ZeroViewApp {
             self.show_find_bar = false;
             self.clear_find_highlights(cx);
             self.focus_active_editor(window, cx);
+        } else if let Some(ed) = self.active_editor() {
+            let cleared = ed.update(cx, |e, _| {
+                let had = e.active_table_cell.is_some() || e.active_source_block.is_some();
+                e.active_table_cell = None;
+                e.active_source_block = None;
+                had
+            });
+            if cleared {
+                self.focus_active_editor(window, cx);
+            }
         }
         cx.notify();
     }
@@ -948,7 +958,6 @@ impl Render for ZeroViewApp {
 
         div()
             .id("zeroview-app")
-            .track_focus(&self.focus_handle(cx))
             .size_full()
             .bg(self.theme.colors.window_bg.gpui())
             .text_color(self.theme.colors.text_primary.gpui())
@@ -989,20 +998,33 @@ impl Render for ZeroViewApp {
                 }
             }))
             .child(self.render_titlebar(window, cx))
-            .when(self.tabs.len() > 1, |d| d.child(self.render_tabbar(window, cx)))
             .child(
+                // Keep focus tracking below the custom titlebar so native window control buttons
+                // don't get `prevent_default()` swallowed by GPUI's root focus handler on Windows.
                 div()
+                    .id("zeroview-body")
+                    .track_focus(&self.focus_handle(cx))
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .flex()
-                    .flex_row()
-                    .when(self.config.show_sidebar, |d| {
-                        d.child(self.render_sidebar(window, cx))
-                    })
-                    .child(editor_area),
+                    .flex_col()
+                    .relative()
+                    .when(self.tabs.len() > 1, |d| d.child(self.render_tabbar(window, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_row()
+                            .when(self.config.show_sidebar, |d| {
+                                d.child(self.render_sidebar(window, cx))
+                            })
+                            .child(editor_area),
+                    )
+                    .child(self.render_statusbar(window, cx)),
             )
-            .child(self.render_statusbar(window, cx))
             .when(self.show_find_bar, |d| {
                 d.child(self.render_find_bar(window, cx))
             })

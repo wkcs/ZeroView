@@ -277,6 +277,20 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
                 y -= 16.0;
             }
             BlockKind::Frontmatter { .. } => {}
+            BlockKind::HtmlBlock { raw } => {
+                let nodes = zeroview_core::parse_html_nodes(raw);
+                for node in nodes {
+                    let plain = node.plain_text();
+                    for line in plain.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                        ensure_space(16.0, &mut pages, &mut y);
+                        pages
+                            .last_mut()
+                            .unwrap()
+                            .push_str(&pdf_text_line("F1", 10.5, MARGIN_X, y, line));
+                        y -= 16.0;
+                    }
+                }
+            }
         }
     }
 

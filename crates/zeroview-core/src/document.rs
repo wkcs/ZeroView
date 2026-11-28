@@ -144,6 +144,26 @@ impl Document {
         if head == 0 {
             return;
         }
+        // In Live Preview WYSIWYG mode, Backspace right at the start of block content
+        // strips the hidden block prefix (`## `, `> `, `- `, `1. `, `- [ ] `) cleanly.
+        if self.view_mode == ViewMode::LivePreview {
+            if let Some(block_ix) = self.active_block_index() {
+                let block = &self.blocks[block_ix];
+                let line_start = self.buffer.line_byte_range(self.cursor_line()).start;
+                let prefix_end = match &block.kind {
+                    BlockKind::Heading { content_range, .. }
+                    | BlockKind::Blockquote { content_range, .. }
+                    | BlockKind::ListItem { content_range, .. } => Some(content_range.start),
+                    _ => None,
+                };
+                if let Some(pe) = prefix_end {
+                    if head == pe && line_start < pe {
+                        self.replace_range(line_start..pe, "", CoalesceKind::None);
+                        return;
+                    }
+                }
+            }
+        }
         let prev = self.buffer.prev_grapheme(head);
         self.replace_range(prev..head, "", CoalesceKind::DeleteBackward);
     }

@@ -7521,6 +7521,7 @@ dependencies = [
  "smol",
  "syntect",
  "unicode-segmentation",
+ "unicode-width",
  "zeroview-core",
  "zeroview-export",
  "zeroview-theme",

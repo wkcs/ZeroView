@@ -1,13 +1,31 @@
 use gpui::{Hsla, rgba};
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
+#[derive(Hash, PartialEq, Eq)]
+struct SyntaxCacheKey {
+    lang: Option<String>,
+    theme: String,
+    code_hash: u64,
+    total_bytes: usize,
+    line_count: usize,
+}
+
+struct SyntaxCacheEntry {
+    lines: Vec<String>,
+    highlights: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
+}
+
 pub struct SyntaxEngine {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
+    cache: Mutex<HashMap<SyntaxCacheKey, SyntaxCacheEntry>>,
 }
 
 impl SyntaxEngine {
@@ -16,16 +34,42 @@ impl SyntaxEngine {
         ENGINE.get_or_init(|| Self {
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
+            cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Highlights a single line of code (without trailing `\n`) into `(byte_range, Hsla)` pairs.
+    /// Highlights a block of code lines (without trailing `\n`) into `(byte_range, Hsla)` pairs,
+    /// caching repeated unchanged blocks across frames.
     pub fn highlight_block_lines(
         &self,
         lang: Option<&str>,
         lines: &[&str],
         syntect_theme_name: &str,
-    ) -> Vec<Vec<(Range<usize>, Hsla)>> {
+    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
+        let mut hasher = DefaultHasher::new();
+        let mut total_bytes = 0usize;
+        for &line in lines {
+            line.hash(&mut hasher);
+            total_bytes += line.len();
+        }
+        let key = SyntaxCacheKey {
+            lang: lang.map(str::to_string),
+            theme: syntect_theme_name.to_string(),
+            code_hash: hasher.finish(),
+            total_bytes,
+            line_count: lines.len(),
+        };
+
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.lines.len() == lines.len()
+                    && entry.lines.iter().zip(lines.iter()).all(|(a, b)| a == b)
+                {
+                    return Arc::clone(&entry.highlights);
+                }
+            }
+        }
+
         let syntax = lang
             .and_then(|l| self.syntax_set.find_syntax_by_token(l))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
@@ -65,6 +109,19 @@ impl SyntaxEngine {
             out.push(spans);
         }
 
-        out
+        let arc = Arc::new(out);
+        if let Ok(mut guard) = self.cache.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                SyntaxCacheEntry {
+                    lines: lines.iter().map(|s| (*s).to_string()).collect(),
+                    highlights: Arc::clone(&arc),
+                },
+            );
+        }
+        arc
     }
 }

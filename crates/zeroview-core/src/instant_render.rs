@@ -1,15 +1,18 @@
 use crate::buffer::Selection;
 use crate::markdown::{InlineSpan, InlineSpanKind, parse_inline_spans};
+use crate::math::format_inline_math_unicode;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub strikethrough: bool,
     pub code: bool,
     pub highlight: bool,
     pub math: bool,
+    pub subsup: bool,
     pub is_marker: bool,
     pub link_url: Option<String>,
 }
@@ -48,6 +51,28 @@ impl ProjectedLine {
         source_mode: bool,
         inline_parse_start_rel: usize,
     ) -> Self {
+        Self::project_with_mode(
+            line_text,
+            line_start_byte,
+            prefix_marker_len,
+            hide_prefix_when_inactive,
+            selection,
+            source_mode,
+            inline_parse_start_rel,
+            true,
+        )
+    }
+
+    pub fn project_with_mode(
+        line_text: &str,
+        line_start_byte: usize,
+        prefix_marker_len: usize,
+        hide_prefix_when_inactive: bool,
+        selection: &Selection,
+        source_mode: bool,
+        inline_parse_start_rel: usize,
+        reveal_on_cursor: bool,
+    ) -> Self {
         let line_end_byte = line_start_byte + line_text.len();
         let buffer_range = line_start_byte..line_end_byte;
         let sel_range = selection.range();
@@ -67,25 +92,34 @@ impl ProjectedLine {
 
         let mut hidden_ranges: Vec<Range<usize>> = Vec::new();
         let mut marker_ranges: Vec<Range<usize>> = Vec::new();
+        let mut math_replacements: Vec<(Range<usize>, String)> = Vec::new();
         let mut any_revealed = source_mode;
 
         // Block prefix marker (e.g. `## `, `- `, `> `)
         if prefix_marker_len > 0 && prefix_marker_len <= line_text.len() {
             let prefix_range = line_start_byte..(line_start_byte + prefix_marker_len);
-            if !source_mode && hide_prefix_when_inactive && !cursor_on_line {
+            let show_prefix = source_mode
+                || !hide_prefix_when_inactive
+                || (reveal_on_cursor && cursor_on_line);
+            if !show_prefix {
                 hidden_ranges.push(prefix_range);
             } else {
-                if !source_mode && cursor_on_line {
+                if !source_mode && cursor_on_line && reveal_on_cursor {
                     any_revealed = true;
                 }
                 marker_ranges.push(prefix_range);
             }
         }
 
-        // Inline spans (`**bold**`, `[link](url)`, `` `code` ``, etc.)
+        // Inline spans (`**bold**`, `[link](url)`, `` `code` ``, inline HTML tags, etc.)
         for span in &spans {
             let span_active = source_mode
-                || selection_touches_range(&sel_range, selection.is_collapsed(), &span.full_range);
+                || (reveal_on_cursor
+                    && selection_touches_range(
+                        &sel_range,
+                        selection.is_collapsed(),
+                        &span.full_range,
+                    ));
             if span_active {
                 if !source_mode {
                     any_revealed = true;
@@ -102,6 +136,16 @@ impl ProjectedLine {
                 }
                 if !span.close_marker.is_empty() {
                     hidden_ranges.push(span.close_marker.clone());
+                }
+                if span.kind == InlineSpanKind::InlineMath {
+                    let rs = span.content_range.start.saturating_sub(line_start_byte);
+                    let re = span.content_range.end.saturating_sub(line_start_byte);
+                    if rs <= re && re <= line_text.len() {
+                        let formatted = format_inline_math_unicode(&line_text[rs..re]);
+                        if !formatted.is_empty() {
+                            math_replacements.push((span.content_range.clone(), formatted));
+                        }
+                    }
                 }
             }
         }
@@ -128,6 +172,27 @@ impl ProjectedLine {
         let mut runs = Vec::new();
 
         for interval in visible_buf_intervals {
+            if let Some((_, pretty_math)) =
+                math_replacements.iter().find(|(mr, _)| *mr == interval)
+            {
+                let disp_start = display_text.len();
+                display_text.push_str(pretty_math);
+                let disp_end = display_text.len();
+                segments.push(OffsetSegment {
+                    display_range: disp_start..disp_end,
+                    buffer_range: interval.clone(),
+                });
+                runs.push(StyledRun {
+                    display_range: disp_start..disp_end,
+                    buffer_range: interval,
+                    style: InlineStyle {
+                        math: true,
+                        ..InlineStyle::default()
+                    },
+                });
+                continue;
+            }
+
             let disp_start = display_text.len();
             let rel_start = interval.start - line_start_byte;
             let rel_end = interval.end - line_start_byte;
@@ -199,7 +264,8 @@ impl ProjectedLine {
                 return seg.display_range.start;
             }
             if buf_byte <= seg.buffer_range.end {
-                return seg.display_range.start + (buf_byte - seg.buffer_range.start);
+                let off = (buf_byte - seg.buffer_range.start).min(seg.display_range.len());
+                return seg.display_range.start + off;
             }
         }
         self.display_text.len()
@@ -281,10 +347,13 @@ fn compute_style_for_slice(
                     style.bold = true;
                     style.italic = true;
                 }
+                InlineSpanKind::Underline => style.underline = true,
                 InlineSpanKind::Strikethrough => style.strikethrough = true,
                 InlineSpanKind::Highlight => style.highlight = true,
                 InlineSpanKind::InlineCode => style.code = true,
                 InlineSpanKind::InlineMath => style.math = true,
+                InlineSpanKind::SubSup => style.subsup = true,
+                InlineSpanKind::HtmlHidden => {}
                 InlineSpanKind::Link | InlineSpanKind::Image => {
                     if let Some(url) = &sp.url {
                         style.link_url = Some(url.clone());

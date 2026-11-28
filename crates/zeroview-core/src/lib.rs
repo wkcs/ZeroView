@@ -1,7 +1,9 @@
 pub mod buffer;
 pub mod document;
+pub mod html;
 pub mod instant_render;
 pub mod markdown;
+pub mod math;
 pub mod outline;
 pub mod search;
 pub mod stats;
@@ -9,8 +11,10 @@ pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
 pub use document::{Document, ViewMode, format_open_error, is_cloud_provider_error};
+pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
 pub use markdown::{BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans};
+pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{OutlineItem, active_outline_index, extract_outline};
 pub use search::{FindMatch, FindOptions, find_matches};
 pub use stats::{DocumentStats, compute_stats};
@@ -133,5 +137,136 @@ mod tests {
         let normal = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
         assert!(!is_cloud_provider_error(&normal));
         assert!(format_open_error(path, &normal).contains("key.md"));
+    }
+
+    #[test]
+    fn parses_html_blocks_and_inline_html_cleanly() {
+        let md = "<div align=\"center\">\n  <h1>ZeroView</h1>\n  <p>Hello <b>World</b> &amp; <code>Rust</code></p>\n</div>\n\nNormal line with <kbd>Ctrl+B</kbd> and <a href=\"https://rust-lang.org\">link</a>.\n";
+        let doc = Document::new(1, md, None);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::HtmlBlock { .. }));
+        assert_eq!(doc.outline.len(), 1);
+        assert_eq!(doc.outline[0].title, "ZeroView");
+
+        if let BlockKind::HtmlBlock { raw } = &doc.blocks[0].kind {
+            let nodes = parse_html_nodes(raw);
+            assert_eq!(nodes.len(), 1);
+            if let HtmlNode::Element { tag, .. } = &nodes[0] {
+                assert_eq!(tag, "div");
+                assert_eq!(nodes[0].align(), HtmlAlign::Center);
+            } else {
+                panic!("expected div element");
+            }
+        }
+
+        let line = "Press <kbd>Ctrl+B</kbd> and <a href=\"https://rust-lang.org\">link</a>!";
+        let wysiwyg = ProjectedLine::project_with_mode(
+            line,
+            0,
+            0,
+            true,
+            &Selection::collapsed(10),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(wysiwyg.display_text, "Press Ctrl+B and link!");
+        assert!(!wysiwyg.markers_revealed);
+        assert!(wysiwyg.runs.iter().any(|r| r.style.code));
+        assert!(
+            wysiwyg
+                .runs
+                .iter()
+                .any(|r| r.style.link_url.as_deref() == Some("https://rust-lang.org"))
+        );
+
+        let cjk_html = parse_html_nodes("<p>中文文本与 <kbd>Ctrl+B</kbd> 和 3 &lt; 5 混排</p>");
+        assert_eq!(cjk_html.len(), 1);
+        assert_eq!(cjk_html[0].plain_text(), "中文文本与 Ctrl+B 和 3 < 5 混排");
+    }
+
+    #[test]
+    fn parses_picture_div_center_and_nested_badge_links() {
+        let md = "<div align=\"center\">\n\n<picture>\n  <img src=\"assets/logo.png\" width=\"320px\" alt=\"OpenSpace Logo\">\n</picture>\n\n## Title\n\n[![Agents](https://img.shields.io/badge/Agents-Claude-99C9BF.svg)](https://modelcontextprotocol.io/)\n\n</div>\n";
+        let doc = Document::new(1, md, None);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::HtmlBlock { .. }));
+        if let BlockKind::HtmlBlock { raw } = &doc.blocks[0].kind {
+            let nodes = parse_html_nodes(raw);
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].align(), HtmlAlign::Center);
+            if let HtmlNode::Element { children, .. } = &nodes[0] {
+                assert!(children.iter().any(|c| matches!(c, HtmlNode::Element { tag, .. } if tag == "picture")));
+            } else {
+                panic!("expected root div");
+            }
+        }
+
+        let badge = "[![Agents](https://img.shields.io/badge/Agents-Claude-99C9BF.svg)](https://modelcontextprotocol.io/)";
+        let wysiwyg = ProjectedLine::project_with_mode(
+            badge,
+            0,
+            0,
+            true,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(wysiwyg.display_text, "Agents");
+        assert_eq!(
+            wysiwyg.runs[0].style.link_url.as_deref(),
+            Some("https://modelcontextprotocol.io/")
+        );
+    }
+
+    #[test]
+    fn parses_and_formats_latex_math() {
+        let eq = r"E = mc^2 \quad \Longrightarrow \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}";
+        let ast = parse_latex_math(eq);
+        assert!(matches!(ast, MathNode::Row(ref items) if items.len() > 8));
+
+        let frac_ast = parse_latex_math(r"\frac{a+b}{c_1} + \sqrt[3]{x}");
+        assert!(matches!(frac_ast, MathNode::Row(_)));
+
+        let mat_ast = parse_latex_math(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}");
+        assert!(matches!(mat_ast, MathNode::Matrix { ref rows, .. } if rows.len() == 2 && rows[0].len() == 2));
+
+        let inline_pretty = format_inline_math_unicode(r"\alpha^2 + \beta_i \leq \sqrt{\pi}");
+        assert!(inline_pretty.contains('α'));
+        assert!(inline_pretty.contains('²'));
+        assert!(inline_pretty.contains('ᵢ'));
+        assert!(inline_pretty.contains('≤'));
+        assert!(inline_pretty.contains("√π"));
+    }
+
+    #[test]
+    fn inline_math_projects_unicode_and_maps_offsets() {
+        let line = r"Area is $A = \pi r^2$ end";
+        let inactive = ProjectedLine::project(
+            line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(1),
+            false,
+            0,
+        );
+        assert_eq!(inactive.display_text, "Area is A = πr² end");
+        let end_disp = inactive.display_text.find("end").unwrap();
+        let end_buf = inactive.display_to_buffer(end_disp);
+        assert_eq!(&line[end_buf..end_buf + 3], "end");
+        assert_eq!(inactive.buffer_to_display(end_buf), end_disp);
+
+        // Moving caret inside `$...$` reveals editable LaTeX
+        let math_pos = line.find(r"\pi").unwrap();
+        let active = ProjectedLine::project(
+            line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(math_pos),
+            false,
+            0,
+        );
+        assert_eq!(active.display_text, line);
     }
 }

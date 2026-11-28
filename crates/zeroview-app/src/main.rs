@@ -3,6 +3,9 @@
 mod actions;
 mod app_state;
 mod editor_view;
+mod html_render;
+mod image_fast;
+mod math_render;
 mod panels;
 mod sidebar;
 mod syntax;
@@ -21,6 +24,14 @@ fn main() {
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     Application::new().run(move |cx: &mut App| {
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         bind_keymaps(cx);
         bind_simple_input_keys(cx);
         cx.set_menus(build_app_menus());

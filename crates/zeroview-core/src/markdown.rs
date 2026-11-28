@@ -1,4 +1,5 @@
 use crate::buffer::TextBuffer;
+use crate::html::{detect_html_block_end, find_closing_tag_ci, find_tag_close, parse_tag_attrs, peek_html_tag_name};
 use crate::table_edit::{TableAlign, TableModel};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -66,6 +67,9 @@ pub enum BlockKind {
         alt_range: Range<usize>,
         url_range: Range<usize>,
     },
+    HtmlBlock {
+        raw: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +77,13 @@ pub enum InlineSpanKind {
     Bold,
     Italic,
     BoldItalic,
+    Underline,
     Strikethrough,
     Highlight,
     InlineCode,
     InlineMath,
+    SubSup,
+    HtmlHidden,
     Link,
     Image,
 }
@@ -271,6 +278,21 @@ pub fn parse_blocks(buffer: &TextBuffer) -> Vec<MarkdownBlock> {
                 next_id += 1;
                 line_idx = total_lines;
             }
+            continue;
+        }
+
+        // HTML Block (`<div>`, `<table>`, `<details>`, `<p>`, `<h1>`, `<img>`, `<!-- ... -->`, etc.)
+        if let Some(end_line) = detect_html_block_end(buffer, line_idx) {
+            let end_byte = buffer.line_byte_range(end_line - 1).end;
+            let raw = buffer.slice_string(line_range.start..end_byte);
+            blocks.push(MarkdownBlock {
+                id: next_id,
+                line_range: line_idx..end_line,
+                range: line_range.start..end_byte,
+                kind: BlockKind::HtmlBlock { raw },
+            });
+            next_id += 1;
+            line_idx = end_line;
             continue;
         }
 
@@ -699,6 +721,15 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
             }
         }
 
+        // Inline HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<del>`, `<code>`, `<kbd>`, `<mark>`, `<a>`, `<br>`, `<!-- -->`)
+        if ch == '<' {
+            if let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset) {
+                spans.extend(html_spans);
+                i = next_i;
+                continue;
+            }
+        }
+
         // Inline Math `$...$` (single `$`, non-empty, no space adjacent to delimiters)
         if ch == '$' && !bytes[i..].starts_with(b"$$") {
             let content_start = i + 1;
@@ -992,6 +1023,54 @@ fn try_parse_link_or_image(
         .trim_matches(|c| c == '<' || c == '>')
         .to_string();
 
+    // Unwrap linked image badges like `[![Alt](img_url)](link_url)` so WYSIWYG shows `Alt` cleanly.
+    let (open_end, disp_start, disp_end, close_start) = if !is_image {
+        let raw_label = &text[content_start..close_bracket];
+        let trim_lead = raw_label.len() - raw_label.trim_start().len();
+        let trimmed = raw_label.trim();
+        if trimmed.starts_with("![") {
+            if let Some((inner_img, consumed)) = try_parse_link_or_image(trimmed, 0, 0, true) {
+                if consumed == trimmed.len() && !inner_img.content_range.is_empty() {
+                    let abs_inner_base = base_offset + content_start + trim_lead;
+                    (
+                        abs_inner_base + inner_img.content_range.start,
+                        abs_inner_base + inner_img.content_range.start,
+                        abs_inner_base + inner_img.content_range.end,
+                        abs_inner_base + inner_img.content_range.end,
+                    )
+                } else {
+                    (
+                        base_offset + content_start,
+                        base_offset + content_start,
+                        base_offset + close_bracket,
+                        base_offset + close_bracket,
+                    )
+                }
+            } else {
+                (
+                    base_offset + content_start,
+                    base_offset + content_start,
+                    base_offset + close_bracket,
+                    base_offset + close_bracket,
+                )
+            }
+        } else {
+            (
+                base_offset + content_start,
+                base_offset + content_start,
+                base_offset + close_bracket,
+                base_offset + close_bracket,
+            )
+        }
+    } else {
+        (
+            base_offset + content_start,
+            base_offset + content_start,
+            base_offset + close_bracket,
+            base_offset + close_bracket,
+        )
+    };
+
     let span = InlineSpan {
         kind: if is_image {
             InlineSpanKind::Image
@@ -999,10 +1078,99 @@ fn try_parse_link_or_image(
             InlineSpanKind::Link
         },
         full_range: (base_offset + start)..(base_offset + full_end),
-        open_marker: (base_offset + start)..(base_offset + content_start),
-        content_range: (base_offset + content_start)..(base_offset + close_bracket),
-        close_marker: (base_offset + close_bracket)..(base_offset + full_end),
+        open_marker: (base_offset + start)..open_end,
+        content_range: disp_start..disp_end,
+        close_marker: close_start..(base_offset + full_end),
         url: Some(url),
     };
     Some((span, full_end))
+}
+
+fn try_parse_inline_html(
+    text: &str,
+    start: usize,
+    base_offset: usize,
+) -> Option<(Vec<InlineSpan>, usize)> {
+    let slice = &text[start..];
+    if slice.starts_with("<!--") {
+        if let Some(rel) = slice[4..].find("-->") {
+            let end = start + 4 + rel + 3;
+            let span = InlineSpan {
+                kind: InlineSpanKind::HtmlHidden,
+                full_range: (base_offset + start)..(base_offset + end),
+                open_marker: (base_offset + start)..(base_offset + end),
+                content_range: (base_offset + end)..(base_offset + end),
+                close_marker: (base_offset + end)..(base_offset + end),
+                url: None,
+            };
+            return Some((vec![span], end));
+        }
+        return None;
+    }
+
+    let (tag, is_closing) = peek_html_tag_name(slice)?;
+    if is_closing {
+        return None;
+    }
+    let gt_rel = find_tag_close(slice)?;
+    let open_end = start + gt_rel + 1;
+    let tag_inner = &text[start + 1..start + gt_rel];
+    let self_closing = tag_inner.trim_end().ends_with('/');
+
+    // Self-closing or void inline tags (`<br>`, `<br/>`, `<hr/>`, `<img ...>`)
+    if self_closing || matches!(tag.as_str(), "br" | "hr" | "wbr") {
+        let span = InlineSpan {
+            kind: InlineSpanKind::HtmlHidden,
+            full_range: (base_offset + start)..(base_offset + open_end),
+            open_marker: (base_offset + start)..(base_offset + open_end),
+            content_range: (base_offset + open_end)..(base_offset + open_end),
+            close_marker: (base_offset + open_end)..(base_offset + open_end),
+            url: None,
+        };
+        return Some((vec![span], open_end));
+    }
+
+    let span_kind = match tag.as_str() {
+        "b" | "strong" => Some(InlineSpanKind::Bold),
+        "i" | "em" => Some(InlineSpanKind::Italic),
+        "u" | "ins" => Some(InlineSpanKind::Underline),
+        "s" | "del" | "strike" => Some(InlineSpanKind::Strikethrough),
+        "mark" => Some(InlineSpanKind::Highlight),
+        "code" | "kbd" | "samp" => Some(InlineSpanKind::InlineCode),
+        "a" => Some(InlineSpanKind::Link),
+        "sub" | "sup" => Some(InlineSpanKind::SubSup),
+        "span" | "font" => Some(InlineSpanKind::HtmlHidden),
+        _ => None,
+    }?;
+
+    let (close_rel_start, close_rel_end) = find_closing_tag_ci(&text[open_end..], &tag)?;
+    let close_start = open_end + close_rel_start;
+    let close_end = open_end + close_rel_end;
+
+    let url = if span_kind == InlineSpanKind::Link {
+        let after_name = tag.len().min(tag_inner.len());
+        let attrs = parse_tag_attrs(&tag_inner[after_name..]);
+        attrs
+            .into_iter()
+            .find(|(k, _)| k == "href")
+            .map(|(_, v)| v)
+    } else {
+        None
+    };
+
+    let mut out = vec![InlineSpan {
+        kind: span_kind,
+        full_range: (base_offset + start)..(base_offset + close_end),
+        open_marker: (base_offset + start)..(base_offset + open_end),
+        content_range: (base_offset + open_end)..(base_offset + close_start),
+        close_marker: (base_offset + close_start)..(base_offset + close_end),
+        url,
+    }];
+    if span_kind != InlineSpanKind::InlineCode {
+        out.extend(parse_inline_spans(
+            &text[open_end..close_start],
+            base_offset + open_end,
+        ));
+    }
+    Some((out, close_end))
 }
