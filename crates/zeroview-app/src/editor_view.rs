@@ -443,6 +443,8 @@ pub struct MarkdownEditor {
     pub active_source_block: Option<usize>,
     pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
+    /// 大纲折叠的标题（按标题字节偏移记录，随文档一并保存）。
+    pub outline_collapsed: HashSet<usize>,
     pending_scroll: Option<PendingScroll>,
     pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
     last_block_to_child: Rc<RefCell<Vec<usize>>>,
@@ -490,6 +492,7 @@ impl MarkdownEditor {
             active_source_block: None,
             active_table_source: None,
             toggled_html_details: HashSet::new(),
+            outline_collapsed: HashSet::new(),
             pending_scroll: None,
             pending_mode_anchor: Rc::new(Cell::new(None)),
             last_block_to_child: Rc::new(RefCell::new(Vec::new())),
@@ -664,6 +667,68 @@ impl MarkdownEditor {
         let target_block = self.doc.active_block_index().unwrap_or(0);
         self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
         cx.notify();
+    }
+
+    /// 切换某个标题的大纲折叠状态，返回切换后的状态。
+    pub fn toggle_outline_collapsed(&mut self, byte_offset: usize) -> bool {
+        if self.outline_collapsed.remove(&byte_offset) {
+            false
+        } else {
+            self.outline_collapsed.insert(byte_offset);
+            true
+        }
+    }
+
+    /// 激活链接：文档内锚点、外部 URL、相对路径文件各自处理。
+    pub fn activate_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let target = url.trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Some(anchor) = target.strip_prefix('#') {
+            self.jump_to_anchor(anchor, cx);
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("file://") {
+            let path = PathBuf::from(percent_decode(rest));
+            if path.exists() {
+                cx.emit(EditorEvent::OpenExternalFile(path));
+                return;
+            }
+        }
+        if has_url_scheme(target) {
+            cx.open_url(target);
+            return;
+        }
+        // 相对/绝对路径：去掉 `#锚点` 后相对当前文档目录解析
+        let path_part = target.split('#').next().unwrap_or(target);
+        if !path_part.is_empty()
+            && let Some(path) = resolve_image_path(self.doc.path.as_deref(), path_part)
+            && path.exists()
+        {
+            cx.emit(EditorEvent::OpenExternalFile(path));
+            return;
+        }
+        cx.open_url(target);
+    }
+
+    /// 按标题锚点跳到当前文档对应标题；找不到返回 false。
+    fn jump_to_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) -> bool {
+        let anchor = percent_decode(anchor);
+        let anchor = anchor.trim();
+        if anchor.is_empty() {
+            return false;
+        }
+        let wanted = heading_slug(anchor);
+        let found = self.doc.outline.iter().find(|item| {
+            heading_slug(&item.title) == wanted || item.title.eq_ignore_ascii_case(anchor)
+        });
+        let Some(item) = found else {
+            return false;
+        };
+        let byte_offset = item.byte_offset;
+        self.jump_to_byte(byte_offset, cx);
+        true
     }
 
     pub fn scroll_to_cursor(&mut self) {
@@ -1085,20 +1150,50 @@ impl MarkdownEditor {
     }
 
     fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
-        let records = self.line_records.borrow();
-        for rec in records.iter() {
-            if rec.bounds.contains(&pos) {
-                let local = pos - rec.bounds.origin;
-                if let Some(wrapped) = rec.wrapped_lines.first() {
-                    if let Ok(disp) = wrapped.index_for_position(local, rec.line_height) {
-                        if let Some(url) = rec.projected.link_at_display_offset(disp) {
-                            return Some(url.to_string());
-                        }
-                    }
+        let hit = {
+            let records = self.line_records.borrow();
+            let mut hit = None;
+            for rec in records.iter() {
+                if !rec.bounds.contains(&pos) {
+                    continue;
                 }
+                let local = pos - rec.bounds.origin;
+                let Some(wrapped) = rec.wrapped_lines.first() else {
+                    continue;
+                };
+                // 把指针位置钳在行内，避免落在行外时 shaping 命中失败
+                let max_y = (wrapped.wrap_boundaries.len() as f32 * f32::from(rec.line_height))
+                    + (f32::from(rec.line_height) * 0.5);
+                let clamped = point(
+                    px(f32::from(local.x).max(0.0)),
+                    px(f32::from(local.y).clamp(1.0, max_y.max(1.0))),
+                );
+                let disp = match wrapped.closest_index_for_position(clamped, rec.line_height) {
+                    Ok(ix) | Err(ix) => ix,
+                };
+                hit = rec
+                    .projected
+                    .link_at_display_offset(disp)
+                    .map(|url| url.to_string());
+                break;
             }
+            hit
+        };
+        if hit.is_some() {
+            return hit;
         }
-        None
+        // 兜底：用缓冲区偏移再确认一次（行内 shaping 命中可能正好落在链接边界外）
+        self.link_at_buffer(self.hit_test(pos))
+    }
+
+    fn link_at_buffer(&self, offset: usize) -> Option<String> {
+        let line_idx = self.doc.buffer.byte_to_line(offset);
+        let records = self.line_records.borrow();
+        let rec = records.iter().find(|r| r.line_index == line_idx)?;
+        let disp = rec.projected.buffer_to_display(offset);
+        rec.projected
+            .link_at_display_offset(disp)
+            .map(|url| url.to_string())
     }
 
     fn caret_screen_x(&self, buffer_offset: usize) -> Pixels {
@@ -1520,7 +1615,7 @@ impl MarkdownEditor {
         window.focus(&self.focus_handle);
         if event.modifiers.control || event.modifiers.platform {
             if let Some(url) = self.link_at_point(event.position) {
-                cx.open_url(&url);
+                self.activate_link(&url, cx);
                 return;
             }
         }
@@ -1693,6 +1788,7 @@ impl MarkdownEditor {
             is_caret_line,
             font_size: px(font_size),
             line_height: px(font_size * self.config.line_height),
+            italic_font: crate::fonts::italic_font(&cx.text_system(), &font),
             font,
             mono_font: self.mono_font(),
             base_color,
@@ -2125,6 +2221,21 @@ impl MarkdownEditor {
                     || doc_cursor_line == start_line
                     || (*closed && end_line > inner_start && doc_cursor_line == end_line - 1);
 
+                // ```mermaid 围栏：非源码状态下直接渲染成图表，点击图表回到源码编辑
+                let is_mermaid = lang
+                    .as_deref()
+                    .is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid"));
+                let mermaid = if is_mermaid && !show_fences {
+                    let source = self.doc.buffer.slice_string(code_range.clone());
+                    let max_w = (self.effective_content_width(
+                        self.config.content_max_width.clamp(560.0, 1400.0),
+                    ) - 48.0)
+                        .max(160.0);
+                    crate::mermaid::render_mermaid(&source, self.theme.is_dark, max_w)
+                } else {
+                    None
+                };
+
                 let mut card = div()
                     .w_full()
                     .min_w_0()
@@ -2231,7 +2342,34 @@ impl MarkdownEditor {
                     .flex_col()
                     .gap(px(1.0));
 
-                if show_fences {
+                if let Some(diagram) = &mermaid {
+                    body = body.child(
+                        div()
+                            .id(("mermaid-diagram", block_ix))
+                            .w_full()
+                            .min_w_0()
+                            .py_2()
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_source_block = Some(block_ix);
+                                cx.notify();
+                            }))
+                            .child(
+                                gpui::img(diagram.image.clone())
+                                    .w(px(diagram.width))
+                                    .h(px(diagram.height)),
+                            ),
+                    );
+                }
+
+                if mermaid.is_some() {
+                    // 图表已渲染：不再铺逐行源码（语言/围栏与复制按钮保留在卡片头）
+                } else if show_fences {
                     body = body.child(self.make_raw_line(
                         start_line,
                         mono_font.clone(),
@@ -2243,29 +2381,31 @@ impl MarkdownEditor {
                     ));
                 }
 
-                if inner_start >= inner_end && !show_fences {
-                    let placeholder = Some(SharedString::from(" "));
-                    body = body.child(self.make_raw_line(
-                        start_line,
-                        mono_font.clone(),
-                        base_sz * 0.90,
-                        text_primary,
-                        None,
-                        placeholder,
-                        cx,
-                    ));
-                } else {
-                    for (offset, li) in (inner_start..inner_end).enumerate() {
-                        let hl = highlights.get(offset).cloned();
+                if mermaid.is_none() {
+                    if inner_start >= inner_end && !show_fences {
+                        let placeholder = Some(SharedString::from(" "));
                         body = body.child(self.make_raw_line(
-                            li,
+                            start_line,
                             mono_font.clone(),
                             base_sz * 0.90,
                             text_primary,
-                            hl,
                             None,
+                            placeholder,
                             cx,
                         ));
+                    } else {
+                        for (offset, li) in (inner_start..inner_end).enumerate() {
+                            let hl = highlights.get(offset).cloned();
+                            body = body.child(self.make_raw_line(
+                                li,
+                                mono_font.clone(),
+                                base_sz * 0.90,
+                                text_primary,
+                                hl,
+                                None,
+                                cx,
+                            ));
+                        }
                     }
                 }
 
@@ -2911,6 +3051,7 @@ impl MarkdownEditor {
         let text_primary = self.theme.colors.text_primary.gpui();
         let body_font = self.body_font();
         let mono_font = self.mono_font();
+        let italic_body_font = crate::fonts::italic_font(&cx.text_system(), &body_font);
         let cols = model.col_count().max(1);
 
         let mut col_widths = Vec::with_capacity(cols);
@@ -3009,7 +3150,8 @@ impl MarkdownEditor {
                 render_inline_markup_text(
                     ("tbl-hdr", (block_ix << 10) ^ col_ix),
                     h,
-                    hdr_font,
+                    hdr_font.clone(),
+                    crate::fonts::italic_font(&cx.text_system(), &hdr_font),
                     mono_font.clone(),
                     base_sz * 0.92,
                     1.45,
@@ -3105,6 +3247,7 @@ impl MarkdownEditor {
                         ("tbl-cell", unique_ix),
                         &cell,
                         body_font.clone(),
+                        italic_body_font.clone(),
                         mono_font.clone(),
                         base_sz * 0.92,
                         1.45,
@@ -3172,6 +3315,50 @@ fn index_in_record(rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
     } else {
         rec.buffer_range.start
     }
+}
+
+/// 是否带 URL 协议头（http/https/mailto 等），这类链接直接交给系统打开。
+fn has_url_scheme(target: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "http://", "https://", "mailto:", "tel:", "ftp://", "ftps://", "ssh://", "irc://", "news:",
+    ];
+    let lower = target.to_ascii_lowercase();
+    SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
+/// 标题转锚点 slug：小写、空格转连字符、去掉标点（保留 CJK 字母）。
+fn heading_slug(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+        } else if ch == ' ' {
+            out.push('-');
+        } else if ch == '-' || ch == '_' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 解码 URL 中的 %XX 转义（锚点、file:// 路径都可能带转义）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Focusable for MarkdownEditor {
@@ -3805,6 +3992,17 @@ impl Render for MarkdownEditor {
             }
         }
         // 预取区：基础值 + 实测几何不足时自适应加大的补偿量（见窗口覆盖校验）。
+        // 大纲/跳转请求先按高度模型的估算值把滚动位置推到目标块，保证它本帧进入渲染窗口；
+        // 布局完成后由 PendingScroll 处理用真实几何精确贴顶。
+        if let Some(PendingScroll::TopOfBlock(block_ix)) = self.pending_scroll {
+            if block_ix < self.doc.blocks.len() {
+                let target = self.vlayout.borrow().top_of(block_ix);
+                if (target - scrolled).abs() > 0.5 {
+                    self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
+                    scrolled = target;
+                }
+            }
+        }
         let cover = self.vscroll_cover.get();
         let base_overscan = (vp_h * 0.75).max(360.0);
         let overscan_top = base_overscan + cover.0;
@@ -3874,7 +4072,14 @@ impl Render for MarkdownEditor {
         if let Some(pending) = self.pending_scroll.take() {
             match pending {
                 PendingScroll::TopOfBlock(block_ix) => {
-                    self.scroll_block_to_top(block_ix);
+                    // 用本帧的真实布局几何贴顶（scroll_to_top_of_item 在 prepaint 阶段生效），
+                    // 上一帧的 bounds/高度估算会让跳转落点偏移。
+                    match self.last_block_to_child.borrow().get(block_ix).copied() {
+                        Some(child_ix) if child_ix != usize::MAX => {
+                            self.scroll_handle.scroll_to_top_of_item(child_ix);
+                        }
+                        _ => self.scroll_block_to_top(block_ix),
+                    }
                 }
                 PendingScroll::EnsureBlockVisible(block_ix) => {
                     self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
@@ -4138,6 +4343,8 @@ struct LiveLineElement {
     font_size: Pixels,
     line_height: Pixels,
     font: Font,
+    /// 斜体显示的替代字体（原字族缺少斜体字面时换成带斜体的字族）。
+    italic_font: Font,
     mono_font: Font,
     base_color: Hsla,
     marker_color: Hsla,
@@ -4238,7 +4445,12 @@ impl LiveLineElement {
             if st.bold {
                 font.weight = FontWeight::BOLD;
             }
-            if st.italic {
+            if st.italic && !st.code && !st.math {
+                font = self.italic_font.clone();
+                if st.bold {
+                    font.weight = FontWeight::BOLD;
+                }
+            } else if st.italic {
                 font.style = FontStyle::Italic;
             }
             let color = if st.is_marker {
@@ -4682,10 +4894,33 @@ impl Element for LiveLineElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveTableCell, ScrollbarGeometry, block_fraction_for_line, resolve_anchor_scroll_offset,
-        table_cell_fraction, table_row_line_index,
+        ActiveTableCell, ScrollbarGeometry, block_fraction_for_line, has_url_scheme, heading_slug,
+        percent_decode, resolve_anchor_scroll_offset, table_cell_fraction, table_row_line_index,
     };
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
+
+    #[test]
+    fn heading_slug_matches_github_anchor_style() {
+        assert_eq!(heading_slug("Hello World"), "hello-world");
+        assert_eq!(heading_slug("中文 标题"), "中文-标题");
+        assert_eq!(heading_slug("API: v2 (beta)"), "api-v2-beta");
+        assert_eq!(heading_slug("snake_case-name"), "snake_case-name");
+    }
+
+    #[test]
+    fn percent_decode_handles_utf8_escapes() {
+        assert_eq!(percent_decode("%E4%B8%AD%E6%96%87"), "中文");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("50%zz"), "50%zz");
+    }
+
+    #[test]
+    fn url_scheme_detection_only_matches_external_links() {
+        assert!(has_url_scheme("https://example.com/a#b"));
+        assert!(has_url_scheme("mailto:a@b.c"));
+        assert!(!has_url_scheme("#local-anchor"));
+        assert!(!has_url_scheme("./notes/other.md"));
+    }
 
     #[test]
     fn scrollbar_hidden_when_content_fits_viewport() {

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::actions::ToggleSidebar;
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
@@ -52,16 +54,17 @@ impl ZeroViewApp {
         let c = &self.theme.colors;
         let width = self.sidebar_width_clamped(window);
 
-        let (active_path, outline_items, active_outline_idx) =
+        let (active_path, outline_items, active_outline_idx, outline_collapsed) =
             if let Some(ed_handle) = self.active_editor() {
                 let ed = ed_handle.read(cx);
                 (
                     ed.doc.path.clone(),
                     ed.doc.outline.clone(),
                     ed.doc.active_outline(),
+                    ed.outline_collapsed.clone(),
                 )
             } else {
-                (None, Vec::new(), None)
+                (None, Vec::new(), None, HashSet::new())
             };
 
         let files_active = self.config.sidebar_tab == SidebarTab::Files;
@@ -834,6 +837,29 @@ impl ZeroViewApp {
                         .child("当前文档暂无标题")
                         .into_any_element()
                 } else {
+                    // 层级关系：紧跟其后且级别更深 -> 有子标题
+                    let has_child: Vec<bool> = (0..outline_items.len())
+                        .map(|ix| {
+                            outline_items
+                                .get(ix + 1)
+                                .is_some_and(|next| next.level > outline_items[ix].level)
+                        })
+                        .collect();
+                    // 被折叠祖先覆盖的标题不渲染，同时记录每行自身的折叠状态
+                    let mut rows: Vec<(usize, bool)> = Vec::with_capacity(outline_items.len());
+                    let mut stack: Vec<(u8, bool)> = Vec::with_capacity(8);
+                    for (ix, item) in outline_items.iter().enumerate() {
+                        while stack.last().is_some_and(|(lvl, _)| *lvl >= item.level) {
+                            stack.pop();
+                        }
+                        let hidden = stack.iter().any(|(_, collapsed)| *collapsed);
+                        let is_collapsed = outline_collapsed.contains(&item.byte_offset);
+                        if !hidden {
+                            rows.push((ix, is_collapsed));
+                        }
+                        stack.push((item.level, is_collapsed));
+                    }
+
                     div()
                         .id("sb-outline-scroll")
                         .flex_1()
@@ -843,14 +869,19 @@ impl ZeroViewApp {
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
-                        .children(outline_items.into_iter().enumerate().map(|(ix, item)| {
+                        .children(rows.into_iter().map(move |(ix, is_collapsed)| {
+                            let item = outline_items[ix].clone();
+                            let show_toggle = has_child[ix];
                             let active = active_outline_idx == Some(ix);
-                            let indent = px((item.level.saturating_sub(1) as f32) * 12.0 + 8.0);
+                            let indent = px((item.level.saturating_sub(1) as f32) * 12.0 + 6.0);
                             let byte_offset = item.byte_offset;
                             div()
                                 .id(("sb-outline-item", ix))
                                 .w_full()
                                 .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
                                 .pl(indent)
                                 .pr_2()
                                 .py(px(4.0))
@@ -872,7 +903,48 @@ impl ZeroViewApp {
                                     s.bg(c.border_subtle.gpui())
                                         .text_color(c.text_primary.gpui())
                                 })
-                                .child(div().w_full().truncate().child(item.title))
+                                .child(
+                                    div()
+                                        .id(("sb-outline-toggle", ix))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(3.0))
+                                        .when(show_toggle, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                        })
+                                        .child(if show_toggle {
+                                            ui_icon(
+                                                if is_collapsed {
+                                                    UiIcon::ChevronRight
+                                                } else {
+                                                    UiIcon::ChevronDown
+                                                },
+                                                11.0,
+                                                c.text_muted.gpui(),
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        })
+                                        .when(show_toggle, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(ed) = this.active_editor() {
+                                                    ed.update(cx, |e, cx| {
+                                                        e.toggle_outline_collapsed(byte_offset);
+                                                        cx.notify();
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().child(item.title))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(ed) = this.active_editor() {
                                         ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));

@@ -6,11 +6,12 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     AnyElement, App, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
     InteractiveText, IntoElement, SharedString, StrikethroughStyle, StyledText, TextAlign, TextRun,
-    UnderlineStyle, div, prelude::*, px,
+    TextSystem, UnderlineStyle, div, prelude::*, px,
 };
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use zeroview_core::{HtmlAlign, HtmlNode, ProjectedLine, Selection, parse_html_nodes};
 use zeroview_export::resolve_image_path;
 use zeroview_theme::Theme;
@@ -20,6 +21,7 @@ pub fn render_inline_markup_text(
     id_base: (&'static str, usize),
     raw: &str,
     font: Font,
+    italic_font: Font,
     mono_font: Font,
     font_size: f32,
     line_height_mult: f32,
@@ -65,11 +67,13 @@ pub fn render_inline_markup_text(
         } else {
             font.clone()
         };
+        if st.italic && !st.code && !st.math {
+            f = italic_font.clone();
+        } else if st.italic {
+            f.style = FontStyle::Italic;
+        }
         if st.bold {
             f.weight = FontWeight::BOLD;
-        }
-        if st.italic {
-            f.style = FontStyle::Italic;
         }
         let color = if st.link_url.is_some() {
             link_col
@@ -167,6 +171,7 @@ pub struct HtmlRenderer<'a> {
     theme: &'a Theme,
     body_font: Font,
     mono_font: Font,
+    text_system: Arc<TextSystem>,
     base_sz: f32,
     line_height_mult: f32,
     /// 正文可用宽度（列宽，单位 px）。百分比宽度图片、表格列宽都要按它换算。
@@ -239,6 +244,7 @@ impl<'a> HtmlRenderer<'a> {
             theme,
             body_font,
             mono_font,
+            text_system: cx.text_system().clone(),
             base_sz,
             line_height_mult,
             content_w: content_w.max(160.0),
@@ -269,6 +275,11 @@ impl<'a> HtmlRenderer<'a> {
     fn next_id(&mut self) -> usize {
         self.seq += 1;
         (self.block_ix << 12) ^ self.seq
+    }
+
+    /// 由给定字体推导斜体字体（原字族没有斜体字面时自动换成带斜体的字族）。
+    fn italic_of(&self, font: &Font) -> Font {
+        crate::fonts::italic_font(&self.text_system, font)
     }
 
     fn render_children(
@@ -430,6 +441,7 @@ impl<'a> HtmlRenderer<'a> {
                     ("html-md-quote", el_id),
                     quote_body,
                     self.body_font.clone(),
+                    self.italic_of(&self.body_font),
                     self.mono_font.clone(),
                     self.base_sz,
                     self.line_height_mult,
@@ -460,6 +472,7 @@ impl<'a> HtmlRenderer<'a> {
                     ("html-md-li", el_id),
                     item_body,
                     self.body_font.clone(),
+                    self.italic_of(&self.body_font),
                     self.mono_font.clone(),
                     self.base_sz,
                     self.line_height_mult,
@@ -505,6 +518,34 @@ impl<'a> HtmlRenderer<'a> {
     }
 
     fn render_code_card(&mut self, lang: Option<&str>, code_lines: &[String]) -> AnyElement {
+        // ```mermaid 围栏直接渲染成图表
+        if lang.is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid")) {
+            let source = code_lines.join("\n");
+            let max_w = (self.content_w - 48.0).max(160.0);
+            if let Some(diagram) =
+                crate::mermaid::render_mermaid(&source, self.theme.is_dark, max_w)
+            {
+                return div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .my_2()
+                    .py_3()
+                    .rounded(px(6.0))
+                    .bg(self.theme.colors.code_bg.gpui())
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .overflow_hidden()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        gpui::img(diagram.image.clone())
+                            .w(px(diagram.width))
+                            .h(px(diagram.height)),
+                    )
+                    .into_any_element();
+            }
+        }
         let code_refs: Vec<&str> = code_lines.iter().map(|s| s.as_str()).collect();
         let highlights = SyntaxEngine::global().highlight_block_lines(
             lang,
@@ -652,7 +693,8 @@ impl<'a> HtmlRenderer<'a> {
         let inner = render_inline_markup_text(
             ("html-md-h", el_id),
             content,
-            h_font,
+            h_font.clone(),
+            self.italic_of(&h_font),
             self.mono_font.clone(),
             self.base_sz * scale,
             self.line_height_mult,
@@ -1542,6 +1584,7 @@ impl<'a> HtmlRenderer<'a> {
         let code_bg = self.theme.colors.code_inline_bg.gpui();
         let hl_bg = self.theme.colors.highlight_bg.gpui();
         let body_font = self.body_font.clone();
+        let italic_font = self.italic_of(&body_font);
         let mono_font = self.mono_font.clone();
 
         fn walk(
@@ -1552,6 +1595,7 @@ impl<'a> HtmlRenderer<'a> {
             clickable: &mut Vec<Range<usize>>,
             urls: &mut Vec<String>,
             body_font: &Font,
+            italic_font: &Font,
             mono_font: &Font,
             base_weight: FontWeight,
             base_color: Hsla,
@@ -1640,7 +1684,14 @@ impl<'a> HtmlRenderer<'a> {
                         } else {
                             base_weight
                         };
-                        if is_italic {
+                        if is_italic && !ms.code && !ms.math {
+                            f = italic_font.clone();
+                            f.weight = if is_bold {
+                                FontWeight::BOLD
+                            } else {
+                                base_weight
+                            };
+                        } else if is_italic {
                             f.style = FontStyle::Italic;
                         }
                         let color = if effective_url.is_some() {
@@ -1749,6 +1800,7 @@ impl<'a> HtmlRenderer<'a> {
                             clickable,
                             urls,
                             body_font,
+                            italic_font,
                             mono_font,
                             base_weight,
                             base_color,
@@ -1779,6 +1831,7 @@ impl<'a> HtmlRenderer<'a> {
                 &mut clickable_ranges,
                 &mut urls,
                 &body_font,
+                &italic_font,
                 &mono_font,
                 base_weight,
                 base_color,

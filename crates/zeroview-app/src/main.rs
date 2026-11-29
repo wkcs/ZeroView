@@ -3,10 +3,12 @@
 mod actions;
 mod app_state;
 mod editor_view;
+mod fonts;
 mod html_render;
 mod icons;
 mod image_fast;
 mod math_render;
+mod mermaid;
 mod panels;
 mod sidebar;
 mod syntax;
