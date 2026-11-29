@@ -720,8 +720,11 @@ impl MarkdownEditor {
             return false;
         }
         let wanted = heading_slug(anchor);
+        let loose = loose_slug(anchor);
         let found = self.doc.outline.iter().find(|item| {
-            heading_slug(&item.title) == wanted || item.title.eq_ignore_ascii_case(anchor)
+            heading_slug(&item.title) == wanted
+                || item.title.eq_ignore_ascii_case(anchor)
+                || (!loose.is_empty() && loose_slug(&item.title) == loose)
         });
         let Some(item) = found else {
             return false;
@@ -1640,6 +1643,20 @@ impl MarkdownEditor {
         }
         self.doc.set_cursor(offset, event.modifiers.shift);
         cx.notify();
+    }
+
+    /// macOS 上 Ctrl+左键会被系统当成右键（gpui 也会做这个转换），
+    /// 所以右键落在链接上同样激活链接，让 Ctrl+点击可用。
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(url) = self.link_at_point(event.position) {
+            self.activate_link(&url, cx);
+            cx.stop_propagation();
+        }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -3341,6 +3358,17 @@ fn heading_slug(text: &str) -> String {
     out
 }
 
+/// 只保留字母/数字（含 CJK）的宽松锚点形式，用来兼容标点和空格差异。
+fn loose_slug(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
 /// 解码 URL 中的 %XX 转义（锚点、file:// 路径都可能带转义）。
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -4179,6 +4207,7 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_insert_hr))
             .on_action(cx.listener(Self::on_char_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -4895,7 +4924,8 @@ impl Element for LiveLineElement {
 mod tests {
     use super::{
         ActiveTableCell, ScrollbarGeometry, block_fraction_for_line, has_url_scheme, heading_slug,
-        percent_decode, resolve_anchor_scroll_offset, table_cell_fraction, table_row_line_index,
+        loose_slug, percent_decode, resolve_anchor_scroll_offset, table_cell_fraction,
+        table_row_line_index,
     };
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
 
@@ -4905,6 +4935,13 @@ mod tests {
         assert_eq!(heading_slug("中文 标题"), "中文-标题");
         assert_eq!(heading_slug("API: v2 (beta)"), "api-v2-beta");
         assert_eq!(heading_slug("snake_case-name"), "snake_case-name");
+    }
+
+    #[test]
+    fn loose_slug_ignores_punctuation_and_spacing() {
+        assert_eq!(loose_slug("一、概述"), "一概述");
+        assert_eq!(loose_slug("1. 安装 Guide"), "1安装guide");
+        assert_eq!(heading_slug("1. 安装 Guide"), "1-安装-guide");
     }
 
     #[test]
