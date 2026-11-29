@@ -71,6 +71,65 @@ pub enum PendingScroll {
     EnsureBlockVisible(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ModeSwitchAnchor {
+    Top,
+    Bottom,
+    CursorLine {
+        line_idx: usize,
+        block_ix: usize,
+        rel_y: f32,
+        frac_in_block: f32,
+    },
+    ViewportTop {
+        block_ix: usize,
+        frac_in_block: f32,
+        top_line_idx: Option<(usize, f32)>,
+    },
+}
+
+/// Computes the clamped negative `offset.y` placing `target_unscrolled_y` at `vp_top + rel_y`.
+fn resolve_anchor_scroll_offset(
+    target_unscrolled_y: f32,
+    vp_top: f32,
+    rel_y: f32,
+    max_scroll: f32,
+) -> f32 {
+    let desired_scrolled = (target_unscrolled_y - vp_top - rel_y).clamp(0.0, max_scroll.max(0.0));
+    -desired_scrolled
+}
+
+fn table_row_line_index(block: &MarkdownBlock, cell: ActiveTableCell) -> usize {
+    if cell.is_header {
+        block.line_range.start
+    } else {
+        (block.line_range.start + 2 + cell.row_ix).min(block.line_range.end.saturating_sub(1))
+    }
+}
+
+fn table_cell_fraction(block: &MarkdownBlock, cell: ActiveTableCell) -> f32 {
+    let total_visual = match &block.kind {
+        BlockKind::Table { model, .. } => (model.rows.len() + 1).max(1),
+        _ => block.line_range.len().max(1),
+    };
+    let visual_ix = if cell.is_header { 0 } else { cell.row_ix + 1 };
+    (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0)
+}
+
+fn block_fraction_for_line(block: &MarkdownBlock, line_idx: usize) -> f32 {
+    if let BlockKind::Table { model, .. } = &block.kind {
+        let total_visual = (model.rows.len() + 1).max(1);
+        let visual_ix = if line_idx <= block.line_range.start + 1 {
+            0
+        } else {
+            (line_idx - (block.line_range.start + 2) + 1).min(model.rows.len())
+        };
+        return (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0);
+    }
+    let len = block.line_range.len().max(1);
+    ((line_idx.saturating_sub(block.line_range.start)) as f32 / len as f32).clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ScrollbarDrag {
     grab_offset_in_thumb: f32,
@@ -166,6 +225,8 @@ pub struct MarkdownEditor {
     pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
     pending_scroll: Option<PendingScroll>,
+    pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
+    last_block_to_child: Rc<RefCell<Vec<usize>>>,
     scrollbar_drag: Option<ScrollbarDrag>,
     rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
@@ -208,6 +269,8 @@ impl MarkdownEditor {
             active_table_source: None,
             toggled_html_details: HashSet::new(),
             pending_scroll: None,
+            pending_mode_anchor: Rc::new(Cell::new(None)),
+            last_block_to_child: Rc::new(RefCell::new(Vec::new())),
             scrollbar_drag: None,
             rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
             html_ast_cache: RefCell::new(HashMap::new()),
@@ -383,6 +446,145 @@ impl MarkdownEditor {
         if let Some(block_ix) = self.doc.active_block_index() {
             self.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
         }
+    }
+
+    fn bounds_for_block(&self, block_ix: usize) -> Option<Bounds<Pixels>> {
+        let child_ix = self.last_block_to_child.borrow().get(block_ix).copied()?;
+        self.scroll_handle.bounds_for_item(child_ix)
+    }
+
+    /// Snapshots the visible viewport anchor (preferring the on-screen cursor line,
+    /// otherwise the topmost visible block/line) so toggling Source <-> LivePreview
+    /// lands at the matching document position.
+    fn capture_mode_switch_anchor(&self) -> Option<ModeSwitchAnchor> {
+        let vp = self.scroll_handle.bounds();
+        let vp_h = f32::from(vp.size.height);
+        if vp_h <= 1.0 {
+            return None;
+        }
+        let vp_top = f32::from(vp.top());
+        let vp_bot = vp_top + vp_h;
+        let max_scroll = f32::from(self.scroll_handle.max_offset().height);
+        let offset_y = f32::from(self.scroll_handle.offset().y);
+        let scrolled = (-offset_y).clamp(0.0, max_scroll);
+        let max_rel_y = (vp_h - 24.0).max(0.0);
+
+        if let Some(cell) = self.active_table_cell {
+            if let Some(block) = self.doc.blocks.get(cell.block_ix) {
+                let line_idx = table_row_line_index(block, cell);
+                let frac_in_block = table_cell_fraction(block, cell);
+                if let Some(item_b) = self.bounds_for_block(cell.block_ix) {
+                    let est_y = f32::from(item_b.top())
+                        + offset_y
+                        + frac_in_block * f32::from(item_b.size.height);
+                    if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
+                        return Some(ModeSwitchAnchor::CursorLine {
+                            line_idx,
+                            block_ix: cell.block_ix,
+                            rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
+                            frac_in_block,
+                        });
+                    }
+                }
+            }
+        } else if let Some((line_top, line_bot)) = self.current_cursor_line_band() {
+            let t = f32::from(line_top);
+            let b = f32::from(line_bot);
+            if b >= vp_top && t <= vp_bot {
+                let line_idx = self.doc.cursor_line();
+                let block_ix = self.doc.active_block_index().unwrap_or(0);
+                let frac_in_block = self
+                    .doc
+                    .blocks
+                    .get(block_ix)
+                    .map(|blk| block_fraction_for_line(blk, line_idx))
+                    .unwrap_or(0.0);
+                return Some(ModeSwitchAnchor::CursorLine {
+                    line_idx,
+                    block_ix,
+                    rel_y: (t - vp_top).clamp(0.0, max_rel_y),
+                    frac_in_block,
+                });
+            }
+        } else if let Some(block_ix) = self.doc.active_block_index() {
+            if let (Some(block), Some(item_b)) = (
+                self.doc.blocks.get(block_ix),
+                self.bounds_for_block(block_ix),
+            ) {
+                let screen_top = f32::from(item_b.top()) + offset_y;
+                let screen_bot = f32::from(item_b.bottom()) + offset_y;
+                if screen_bot >= vp_top && screen_top <= vp_bot {
+                    let line_idx = self.doc.cursor_line();
+                    let frac_in_block = block_fraction_for_line(block, line_idx);
+                    let est_y = screen_top + frac_in_block * f32::from(item_b.size.height);
+                    if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
+                        return Some(ModeSwitchAnchor::CursorLine {
+                            line_idx,
+                            block_ix,
+                            rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
+                            frac_in_block,
+                        });
+                    }
+                }
+            }
+        }
+
+        if scrolled <= 1.0 {
+            return Some(ModeSwitchAnchor::Top);
+        }
+        if max_scroll > 1.0 && scrolled >= max_scroll - 2.0 {
+            return Some(ModeSwitchAnchor::Bottom);
+        }
+
+        let records = self.line_records.borrow();
+        for (block_ix, block) in self.doc.blocks.iter().enumerate() {
+            let Some(item_b) = self.bounds_for_block(block_ix) else {
+                continue;
+            };
+            let screen_top = f32::from(item_b.top()) + offset_y;
+            let screen_bot = f32::from(item_b.bottom()) + offset_y;
+            if screen_bot > vp_top + 2.0 {
+                let item_h = f32::from(item_b.size.height).max(1.0);
+                let frac_in_block = ((vp_top - screen_top) / item_h).clamp(0.0, 1.0);
+                let top_line_idx = records
+                    .iter()
+                    .find(|r| {
+                        r.line_index >= block.line_range.start
+                            && r.line_index < block.line_range.end
+                            && f32::from(r.bounds.bottom()) > vp_top + 2.0
+                    })
+                    .map(|r| {
+                        let lh = f32::from(r.bounds.size.height).max(1.0);
+                        let fl = ((vp_top - f32::from(r.bounds.top())) / lh).clamp(0.0, 1.0);
+                        (r.line_index, fl)
+                    });
+                return Some(ModeSwitchAnchor::ViewportTop {
+                    block_ix,
+                    frac_in_block,
+                    top_line_idx,
+                });
+            }
+        }
+
+        Some(ModeSwitchAnchor::Bottom)
+    }
+
+    pub fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.capture_mode_switch_anchor();
+        if let Some(cell) = self.active_table_cell.take() {
+            if let Some(block) = self.doc.blocks.get(cell.block_ix) {
+                let target_line = table_row_line_index(block, cell);
+                let line_start = self.doc.buffer.line_byte_range(target_line).start;
+                self.doc.set_cursor(line_start, false);
+            }
+            window.focus(&self.focus_handle);
+        }
+        self.active_table_source = None;
+        self.active_source_block = None;
+        self.doc.toggle_view_mode();
+        self.pending_scroll = None;
+        self.pending_mode_anchor.set(anchor);
+        cx.notify();
     }
 
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
@@ -2794,6 +2996,72 @@ impl MarkdownEditor {
     }
 }
 
+/// Adjusts `scroll_handle` after layout prepaint so toggling between Source and
+/// Live Preview mode lands at the exact matching line/block position.
+fn apply_pending_mode_anchor(
+    anchor: ModeSwitchAnchor,
+    sb: &ScrollHandle,
+    line_records: &[LineLayoutRecord],
+    block_to_child: &[usize],
+) -> bool {
+    let vp = sb.bounds();
+    let vp_top = f32::from(vp.top());
+    let max_scroll = f32::from(sb.max_offset().height);
+    let cur_off = sb.offset();
+    let cur_y = f32::from(cur_off.y);
+
+    let block_unscrolled_y = |block_ix: usize, frac: f32| -> Option<f32> {
+        let child_ix = *block_to_child.get(block_ix)?;
+        let item_b = sb.bounds_for_item(child_ix)?;
+        Some(f32::from(item_b.top()) + frac * f32::from(item_b.size.height))
+    };
+
+    let desired_y = match anchor {
+        ModeSwitchAnchor::Top => 0.0,
+        ModeSwitchAnchor::Bottom => -max_scroll.max(0.0),
+        ModeSwitchAnchor::CursorLine {
+            line_idx,
+            block_ix,
+            rel_y,
+            frac_in_block,
+        } => {
+            if let Some(rec) = line_records.iter().find(|r| r.line_index == line_idx) {
+                let unscrolled_top = f32::from(rec.bounds.top()) - cur_y;
+                resolve_anchor_scroll_offset(unscrolled_top, vp_top, rel_y, max_scroll)
+            } else if let Some(unscrolled_top) = block_unscrolled_y(block_ix, frac_in_block) {
+                resolve_anchor_scroll_offset(unscrolled_top, vp_top, rel_y, max_scroll)
+            } else {
+                cur_y
+            }
+        }
+        ModeSwitchAnchor::ViewportTop {
+            block_ix,
+            frac_in_block,
+            top_line_idx,
+        } => {
+            let line_unscrolled = top_line_idx.and_then(|(line_idx, frac_in_line)| {
+                line_records
+                    .iter()
+                    .find(|r| r.line_index == line_idx)
+                    .map(|rec| {
+                        f32::from(rec.bounds.top()) - cur_y
+                            + frac_in_line * f32::from(rec.bounds.size.height)
+                    })
+            });
+            if let Some(unscrolled_top) =
+                line_unscrolled.or_else(|| block_unscrolled_y(block_ix, frac_in_block))
+            {
+                resolve_anchor_scroll_offset(unscrolled_top, vp_top, 0.0, max_scroll)
+            } else {
+                cur_y
+            }
+        }
+    };
+
+    sb.set_offset(point(cur_off.x, px(desired_y)));
+    (desired_y - cur_y).abs() > 0.5
+}
+
 /// Centers a block within a full-width flex row so Taffy resolves `max_w` before
 /// measuring wrapped text height (preventing flex-column height under-reporting).
 fn wrap_scroll_block(max_w: f32, content: gpui::AnyElement) -> gpui::AnyElement {
@@ -2870,6 +3138,7 @@ impl Render for MarkdownEditor {
             scroll_children.push(wrap_scroll_block(max_w, block_el));
         }
         scroll_children.push(div().w_full().h(bottom_pad).flex_shrink_0().into_any_element());
+        *self.last_block_to_child.borrow_mut() = block_to_child.clone();
 
         if let Some(pending) = self.pending_scroll.take() {
             match pending {
@@ -2886,6 +3155,28 @@ impl Render for MarkdownEditor {
                     self.ensure_block_or_cursor_visible(child_ix, prev_cursor_band);
                 }
             }
+        } else if let Some(anchor) = self.pending_mode_anchor.get() {
+            match anchor {
+                ModeSwitchAnchor::Top => {
+                    self.pending_mode_anchor.set(None);
+                    let cur_x = self.scroll_handle.offset().x;
+                    self.scroll_handle.set_offset(point(cur_x, px(0.0)));
+                }
+                ModeSwitchAnchor::Bottom => {
+                    self.pending_mode_anchor.set(None);
+                    self.scroll_handle.scroll_to_bottom();
+                }
+                ModeSwitchAnchor::ViewportTop { block_ix, .. } => {
+                    if let Some(&child_ix) = block_to_child.get(block_ix) {
+                        self.scroll_handle.scroll_to_top_of_item(child_ix);
+                    }
+                }
+                ModeSwitchAnchor::CursorLine { block_ix, .. } => {
+                    if let Some(&child_ix) = block_to_child.get(block_ix) {
+                        self.scroll_handle.scroll_to_item(child_ix);
+                    }
+                }
+            }
         }
 
         let cur_metrics = ScrollbarGeometry::snapshot_of(&self.scroll_handle);
@@ -2893,6 +3184,9 @@ impl Render for MarkdownEditor {
 
         let sb_for_sync = self.scroll_handle.clone();
         let metrics_ref = self.rendered_scroll_metrics.clone();
+        let mode_anchor_ref = self.pending_mode_anchor.clone();
+        let line_records_ref = self.line_records.clone();
+        let block_to_child_ref = self.last_block_to_child.clone();
         let self_entity = cx.entity().downgrade();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
 
@@ -2961,9 +3255,15 @@ impl Render for MarkdownEditor {
             .child(
                 div()
                     .on_children_prepainted(move |_, window, _| {
+                        let anchor_moved = mode_anchor_ref.take().is_some_and(|anchor| {
+                            let records = line_records_ref.borrow();
+                            let btc = block_to_child_ref.borrow();
+                            apply_pending_mode_anchor(anchor, &sb_for_sync, &records, &btc)
+                        });
                         let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
                         let prev = metrics_ref.get();
-                        let changed = (new_metrics.0 - prev.0).abs() > 0.5
+                        let changed = anchor_moved
+                            || (new_metrics.0 - prev.0).abs() > 0.5
                             || (new_metrics.1 - prev.1).abs() > 0.5
                             || (new_metrics.2 - prev.2).abs() > 0.5;
                         if changed {
@@ -3602,7 +3902,11 @@ impl Element for LiveLineElement {
 
 #[cfg(test)]
 mod tests {
-    use super::ScrollbarGeometry;
+    use super::{
+        ActiveTableCell, ScrollbarGeometry, block_fraction_for_line, resolve_anchor_scroll_offset,
+        table_cell_fraction, table_row_line_index,
+    };
+    use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
 
     #[test]
     fn scrollbar_hidden_when_content_fits_viewport() {
@@ -3625,5 +3929,60 @@ mod tests {
 
         let bottom_y = top.scroll_offset_for_pointer_y(top.track_h, top.thumb_h * 0.5);
         assert!((bottom_y - (-1600.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mode_switch_anchor_scroll_offset_clamps_cleanly() {
+        // Placing unscrolled item at y=1200 to viewport top=32 + rel_y=200 => scroll 968px down (-968).
+        let off = resolve_anchor_scroll_offset(1200.0, 32.0, 200.0, 1500.0);
+        assert!((off - (-968.0)).abs() < 1e-4);
+
+        // Above document top clamps cleanly to 0.
+        let top = resolve_anchor_scroll_offset(100.0, 32.0, 200.0, 1500.0);
+        assert!((top - 0.0).abs() < 1e-4);
+
+        // Past max_scroll clamps cleanly to -max_scroll.
+        let bot = resolve_anchor_scroll_offset(2000.0, 32.0, 100.0, 1500.0);
+        assert!((bot - (-1500.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mode_switch_table_mapping_matches_source_lines_and_visual_rows() {
+        let block = MarkdownBlock {
+            id: 0,
+            range: 0..200,
+            line_range: 34..40, // header=34, sep=35, rows=36..39 (4 data rows)
+            kind: BlockKind::Table {
+                model: TableModel {
+                    headers: vec!["A".into(), "B".into()],
+                    alignments: vec![],
+                    rows: vec![
+                        vec!["1".into(), "a".into()],
+                        vec!["2".into(), "b".into()],
+                        vec!["3".into(), "c".into()],
+                        vec!["4".into(), "d".into()],
+                    ],
+                },
+                alignments: vec![],
+            },
+        };
+        let hdr = ActiveTableCell {
+            block_ix: 5,
+            is_header: true,
+            row_ix: 0,
+            col_ix: 0,
+        };
+        assert_eq!(table_row_line_index(&block, hdr), 34);
+        assert!((table_cell_fraction(&block, hdr) - 0.0).abs() < 1e-4);
+
+        let row2 = ActiveTableCell {
+            block_ix: 5,
+            is_header: false,
+            row_ix: 2,
+            col_ix: 1,
+        };
+        assert_eq!(table_row_line_index(&block, row2), 38);
+        assert!((table_cell_fraction(&block, row2) - 0.6).abs() < 1e-4);
+        assert!((block_fraction_for_line(&block, 38) - 0.6).abs() < 1e-4);
     }
 }

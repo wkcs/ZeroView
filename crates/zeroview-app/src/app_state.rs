@@ -873,13 +873,12 @@ impl ZeroViewApp {
     pub fn toggle_source_mode(
         &mut self,
         _: &ToggleSourceMode,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(ed) = self.active_editor() {
             let label = ed.update(cx, |e, cx| {
-                e.doc.toggle_view_mode();
-                cx.notify();
+                e.toggle_view_mode(window, cx);
                 match e.doc.view_mode {
                     ViewMode::LivePreview => "Live Preview Mode",
                     ViewMode::Source => "Source Code Mode",
