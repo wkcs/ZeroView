@@ -61,7 +61,6 @@ impl TopMenuKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
-    MainMenu,
     TopMenu(TopMenuKind),
     TreeContext {
         target: PathBuf,
@@ -321,17 +320,14 @@ impl ZeroViewApp {
                 app.open_path(path, window, cx);
             }
         }
-        if app.tabs.is_empty() {
-            if !app.config.welcome_shown {
-                let doc = Document::new(app.alloc_doc_id(), BUILTIN_README_MD, None)
-                    .with_virtual_title("README.md");
-                app.push_tab(doc, cx);
-                app.config.welcome_shown = true;
-                let _ = app.config.save();
-            } else {
-                let doc = Document::new(app.alloc_doc_id(), "", None);
-                app.push_tab(doc, cx);
-            }
+        // 首次启动用内置 README 做引导；之后启动不再自动创建空白文档，
+        // 主区域交给空状态提示引导用户打开 Markdown。
+        if app.tabs.is_empty() && !app.config.welcome_shown {
+            let doc = Document::new(app.alloc_doc_id(), BUILTIN_README_MD, None)
+                .with_virtual_title("README.md");
+            app.push_tab(doc, cx);
+            app.config.welcome_shown = true;
+            let _ = app.config.save();
         }
 
         // Background task: auto-save, watcher refresh, and toast expiration
@@ -434,9 +430,20 @@ impl ZeroViewApp {
     }
 
     pub fn focus_active_editor(&self, window: &mut Window, cx: &App) {
-        if let Some(ed) = self.active_editor() {
-            window.focus(&ed.read(cx).focus_handle);
+        match self.active_editor() {
+            Some(ed) => window.focus(&ed.read(cx).focus_handle),
+            // 没有文档时把焦点交还窗口主体，空状态下快捷键依然可用。
+            None => window.focus(&self.focus_handle),
         }
+    }
+
+    /// 关闭最后一个文档后的收尾：回到空状态页，不再补一个空白文档。
+    fn enter_empty_state(&mut self) {
+        self.active_tab = 0;
+        self.show_find_bar = false;
+        self.show_replace_row = false;
+        self.find_matches.clear();
+        self.current_match_idx = None;
     }
 
     fn push_tab(&mut self, doc: Document, cx: &mut Context<Self>) {
@@ -507,8 +514,7 @@ impl ZeroViewApp {
         }
         self.tabs.remove(ix);
         if self.tabs.is_empty() {
-            let doc = Document::new(self.alloc_doc_id(), "", None);
-            self.push_tab(doc, cx);
+            self.enter_empty_state();
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -1172,8 +1178,7 @@ impl ZeroViewApp {
                     }
                 }
                 if self.tabs.is_empty() {
-                    let doc = Document::new(self.alloc_doc_id(), "", None);
-                    self.push_tab(doc, cx);
+                    self.enter_empty_state();
                 } else if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len() - 1;
                 }
@@ -1532,6 +1537,10 @@ impl ZeroViewApp {
     // --- Find & Replace ---
 
     pub fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 空状态下没有可搜索的文档，保持空状态页不弹出查找条。
+        if self.active_editor().is_none() {
+            return;
+        }
         self.show_find_bar = true;
         self.show_replace_row = with_replace;
         window.focus(&self.find_input.read(cx).focus_handle);
@@ -2009,7 +2018,13 @@ impl Render for ZeroViewApp {
                 .overflow_hidden()
                 .child(ed)
         } else {
-            div().flex_1().h_full().min_w_0().min_h_0()
+            div()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(self.render_empty_state(cx))
         };
 
         let splitter_el = if sb_progress > 0.01 {
