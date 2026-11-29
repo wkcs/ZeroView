@@ -1,0 +1,37 @@
+id = "solarized-light"
+name = "Solarized Light"
+is_dark = false
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.65
+max_content_width = 840.0
+
+[colors]
+window_bg = "#FDF6E3"
+editor_bg = "#FDF6E3"
+sidebar_bg = "#EEE8D5"
+titlebar_bg = "#FDF6E3"
+statusbar_bg = "#FDF6E3"
+popup_bg = "#FFFBEA"
+text_primary = "#586E75"
+text_secondary = "#657B83"
+text_muted = "#93A1A1"
+accent = "#268BD2"
+accent_soft = "#E1EDF4"
+link = "#268BD2"
+border = "#DDD6C1"
+border_subtle = "#EEE8D5"
+code_bg = "#EEE8D5"
+code_inline_bg = "#EAE3CC"
+quote_border = "#B58900"
+quote_text = "#657B83"
+selection_bg = "#268BD233"
+active_line_bg = "#EEE8D580"
+table_header_bg = "#EEE8D5"
+table_stripe_bg = "#F7F1DE"
+syntax_marker = "#93A1A1"
+highlight_bg = "#F5E7A3"
+danger = "#DC322F"
+success = "#859900"
+syntax_theme = "Solarized (light)"

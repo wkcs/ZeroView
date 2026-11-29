@@ -1,0 +1,37 @@
+id = "pixyll"
+name = "Pixyll"
+is_dark = false
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 800.0
+
+[colors]
+window_bg = "#FFFFFF"
+editor_bg = "#FFFFFF"
+sidebar_bg = "#F7F7F7"
+titlebar_bg = "#FFFFFF"
+statusbar_bg = "#FFFFFF"
+popup_bg = "#FFFFFF"
+text_primary = "#404040"
+text_secondary = "#5F5F5F"
+text_muted = "#9B9B9B"
+accent = "#3B7DD8"
+accent_soft = "#EAF2FC"
+link = "#3B7DD8"
+border = "#E5E5E5"
+border_subtle = "#F0F0F0"
+code_bg = "#F7F7F7"
+code_inline_bg = "#F1F1F1"
+quote_border = "#D9D9D9"
+quote_text = "#6B6B6B"
+selection_bg = "#3B7DD826"
+active_line_bg = "#3B7DD80F"
+table_header_bg = "#F7F7F7"
+table_stripe_bg = "#FAFAFA"
+syntax_marker = "#BDBDBD"
+highlight_bg = "#FFF3C4"
+danger = "#D9534F"
+success = "#3FA45B"
+syntax_theme = "InspiredGitHub"

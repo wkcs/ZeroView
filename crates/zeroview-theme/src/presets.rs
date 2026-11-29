@@ -7,15 +7,30 @@ const NIGHT_TOML: &str = include_str!("../../../assets/themes/night.toml");
 const NEWSPRINT_TOML: &str = include_str!("../../../assets/themes/newsprint.toml");
 const VUE_TOML: &str = include_str!("../../../assets/themes/vue.toml");
 const GOTHIC_TOML: &str = include_str!("../../../assets/themes/gothic.toml");
+const PIXYLL_TOML: &str = include_str!("../../../assets/themes/pixyll.toml");
+const WHITEY_TOML: &str = include_str!("../../../assets/themes/whitey.toml");
+const SOLARIZED_LIGHT_TOML: &str = include_str!("../../../assets/themes/solarized-light.toml");
+const SOLARIZED_DARK_TOML: &str = include_str!("../../../assets/themes/solarized-dark.toml");
+const NORD_TOML: &str = include_str!("../../../assets/themes/nord.toml");
+const COBALT_TOML: &str = include_str!("../../../assets/themes/cobalt.toml");
 
 /// Returns all built-in Typora-inspired themes shipped inside the binary.
+///
+/// Light themes come first, dark themes afterwards, so the theme pickers render
+/// a stable and readable order.
 pub fn builtin_themes() -> Vec<Theme> {
     [
         GITHUB_TOML,
         VUE_TOML,
         NEWSPRINT_TOML,
-        NIGHT_TOML,
         GOTHIC_TOML,
+        PIXYLL_TOML,
+        WHITEY_TOML,
+        SOLARIZED_LIGHT_TOML,
+        NIGHT_TOML,
+        SOLARIZED_DARK_TOML,
+        NORD_TOML,
+        COBALT_TOML,
     ]
     .iter()
     .map(|raw| Theme::from_toml_str(raw).expect("built-in theme TOML must be valid"))
@@ -59,11 +74,53 @@ mod tests {
     #[test]
     fn builtin_themes_parse_cleanly() {
         let themes = builtin_themes();
-        assert_eq!(themes.len(), 5);
         assert_eq!(themes[0].id, "github");
+        for id in [
+            "github",
+            "vue",
+            "newsprint",
+            "gothic",
+            "pixyll",
+            "whitey",
+            "solarized-light",
+            "night",
+            "solarized-dark",
+            "nord",
+            "cobalt",
+        ] {
+            assert!(
+                themes.iter().any(|t| t.id == id),
+                "missing built-in theme `{id}`"
+            );
+        }
         assert!(themes.iter().any(|t| t.id == "night" && t.is_dark));
         assert!(themes.iter().any(|t| t.id == "vue" && !t.is_dark));
         assert!(themes.iter().any(|t| t.id == "newsprint" && !t.is_dark));
         assert!(themes.iter().any(|t| t.id == "gothic" && !t.is_dark));
+    }
+
+    #[test]
+    fn builtin_theme_ids_and_names_are_unique() {
+        let themes = builtin_themes();
+        let mut ids: Vec<_> = themes.iter().map(|t| t.id.to_lowercase()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), themes.len(), "built-in theme ids must be unique");
+
+        let mut names: Vec<_> = themes.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            themes.len(),
+            "built-in theme names must be unique"
+        );
+    }
+
+    #[test]
+    fn builtin_themes_have_light_and_dark_variants() {
+        let themes = builtin_themes();
+        assert!(themes.iter().filter(|t| t.is_dark).count() >= 3);
+        assert!(themes.iter().filter(|t| !t.is_dark).count() >= 4);
     }
 }

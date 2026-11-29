@@ -1,0 +1,37 @@
+id = "cobalt"
+name = "Cobalt"
+is_dark = true
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 880.0
+
+[colors]
+window_bg = "#193549"
+editor_bg = "#193549"
+sidebar_bg = "#122738"
+titlebar_bg = "#122738"
+statusbar_bg = "#122738"
+popup_bg = "#1F4662"
+text_primary = "#E1EFFF"
+text_secondary = "#A9C1D9"
+text_muted = "#6F8DA8"
+accent = "#FFC600"
+accent_soft = "#4A4426"
+link = "#6FB3FF"
+border = "#2A5875"
+border_subtle = "#16374B"
+code_bg = "#122738"
+code_inline_bg = "#1F4662"
+quote_border = "#FFC600"
+quote_text = "#A9C1D9"
+selection_bg = "#FFC60030"
+active_line_bg = "#1F4662AA"
+table_header_bg = "#122738"
+table_stripe_bg = "#17354A"
+syntax_marker = "#6F8DA8"
+highlight_bg = "#FFC60033"
+danger = "#FF628C"
+success = "#3AD900"
+syntax_theme = "base16-eighties.dark"

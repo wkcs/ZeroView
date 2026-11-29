@@ -31,6 +31,19 @@ mod tests {
     }
 
     #[test]
+    fn builtin_themes_reference_known_syntect_themes() {
+        let ts = syntect::highlighting::ThemeSet::load_defaults();
+        for theme in builtin_themes() {
+            assert!(
+                ts.themes.contains_key(&theme.colors.syntax_theme),
+                "theme `{}` references unknown syntect theme `{}`",
+                theme.id,
+                theme.colors.syntax_theme
+            );
+        }
+    }
+
+    #[test]
     fn pure_rust_pdf_produces_valid_pdf_header_and_eof() {
         let doc = Document::new(
             1,

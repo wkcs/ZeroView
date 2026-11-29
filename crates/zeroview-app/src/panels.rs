@@ -3,8 +3,8 @@ use crate::app_state::{ActivePopover, CloseConfirm, CloseScope, TopMenuKind, Zer
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Action, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    Window, WindowControlArea, anchored, div, point, prelude::*, px,
+    Action, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, Window, WindowControlArea, anchored, div, point, prelude::*, px,
 };
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -779,6 +779,7 @@ impl ZeroViewApp {
                             .bottom(px(28.0))
                             .right(px(90.0))
                             .w(px(196.0))
+                            .max_h(px(360.0))
                             .p_1p5()
                             .rounded(px(6.0))
                             .bg(c.popup_bg.gpui())
@@ -788,6 +789,7 @@ impl ZeroViewApp {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
+                            .overflow_y_scroll()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
@@ -803,38 +805,64 @@ impl ZeroViewApp {
                                     .child(ui_icon(UiIcon::Palette, 12.5, c.text_muted.gpui()))
                                     .child("主题"),
                             )
-                            .children(themes.into_iter().enumerate().map(|(ix, t)| {
-                                let is_cur = t.id == self.theme.id;
-                                let tid = t.id.clone();
-                                div()
-                                    .id(("theme-item", ix))
-                                    .px_2()
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(if is_cur {
-                                        c.accent.gpui()
-                                    } else {
-                                        c.text_primary.gpui()
-                                    })
-                                    .when(is_cur, |d| {
-                                        d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .hover(|s| s.bg(c.border_subtle.gpui()))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_theme_by_id(&tid, cx);
-                                        this.active_popover = None;
-                                    }))
-                                    .child(t.name)
-                                    .when(is_cur, |d| {
-                                        d.child(ui_icon(UiIcon::Check, 12.5, c.accent.gpui()))
-                                    })
-                            }))
+                            .children({
+                                let mut group: Option<bool> = None;
+                                let mut rows: Vec<AnyElement> = Vec::new();
+                                for (ix, t) in themes.into_iter().enumerate() {
+                                    if group != Some(t.is_dark) {
+                                        group = Some(t.is_dark);
+                                        rows.push(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c.text_muted.gpui())
+                                                .child(if t.is_dark { "暗色" } else { "亮色" })
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    let is_cur = t.id == self.theme.id;
+                                    let tid = t.id.clone();
+                                    rows.push(
+                                        div()
+                                            .id(("theme-item", ix))
+                                            .px_2()
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(if is_cur {
+                                                c.accent.gpui()
+                                            } else {
+                                                c.text_primary.gpui()
+                                            })
+                                            .when(is_cur, |d| {
+                                                d.bg(c.accent_soft.gpui())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.apply_theme_by_id(&tid, cx);
+                                                this.active_popover = None;
+                                            }))
+                                            .child(t.name)
+                                            .when(is_cur, |d| {
+                                                d.child(ui_icon(
+                                                    UiIcon::Check,
+                                                    12.5,
+                                                    c.accent.gpui(),
+                                                ))
+                                            })
+                                            .into_any_element(),
+                                    );
+                                }
+                                rows
+                            })
                             .into_any_element(),
                     )
                 }
@@ -1897,56 +1925,77 @@ impl ZeroViewApp {
                 let c = &self.theme.colors;
                 let custom_dir = AppConfig::custom_themes_dir();
                 let themes = all_themes(Some(&custom_dir));
-                self.popup_menu_box("tm-theme-box", 210.0).children(
-                    themes.into_iter().enumerate().map(|(ix, t)| {
-                        let is_cur = t.id == self.theme.id;
-                        let tid = t.id.clone();
-                        div()
-                            .id(("tm-theme-item", ix))
-                            .px_2p5()
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .cursor_pointer()
-                            .text_color(if is_cur {
-                                c.accent.gpui()
-                            } else {
-                                c.text_primary.gpui()
-                            })
-                            .when(is_cur, |d| {
-                                d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .hover(|s| s.bg(c.border_subtle.gpui()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.apply_theme_by_id(&tid, cx);
-                                this.active_popover = None;
-                            }))
-                            .child(
+                self.popup_menu_box("tm-theme-box", 210.0)
+                    .max_h(px(420.0))
+                    .overflow_y_scroll()
+                    .children({
+                        let mut group: Option<bool> = None;
+                        let mut rows: Vec<AnyElement> = Vec::new();
+                        for (ix, t) in themes.into_iter().enumerate() {
+                            if group != Some(t.is_dark) {
+                                group = Some(t.is_dark);
+                                rows.push(
+                                    div()
+                                        .px_2p5()
+                                        .py(px(2.0))
+                                        .text_color(c.text_muted.gpui())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(if t.is_dark { "暗色" } else { "亮色" })
+                                        .into_any_element(),
+                                );
+                            }
+                            let is_cur = t.id == self.theme.id;
+                            let tid = t.id.clone();
+                            rows.push(
                                 div()
+                                    .id(("tm-theme-item", ix))
+                                    .px_2p5()
+                                    .py(px(5.0))
+                                    .rounded(px(4.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
-                                    .child(ui_icon(
-                                        UiIcon::Palette,
-                                        13.0,
-                                        if is_cur {
-                                            c.accent.gpui()
-                                        } else {
-                                            c.text_secondary.gpui()
-                                        },
-                                    ))
-                                    .child(t.name),
-                            )
-                            .when(is_cur, |d| {
-                                d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
-                            })
-                    }),
-                )
+                                    .cursor_pointer()
+                                    .text_color(if is_cur {
+                                        c.accent.gpui()
+                                    } else {
+                                        c.text_primary.gpui()
+                                    })
+                                    .when(is_cur, |d| {
+                                        d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_theme_by_id(&tid, cx);
+                                        this.active_popover = None;
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(ui_icon(
+                                                UiIcon::Palette,
+                                                13.0,
+                                                if is_cur {
+                                                    c.accent.gpui()
+                                                } else {
+                                                    c.text_secondary.gpui()
+                                                },
+                                            ))
+                                            .child(t.name),
+                                    )
+                                    .when(is_cur, |d| {
+                                        d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                                    })
+                                    .into_any_element(),
+                            );
+                        }
+                        rows
+                    })
             }
             TopMenuKind::Help => self
                 .popup_menu_box("tm-help-box", 232.0)

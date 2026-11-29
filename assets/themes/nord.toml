@@ -1,0 +1,37 @@
+id = "nord"
+name = "Nord"
+is_dark = true
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 860.0
+
+[colors]
+window_bg = "#2E3440"
+editor_bg = "#2E3440"
+sidebar_bg = "#272C36"
+titlebar_bg = "#272C36"
+statusbar_bg = "#272C36"
+popup_bg = "#3B4252"
+text_primary = "#ECEFF4"
+text_secondary = "#D8DEE9"
+text_muted = "#7B88A1"
+accent = "#88C0D0"
+accent_soft = "#33414F"
+link = "#88C0D0"
+border = "#3B4252"
+border_subtle = "#343B49"
+code_bg = "#272C36"
+code_inline_bg = "#3B4252"
+quote_border = "#4C566A"
+quote_text = "#B4BECC"
+selection_bg = "#88C0D040"
+active_line_bg = "#3B425288"
+table_header_bg = "#272C36"
+table_stripe_bg = "#333A46"
+syntax_marker = "#616E88"
+highlight_bg = "#EBCB8B33"
+danger = "#BF616A"
+success = "#A3BE8C"
+syntax_theme = "base16-ocean.dark"

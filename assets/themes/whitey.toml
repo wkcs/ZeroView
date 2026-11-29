@@ -1,0 +1,37 @@
+id = "whitey"
+name = "Whitey"
+is_dark = false
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.75
+max_content_width = 780.0
+
+[colors]
+window_bg = "#FFFFFF"
+editor_bg = "#FFFFFF"
+sidebar_bg = "#FAFAFA"
+titlebar_bg = "#FFFFFF"
+statusbar_bg = "#FFFFFF"
+popup_bg = "#FFFFFF"
+text_primary = "#1A1A1A"
+text_secondary = "#4D4D4D"
+text_muted = "#9E9E9E"
+accent = "#2B2B2B"
+accent_soft = "#F0F0F0"
+link = "#2F6FBF"
+border = "#E8E8E8"
+border_subtle = "#F2F2F2"
+code_bg = "#F6F6F6"
+code_inline_bg = "#EFEFEF"
+quote_border = "#DDDDDD"
+quote_text = "#666666"
+selection_bg = "#D6D6D680"
+active_line_bg = "#0000000A"
+table_header_bg = "#F6F6F6"
+table_stripe_bg = "#FBFBFB"
+syntax_marker = "#C4C4C4"
+highlight_bg = "#FFF59D"
+danger = "#C62828"
+success = "#2E7D32"
+syntax_theme = "InspiredGitHub"

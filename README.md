@@ -9,7 +9,7 @@
 - **Typora 风格工作区**：
   - 可折叠侧边栏（`Ctrl+Shift+L`），内置**文件资源管理器**与实时**大纲导航（`H1`–`H6`）**
   - **专注模式（`F8`）**与**打字机模式（`F9`）**
-  - 内置五大经典主题：**GitHub**、**Vue**、**Newsprint**、**Night**、**Gothic**（支持自定义 `.toml` 主题扩展）
+  - 内置 11 款主题（亮色：**GitHub**、**Vue**、**Newsprint**、**Gothic**、**Pixyll**、**Whitey**、**Solarized Light**；暗色：**Night**、**Solarized Dark**、**Nord**、**Cobalt**），支持自定义 `.toml` 主题扩展
   - 实时**单词 / 中文字符 / 预计阅读时长**统计
   - **查找与替换（`Ctrl+F` / `Ctrl+H`）**，支持正则表达式、区分大小写与全词匹配
   - **GFM 表格**可视化编辑与自动格式化、**交互式任务复选框**、**多语言代码块高亮（`syntect`）**与**内联图片预览**

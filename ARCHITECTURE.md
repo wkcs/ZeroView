@@ -14,7 +14,7 @@ ZeroView 是一款基于 **纯 Rust + GPUI** 开发的跨平台（Windows / macO
 ZeroView/
 ├── crates/
 │   ├── zeroview-core        # 文档内核：Rope 缓冲、Markdown/GFM 解析、Instant Rendering 状态机、大纲、统计、搜索、表格编辑
-│   ├── zeroview-theme       # 主题系统：Typora 经典主题（GitHub / Night / Newsprint / Vue / Gothic）与自定义 TOML 主题加载
+│   ├── zeroview-theme       # 主题系统：11 款内置主题（GitHub / Vue / Newsprint / Gothic / Pixyll / Whitey / Solarized Light / Night / Solarized Dark / Nord / Cobalt）与自定义 TOML 主题加载
 │   ├── zeroview-workspace   # 工作区管理：目录树扫描、文件过滤、最近文件、持久化偏好设置、外部变更监控
 │   ├── zeroview-export      # 导出与资源：主题化 HTML 导出、纯 Rust PDF 导出、Pandoc 扩展桥接、图片粘贴/拖拽归档
 │   └── zeroview-app         # GPUI 桌面应用：无缝实时渲染编辑器、源码模式、IME、代码块语法高亮、侧边栏、大纲、查找替换、多标签页
@@ -40,5 +40,5 @@ ZeroView/
 | **导航与视图** | 可折叠侧边栏（文件目录树 + 实时大纲 Outline 切换）、多标签页、状态栏字数统计浮层 | 文件夹全文模糊搜索（Ctrl+Shift+F） |
 | **查找与替换** | 浮动查找/替换栏（`Ctrl+F` / `Ctrl+H`）、大小写/全字/正则、高亮计数与上下跳转 | 跨文件批量替换 |
 | **媒体与代码块** | 剪贴板截图 `Ctrl+V` 自动保存至 `./assets/`、外部文件拖拽插入图片、内联图片预览、`syntect` 多语言代码块高亮 | LaTeX 数学公式矢量排版（`rex`/Typst 内核）、Mermaid 图表（SVG 渲染器） |
-| **主题系统** | 内置 GitHub / Night / Newsprint / Vue / Gothic 五大经典主题 + 用户目录扩展 | Typora `.css` 主题子集自动转换器 |
+| **主题系统** | 内置 GitHub / Vue / Newsprint / Gothic / Pixyll / Whitey / Solarized Light 亮色主题与 Night / Solarized Dark / Nord / Cobalt 暗色主题，共 11 款 + 用户目录扩展 | Typora `.css` 主题子集自动转换器 |
 | **导出管线** | 主题化独立 HTML 导出、纯 Rust 原生 PDF 导出（含分页与 CJK/ASCII 排版）、Pandoc（DOCX/EPUB/LaTeX）桥接 | 完整富排版 PDF（内嵌字体子集与矢量公式图） |

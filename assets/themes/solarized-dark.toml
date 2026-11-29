@@ -1,0 +1,37 @@
+id = "solarized-dark"
+name = "Solarized Dark"
+is_dark = true
+sans_font = "Segoe UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 840.0
+
+[colors]
+window_bg = "#002B36"
+editor_bg = "#002B36"
+sidebar_bg = "#073642"
+titlebar_bg = "#073642"
+statusbar_bg = "#073642"
+popup_bg = "#0A3B49"
+text_primary = "#93A1A1"
+text_secondary = "#839496"
+text_muted = "#657B83"
+accent = "#268BD2"
+accent_soft = "#123E4E"
+link = "#268BD2"
+border = "#0E4A57"
+border_subtle = "#073642"
+code_bg = "#073642"
+code_inline_bg = "#0E4A57"
+quote_border = "#586E75"
+quote_text = "#839496"
+selection_bg = "#268BD240"
+active_line_bg = "#073642AA"
+table_header_bg = "#073642"
+table_stripe_bg = "#04303B"
+syntax_marker = "#586E75"
+highlight_bg = "#B5890033"
+danger = "#DC322F"
+success = "#859900"
+syntax_theme = "Solarized (dark)"
