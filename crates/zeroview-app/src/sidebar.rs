@@ -165,6 +165,20 @@ impl ZeroViewApp {
 
         let body: gpui::AnyElement = match self.config.sidebar_tab {
             SidebarTab::Files => {
+                // 重命名目标不在工作区内时（例如只单独打开了一个文件），
+                // 在侧栏顶部单独渲染一个内联编辑行，避免为它强行打开所在文件夹。
+                let external_rename_is_dir = match &self.sidebar_inline_edit {
+                    Some(SidebarInlineEdit::Rename { target, is_dir })
+                        if self
+                            .workspace_tree
+                            .root
+                            .as_ref()
+                            .is_none_or(|r| !target.starts_with(r)) =>
+                    {
+                        Some(*is_dir)
+                    }
+                    _ => None,
+                };
                 if self.workspace_tree.root.is_none() {
                     div()
                         .flex_1()
@@ -174,6 +188,16 @@ impl ZeroViewApp {
                         .items_center()
                         .justify_center()
                         .gap_2p5()
+                        .when_some(external_rename_is_dir, |d, is_dir| {
+                            d.child(
+                                self.render_sidebar_inline_row(
+                                    0,
+                                    is_dir,
+                                    "sb-inline-external",
+                                    cx,
+                                ),
+                            )
+                        })
                         .child(
                             div()
                                 .text_xs()
@@ -237,6 +261,12 @@ impl ZeroViewApp {
                         .to_string();
 
                     let mut list_items: Vec<AnyElement> = Vec::with_capacity(nodes.len() + 2);
+                    if let Some(is_dir) = external_rename_is_dir {
+                        list_items.push(
+                            self.render_sidebar_inline_row(0, is_dir, "sb-inline-external", cx)
+                                .into_any_element(),
+                        );
+                    }
                     if let (Some(root), Some(inline)) =
                         (root_path.as_ref(), self.sidebar_inline_edit.as_ref())
                     {

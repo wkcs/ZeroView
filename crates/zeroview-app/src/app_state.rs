@@ -459,11 +459,7 @@ impl ZeroViewApp {
             Ok(doc) => {
                 self.config.record_recent_file(&path);
                 let _ = self.config.save();
-                if self.workspace_tree.root.is_none() {
-                    if let Some(parent) = path.parent() {
-                        self.set_workspace_root(parent.to_path_buf(), cx);
-                    }
-                }
+                // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
                 self.push_tab(doc, cx);
             }
             Err(err) => {
@@ -1559,13 +1555,16 @@ impl ZeroViewApp {
             return;
         };
         if let Some(parent) = path.parent() {
-            if self.workspace_tree.root.as_ref().is_some_and(|r| path.starts_with(r)) {
+            if self
+                .workspace_tree
+                .root
+                .as_ref()
+                .is_some_and(|r| path.starts_with(r))
+            {
                 self.workspace_tree
                     .expanded_dirs
                     .insert(parent.to_path_buf());
                 self.workspace_tree.refresh();
-            } else {
-                self.set_workspace_root(parent.to_path_buf(), cx);
             }
         }
         self.start_rename_entry(path, false, window, cx);
