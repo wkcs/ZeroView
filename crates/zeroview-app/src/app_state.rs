@@ -5,7 +5,7 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, Subscription, Timer, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Timer, Window, div, prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -193,6 +193,10 @@ pub struct ZeroViewApp {
     pub sidebar_anim_target: f32,
     pub sidebar_anim_started_at: Option<Instant>,
     pub focus_handle: FocusHandle,
+    /// 标签栏的横向滚动状态：标签页过多时用来保证当前标签始终可见。
+    pub tab_scroll: ScrollHandle,
+    /// 上一次已滚动到可视区域的标签索引，避免滚动抢夺用户的手动滚动。
+    pub tab_scroll_revealed: Cell<Option<usize>>,
     _subs: Vec<Subscription>,
 }
 
@@ -288,6 +292,8 @@ impl ZeroViewApp {
             sidebar_anim_target: init_sidebar_progress,
             sidebar_anim_started_at: None,
             focus_handle: cx.focus_handle(),
+            tab_scroll: ScrollHandle::new(),
+            tab_scroll_revealed: Cell::new(None),
             _subs: vec![s1, s2, s3, s4],
         };
 

@@ -279,6 +279,13 @@ impl ZeroViewApp {
             })
             .collect();
 
+        // 标签过多时让滚动条自动把当前标签带回可视范围，
+        // 只在活动标签变化时触发，避免顶掉用户手动的横向滚动。
+        if self.tab_scroll_revealed.get() != Some(self.active_tab) {
+            self.tab_scroll_revealed.set(Some(self.active_tab));
+            self.tab_scroll.scroll_to_item(self.active_tab);
+        }
+
         div()
             .w_full()
             .h(px(28.0))
@@ -291,95 +298,127 @@ impl ZeroViewApp {
             .items_end()
             .px_2()
             .gap(px(2.0))
-            .overflow_x_hidden()
-            .children(tabs_meta.into_iter().map(|(ix, title, dirty, path)| {
-                let is_active = ix == self.active_tab;
-                // 悬停显示完整磁盘路径，右键弹出标签页菜单。
-                let path_tip = path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "尚未保存到磁盘".to_string());
-                let path_ctx = path.clone();
+            .child(
+                // 标签区可横向滚动：宽度不够时先用滚轮（或触控板）横向浏览，
+                // 新开的标签由 scroll_to_item 自动滚动到可视位置。
+                // 宽度按内容自适应，占满剩余空间时把后面的“新建”按钮顶到行尾。
                 div()
-                    .id(("doc-tab", ix))
-                    .h(px(25.0))
-                    .px_3()
-                    .rounded_t(px(4.0))
+                    .id("doc-tab-strip")
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .bg(if is_active {
-                        c.editor_bg.gpui()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(is_active, |d| {
-                        d.border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(c.border_subtle.gpui())
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .text_color(if is_active {
-                        c.text_primary.gpui()
-                    } else {
-                        c.text_muted.gpui()
-                    })
-                    .hover(|s| s.bg(c.editor_bg.gpui()))
-                    .cursor_pointer()
-                    .tooltip(self.build_tooltip(path_tip))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            match path_ctx.clone() {
-                                Some(p) => this.open_tab_context_menu(ix, p, ev.position, cx),
-                                None => this.notify_toast("未保存的文档没有磁盘路径", cx),
-                            }
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_tab(ix, window, cx);
-                    }))
-                    .child(
+                    .items_end()
+                    .gap(px(2.0))
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .children(tabs_meta.into_iter().map(|(ix, title, dirty, path)| {
+                        let is_active = ix == self.active_tab;
+                        // 悬停显示完整磁盘路径，右键弹出标签页菜单。
+                        let path_tip = path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "尚未保存到磁盘".to_string());
+                        let path_ctx = path.clone();
                         div()
+                            .id(("doc-tab", ix))
+                            .h(px(25.0))
+                            // 标签宽度上限避免超长文件名吃掉整条标签栏，
+                            // 下限与可收缩内容让标签多时先变窄、再横向滚动。
+                            .min_w(px(88.0))
+                            .max_w(px(220.0))
+                            .px_3()
+                            .rounded_t(px(4.0))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.0))
-                            .child(title)
-                            // 未保存修改用小圆点标识，保存后自动消失。
-                            .when(dirty, |d| {
-                                d.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(c.accent.gpui()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("tab-close", ix))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(3.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                            .gap_2()
+                            .overflow_hidden()
+                            .text_xs()
+                            .bg(if is_active {
+                                c.editor_bg.gpui()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .when(is_active, |d| {
+                                d.border_t_1()
+                                    .border_l_1()
+                                    .border_r_1()
+                                    .border_color(c.border_subtle.gpui())
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .text_color(if is_active {
+                                c.text_primary.gpui()
+                            } else {
+                                c.text_muted.gpui()
+                            })
+                            .hover(|s| s.bg(c.editor_bg.gpui()))
+                            .cursor_pointer()
+                            .tooltip(self.build_tooltip(path_tip))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    match path_ctx.clone() {
+                                        Some(p) => {
+                                            this.open_tab_context_menu(ix, p, ev.position, cx)
+                                        }
+                                        None => this.notify_toast("未保存的文档没有磁盘路径", cx),
+                                    }
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_tab(ix, window, cx);
+                                this.switch_tab(ix, window, cx);
                             }))
-                            .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
-                    )
-            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_w_0()
+                                    .gap(px(5.0))
+                                    .child(
+                                        // 标题过长时以省略号截断，随标签宽度收缩。
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(title),
+                                    )
+                                    // 未保存修改用小圆点标识，保存后自动消失。
+                                    .when(dirty, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(c.accent.gpui()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("tab-close", ix))
+                                    .flex_shrink_0()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_tab(ix, window, cx);
+                                    }))
+                                    .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
+                            )
+                    })),
+            )
             .child(
                 div()
                     .id("tab-new")
+                    .flex_shrink_0()
                     .w(px(24.0))
                     .h(px(24.0))
                     .rounded(px(4.0))
@@ -393,6 +432,8 @@ impl ZeroViewApp {
                     }))
                     .child(ui_icon(UiIcon::Plus, 12.5, c.text_muted.gpui())),
             )
+            // 标签不足一行时用空白占位，让“新建”按钮紧跟在最后一个标签之后。
+            .child(div().flex_1().min_w_0().h_full())
     }
 
     pub fn render_statusbar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
