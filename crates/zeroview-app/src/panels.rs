@@ -471,20 +471,20 @@ impl ZeroViewApp {
                     .items_center()
                     .gap_1()
                     .child({
-                        let icon_col = if self.config.show_sidebar {
+                        let icon_col = if self.sidebar_open {
                             c.accent.gpui()
                         } else {
                             c.text_muted.gpui()
                         };
                         self.status_pill(
                             "sb-toggle",
-                            if self.config.show_sidebar {
+                            if self.sidebar_open {
                                 "隐藏侧边栏 (Ctrl+Shift+L)"
                             } else {
                                 "显示侧边栏 (Ctrl+Shift+L)"
                             },
-                            sidebar_toggle_icon(self.config.show_sidebar, icon_col),
-                            self.config.show_sidebar,
+                            sidebar_toggle_icon(self.sidebar_open, icon_col),
+                            self.sidebar_open,
                             cx,
                             |this, w, cx| {
                                 this.toggle_sidebar(&ToggleSidebar, w, cx);
@@ -910,14 +910,14 @@ impl ZeroViewApp {
                                     .child(self.menu_sep())
                                     .child(self.menu_entry(
                                         "mm-sb",
-                                        Some(if self.config.show_sidebar {
+                                        Some(if self.sidebar_open {
                                             UiIcon::SidebarClose
                                         } else {
                                             UiIcon::SidebarOpen
                                         }),
                                         "侧栏 (文件/大纲)",
                                         "Ctrl+Shift+L",
-                                        self.config.show_sidebar,
+                                        self.sidebar_open,
                                         cx,
                                         |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
                                     ))
@@ -2099,14 +2099,14 @@ impl ZeroViewApp {
                 .popup_menu_box("tm-view-box", 232.0)
                 .child(self.menu_entry(
                     "tm-sb",
-                    Some(if self.config.show_sidebar {
+                    Some(if self.sidebar_open {
                         UiIcon::SidebarClose
                     } else {
                         UiIcon::SidebarOpen
                     }),
                     "侧栏 (文件/大纲)",
                     "Ctrl+Shift+L",
-                    self.config.show_sidebar,
+                    self.sidebar_open,
                     cx,
                     |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
                 ))

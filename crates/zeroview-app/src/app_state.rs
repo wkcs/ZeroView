@@ -192,6 +192,9 @@ pub struct ZeroViewApp {
     pub sidebar_anim_start: f32,
     pub sidebar_anim_target: f32,
     pub sidebar_anim_started_at: Option<Instant>,
+    /// 当前会话的侧栏开关状态。双击文件启动时为专注阅读而隐藏，
+    /// 但不会覆盖配置里保存的侧栏偏好。
+    pub sidebar_open: bool,
     pub focus_handle: FocusHandle,
     /// 标签栏的横向滚动状态：标签页过多时用来保证当前标签始终可见。
     pub tab_scroll: ScrollHandle,
@@ -259,7 +262,13 @@ impl ZeroViewApp {
             }
         });
 
-        let init_sidebar_progress = if config.show_sidebar { 1.0 } else { 0.0 };
+        // 双击 .md 等文件关联启动时直接进入专注阅读：隐藏侧栏，
+        // 但不写入配置，避免影响下次从快捷方式正常启动的偏好。
+        let has_file_arg = initial_paths.iter().any(|p| p.is_file());
+        let has_dir_arg = initial_paths.iter().any(|p| p.is_dir());
+        let focus_reading = has_file_arg && !has_dir_arg;
+        let initial_sidebar_open = config.show_sidebar && !focus_reading;
+        let init_sidebar_progress = if initial_sidebar_open { 1.0 } else { 0.0 };
 
         let mut app = Self {
             tabs: Vec::new(),
@@ -298,6 +307,7 @@ impl ZeroViewApp {
             sidebar_anim_start: init_sidebar_progress,
             sidebar_anim_target: init_sidebar_progress,
             sidebar_anim_started_at: None,
+            sidebar_open: initial_sidebar_open,
             focus_handle: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             tab_scroll_revealed: Cell::new(None),
@@ -777,7 +787,7 @@ impl ZeroViewApp {
     }
 
     fn ensure_files_sidebar_visible(&mut self, cx: &mut Context<Self>) {
-        if !self.config.show_sidebar {
+        if !self.sidebar_open {
             self.set_sidebar_open(true);
         }
         self.config.sidebar_tab = SidebarTab::Files;
@@ -1679,6 +1689,7 @@ impl ZeroViewApp {
 
     fn set_sidebar_open(&mut self, open: bool) {
         let cur = self.current_sidebar_progress();
+        self.sidebar_open = open;
         self.config.show_sidebar = open;
         self.sidebar_anim_start = cur;
         self.sidebar_anim_progress = cur;
@@ -1712,7 +1723,7 @@ impl ZeroViewApp {
     }
 
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_sidebar_open(!self.config.show_sidebar);
+        self.set_sidebar_open(!self.sidebar_open);
         let _ = self.config.save();
         cx.notify();
     }
