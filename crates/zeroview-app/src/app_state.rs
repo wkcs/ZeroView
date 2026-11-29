@@ -69,6 +69,11 @@ pub enum ActivePopover {
         is_root: bool,
         position: Point<Pixels>,
     },
+    TabContext {
+        tab_index: usize,
+        path: PathBuf,
+        position: Point<Pixels>,
+    },
     Themes,
     WordCount,
 }
@@ -530,6 +535,34 @@ impl ZeroViewApp {
             position,
         });
         cx.notify();
+    }
+
+    pub fn open_tab_context_menu(
+        &mut self,
+        tab_index: usize,
+        path: PathBuf,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = Some(ActivePopover::TabContext {
+            tab_index,
+            path,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn copy_path_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            path.display().to_string(),
+        ));
+        self.notify_toast("已复制完整路径", cx);
+    }
+
+    pub fn reveal_in_file_manager(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = reveal_path_in_file_manager(path) {
+            self.notify_error_toast(format!("打开所在文件夹失败: {err}"), cx);
+        }
     }
 
     pub fn dispatch_editor_action<A: Action>(
@@ -1882,5 +1915,40 @@ impl Render for ZeroViewApp {
             .when_some(self.toast.as_ref(), |d, notice| {
                 d.child(self.render_toast(notice, cx))
             })
+    }
+}
+
+/// 在系统文件管理器中打开目录，或在其中定位并选中文件。
+fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if path.is_dir() {
+            cmd.raw_arg(format!("\"{}\"", path.display()));
+        } else {
+            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        }
+        cmd.spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
     }
 }

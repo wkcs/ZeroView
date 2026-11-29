@@ -3,8 +3,8 @@ use crate::app_state::{ActivePopover, TopMenuKind, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Action, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window,
-    WindowControlArea, anchored, div, point, prelude::*, px,
+    Action, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    Window, WindowControlArea, anchored, div, point, prelude::*, px,
 };
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -269,13 +269,18 @@ impl ZeroViewApp {
 
     pub fn render_tabbar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let tabs_meta: Vec<(usize, String, bool)> = self
+        let tabs_meta: Vec<(usize, String, bool, Option<std::path::PathBuf>)> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(ix, ed_handle)| {
                 let ed = ed_handle.read(cx);
-                (ix, ed.doc.title(), ed.doc.dirty)
+                (
+                    ix,
+                    ed.doc.title(),
+                    ed.doc.dirty,
+                    ed.doc.path.clone(),
+                )
             })
             .collect();
 
@@ -292,8 +297,14 @@ impl ZeroViewApp {
             .px_2()
             .gap(px(2.0))
             .overflow_x_hidden()
-            .children(tabs_meta.into_iter().map(|(ix, title, dirty)| {
+            .children(tabs_meta.into_iter().map(|(ix, title, dirty, path)| {
                 let is_active = ix == self.active_tab;
+                // 悬停显示完整磁盘路径，右键弹出标签页菜单。
+                let path_tip = path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "尚未保存到磁盘".to_string());
+                let path_ctx = path.clone();
                 div()
                     .id(("doc-tab", ix))
                     .h(px(25.0))
@@ -323,6 +334,17 @@ impl ZeroViewApp {
                     })
                     .hover(|s| s.bg(c.editor_bg.gpui()))
                     .cursor_pointer()
+                    .tooltip(self.build_tooltip(path_tip))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            match path_ctx.clone() {
+                                Some(p) => this.open_tab_context_menu(ix, p, ev.position, cx),
+                                None => this.notify_toast("未保存的文档没有磁盘路径", cx),
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_tab(ix, window, cx);
                     }))
@@ -840,6 +862,11 @@ impl ZeroViewApp {
                     is_root,
                     position,
                 }) => Some(self.render_tree_context_popover(target, is_dir, is_root, position, cx)),
+                Some(ActivePopover::TabContext {
+                    tab_index,
+                    path,
+                    position,
+                }) => Some(self.render_tab_context_popover(tab_index, path, position, cx)),
                 Some(ActivePopover::Themes) => {
                     let custom_dir = AppConfig::custom_themes_dir();
                     let themes = all_themes(Some(&custom_dir));
@@ -1712,6 +1739,72 @@ impl ZeroViewApp {
             .into_any_element()
     }
 
+    fn render_tab_context_popover(
+        &self,
+        tab_index: usize,
+        path: std::path::PathBuf,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let c = &self.theme.colors;
+        let p_copy = path.clone();
+        let p_reveal = path.clone();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("文档")
+            .to_string();
+
+        anchored()
+            .position(position)
+            .snap_to_window_with_margin(px(6.0))
+            .child(
+                self.popup_menu_box("tab-ctx-menu", 216.0)
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py(px(3.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(c.text_muted.gpui())
+                            .child(ui_icon(UiIcon::FileText, 12.5, c.text_muted.gpui()))
+                            .child(div().flex_1().min_w_0().truncate().child(file_name)),
+                    )
+                    .child(self.menu_sep())
+                    .child(self.menu_entry(
+                        "tab-ctx-copy",
+                        Some(UiIcon::Copy),
+                        "复制完整路径",
+                        "",
+                        false,
+                        cx,
+                        move |this, _, cx| this.copy_path_to_clipboard(&p_copy, cx),
+                    ))
+                    .child(self.menu_entry(
+                        "tab-ctx-reveal",
+                        Some(UiIcon::FolderOpen),
+                        "打开所在文件夹",
+                        "",
+                        false,
+                        cx,
+                        move |this, _, cx| this.reveal_in_file_manager(&p_reveal, cx),
+                    ))
+                    .child(self.menu_sep())
+                    .child(self.menu_entry(
+                        "tab-ctx-close",
+                        Some(UiIcon::Close),
+                        "关闭标签页",
+                        "",
+                        false,
+                        cx,
+                        move |this, window, cx| this.close_tab(tab_index, window, cx),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn render_tree_context_popover(
         &self,
         target: std::path::PathBuf,
@@ -1732,6 +1825,8 @@ impl ZeroViewApp {
         let t_new_doc = create_dir.clone();
         let t_new_dir = create_dir;
         let t_ren = target.clone();
+        let t_copy = target.clone();
+        let t_reveal = target.clone();
         let t_del = target;
 
         let mut menu = self.popup_menu_box("sb-ctx-menu", 204.0);
@@ -1747,6 +1842,29 @@ impl ZeroViewApp {
             ));
         }
         menu = menu
+            .child(self.menu_entry(
+                "ctx-copy-path",
+                Some(UiIcon::Copy),
+                "复制完整路径",
+                "",
+                false,
+                cx,
+                move |this, _, cx| this.copy_path_to_clipboard(&t_copy, cx),
+            ))
+            .child(self.menu_entry(
+                "ctx-reveal",
+                Some(UiIcon::FolderOpen),
+                if is_dir {
+                    "在文件管理器中打开"
+                } else {
+                    "打开所在文件夹"
+                },
+                "",
+                false,
+                cx,
+                move |this, _, cx| this.reveal_in_file_manager(&t_reveal, cx),
+            ))
+            .child(self.menu_sep())
             .child(self.menu_entry(
                 "ctx-new-doc",
                 Some(UiIcon::FilePlus),
