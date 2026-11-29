@@ -1876,7 +1876,8 @@ impl Render for ZeroViewApp {
                     .flex()
                     .flex_col()
                     .relative()
-                    .when(self.tabs.len() > 1, |d| d.child(self.render_tabbar(window, cx)))
+                    // 标签行常驻显示，即使只打开一个文件也能看到路径提示与右键菜单。
+                    .child(self.render_tabbar(window, cx))
                     .child(
                         div()
                             .flex_1()
