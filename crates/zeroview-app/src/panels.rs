@@ -577,7 +577,7 @@ impl ZeroViewApp {
                             .child(self.menu_entry("mm-new", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
                                 this.new_empty_tab(w, cx);
                             }))
-                            .child(self.menu_entry("mm-open", Some(UiIcon::FileText), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
+                            .child(self.menu_entry("mm-open", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
                                 this.prompt_open_file(w, cx);
                             }))
                             .child(self.menu_entry("mm-folder", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {

@@ -177,7 +177,7 @@ impl ZeroViewApp {
                                 .text_color(c.text_secondary.gpui())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c.border_subtle.gpui()))
-                                .child(ui_icon(UiIcon::FileText, 13.5, c.text_secondary.gpui()))
+                                .child(ui_icon(UiIcon::FileOpen, 13.5, c.text_secondary.gpui()))
                                 .child("打开 Markdown 文件...")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.prompt_open_file(window, cx);
@@ -287,7 +287,33 @@ impl ZeroViewApp {
                                         }))
                                 })),
                         )
-                        .child(
+                        .child({
+                            let footer_icon_btn = |id: &'static str,
+                                                   icon: UiIcon,
+                                                   on_click: Box<
+                                dyn Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>)
+                                    + 'static,
+                            >| {
+                                div()
+                                    .id(id)
+                                    .group(id)
+                                    .w(px(24.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .child(
+                                        ui_icon(icon, 13.5, c.text_secondary.gpui())
+                                            .group_hover(id, |s| s.text_color(c.text_primary.gpui())),
+                                    )
+                                    .on_click(cx.listener(move |this, ev, window, cx| {
+                                        on_click(this, ev, window, cx);
+                                    }))
+                            };
+
                             div()
                                 .h(px(32.0))
                                 .px_2p5()
@@ -316,76 +342,45 @@ impl ZeroViewApp {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_1()
                                         .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .id("sb-ft-new")
-                                                .w(px(24.0))
-                                                .h(px(22.0))
-                                                .rounded(px(4.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(c.border_subtle.gpui())
-                                                        .text_color(c.text_primary.gpui())
-                                                })
-                                                .child(ui_icon(
-                                                    UiIcon::FilePlus,
-                                                    13.5,
-                                                    c.text_secondary.gpui(),
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(root) = this.workspace_tree.root.clone() {
-                                                        for i in 1..999 {
-                                                            let name = if i == 1 {
-                                                                "Note.md".to_string()
-                                                            } else {
-                                                                format!("Note-{i}.md")
-                                                            };
-                                                            if let Ok(path) = create_markdown_file(&root, &name) {
-                                                                this.workspace_tree.refresh();
-                                                                this.open_path(path, window, cx);
-                                                                this.notify_toast(format!("Created {name}"), cx);
-                                                                return;
-                                                            }
+                                        .child(footer_icon_btn(
+                                            "sb-ft-new",
+                                            UiIcon::FilePlus,
+                                            Box::new(|this, _, window, cx| {
+                                                if let Some(root) = this.workspace_tree.root.clone() {
+                                                    for i in 1..999 {
+                                                        let name = if i == 1 {
+                                                            "Note.md".to_string()
+                                                        } else {
+                                                            format!("Note-{i}.md")
+                                                        };
+                                                        if let Ok(path) = create_markdown_file(&root, &name) {
+                                                            this.workspace_tree.refresh();
+                                                            this.open_path(path, window, cx);
+                                                            this.notify_toast(format!("已新建 {name}"), cx);
+                                                            return;
                                                         }
                                                     }
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("sb-ft-folder")
-                                                .h(px(22.0))
-                                                .px_2()
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(c.border.gpui())
-                                                .bg(c.editor_bg.gpui().opacity(0.65))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_color(c.text_secondary.gpui())
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(c.border_subtle.gpui())
-                                                        .text_color(c.text_primary.gpui())
-                                                })
-                                                .child(ui_icon(
-                                                    UiIcon::FolderOpen,
-                                                    12.5,
-                                                    c.text_secondary.gpui(),
-                                                ))
-                                                .child("打开")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.prompt_open_folder(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
+                                                }
+                                            }),
+                                        ))
+                                        .child(footer_icon_btn(
+                                            "sb-ft-file",
+                                            UiIcon::FileOpen,
+                                            Box::new(|this, _, window, cx| {
+                                                this.prompt_open_file(window, cx);
+                                            }),
+                                        ))
+                                        .child(footer_icon_btn(
+                                            "sb-ft-folder",
+                                            UiIcon::FolderOpen,
+                                            Box::new(|this, _, window, cx| {
+                                                this.prompt_open_folder(window, cx);
+                                            }),
+                                        )),
+                                )
+                        })
                         .into_any_element()
                 }
             }

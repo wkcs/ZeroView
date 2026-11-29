@@ -316,6 +316,13 @@ impl ZeroViewApp {
     }
 
     fn open_path_no_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or(path)
+        } else {
+            path
+        };
         if let Some(existing) = self
             .tabs
             .iter()
