@@ -183,17 +183,70 @@ fn walk_search(dir: &Path, needle: &str, max_results: usize, out: &mut Vec<PathB
     }
 }
 
-pub fn create_markdown_file(parent_dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
-    let sanitized = if file_name.ends_with(".md") || file_name.ends_with(".markdown") {
-        file_name.to_string()
+pub fn validate_entry_name(raw: &str) -> std::io::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "名称不能为空",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "名称包含非法字符",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn normalize_markdown_filename(raw: &str) -> std::io::Result<String> {
+    let valid = validate_entry_name(raw)?;
+    if is_markdown_file(Path::new(&valid)) {
+        Ok(valid)
     } else {
-        format!("{file_name}.md")
-    };
+        Ok(format!("{valid}.md"))
+    }
+}
+
+pub fn next_available_markdown_name(parent_dir: &Path, stem: &str) -> String {
+    for i in 1..1000 {
+        let candidate = if i == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{i}.md")
+        };
+        if !parent_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}-new.md")
+}
+
+pub fn next_available_folder_name(parent_dir: &Path, base: &str) -> String {
+    for i in 1..1000 {
+        let candidate = if i == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{i}")
+        };
+        if !parent_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}-new")
+}
+
+pub fn create_markdown_file(parent_dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
+    let sanitized = normalize_markdown_filename(file_name)?;
     let target = parent_dir.join(sanitized);
     if target.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "file already exists",
+            "目标文档已存在",
         ));
     }
     fs::write(&target, "")?;
@@ -201,19 +254,74 @@ pub fn create_markdown_file(parent_dir: &Path, file_name: &str) -> std::io::Resu
 }
 
 pub fn create_folder(parent_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let target = parent_dir.join(name);
+    let valid = validate_entry_name(name)?;
+    let target = parent_dir.join(valid);
+    if target.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "目标文件夹已存在",
+        ));
+    }
     fs::create_dir_all(&target)?;
     Ok(target)
 }
 
 pub fn rename_entry(from: &Path, to_name: &str) -> std::io::Result<PathBuf> {
+    let valid = validate_entry_name(to_name)?;
     let Some(parent) = from.parent() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "cannot rename root path",
+            "无法重命名根目录",
         ));
     };
-    let dest = parent.join(to_name);
+    let final_name = if from.is_file()
+        && is_markdown_file(from)
+        && !is_markdown_file(Path::new(&valid))
+    {
+        let ext = from
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("md");
+        format!("{valid}.{ext}")
+    } else {
+        valid
+    };
+
+    let dest = parent.join(&final_name);
+    if dest == from {
+        return Ok(dest);
+    }
+    let same_case_insensitive = from
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|cur| cur.eq_ignore_ascii_case(&final_name));
+    if dest.exists() && !same_case_insensitive {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "同名文件或文件夹已存在",
+        ));
+    }
     fs::rename(from, &dest)?;
     Ok(dest)
+}
+
+pub fn delete_entry(path: &Path) -> std::io::Result<()> {
+    if path.parent().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "无法删除根目录",
+        ));
+    }
+    if !path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "目标文件或文件夹不存在",
+        ));
+    }
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
 }

@@ -124,6 +124,27 @@ impl SimpleTextInput {
         let len = s.len();
         self.content = s;
         self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    /// Sets input text and pre-selects `0..select_end` (defaults to full text) so
+    /// inline file create/rename immediately replaces the default stem on typing.
+    pub fn set_text_selected(
+        &mut self,
+        text: impl Into<SharedString>,
+        select_end: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let s: SharedString = text.into();
+        let mut end = select_end.unwrap_or(s.len()).min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.content = s;
+        self.selected_range = 0..end;
+        self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
     }

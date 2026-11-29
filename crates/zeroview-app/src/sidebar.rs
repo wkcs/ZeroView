@@ -1,9 +1,12 @@
 use crate::actions::ToggleSidebar;
-use crate::app_state::ZeroViewApp;
+use crate::app_state::{SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
-use gpui::{Context, FontWeight, InteractiveElement, IntoElement, Window, div, prelude::*, px};
-use zeroview_workspace::{SidebarTab, create_markdown_file};
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    Window, div, prelude::*, px,
+};
+use zeroview_workspace::SidebarTab;
 
 impl ZeroViewApp {
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -186,15 +189,245 @@ impl ZeroViewApp {
                         .into_any_element()
                 } else {
                     let nodes = self.workspace_tree.visible_nodes.clone();
-                    let folder_name = self
-                        .workspace_tree
-                        .root
+                    let root_path = self.workspace_tree.root.clone();
+                    let folder_name = root_path
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .and_then(|s| s.to_str())
                         .unwrap_or("Workspace")
                         .to_string();
 
+                    let mut list_items: Vec<AnyElement> = Vec::with_capacity(nodes.len() + 2);
+                    if let (Some(root), Some(inline)) =
+                        (root_path.as_ref(), self.sidebar_inline_edit.as_ref())
+                    {
+                        match inline {
+                            SidebarInlineEdit::CreateFile { parent_dir } if parent_dir == root => {
+                                list_items.push(
+                                    self.render_sidebar_inline_row(0, false, "sb-inline-root", cx)
+                                        .into_any_element(),
+                                );
+                            }
+                            SidebarInlineEdit::CreateFolder { parent_dir }
+                                if parent_dir == root =>
+                            {
+                                list_items.push(
+                                    self.render_sidebar_inline_row(0, true, "sb-inline-root", cx)
+                                        .into_any_element(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    for (ix, node) in nodes.into_iter().enumerate() {
+                        let is_renaming = matches!(
+                            &self.sidebar_inline_edit,
+                            Some(SidebarInlineEdit::Rename { target, .. }) if target == &node.path
+                        );
+                        if is_renaming {
+                            list_items.push(
+                                self.render_sidebar_inline_row(
+                                    node.depth,
+                                    node.is_dir,
+                                    "sb-inline-rename",
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                            continue;
+                        }
+
+                        let selected = active_path.as_ref() == Some(&node.path);
+                        let is_hovered = self.hovered_tree_path.as_ref() == Some(&node.path);
+                        let indent = px((node.depth as f32) * 14.0 + 10.0);
+                        let path_click = node.path.clone();
+                        let path_hover = node.path.clone();
+                        let path_ctx = node.path.clone();
+                        let is_dir = node.is_dir;
+                        let cloud_offline = node.is_cloud_offline;
+                        let icon_col = if selected {
+                            c.accent.gpui()
+                        } else {
+                            c.text_muted.gpui()
+                        };
+
+                        let mut row = div()
+                            .id(("sb-node", ix))
+                            .w_full()
+                            .pl(indent)
+                            .pr_1p5()
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                c.border_subtle.gpui()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                            .text_color(if selected {
+                                c.text_primary.gpui()
+                            } else if cloud_offline {
+                                c.text_muted.gpui()
+                            } else {
+                                c.text_secondary.gpui()
+                            })
+                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_tree_path.as_ref() != Some(&path_hover) {
+                                        this.hovered_tree_path = Some(path_hover.clone());
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_tree_path.as_ref() == Some(&path_hover) {
+                                    this.hovered_tree_path = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_tree_context_menu(
+                                        path_ctx.clone(),
+                                        is_dir,
+                                        false,
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .when(is_dir, |d| {
+                                d.child(ui_icon(
+                                    if node.expanded {
+                                        UiIcon::ChevronDown
+                                    } else {
+                                        UiIcon::ChevronRight
+                                    },
+                                    11.0,
+                                    c.text_muted.gpui(),
+                                ))
+                                .child(ui_icon(
+                                    if node.expanded {
+                                        UiIcon::FolderOpen
+                                    } else {
+                                        UiIcon::Folder
+                                    },
+                                    13.0,
+                                    icon_col,
+                                ))
+                            })
+                            .when(!is_dir, |d| {
+                                d.child(div().w(px(11.0)).flex_shrink_0())
+                                    .child(ui_icon(UiIcon::FileText, 13.0, icon_col))
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(node.name))
+                            .when(cloud_offline && !is_dir && !is_hovered, |d| {
+                                d.child(ui_icon(UiIcon::Cloud, 12.5, c.text_muted.gpui()))
+                            });
+
+                        if is_hovered {
+                            let path_new = node.path.clone();
+                            let path_rename = node.path.clone();
+                            let path_del = node.path.clone();
+                            let actions = div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .flex_shrink_0()
+                                .when(is_dir, |d| {
+                                    d.child(self.tree_row_action_btn(
+                                        ("sb-act-new", ix),
+                                        UiIcon::FilePlus,
+                                        false,
+                                        cx,
+                                        move |this, window, cx| {
+                                            this.start_create_doc_in_dir(
+                                                path_new.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                })
+                                .child(self.tree_row_action_btn(
+                                    ("sb-act-ren", ix),
+                                    UiIcon::Edit,
+                                    false,
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.start_rename_entry(
+                                            path_rename.clone(),
+                                            is_dir,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(self.tree_row_action_btn(
+                                    ("sb-act-del", ix),
+                                    UiIcon::Trash,
+                                    true,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.request_delete_entry(path_del.clone(), is_dir, cx);
+                                    },
+                                ));
+                            row = row.child(actions);
+                        }
+
+                        row = row.on_click(cx.listener(move |this, _, window, cx| {
+                            if is_dir {
+                                this.workspace_tree.toggle_dir(&path_click);
+                                cx.notify();
+                            } else {
+                                this.open_path(path_click.clone(), window, cx);
+                            }
+                        }));
+
+                        list_items.push(row.into_any_element());
+
+                        if is_dir {
+                            match &self.sidebar_inline_edit {
+                                Some(SidebarInlineEdit::CreateFile { parent_dir })
+                                    if parent_dir == &node.path =>
+                                {
+                                    list_items.push(
+                                        self.render_sidebar_inline_row(
+                                            node.depth + 1,
+                                            false,
+                                            "sb-inline-sub",
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                }
+                                Some(SidebarInlineEdit::CreateFolder { parent_dir })
+                                    if parent_dir == &node.path =>
+                                {
+                                    list_items.push(
+                                        self.render_sidebar_inline_row(
+                                            node.depth + 1,
+                                            true,
+                                            "sb-inline-sub",
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let root_ctx = root_path.clone();
                     div()
                         .flex_1()
                         .min_h_0()
@@ -210,82 +443,22 @@ impl ZeroViewApp {
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.0))
-                                .children(nodes.into_iter().enumerate().map(|(ix, node)| {
-                                    let selected = active_path.as_ref() == Some(&node.path);
-                                    let indent = px((node.depth as f32) * 14.0 + 10.0);
-                                    let path_clone = node.path.clone();
-                                    let is_dir = node.is_dir;
-                                    let cloud_offline = node.is_cloud_offline;
-                                    let icon_col = if selected {
-                                        c.accent.gpui()
-                                    } else {
-                                        c.text_muted.gpui()
-                                    };
-
-                                    div()
-                                        .id(("sb-node", ix))
-                                        .w_full()
-                                        .pl(indent)
-                                        .pr_2()
-                                        .py(px(5.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .bg(if selected {
-                                            c.border_subtle.gpui()
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-                                        .text_color(if selected {
-                                            c.text_primary.gpui()
-                                        } else if cloud_offline {
-                                            c.text_muted.gpui()
-                                        } else {
-                                            c.text_secondary.gpui()
-                                        })
-                                        .hover(|s| s.bg(c.border_subtle.gpui()))
-                                        .when(is_dir, |d| {
-                                            d.child(ui_icon(
-                                                if node.expanded {
-                                                    UiIcon::ChevronDown
-                                                } else {
-                                                    UiIcon::ChevronRight
-                                                },
-                                                11.0,
-                                                c.text_muted.gpui(),
-                                            ))
-                                            .child(ui_icon(
-                                                if node.expanded {
-                                                    UiIcon::FolderOpen
-                                                } else {
-                                                    UiIcon::Folder
-                                                },
-                                                13.0,
-                                                icon_col,
-                                            ))
-                                        })
-                                        .when(!is_dir, |d| {
-                                            d.child(div().w(px(11.0)).flex_shrink_0())
-                                                .child(ui_icon(UiIcon::FileText, 13.0, icon_col))
-                                        })
-                                        .child(div().flex_1().truncate().child(node.name))
-                                        .when(cloud_offline && !is_dir, |d| {
-                                            d.child(ui_icon(UiIcon::Cloud, 12.5, c.text_muted.gpui()))
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if is_dir {
-                                                this.workspace_tree.toggle_dir(&path_clone);
-                                                cx.notify();
-                                            } else {
-                                                this.open_path(path_clone.clone(), window, cx);
-                                            }
-                                        }))
-                                })),
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        if let Some(root) = root_ctx.clone() {
+                                            cx.stop_propagation();
+                                            this.open_tree_context_menu(
+                                                root,
+                                                true,
+                                                true,
+                                                ev.position,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .children(list_items),
                         )
                         .child({
                             let footer_icon_btn = |id: &'static str,
@@ -313,6 +486,7 @@ impl ZeroViewApp {
                                         on_click(this, ev, window, cx);
                                     }))
                             };
+                            let root_footer_ctx = root_path.clone();
 
                             div()
                                 .h(px(32.0))
@@ -328,12 +502,28 @@ impl ZeroViewApp {
                                 .text_color(c.text_muted.gpui())
                                 .child(
                                     div()
+                                        .id("sb-ft-root-label")
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_1p5()
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                if let Some(root) = root_footer_ctx.clone() {
+                                                    cx.stop_propagation();
+                                                    this.open_tree_context_menu(
+                                                        root,
+                                                        true,
+                                                        true,
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
                                         .child(ui_icon(UiIcon::FolderOpen, 13.0, c.text_muted.gpui()))
                                         .child(div().flex_1().truncate().child(folder_name)),
                                 )
@@ -349,19 +539,20 @@ impl ZeroViewApp {
                                             UiIcon::FilePlus,
                                             Box::new(|this, _, window, cx| {
                                                 if let Some(root) = this.workspace_tree.root.clone() {
-                                                    for i in 1..999 {
-                                                        let name = if i == 1 {
-                                                            "Note.md".to_string()
-                                                        } else {
-                                                            format!("Note-{i}.md")
-                                                        };
-                                                        if let Ok(path) = create_markdown_file(&root, &name) {
-                                                            this.workspace_tree.refresh();
-                                                            this.open_path(path, window, cx);
-                                                            this.notify_toast(format!("已新建 {name}"), cx);
-                                                            return;
-                                                        }
-                                                    }
+                                                    this.start_create_doc_in_dir(root, window, cx);
+                                                }
+                                            }),
+                                        ))
+                                        .child(footer_icon_btn(
+                                            "sb-ft-new-folder",
+                                            UiIcon::FolderPlus,
+                                            Box::new(|this, _, window, cx| {
+                                                if let Some(root) = this.workspace_tree.root.clone() {
+                                                    this.start_create_folder_in_dir(
+                                                        root,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             }),
                                         ))
@@ -452,5 +643,121 @@ impl ZeroViewApp {
             .bg(c.sidebar_bg.gpui())
             .child(header)
             .child(body)
+    }
+
+    fn tree_row_action_btn(
+        &self,
+        id: (&'static str, usize),
+        icon: UiIcon,
+        danger: bool,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let base_fg = c.text_muted.gpui();
+        let hover_fg = if danger {
+            c.danger.gpui()
+        } else {
+            c.text_primary.gpui()
+        };
+        let grp = gpui::SharedString::from(format!("{}-{}", id.0, id.1));
+        div()
+            .id(id)
+            .group(grp.clone())
+            .w(px(19.0))
+            .h(px(19.0))
+            .rounded(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c.popup_bg.gpui()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                handler(this, window, cx);
+            }))
+            .child(
+                ui_icon(icon, 11.5, base_fg)
+                    .group_hover(grp, move |s| s.text_color(hover_fg)),
+            )
+    }
+
+    fn render_sidebar_inline_row(
+        &self,
+        depth: usize,
+        is_dir: bool,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let indent = px((depth as f32) * 14.0 + 10.0);
+        div()
+            .id(id)
+            .w_full()
+            .pl(indent)
+            .pr_1p5()
+            .py(px(3.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(is_dir, |d| {
+                d.child(div().w(px(11.0)).flex_shrink_0())
+                    .child(ui_icon(UiIcon::Folder, 13.0, c.accent.gpui()))
+            })
+            .when(!is_dir, |d| {
+                d.child(div().w(px(11.0)).flex_shrink_0())
+                    .child(ui_icon(UiIcon::FileText, 13.0, c.accent.gpui()))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1p5()
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(c.editor_bg.gpui())
+                    .border_1()
+                    .border_color(c.accent.gpui())
+                    .child(self.sidebar_inline_input.clone()),
+            )
+            .child(
+                div()
+                    .id("sb-inline-ok")
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.accent_soft.gpui()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.commit_sidebar_inline_edit_with_window(Some(window), cx);
+                    }))
+                    .child(ui_icon(UiIcon::Check, 11.5, c.accent.gpui())),
+            )
+            .child(
+                div()
+                    .id("sb-inline-cancel")
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.cancel_sidebar_inline_edit(Some(window), cx);
+                    }))
+                    .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
+            )
     }
 }

@@ -1,10 +1,10 @@
 use crate::actions::*;
-use crate::app_state::{ActivePopover, ZeroViewApp};
+use crate::app_state::{ActivePopover, TopMenuKind, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window, WindowControlArea,
-    div, prelude::*, px,
+    Action, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window,
+    WindowControlArea, anchored, div, point, prelude::*, px,
 };
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -44,23 +44,32 @@ impl ZeroViewApp {
             }
         };
 
+        let menu_bounds_ref = self.top_menu_bounds.clone();
+        let active_top_menu = match self.active_popover {
+            Some(ActivePopover::TopMenu(kind)) => Some(kind),
+            _ => None,
+        };
+
         let mut bar = div()
             .id("titlebar")
             .w_full()
             .h(px(32.0))
             .flex_shrink_0()
             .bg(c.titlebar_bg.gpui())
+            .border_b_1()
+            .border_color(c.border_subtle.gpui())
             .flex()
             .flex_row()
             .items_center()
             .when(cfg!(target_os = "macos"), |d| d.pl(px(72.0)))
             .child(
-                // Typora hamburger menu button — isolated from window drag region so clicks always fire!
+                // Typora hamburger quick-menu button — isolated from window drag region so clicks always fire!
                 div()
                     .id("tb-hamburger")
                     .group("tb-hb")
-                    .w(px(36.0))
-                    .h(px(32.0))
+                    .w(px(32.0))
+                    .h(px(31.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -71,9 +80,74 @@ impl ZeroViewApp {
                         this.toggle_popover(ActivePopover::MainMenu, cx);
                     }))
                     .child(
-                        ui_icon(UiIcon::Menu, 15.0, c.text_secondary.gpui())
+                        ui_icon(UiIcon::Menu, 14.5, c.text_secondary.gpui())
                             .group_hover("tb-hb", |s| s.text_color(c.text_primary.gpui())),
                     ),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .mr_1()
+                    .bg(c.border_subtle.gpui()),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .overflow_x_hidden()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *menu_bounds_ref.borrow_mut() = bounds;
+                    })
+                    .children(TopMenuKind::ALL.iter().enumerate().map(|(ix, &kind)| {
+                        let is_open = active_top_menu == Some(kind);
+                        div()
+                            .id(("tb-menu", ix))
+                            .px_2()
+                            .h(px(23.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if is_open {
+                                c.accent_soft.gpui()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if is_open {
+                                c.accent.gpui()
+                            } else {
+                                c.text_secondary.gpui()
+                            })
+                            .hover(|s| {
+                                s.bg(c.border_subtle.gpui())
+                                    .text_color(c.text_primary.gpui())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_popover(ActivePopover::TopMenu(kind), cx);
+                            }))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered
+                                    && matches!(
+                                        this.active_popover,
+                                        Some(ActivePopover::TopMenu(cur)) if cur != kind
+                                    )
+                                {
+                                    this.active_popover = Some(ActivePopover::TopMenu(kind));
+                                    cx.notify();
+                                }
+                            }))
+                            .child(kind.label())
+                    })),
             )
             .child(drag_region("drag-left"))
             .child({
@@ -81,12 +155,14 @@ impl ZeroViewApp {
                     .id("tb-title")
                     .px_2()
                     .h_full()
+                    .min_w_0()
+                    .max_w(px(320.0))
                     .flex()
                     .items_center()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text_secondary.gpui())
-                    .child(doc_title);
+                    .child(div().truncate().child(doc_title));
                 #[cfg(target_os = "windows")]
                 {
                     title_el.window_control_area(WindowControlArea::Drag)
@@ -532,7 +608,7 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let popover = self.active_popover;
+        let popover = self.active_popover.clone();
 
         div()
             .when(popover.is_some(), |d| {
@@ -542,6 +618,10 @@ impl ZeroViewApp {
                         .absolute()
                         .inset_0()
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.active_popover = None;
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                             this.active_popover = None;
                             cx.notify();
                         })),
@@ -557,23 +637,10 @@ impl ZeroViewApp {
                         .is_some_and(|e| e.read(cx).doc.view_mode == ViewMode::Source);
 
                     Some(
-                        div()
-                            .id("main-menu-popover")
+                        self.popup_menu_box("main-menu-popover", 272.0)
                             .absolute()
                             .top(px(34.0))
                             .left(px(6.0))
-                            .w(px(272.0))
-                            .p_1p5()
-                            .rounded(px(6.0))
-                            .bg(c.popup_bg.gpui())
-                            .border_1()
-                            .border_color(c.border.gpui())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .text_xs()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(self.menu_entry("mm-new", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
                                 this.new_empty_tab(w, cx);
                             }))
@@ -590,7 +657,7 @@ impl ZeroViewApp {
                                 this.prompt_save_as(w, cx);
                             }))
                             .when(!recent.is_empty(), |d| {
-                                let mut sub = d.child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()));
+                                let mut sub = d.child(self.menu_sep());
                                 for (ix, path) in recent.into_iter().enumerate() {
                                     let name = path
                                         .file_name()
@@ -620,7 +687,7 @@ impl ZeroViewApp {
                                 }
                                 sub
                             })
-                            .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_sep())
                             .child(self.menu_entry("mm-find", Some(UiIcon::Search), "查找与替换...", "Ctrl+F", false, cx, |this, w, cx| {
                                 this.open_find(true, w, cx);
                             }))
@@ -629,7 +696,7 @@ impl ZeroViewApp {
                                 w.focus(&this.quick_open_input.read(cx).focus_handle);
                                 cx.notify();
                             }))
-                            .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_sep())
                             .child(self.menu_entry(
                                 "mm-sb",
                                 Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
@@ -668,7 +735,7 @@ impl ZeroViewApp {
                                 cx,
                                 |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
                             ))
-                            .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_sep())
                             .child(self.menu_entry("mm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
                                 this.export_html_action(&ExportHtml, w, cx);
                             }))
@@ -678,7 +745,7 @@ impl ZeroViewApp {
                             .child(self.menu_entry("mm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
                                 this.export_pandoc_format(PandocFormat::Docx, w, cx);
                             }))
-                            .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_sep())
                             .child(
                                 div()
                                     .px_2p5()
@@ -731,7 +798,7 @@ impl ZeroViewApp {
                                             .child(t.name)
                                     })),
                             )
-                            .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_sep())
                             .child(self.menu_entry("mm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
                                 this.show_preferences = true;
                                 cx.notify();
@@ -739,6 +806,13 @@ impl ZeroViewApp {
                             .into_any_element(),
                     )
                 }
+                Some(ActivePopover::TopMenu(kind)) => Some(self.render_top_menu_popover(kind, cx)),
+                Some(ActivePopover::TreeContext {
+                    target,
+                    is_dir,
+                    is_root,
+                    position,
+                }) => Some(self.render_tree_context_popover(target, is_dir, is_root, position, cx)),
                 Some(ActivePopover::Themes) => {
                     let custom_dir = AppConfig::custom_themes_dir();
                     let themes = all_themes(Some(&custom_dir));
@@ -1107,6 +1181,10 @@ impl ZeroViewApp {
                         ),
                 )
             })
+            .when_some(self.pending_delete.as_ref(), |d, confirm| {
+                d.child(self.render_delete_confirm_modal(confirm, cx))
+            })
+            .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
             .when_some(self.toast.as_ref(), |d, notice| {
                 let border_col = if notice.is_error {
                     c.danger.gpui()
@@ -1150,6 +1228,45 @@ impl ZeroViewApp {
             })
     }
 
+    fn popup_menu_box(&self, id: &'static str, width: f32) -> gpui::Stateful<gpui::Div> {
+        let c = &self.theme.colors;
+        div()
+            .id(id)
+            .w(px(width))
+            .p_1p5()
+            .rounded(px(6.0))
+            .bg(c.popup_bg.gpui())
+            .border_1()
+            .border_color(c.border.gpui())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .text_xs()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
+    fn menu_sep(&self) -> impl IntoElement {
+        div()
+            .h(px(1.0))
+            .my_1()
+            .bg(self.theme.colors.border_subtle.gpui())
+    }
+
+    fn editor_menu_entry<A: Action + Clone>(
+        &self,
+        id: &'static str,
+        icon: Option<UiIcon>,
+        label: &'static str,
+        shortcut: &'static str,
+        action: A,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.menu_entry(id, icon, label, shortcut, false, cx, move |this, w, cx| {
+            this.dispatch_editor_action(action.clone(), w, cx);
+        })
+    }
+
     fn menu_entry(
         &self,
         id: &'static str,
@@ -1160,7 +1277,32 @@ impl ZeroViewApp {
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        self.menu_entry_styled(id, icon, label, shortcut, checked, false, cx, handler)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn menu_entry_styled(
+        &self,
+        id: &'static str,
+        icon: Option<UiIcon>,
+        label: &'static str,
+        shortcut: &'static str,
+        checked: bool,
+        danger: bool,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
         let c = &self.theme.colors;
+        let text_col = if danger {
+            c.danger.gpui()
+        } else {
+            c.text_primary.gpui()
+        };
+        let icon_col = if danger {
+            c.danger.gpui()
+        } else {
+            c.text_secondary.gpui()
+        };
         div()
             .id(id)
             .px_2p5()
@@ -1171,8 +1313,14 @@ impl ZeroViewApp {
             .items_center()
             .justify_between()
             .gap_2()
-            .text_color(c.text_primary.gpui())
-            .hover(|s| s.bg(c.accent_soft.gpui()))
+            .text_color(text_col)
+            .hover(move |s| {
+                if danger {
+                    s.bg(c.border_subtle.gpui())
+                } else {
+                    s.bg(c.accent_soft.gpui())
+                }
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.active_popover = None;
@@ -1190,7 +1338,7 @@ impl ZeroViewApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(icon, |d, ic| d.child(ui_icon(ic, 13.5, c.text_secondary.gpui()))),
+                            .when_some(icon, |d, ic| d.child(ui_icon(ic, 13.5, icon_col))),
                     )
                     .child(label),
             )
@@ -1204,6 +1352,657 @@ impl ZeroViewApp {
                     .when(!shortcut.is_empty(), |d| {
                         d.child(div().text_color(c.text_muted.gpui()).child(shortcut))
                     }),
+            )
+    }
+
+    fn render_top_menu_popover(
+        &self,
+        kind: TopMenuKind,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let idx = TopMenuKind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .unwrap_or(0);
+        let anchor_pos = self
+            .top_menu_bounds
+            .borrow()
+            .get(idx)
+            .filter(|b| f32::from(b.size.width) > 0.5)
+            .map(|b| point(b.left(), b.bottom() + px(3.0)))
+            .unwrap_or_else(|| point(px(42.0 + (idx as f32) * 40.0), px(34.0)));
+
+        let has_active_file = self
+            .active_editor()
+            .is_some_and(|e| e.read(cx).doc.path.is_some());
+        let is_source = self
+            .active_editor()
+            .is_some_and(|e| e.read(cx).doc.view_mode == ViewMode::Source);
+
+        let box_el = match kind {
+            TopMenuKind::File => {
+                let c = &self.theme.colors;
+                let recent = self
+                    .config
+                    .recent_files
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.popup_menu_box("tm-file-box", 248.0)
+                    .child(self.menu_entry("tm-new-tab", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
+                        this.new_empty_tab(w, cx);
+                    }))
+                    .child(self.menu_entry("tm-open-file", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
+                        this.prompt_open_file(w, cx);
+                    }))
+                    .child(self.menu_entry("tm-open-dir", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {
+                        this.prompt_open_folder(w, cx);
+                    }))
+                    .child(self.menu_sep())
+                    .child(self.menu_entry("tm-ws-doc", Some(UiIcon::FilePlus), "在文件夹内新建文档...", "", false, cx, |this, w, cx| {
+                        if let Some(dir) = this.workspace_create_target_dir(cx) {
+                            this.start_create_doc_in_dir(dir, w, cx);
+                        } else {
+                            this.prompt_open_folder(w, cx);
+                            this.notify_toast("请先打开一个文件夹后再新建文档", cx);
+                        }
+                    }))
+                    .child(self.menu_entry("tm-ws-dir", Some(UiIcon::FolderPlus), "新建文件夹...", "", false, cx, |this, w, cx| {
+                        if let Some(dir) = this.workspace_create_target_dir(cx) {
+                            this.start_create_folder_in_dir(dir, w, cx);
+                        } else {
+                            this.prompt_open_folder(w, cx);
+                            this.notify_toast("请先打开一个文件夹", cx);
+                        }
+                    }))
+                    .when(has_active_file, |d| {
+                        d.child(self.menu_entry(
+                            "tm-rename-cur",
+                            Some(UiIcon::Edit),
+                            "重命名当前文档...",
+                            "F2",
+                            false,
+                            cx,
+                            |this, w, cx| {
+                                if let Some(path) = this.active_editor().and_then(|e| e.read(cx).doc.path.clone()) {
+                                    this.start_rename_entry(path, false, w, cx);
+                                }
+                            },
+                        ))
+                        .child(self.menu_entry_styled(
+                            "tm-delete-cur",
+                            Some(UiIcon::Trash),
+                            "删除当前文档...",
+                            "",
+                            false,
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                if let Some(path) = this.active_editor().and_then(|e| e.read(cx).doc.path.clone()) {
+                                    this.request_delete_entry(path, false, cx);
+                                }
+                            },
+                        ))
+                    })
+                    .child(self.menu_sep())
+                    .child(self.menu_entry("tm-save", Some(UiIcon::Save), "保存", "Ctrl+S", false, cx, |this, w, cx| {
+                        this.save_active(w, cx);
+                    }))
+                    .child(self.menu_entry("tm-saveas", Some(UiIcon::Save), "另存为...", "Ctrl+Shift+S", false, cx, |this, w, cx| {
+                        this.prompt_save_as(w, cx);
+                    }))
+                    .child(self.menu_entry("tm-close-tab", Some(UiIcon::Close), "关闭当前标签页", "Ctrl+W", false, cx, |this, w, cx| {
+                        this.close_tab(this.active_tab, w, cx);
+                    }))
+                    .when(!recent.is_empty(), |d| {
+                        let mut sub = d.child(self.menu_sep());
+                        for (ix, path) in recent.into_iter().enumerate() {
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("File")
+                                .to_string();
+                            sub = sub.child(
+                                div()
+                                    .id(("tm-rec", ix))
+                                    .px_2p5()
+                                    .py(px(5.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_color(c.text_secondary.gpui())
+                                    .hover(|s| s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.active_popover = None;
+                                        this.open_path(path.clone(), w, cx);
+                                    }))
+                                    .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
+                                    .child(div().flex_1().truncate().child(format!("最近: {name}"))),
+                            );
+                        }
+                        sub
+                    })
+                    .child(self.menu_sep())
+                    .child(self.menu_entry("tm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
+                        this.export_html_action(&ExportHtml, w, cx);
+                    }))
+                    .child(self.menu_entry("tm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", "", false, cx, |this, w, cx| {
+                        this.export_pdf_action(&ExportPdf, w, cx);
+                    }))
+                    .child(self.menu_entry("tm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
+                        this.export_pandoc_format(PandocFormat::Docx, w, cx);
+                    }))
+                    .child(self.menu_sep())
+                    .child(self.menu_entry("tm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
+                        this.show_preferences = true;
+                        cx.notify();
+                    }))
+                    .child(self.menu_entry("tm-quit", Some(UiIcon::Close), "退出 ZeroView", "Ctrl+Q", false, cx, |_, _, cx| {
+                        cx.quit();
+                    }))
+            }
+            TopMenuKind::Edit => self
+                .popup_menu_box("tm-edit-box", 218.0)
+                .child(self.editor_menu_entry("tm-undo", None, "撤销", "Ctrl+Z", Undo, cx))
+                .child(self.editor_menu_entry("tm-redo", None, "重做", "Ctrl+Y", Redo, cx))
+                .child(self.menu_sep())
+                .child(self.editor_menu_entry("tm-cut", None, "剪切", "Ctrl+X", Cut, cx))
+                .child(self.editor_menu_entry("tm-copy", Some(UiIcon::Copy), "复制", "Ctrl+C", Copy, cx))
+                .child(self.editor_menu_entry("tm-paste", None, "粘贴", "Ctrl+V", Paste, cx))
+                .child(self.editor_menu_entry("tm-selall", None, "全选", "Ctrl+A", SelectAll, cx))
+                .child(self.menu_sep())
+                .child(self.menu_entry("tm-find", Some(UiIcon::Search), "查找...", "Ctrl+F", false, cx, |this, w, cx| {
+                    this.open_find(false, w, cx);
+                }))
+                .child(self.menu_entry("tm-replace", Some(UiIcon::Search), "替换...", "Ctrl+H", false, cx, |this, w, cx| {
+                    this.open_find(true, w, cx);
+                }))
+                .child(self.menu_entry("tm-qo", Some(UiIcon::FileOpen), "快速打开...", "Ctrl+P", false, cx, |this, w, cx| {
+                    this.show_quick_open = true;
+                    w.focus(&this.quick_open_input.read(cx).focus_handle);
+                    cx.notify();
+                })),
+            TopMenuKind::Paragraph => self
+                .popup_menu_box("tm-para-box", 224.0)
+                .child(self.editor_menu_entry("tm-h1", None, "一级标题", "Ctrl+1", Heading1, cx))
+                .child(self.editor_menu_entry("tm-h2", None, "二级标题", "Ctrl+2", Heading2, cx))
+                .child(self.editor_menu_entry("tm-h3", None, "三级标题", "Ctrl+3", Heading3, cx))
+                .child(self.editor_menu_entry("tm-h4", None, "四级标题", "Ctrl+4", Heading4, cx))
+                .child(self.editor_menu_entry("tm-p", None, "正文段落", "Ctrl+0", Paragraph, cx))
+                .child(self.menu_sep())
+                .child(self.editor_menu_entry("tm-quote", None, "引用块", "Ctrl+Shift+Q", ToggleBlockquote, cx))
+                .child(self.editor_menu_entry("tm-ul", None, "无序列表", "Ctrl+Shift+]", ToggleBulletList, cx))
+                .child(self.editor_menu_entry("tm-ol", None, "有序列表", "Ctrl+Shift+[", ToggleOrderedList, cx))
+                .child(self.editor_menu_entry("tm-task", Some(UiIcon::Check), "任务列表", "Ctrl+Shift+X", ToggleTaskList, cx))
+                .child(self.menu_sep())
+                .child(self.editor_menu_entry("tm-codeblk", Some(UiIcon::SourceCode), "代码块", "Ctrl+Shift+K", InsertCodeBlock, cx))
+                .child(self.editor_menu_entry("tm-mathblk", None, "数学公式块", "Ctrl+Shift+M", InsertMathBlock, cx))
+                .child(self.editor_menu_entry("tm-table", None, "插入表格", "Ctrl+T", InsertTable, cx))
+                .child(self.editor_menu_entry("tm-hr", None, "分割线", "", InsertHr, cx)),
+            TopMenuKind::Format => self
+                .popup_menu_box("tm-fmt-box", 218.0)
+                .child(self.editor_menu_entry("tm-bold", None, "加粗", "Ctrl+B", FormatBold, cx))
+                .child(self.editor_menu_entry("tm-italic", None, "斜体", "Ctrl+I", FormatItalic, cx))
+                .child(self.editor_menu_entry("tm-code", Some(UiIcon::SourceCode), "行内代码", "Ctrl+`", FormatInlineCode, cx))
+                .child(self.editor_menu_entry("tm-strike", None, "删除线", "Alt+Shift+5", FormatStrikethrough, cx))
+                .child(self.editor_menu_entry("tm-hl", None, "高亮", "Ctrl+Shift+H", FormatHighlight, cx))
+                .child(self.menu_sep())
+                .child(self.editor_menu_entry("tm-link", None, "插入超链接", "Ctrl+K", InsertLink, cx)),
+            TopMenuKind::View => self
+                .popup_menu_box("tm-view-box", 232.0)
+                .child(self.menu_entry(
+                    "tm-sb",
+                    Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
+                    "侧栏 (文件/大纲)",
+                    "Ctrl+Shift+L",
+                    self.config.show_sidebar,
+                    cx,
+                    |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
+                ))
+                .child(self.menu_entry("tm-files", Some(UiIcon::Folder), "显示文件目录", "", false, cx, |this, w, cx| {
+                    this.on_show_files(&ShowFilesTab, w, cx);
+                }))
+                .child(self.menu_entry("tm-outline", Some(UiIcon::Outline), "显示文档大纲", "", false, cx, |this, w, cx| {
+                    this.on_show_outline(&ShowOutlineTab, w, cx);
+                }))
+                .child(self.menu_entry("tm-refresh", Some(UiIcon::Refresh), "刷新目录树", "", false, cx, |this, _, cx| {
+                    this.workspace_tree.refresh();
+                    this.notify_toast("已刷新目录树", cx);
+                }))
+                .child(self.menu_sep())
+                .child(self.menu_entry(
+                    "tm-src",
+                    Some(UiIcon::SourceCode),
+                    "源代码模式",
+                    "Ctrl+/",
+                    is_source,
+                    cx,
+                    |this, w, cx| this.toggle_source_mode(&ToggleSourceMode, w, cx),
+                ))
+                .child(self.menu_entry(
+                    "tm-focus",
+                    Some(UiIcon::Focus),
+                    "专注模式",
+                    "F8",
+                    self.config.focus_mode,
+                    cx,
+                    |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
+                ))
+                .child(self.menu_entry(
+                    "tm-tw",
+                    Some(UiIcon::Typewriter),
+                    "打字机模式",
+                    "F9",
+                    self.config.typewriter_mode,
+                    cx,
+                    |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
+                ))
+                .child(self.menu_sep())
+                .child(self.menu_entry("tm-zoomin", Some(UiIcon::Plus), "放大视图", "Ctrl+=", false, cx, |this, w, cx| {
+                    this.on_zoom_in(&ZoomIn, w, cx);
+                }))
+                .child(self.menu_entry("tm-zoomout", Some(UiIcon::Minus), "缩小视图", "Ctrl+-", false, cx, |this, w, cx| {
+                    this.on_zoom_out(&ZoomOut, w, cx);
+                }))
+                .child(self.menu_entry("tm-zoomreset", None, "实际大小", "Ctrl+Shift+0", false, cx, |this, w, cx| {
+                    this.on_zoom_reset(&ZoomReset, w, cx);
+                })),
+            TopMenuKind::Theme => {
+                let c = &self.theme.colors;
+                let custom_dir = AppConfig::custom_themes_dir();
+                let themes = all_themes(Some(&custom_dir));
+                self.popup_menu_box("tm-theme-box", 210.0)
+                    .children(themes.into_iter().enumerate().map(|(ix, t)| {
+                        let is_cur = t.id == self.theme.id;
+                        let tid = t.id.clone();
+                        div()
+                            .id(("tm-theme-item", ix))
+                            .px_2p5()
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_color(if is_cur { c.accent.gpui() } else { c.text_primary.gpui() })
+                            .when(is_cur, |d| {
+                                d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_theme_by_id(&tid, cx);
+                                this.active_popover = None;
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(ui_icon(
+                                        UiIcon::Palette,
+                                        13.0,
+                                        if is_cur { c.accent.gpui() } else { c.text_secondary.gpui() },
+                                    ))
+                                    .child(t.name),
+                            )
+                            .when(is_cur, |d| d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui())))
+                    }))
+            }
+            TopMenuKind::Help => self
+                .popup_menu_box("tm-help-box", 232.0)
+                .child(self.menu_entry("tm-readme", Some(UiIcon::FileText), "打开内置说明文档 (README)", "", false, cx, |this, w, cx| {
+                    this.open_builtin_readme(w, cx);
+                }))
+                .child(self.menu_entry("tm-about", Some(UiIcon::Info), "快捷键与关于 ZeroView...", "", false, cx, |this, _, cx| {
+                    this.show_about = true;
+                    cx.notify();
+                }))
+                .child(self.menu_sep())
+                .child(self.menu_entry("tm-help-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
+                    this.show_preferences = true;
+                    cx.notify();
+                })),
+        };
+
+        anchored()
+            .position(anchor_pos)
+            .snap_to_window_with_margin(px(6.0))
+            .child(box_el)
+            .into_any_element()
+    }
+
+    fn render_tree_context_popover(
+        &self,
+        target: std::path::PathBuf,
+        is_dir: bool,
+        is_root: bool,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let create_dir = if is_dir {
+            target.clone()
+        } else {
+            target
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| target.clone())
+        };
+        let t_open = target.clone();
+        let t_new_doc = create_dir.clone();
+        let t_new_dir = create_dir;
+        let t_ren = target.clone();
+        let t_del = target;
+
+        let mut menu = self.popup_menu_box("sb-ctx-menu", 204.0);
+        if !is_dir {
+            menu = menu.child(self.menu_entry(
+                "ctx-open",
+                Some(UiIcon::FileOpen),
+                "打开文档",
+                "",
+                false,
+                cx,
+                move |this, w, cx| this.open_path(t_open.clone(), w, cx),
+            ));
+        }
+        menu = menu
+            .child(self.menu_entry(
+                "ctx-new-doc",
+                Some(UiIcon::FilePlus),
+                if is_dir { "在此新建文档..." } else { "同级新建文档..." },
+                "",
+                false,
+                cx,
+                move |this, w, cx| this.start_create_doc_in_dir(t_new_doc.clone(), w, cx),
+            ))
+            .child(self.menu_entry(
+                "ctx-new-dir",
+                Some(UiIcon::FolderPlus),
+                "新建子文件夹...",
+                "",
+                false,
+                cx,
+                move |this, w, cx| this.start_create_folder_in_dir(t_new_dir.clone(), w, cx),
+            ));
+
+        if is_root {
+            menu = menu.child(self.menu_sep()).child(self.menu_entry(
+                "ctx-refresh",
+                Some(UiIcon::Refresh),
+                "刷新目录",
+                "",
+                false,
+                cx,
+                |this, _, cx| {
+                    this.workspace_tree.refresh();
+                    cx.notify();
+                },
+            ));
+        } else {
+            menu = menu
+                .child(self.menu_sep())
+                .child(self.menu_entry(
+                    "ctx-rename",
+                    Some(UiIcon::Edit),
+                    if is_dir { "重命名文件夹..." } else { "重命名文档..." },
+                    if is_dir { "" } else { "F2" },
+                    false,
+                    cx,
+                    move |this, w, cx| this.start_rename_entry(t_ren.clone(), is_dir, w, cx),
+                ))
+                .child(self.menu_entry_styled(
+                    "ctx-delete",
+                    Some(UiIcon::Trash),
+                    if is_dir { "删除文件夹..." } else { "删除文档..." },
+                    "",
+                    false,
+                    true,
+                    cx,
+                    move |this, _, cx| this.request_delete_entry(t_del.clone(), is_dir, cx),
+                ));
+        }
+
+        anchored()
+            .position(position)
+            .snap_to_window_with_margin(px(6.0))
+            .child(menu)
+            .into_any_element()
+    }
+
+    fn render_delete_confirm_modal(
+        &self,
+        confirm: &crate::app_state::DeleteConfirm,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let kind_label = if confirm.is_dir { "文件夹" } else { "文档" };
+        let desc = if confirm.is_dir {
+            format!("确定要删除文件夹 “{}” 及其全部内容吗？", confirm.name)
+        } else {
+            format!("确定要删除文档 “{}” 吗？", confirm.name)
+        };
+        let path_text = confirm.path.display().to_string();
+
+        div()
+            .id("delete-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.28))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
+                this.pending_delete = None;
+                this.focus_active_editor(w, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(420.0))
+                    .p_5()
+                    .rounded(px(8.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(c.border.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.danger.gpui())
+                                    .child(ui_icon(UiIcon::Trash, 16.0, c.danger.gpui()))
+                                    .child(format!("确认删除{kind_label}")),
+                            )
+                            .child(self.icon_btn("del-close", UiIcon::Close, 12.5, cx, |this, cx| {
+                                this.pending_delete = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(c.text_primary.gpui()).child(desc))
+                            .child(div().text_color(c.text_muted.gpui()).child("该操作会从磁盘永久删除文件，无法撤销。"))
+                            .when(confirm.has_dirty_tab, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(c.danger.gpui())
+                                        .child("提示：当前标签页中存在尚未保存的修改。"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(c.editor_bg.gpui())
+                                    .border_1()
+                                    .border_color(c.border_subtle.gpui())
+                                    .text_color(c.text_muted.gpui())
+                                    .truncate()
+                                    .child(path_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-cancel")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(c.border.gpui())
+                                    .text_xs()
+                                    .text_color(c.text_primary.gpui())
+                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.pending_delete = None;
+                                        this.focus_active_editor(w, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-confirm")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .bg(c.danger.gpui())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.confirm_delete_entry(w, cx);
+                                    }))
+                                    .child("确认删除"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_about_modal(&self, cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let shortcuts = [
+            ("Ctrl+N / Ctrl+O", "新建标签页 / 打开文件"),
+            ("Ctrl+Shift+O / Ctrl+P", "打开文件夹 / 快速打开"),
+            ("Ctrl+S / F2", "保存文档 / 重命名当前文档"),
+            ("Ctrl+F / Ctrl+H", "查找 / 查找与替换"),
+            ("Ctrl+/ / F8 / F9", "源码模式 / 专注模式 / 打字机"),
+            ("Ctrl+1..6 / Ctrl+0", "标题层级 / 正文段落"),
+            ("Ctrl+Shift+L / Ctrl+,", "切换侧边栏 / 偏好设置"),
+        ];
+
+        div()
+            .id("about-modal")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.24))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
+                this.show_about = false;
+                this.focus_active_editor(w, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .p_5()
+                    .rounded(px(8.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(c.border.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.text_primary.gpui())
+                                    .child(ui_icon(UiIcon::Info, 16.0, c.accent.gpui()))
+                                    .child(format!("ZeroView v{}", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(self.icon_btn("about-close", UiIcon::Close, 13.0, cx, |this, cx| {
+                                this.show_about = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_secondary.gpui())
+                            .child("Zero 品牌轻量 Markdown 阅读与即时渲染编辑器（纯 Rust + GPUI）。"),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(6.0))
+                            .bg(c.editor_bg.gpui())
+                            .border_1()
+                            .border_color(c.border_subtle.gpui())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .children(shortcuts.into_iter().map(|(keys, desc)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().text_color(c.text_secondary.gpui()).child(desc))
+                                    .child(div().font_weight(FontWeight::MEDIUM).text_color(c.text_primary.gpui()).child(keys))
+                            })),
+                    ),
             )
     }
 

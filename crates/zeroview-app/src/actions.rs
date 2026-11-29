@@ -6,6 +6,10 @@ actions!(
         // File & Window
         NewFile,
         NewTab,
+        NewWorkspaceDoc,
+        NewWorkspaceFolder,
+        RenameActiveDocument,
+        DeleteActiveDocument,
         OpenFile,
         OpenFolder,
         SaveFile,
@@ -14,6 +18,7 @@ actions!(
         ExportHtml,
         ExportPdf,
         ExportDocx,
+        ToggleAbout,
         Quit,
         // Edit & Navigation
         Undo,
@@ -93,6 +98,7 @@ pub fn bind_keymaps(cx: &mut App) {
     let mut bindings = vec![
         // File
         KeyBinding::new(&format!("{mod_key}-n"), NewTab, None),
+        KeyBinding::new("f2", RenameActiveDocument, None),
         KeyBinding::new(&format!("{mod_key}-o"), OpenFile, None),
         KeyBinding::new(&format!("{mod_key}-shift-o"), OpenFolder, None),
         KeyBinding::new(&format!("{mod_key}-s"), SaveFile, None),
@@ -187,6 +193,11 @@ pub fn build_app_menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Tab", NewTab),
+                MenuItem::action("New Document in Workspace...", NewWorkspaceDoc),
+                MenuItem::action("New Folder in Workspace...", NewWorkspaceFolder),
+                MenuItem::action("Rename Current Document...", RenameActiveDocument),
+                MenuItem::action("Delete Current Document...", DeleteActiveDocument),
+                MenuItem::separator(),
                 MenuItem::action("Open File...", OpenFile),
                 MenuItem::action("Open Folder...", OpenFolder),
                 MenuItem::separator(),

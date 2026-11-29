@@ -4,8 +4,9 @@ pub mod watcher;
 
 pub use config::{AppConfig, SidebarTab};
 pub use file_tree::{
-    FileTreeNode, WorkspaceTree, create_folder, create_markdown_file, is_cloud_placeholder,
-    is_markdown_file, rename_entry, search_markdown_files,
+    FileTreeNode, WorkspaceTree, create_folder, create_markdown_file, delete_entry,
+    is_cloud_placeholder, is_markdown_file, next_available_folder_name,
+    next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
 };
 #[cfg(windows)]
 pub use file_tree::is_cloud_offline_attributes;
@@ -49,5 +50,42 @@ mod tests {
             assert!(is_cloud_offline_attributes(0x0040_1620)); // OFFLINE + RECALL_ON_DATA_ACCESS
             assert!(is_cloud_offline_attributes(0x0050_1620));
         }
+    }
+
+    #[test]
+    fn creates_renames_and_deletes_workspace_documents_and_folders() {
+        let base = std::env::temp_dir().join(format!("zeroview_ws_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let sub = create_folder(&base, "docs").unwrap();
+        assert!(sub.is_dir());
+
+        let f1 = create_markdown_file(&sub, "guide").unwrap();
+        assert_eq!(f1.file_name().unwrap().to_str().unwrap(), "guide.md");
+        assert!(create_markdown_file(&sub, "guide").is_err());
+
+        let f2 = create_markdown_file(&sub, "notes.markdown").unwrap();
+        assert_eq!(f2.file_name().unwrap().to_str().unwrap(), "notes.markdown");
+        assert_eq!(next_available_markdown_name(&sub, "guide"), "guide-2.md");
+
+        let renamed = rename_entry(&f1, "intro").unwrap();
+        assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "intro.md");
+        assert!(!f1.exists());
+        assert!(renamed.exists());
+        assert!(rename_entry(&renamed, "notes.markdown").is_err());
+        assert!(rename_entry(&renamed, "bad/name").is_err());
+
+        delete_entry(&renamed).unwrap();
+        assert!(!renamed.exists());
+
+        let renamed_dir = rename_entry(&sub, "guides").unwrap();
+        assert!(renamed_dir.is_dir());
+        assert!(renamed_dir.join("notes.markdown").is_file());
+
+        delete_entry(&renamed_dir).unwrap();
+        assert!(!renamed_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,11 +3,14 @@ use crate::editor_view::{EditorEvent, MarkdownEditor};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Subscription, Timer, Window, div,
-    prelude::*, px,
+    Action, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Subscription,
+    Timer, Window, div, prelude::*, px,
 };
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::{Document, FindMatch, FindOptions, ViewMode, format_open_error};
 use zeroview_export::{
@@ -15,13 +18,73 @@ use zeroview_export::{
     pandoc_available,
 };
 use zeroview_theme::{Theme, find_theme};
-use zeroview_workspace::{AppConfig, SidebarTab, WorkspaceTree, WorkspaceWatcher};
+use zeroview_workspace::{
+    AppConfig, SidebarTab, WorkspaceTree, WorkspaceWatcher, create_folder, create_markdown_file,
+    delete_entry, next_available_folder_name, next_available_markdown_name, rename_entry,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopMenuKind {
+    File,
+    Edit,
+    Paragraph,
+    Format,
+    View,
+    Theme,
+    Help,
+}
+
+impl TopMenuKind {
+    pub const ALL: &'static [Self] = &[
+        Self::File,
+        Self::Edit,
+        Self::Paragraph,
+        Self::Format,
+        Self::View,
+        Self::Theme,
+        Self::Help,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::File => "文件",
+            Self::Edit => "编辑",
+            Self::Paragraph => "段落",
+            Self::Format => "格式",
+            Self::View => "视图",
+            Self::Theme => "主题",
+            Self::Help => "帮助",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
     MainMenu,
+    TopMenu(TopMenuKind),
+    TreeContext {
+        target: PathBuf,
+        is_dir: bool,
+        is_root: bool,
+        position: Point<Pixels>,
+    },
     Themes,
     WordCount,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarInlineEdit {
+    CreateFile { parent_dir: PathBuf },
+    CreateFolder { parent_dir: PathBuf },
+    Rename { target: PathBuf, is_dir: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteConfirm {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub has_dirty_tab: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -51,8 +114,15 @@ pub struct ZeroViewApp {
     pub current_match_idx: Option<usize>,
     pub show_quick_open: bool,
     pub quick_open_input: Entity<SimpleTextInput>,
+    pub sidebar_inline_edit: Option<SidebarInlineEdit>,
+    pub sidebar_inline_input: Entity<SimpleTextInput>,
+    pub hovered_tree_path: Option<PathBuf>,
+    pub pending_delete: Option<DeleteConfirm>,
+    pub pending_focus_editor: bool,
+    pub show_about: bool,
     pub show_preferences: bool,
     pub active_popover: Option<ActivePopover>,
+    pub top_menu_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub toast: Option<ToastNotice>,
     pub is_resizing_sidebar: bool,
     pub sidebar_resize_start_x: Pixels,
@@ -86,6 +156,11 @@ impl ZeroViewApp {
             inp.apply_theme(&theme);
             inp
         });
+        let sidebar_inline_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("输入名称...", cx);
+            inp.apply_theme(&theme);
+            inp
+        });
 
         let mut workspace_tree = WorkspaceTree::default();
         let mut watcher = None;
@@ -105,6 +180,11 @@ impl ZeroViewApp {
         });
         let s3 = cx.subscribe(&quick_open_input, |_, _, _, cx| {
             cx.notify();
+        });
+        let s4 = cx.subscribe(&sidebar_inline_input, |this, _, event, cx| {
+            if let SimpleInputEvent::Submitted(_) = event {
+                this.commit_sidebar_inline_edit_with_window(None, cx);
+            }
         });
 
         let init_sidebar_progress = if config.show_sidebar { 1.0 } else { 0.0 };
@@ -126,8 +206,15 @@ impl ZeroViewApp {
             current_match_idx: None,
             show_quick_open: false,
             quick_open_input,
+            sidebar_inline_edit: None,
+            sidebar_inline_input,
+            hovered_tree_path: None,
+            pending_delete: None,
+            pending_focus_editor: false,
+            show_about: false,
             show_preferences: false,
             active_popover: None,
+            top_menu_bounds: Rc::new(RefCell::new(Vec::new())),
             toast: None,
             is_resizing_sidebar: false,
             sidebar_resize_start_x: px(0.0),
@@ -137,7 +224,7 @@ impl ZeroViewApp {
             sidebar_anim_target: init_sidebar_progress,
             sidebar_anim_started_at: None,
             focus_handle: cx.focus_handle(),
-            _subs: vec![s1, s2, s3],
+            _subs: vec![s1, s2, s3, s4],
         };
 
         for path in initial_paths {
@@ -382,14 +469,413 @@ impl ZeroViewApp {
         self.find_input.update(cx, |i, _| i.apply_theme(&theme));
         self.replace_input.update(cx, |i, _| i.apply_theme(&theme));
         self.quick_open_input.update(cx, |i, _| i.apply_theme(&theme));
+        self.sidebar_inline_input
+            .update(cx, |i, _| i.apply_theme(&theme));
         cx.notify();
     }
 
     pub fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
-        if self.active_popover == Some(target) {
+        if self.active_popover.as_ref() == Some(&target) {
             self.active_popover = None;
         } else {
             self.active_popover = Some(target);
+        }
+        cx.notify();
+    }
+
+    pub fn open_tree_context_menu(
+        &mut self,
+        target: PathBuf,
+        is_dir: bool,
+        is_root: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = Some(ActivePopover::TreeContext {
+            target,
+            is_dir,
+            is_root,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn dispatch_editor_action<A: Action>(
+        &mut self,
+        action: A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        if let Some(ed) = self.active_editor() {
+            let fh = ed.read(cx).focus_handle.clone();
+            window.focus(&fh);
+            fh.dispatch_action(&action, window, &mut *cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_builtin_readme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.read(cx).doc.virtual_title.as_deref() == Some("README.md"))
+        {
+            self.switch_tab(ix, window, cx);
+            return;
+        }
+        let doc = Document::new(self.alloc_doc_id(), BUILTIN_README_MD, None)
+            .with_virtual_title("README.md");
+        self.push_tab(doc, cx);
+        self.focus_active_editor(window, cx);
+    }
+
+    fn ensure_files_sidebar_visible(&mut self, cx: &mut Context<Self>) {
+        if !self.config.show_sidebar {
+            self.set_sidebar_open(true);
+        }
+        self.config.sidebar_tab = SidebarTab::Files;
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn workspace_create_target_dir(&self, cx: &App) -> Option<PathBuf> {
+        let root = self.workspace_tree.root.as_ref()?;
+        if let Some(parent) = self
+            .active_editor()
+            .and_then(|e| e.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+        {
+            if parent.starts_with(root) && parent.is_dir() {
+                return Some(parent);
+            }
+        }
+        Some(root.clone())
+    }
+
+    pub fn start_create_doc_in_dir(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        self.ensure_files_sidebar_visible(cx);
+        self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        self.workspace_tree.refresh();
+
+        let default_name = next_available_markdown_name(&parent_dir, "Note");
+        let stem_len = default_name
+            .strip_suffix(".md")
+            .map(|s| s.len())
+            .unwrap_or(default_name.len());
+        self.sidebar_inline_input.update(cx, |inp, cx| {
+            inp.set_text_selected(default_name, Some(stem_len), cx);
+        });
+        self.sidebar_inline_edit = Some(SidebarInlineEdit::CreateFile { parent_dir });
+        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        cx.notify();
+    }
+
+    pub fn start_create_folder_in_dir(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        self.ensure_files_sidebar_visible(cx);
+        self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        self.workspace_tree.refresh();
+
+        let default_name = next_available_folder_name(&parent_dir, "新建文件夹");
+        self.sidebar_inline_input.update(cx, |inp, cx| {
+            inp.set_text_selected(default_name, None, cx);
+        });
+        self.sidebar_inline_edit = Some(SidebarInlineEdit::CreateFolder { parent_dir });
+        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        cx.notify();
+    }
+
+    pub fn start_rename_entry(
+        &mut self,
+        target: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        if self.workspace_tree.root.as_ref() == Some(&target) {
+            self.notify_toast("不支持重命名当前工作区根目录", cx);
+            return;
+        }
+        self.ensure_files_sidebar_visible(cx);
+        let cur_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let select_end = if !is_dir {
+            target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.len())
+        } else {
+            None
+        };
+        self.sidebar_inline_input.update(cx, |inp, cx| {
+            inp.set_text_selected(cur_name, select_end, cx);
+        });
+        self.sidebar_inline_edit = Some(SidebarInlineEdit::Rename { target, is_dir });
+        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        cx.notify();
+    }
+
+    pub fn cancel_sidebar_inline_edit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_inline_edit.take().is_some() {
+            if let Some(w) = window {
+                self.focus_active_editor(w, cx);
+            } else {
+                self.pending_focus_editor = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn commit_sidebar_inline_edit_with_window(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.sidebar_inline_edit.clone() else {
+            return;
+        };
+        let raw_name = self.sidebar_inline_input.read(cx).text().to_string();
+        if raw_name.trim().is_empty() {
+            self.notify_error_toast("名称不能为空", cx);
+            return;
+        }
+
+        match edit {
+            SidebarInlineEdit::CreateFile { parent_dir } => {
+                match create_markdown_file(&parent_dir, &raw_name) {
+                    Ok(path) => {
+                        self.sidebar_inline_edit = None;
+                        self.workspace_tree.expanded_dirs.insert(parent_dir);
+                        self.workspace_tree.refresh();
+                        self.open_path_no_window(path.clone(), cx);
+                        if let Some(w) = window {
+                            self.focus_active_editor(w, cx);
+                        } else {
+                            self.pending_focus_editor = true;
+                        }
+                        let file_label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("文档");
+                        self.notify_toast(format!("已新建文档 {file_label}"), cx);
+                    }
+                    Err(err) => {
+                        self.notify_error_toast(format!("新建文档失败: {err}"), cx);
+                    }
+                }
+            }
+            SidebarInlineEdit::CreateFolder { parent_dir } => {
+                match create_folder(&parent_dir, &raw_name) {
+                    Ok(dir_path) => {
+                        self.sidebar_inline_edit = None;
+                        self.workspace_tree.expanded_dirs.insert(parent_dir);
+                        self.workspace_tree.expanded_dirs.insert(dir_path.clone());
+                        self.workspace_tree.refresh();
+                        if let Some(w) = window {
+                            self.focus_active_editor(w, cx);
+                        } else {
+                            self.pending_focus_editor = true;
+                        }
+                        let dir_label = dir_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("文件夹");
+                        self.notify_toast(format!("已新建文件夹 {dir_label}"), cx);
+                    }
+                    Err(err) => {
+                        self.notify_error_toast(format!("新建文件夹失败: {err}"), cx);
+                    }
+                }
+            }
+            SidebarInlineEdit::Rename { target, is_dir } => {
+                match rename_entry(&target, &raw_name) {
+                    Ok(dest) => {
+                        self.sidebar_inline_edit = None;
+                        self.sync_paths_after_rename(&target, &dest, is_dir, cx);
+                        self.workspace_tree.refresh();
+                        if let Some(w) = window {
+                            self.focus_active_editor(w, cx);
+                        } else {
+                            self.pending_focus_editor = true;
+                        }
+                        let new_label = dest
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("文件");
+                        self.notify_toast(format!("已重命名为 {new_label}"), cx);
+                    }
+                    Err(err) => {
+                        self.notify_error_toast(format!("重命名失败: {err}"), cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_paths_after_rename(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_dir {
+            let old_dirs: Vec<PathBuf> = self.workspace_tree.expanded_dirs.iter().cloned().collect();
+            let mut next_dirs = HashSet::new();
+            for dir in old_dirs {
+                if let Ok(rel) = dir.strip_prefix(from) {
+                    next_dirs.insert(to.join(rel));
+                } else {
+                    next_dirs.insert(dir);
+                }
+            }
+            self.workspace_tree.expanded_dirs = next_dirs;
+        }
+
+        for tab in &self.tabs {
+            tab.update(cx, |ed, cx| {
+                let updated = ed.doc.path.as_ref().and_then(|cur| {
+                    if !is_dir && cur == from {
+                        Some(to.to_path_buf())
+                    } else if is_dir {
+                        cur.strip_prefix(from).ok().map(|rel| to.join(rel))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(new_path) = updated {
+                    ed.doc.path = Some(new_path);
+                    cx.notify();
+                }
+            });
+        }
+
+        for recent in &mut self.config.recent_files {
+            if !is_dir && recent == from {
+                *recent = to.to_path_buf();
+            } else if is_dir {
+                if let Ok(rel) = recent.strip_prefix(from) {
+                    *recent = to.join(rel);
+                }
+            }
+        }
+        let _ = self.config.save();
+    }
+
+    pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        self.active_popover = None;
+        if self.workspace_tree.root.as_ref() == Some(&target) {
+            self.notify_toast("不支持删除工作区根目录", cx);
+            return;
+        }
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("文档")
+            .to_string();
+        let has_dirty_tab = self.tabs.iter().any(|tab| {
+            let doc = &tab.read(cx).doc;
+            doc.dirty
+                && doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| if is_dir { p.starts_with(&target) } else { p == &target })
+        });
+        self.pending_delete = Some(DeleteConfirm {
+            path: target,
+            name,
+            is_dir,
+            has_dirty_tab,
+        });
+        cx.notify();
+    }
+
+    pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.pending_delete.take() else {
+            return;
+        };
+        match delete_entry(&confirm.path) {
+            Ok(()) => {
+                if self
+                    .sidebar_inline_edit
+                    .as_ref()
+                    .is_some_and(|e| match e {
+                        SidebarInlineEdit::CreateFile { parent_dir }
+                        | SidebarInlineEdit::CreateFolder { parent_dir } => {
+                            parent_dir.starts_with(&confirm.path)
+                        }
+                        SidebarInlineEdit::Rename { target, .. } => {
+                            target.starts_with(&confirm.path)
+                        }
+                    })
+                {
+                    self.sidebar_inline_edit = None;
+                }
+                if confirm.is_dir {
+                    self.workspace_tree
+                        .expanded_dirs
+                        .retain(|d| !d.starts_with(&confirm.path));
+                }
+
+                let mut ix = self.tabs.len();
+                while ix > 0 {
+                    ix -= 1;
+                    let matches = self.tabs[ix].read(cx).doc.path.as_ref().is_some_and(|p| {
+                        if confirm.is_dir {
+                            p.starts_with(&confirm.path)
+                        } else {
+                            p == &confirm.path
+                        }
+                    });
+                    if matches {
+                        self.tabs.remove(ix);
+                        if ix < self.active_tab {
+                            self.active_tab = self.active_tab.saturating_sub(1);
+                        }
+                    }
+                }
+                if self.tabs.is_empty() {
+                    let doc = Document::new(self.alloc_doc_id(), "", None);
+                    self.push_tab(doc, cx);
+                } else if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
+
+                self.config.recent_files.retain(|p| {
+                    if confirm.is_dir {
+                        !p.starts_with(&confirm.path)
+                    } else {
+                        p != &confirm.path
+                    }
+                });
+                let _ = self.config.save();
+                self.workspace_tree.refresh();
+                self.focus_active_editor(window, cx);
+                self.notify_toast(format!("已删除 {}", confirm.name), cx);
+            }
+            Err(err) => {
+                self.notify_error_toast(format!("删除失败: {err}"), cx);
+            }
         }
         cx.notify();
     }
@@ -927,6 +1413,73 @@ impl ZeroViewApp {
     fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
         self.new_empty_tab(window, cx);
     }
+    fn on_new_workspace_doc(
+        &mut self,
+        _: &NewWorkspaceDoc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = self.workspace_create_target_dir(cx) {
+            self.start_create_doc_in_dir(dir, window, cx);
+        } else {
+            self.prompt_open_folder(window, cx);
+            self.notify_toast("请先打开一个文件夹后再在文件夹内新建文档", cx);
+        }
+    }
+    fn on_new_workspace_folder(
+        &mut self,
+        _: &NewWorkspaceFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = self.workspace_create_target_dir(cx) {
+            self.start_create_folder_in_dir(dir, window, cx);
+        } else {
+            self.prompt_open_folder(window, cx);
+            self.notify_toast("请先打开一个文件夹", cx);
+        }
+    }
+    fn on_rename_active_doc(
+        &mut self,
+        _: &RenameActiveDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_inline_edit.is_some() {
+            return;
+        }
+        let Some(path) = self.active_editor().and_then(|e| e.read(cx).doc.path.clone()) else {
+            self.notify_toast("当前文档尚未保存到磁盘，请先使用“另存为”", cx);
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if self.workspace_tree.root.as_ref().is_some_and(|r| path.starts_with(r)) {
+                self.workspace_tree
+                    .expanded_dirs
+                    .insert(parent.to_path_buf());
+                self.workspace_tree.refresh();
+            } else {
+                self.set_workspace_root(parent.to_path_buf(), cx);
+            }
+        }
+        self.start_rename_entry(path, false, window, cx);
+    }
+    fn on_delete_active_doc(
+        &mut self,
+        _: &DeleteActiveDocument,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_editor().and_then(|e| e.read(cx).doc.path.clone()) else {
+            self.notify_toast("未保存的临时文档无磁盘文件可删除", cx);
+            return;
+        };
+        self.request_delete_entry(path, false, cx);
+    }
+    fn on_toggle_about(&mut self, _: &ToggleAbout, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_about = !self.show_about;
+        cx.notify();
+    }
     fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_open_file(window, cx);
     }
@@ -964,19 +1517,19 @@ impl ZeroViewApp {
         self.show_preferences = !self.show_preferences;
         cx.notify();
     }
-    fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         let _ = self.config.save();
         cx.notify();
     }
-    fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Outline;
         let _ = self.config.save();
         cx.notify();
     }
-    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
         for t in &self.tabs {
             t.update(cx, |e, cx| {
                 e.zoom_scale = (e.zoom_scale + 0.1).min(2.0);
@@ -984,7 +1537,7 @@ impl ZeroViewApp {
             });
         }
     }
-    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
         for t in &self.tabs {
             t.update(cx, |e, cx| {
                 e.zoom_scale = (e.zoom_scale - 0.1).max(0.7);
@@ -992,7 +1545,7 @@ impl ZeroViewApp {
             });
         }
     }
-    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         for t in &self.tabs {
             t.update(cx, |e, cx| {
                 e.zoom_scale = 1.0;
@@ -1001,11 +1554,19 @@ impl ZeroViewApp {
         }
     }
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_quick_open {
+        if self.pending_delete.is_some() {
+            self.pending_delete = None;
+            self.focus_active_editor(window, cx);
+        } else if self.sidebar_inline_edit.is_some() {
+            self.cancel_sidebar_inline_edit(Some(window), cx);
+        } else if self.show_quick_open {
             self.show_quick_open = false;
             self.focus_active_editor(window, cx);
         } else if self.show_preferences {
             self.show_preferences = false;
+            self.focus_active_editor(window, cx);
+        } else if self.show_about {
+            self.show_about = false;
             self.focus_active_editor(window, cx);
         } else if self.active_popover.is_some() {
             self.active_popover = None;
@@ -1039,6 +1600,10 @@ impl Focusable for ZeroViewApp {
 
 impl Render for ZeroViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus_editor {
+            self.pending_focus_editor = false;
+            self.focus_active_editor(window, cx);
+        }
         let sb_progress = self.step_sidebar_animation(window);
         let full_sb_w = self.sidebar_width_clamped(window);
         let visible_sb_w = full_sb_w * sb_progress;
@@ -1113,6 +1678,10 @@ impl Render for ZeroViewApp {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_new_workspace_doc))
+            .on_action(cx.listener(Self::on_new_workspace_folder))
+            .on_action(cx.listener(Self::on_rename_active_doc))
+            .on_action(cx.listener(Self::on_delete_active_doc))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_save_file))
@@ -1121,6 +1690,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::export_html_action))
             .on_action(cx.listener(Self::export_pdf_action))
             .on_action(cx.listener(Self::on_export_docx))
+            .on_action(cx.listener(Self::on_toggle_about))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_replace))
             .on_action(cx.listener(Self::on_quick_open))
