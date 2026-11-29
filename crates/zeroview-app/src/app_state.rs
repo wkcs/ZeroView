@@ -227,9 +227,16 @@ impl ZeroViewApp {
             inp
         });
 
+        // 双击 .md 等文件关联启动（或命令行只传了文件）时，不恢复上次的目录，
+        // 避免顺带展开一个与本次打开无关的目录树；此时侧栏保持空白占位。
+        let restore_last_workspace = initial_paths.is_empty();
         let mut workspace_tree = WorkspaceTree::default();
         let mut watcher = None;
-        if let Some(root) = config.last_workspace.clone().filter(|p| p.is_dir()) {
+        if let Some(root) = config
+            .last_workspace
+            .clone()
+            .filter(|p| restore_last_workspace && p.is_dir())
+        {
             workspace_tree.set_root(root.clone());
             watcher = WorkspaceWatcher::watch(&root).ok();
         }
