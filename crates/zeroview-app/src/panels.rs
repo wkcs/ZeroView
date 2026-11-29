@@ -5,8 +5,11 @@ use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
     Action, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Window, WindowControlArea, anchored, div, point, prelude::*, px,
+    MouseDownEvent, Window, anchored, div, point, prelude::*, px,
 };
+// 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
+#[cfg(target_os = "windows")]
+use gpui::WindowControlArea;
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
 use zeroview_theme::all_themes;
@@ -134,9 +137,10 @@ impl ZeroViewApp {
             .text_color(c.text_secondary.gpui())
             .child(div().truncate().child(doc_title));
 
-        // macOS：标题绝对定位到整条标题栏的中线，不再被左侧菜单宽度挤偏；
-        // 它排在拖拽区之下，拖动标题的文字仍然由拖拽区处理。
-        #[cfg(target_os = "macos")]
+        // 标题绝对定位到整条标题栏的中线。若让它参与 flex 布局，居中基准会是
+        // 「菜单右边缘 → 右侧窗口按钮左边缘」这段剩余空间，左右两侧宽度不等
+        // （菜单比窗口按钮宽）时标题就会整体偏移。
+        // 它排在拖拽区之下绘制，拖动标题文字仍由下层拖拽区处理。
         let centered_title = div()
             .absolute()
             .inset_0()
@@ -145,34 +149,12 @@ impl ZeroViewApp {
             .justify_center()
             .child(title_text);
 
-        // 其他平台：标题放在菜单与右侧窗口按钮之间参与布局，点击可拖动窗口。
-        #[cfg(not(target_os = "macos"))]
-        let inline_title = {
-            #[cfg(target_os = "windows")]
-            {
-                title_text.window_control_area(WindowControlArea::Drag)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                title_text.on_mouse_down(MouseButton::Left, |ev, window, _| {
-                    if ev.click_count >= 2 {
-                        window.zoom_window();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-            }
-        };
-
-        #[cfg(target_os = "macos")]
-        let bar = bar.child(centered_title);
-        let bar = bar.child(menu_group).child(drag_region("drag-left"));
-        #[cfg(not(target_os = "macos"))]
-        let bar = bar.child(inline_title);
-        #[cfg(target_os = "macos")]
-        let bar = bar.child(drag_region("drag-right"));
-        #[cfg(not(target_os = "macos"))]
-        let mut bar = bar.child(drag_region("drag-right"));
+        // 标题移出布局后，菜单右侧到标题栏末尾合成一块拖拽区即可。
+        #[allow(unused_mut)]
+        let mut bar = bar
+            .child(centered_title)
+            .child(menu_group)
+            .child(drag_region("drag"));
 
         #[cfg(not(target_os = "macos"))]
         {
