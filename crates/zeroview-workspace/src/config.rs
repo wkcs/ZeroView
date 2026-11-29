@@ -41,7 +41,8 @@ impl Default for AppConfig {
             font_size: 16.0,
             line_height: 1.65,
             content_max_width: 860.0,
-            auto_save: true,
+            // 默认手动保存，以保证标签页能显示未保存标记并在关闭时提示保存。
+            auto_save: false,
             focus_mode: false,
             typewriter_mode: false,
             show_sidebar: true,

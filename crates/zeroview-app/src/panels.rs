@@ -1,5 +1,5 @@
 use crate::actions::*;
-use crate::app_state::{ActivePopover, TopMenuKind, ZeroViewApp};
+use crate::app_state::{ActivePopover, CloseConfirm, CloseScope, TopMenuKind, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{
@@ -247,7 +247,8 @@ impl ZeroViewApp {
             #[cfg(target_os = "windows")]
             let close_btn = close_btn.window_control_area(WindowControlArea::Close);
             #[cfg(not(target_os = "windows"))]
-            let close_btn = close_btn.on_click(|_, window, _| window.remove_window());
+            let close_btn =
+                close_btn.on_click(cx.listener(|this, _, _, cx| this.request_quit(cx)));
 
             bar = bar.child(
                 div()
@@ -348,11 +349,24 @@ impl ZeroViewApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_tab(ix, window, cx);
                     }))
-                    .child(if dirty {
-                        format!("{title} •")
-                    } else {
-                        title
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(title)
+                            // 未保存修改用小圆点标识，保存后自动消失。
+                            .when(dirty, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(c.accent.gpui()),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .id(("tab-close", ix))
@@ -1241,6 +1255,9 @@ impl ZeroViewApp {
             .when_some(self.pending_delete.as_ref(), |d, confirm| {
                 d.child(self.render_delete_confirm_modal(confirm, cx))
             })
+            .when_some(self.pending_close.as_ref(), |d, confirm| {
+                d.child(self.render_close_confirm_modal(confirm, cx))
+            })
             .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
     }
 
@@ -1562,8 +1579,8 @@ impl ZeroViewApp {
                         this.show_preferences = true;
                         cx.notify();
                     }))
-                    .child(self.menu_entry("tm-quit", Some(UiIcon::Close), "退出 ZeroView", "Ctrl+Q", false, cx, |_, _, cx| {
-                        cx.quit();
+                    .child(self.menu_entry("tm-quit", Some(UiIcon::Close), "退出 ZeroView", "Ctrl+Q", false, cx, |this, _, cx| {
+                        this.request_quit(cx);
                     }))
             }
             TopMenuKind::Edit => self
@@ -2062,6 +2079,180 @@ impl ZeroViewApp {
                                         this.confirm_delete_entry(w, cx);
                                     }))
                                     .child("确认删除"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_close_confirm_modal(
+        &self,
+        confirm: &CloseConfirm,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let is_quit = matches!(confirm.scope, CloseScope::Quit);
+        let action_label = if is_quit { "退出" } else { "关闭" };
+        let count = confirm.titles.len();
+        let desc = if count > 1 {
+            format!("有 {count} 个文档存在尚未保存的修改。是否保存后再{action_label}？")
+        } else {
+            format!(
+                "文档 “{}” 存在尚未保存的修改。是否保存后再{action_label}？",
+                confirm.titles.first().cloned().unwrap_or_default()
+            )
+        };
+        let names: Vec<String> = confirm.titles.iter().take(5).cloned().collect();
+
+        div()
+            .id("close-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.28))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
+                this.cancel_pending_close(w, cx);
+            }))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .p_5()
+                    .rounded(px(8.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(c.border.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.text_primary.gpui())
+                                    .child(ui_icon(UiIcon::Save, 16.0, c.accent.gpui()))
+                                    .child("保存修改？"),
+                            )
+                            .child(self.icon_btn(
+                                "close-prompt-x",
+                                UiIcon::Close,
+                                12.5,
+                                cx,
+                                |this, cx| {
+                                    this.pending_close = None;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text_primary.gpui())
+                                    .child(desc),
+                            )
+                            .child(
+                                div().text_color(c.text_muted.gpui()).child(if is_quit {
+                                    "选择“不保存”将丢弃这些文档的修改。"
+                                } else {
+                                    "选择“不保存”将丢弃该文档的修改。"
+                                }),
+                            )
+                            .when(!names.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .mt_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .bg(c.editor_bg.gpui())
+                                        .border_1()
+                                        .border_color(c.border_subtle.gpui())
+                                        .text_color(c.text_muted.gpui())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(names.into_iter().map(|n| {
+                                            div().truncate().child(n)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("close-prompt-cancel")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(c.border.gpui())
+                                    .text_xs()
+                                    .text_color(c.text_primary.gpui())
+                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.cancel_pending_close(w, cx);
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-prompt-discard")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .text_xs()
+                                    .text_color(c.text_muted.gpui())
+                                    .hover(|s| {
+                                        s.bg(c.border_subtle.gpui())
+                                            .text_color(c.text_primary.gpui())
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.confirm_close_discard(w, cx);
+                                    }))
+                                    .child("不保存"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-prompt-save")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .bg(c.accent.gpui())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.confirm_close_save(w, cx);
+                                    }))
+                                    .child(format!("保存并{action_label}")),
                             ),
                     ),
             )

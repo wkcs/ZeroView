@@ -93,6 +93,28 @@ pub struct DeleteConfirm {
     pub has_dirty_tab: bool,
 }
 
+/// 关闭范围：单个标签页或整个应用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseScope {
+    Tab(usize),
+    Quit,
+}
+
+/// 关闭未保存文档前的确认信息。
+#[derive(Debug, Clone)]
+pub struct CloseConfirm {
+    pub scope: CloseScope,
+    pub titles: Vec<String>,
+}
+
+/// 另存为成功后需要继续执行的收尾动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveAfter {
+    Nothing,
+    CloseTab,
+    Quit,
+}
+
 #[derive(Debug, Clone)]
 pub struct SidebarDragEntry {
     pub path: PathBuf,
@@ -156,6 +178,7 @@ pub struct ZeroViewApp {
     pub hovered_tree_path: Option<PathBuf>,
     pub selected_tree_dir: Option<PathBuf>,
     pub pending_delete: Option<DeleteConfirm>,
+    pub pending_close: Option<CloseConfirm>,
     pub pending_focus_editor: bool,
     pub show_about: bool,
     pub show_preferences: bool,
@@ -250,6 +273,7 @@ impl ZeroViewApp {
             hovered_tree_path: None,
             selected_tree_dir: None,
             pending_delete: None,
+            pending_close: None,
             pending_focus_editor: false,
             show_about: false,
             show_preferences: false,
@@ -310,6 +334,13 @@ impl ZeroViewApp {
             })
             .detach();
 
+        // 点击窗口关闭按钮 / Alt+F4 时先检查未保存的修改，由弹窗决定是否继续关闭。
+        let weak_self = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| match weak_self.upgrade() {
+            Some(entity) => entity.update(cx, |this, cx| this.should_allow_window_close(cx)),
+            None => true,
+        });
+
         app
     }
 
@@ -327,13 +358,19 @@ impl ZeroViewApp {
             }
         }
 
-        if self.config.auto_save {
+        // 关闭确认弹窗显示期间暂停自动保存，避免弹窗内容与实际状态不一致。
+        if self.config.auto_save && self.pending_close.is_none() {
+            let mut saved_any = false;
             for tab in &self.tabs {
                 tab.update(cx, |ed, _| {
-                    if ed.doc.dirty && ed.doc.path.is_some() {
-                        let _ = ed.doc.save();
+                    if ed.doc.dirty && ed.doc.path.is_some() && ed.doc.save().is_ok() {
+                        saved_any = true;
                     }
                 });
+            }
+            if saved_any {
+                // 自动保存后需要重绘，标签页上的未保存圆点才会消失。
+                cx.notify();
             }
         }
 
@@ -417,7 +454,25 @@ impl ZeroViewApp {
         }
     }
 
+    /// 关闭标签页：存在未保存修改时先弹出保存确认。
     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[ix].read(cx).doc.dirty {
+            let title = self.tabs[ix].read(cx).doc.title();
+            self.active_popover = None;
+            self.pending_close = Some(CloseConfirm {
+                scope: CloseScope::Tab(ix),
+                titles: vec![title],
+            });
+            cx.notify();
+            return;
+        }
+        self.close_tab_now(ix, window, cx);
+    }
+
+    fn close_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
@@ -435,6 +490,119 @@ impl ZeroViewApp {
         }
         self.focus_active_editor(window, cx);
         cx.notify();
+    }
+
+    // --- 关闭与退出时的保存确认 ---
+
+    /// 收集所有存在未保存修改的标签页。
+    fn dirty_tab_indices(&self, cx: &App) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.read(cx).doc.dirty)
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    fn build_close_confirm(&self, scope: CloseScope, cx: &App) -> CloseConfirm {
+        let titles = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.read(cx).doc.dirty)
+            .map(|tab| tab.read(cx).doc.title())
+            .collect();
+        CloseConfirm { scope, titles }
+    }
+
+    /// 退出整个应用（菜单 / Ctrl+Q）：有未保存修改时先询问。
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() {
+            return;
+        }
+        if self.dirty_tab_indices(cx).is_empty() {
+            cx.quit();
+            return;
+        }
+        self.active_popover = None;
+        self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
+        cx.notify();
+    }
+
+    /// 由 `on_window_should_close` 调用：返回 false 可阻止窗口关闭。
+    pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_close.is_some() {
+            return false;
+        }
+        if self.dirty_tab_indices(cx).is_empty() {
+            return true;
+        }
+        self.active_popover = None;
+        self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
+        cx.notify();
+        false
+    }
+
+    pub fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = None;
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// “保存并关闭 / 保存并退出”。
+    pub fn confirm_close_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.pending_close.clone() else {
+            return;
+        };
+        self.pending_close = None;
+        match confirm.scope {
+            CloseScope::Tab(ix) if ix < self.tabs.len() => {
+                let ed = self.tabs[ix].clone();
+                if ed.read(cx).doc.path.is_some() {
+                    match ed.update(cx, |e, _| e.doc.save()) {
+                        Ok(()) => self.close_tab_now(ix, window, cx),
+                        Err(err) => self.notify_error_toast(format!("保存失败：{err}"), cx),
+                    }
+                } else {
+                    // 未命名的文档先另存为，保存成功后再关闭。
+                    self.save_tab_as_then(ix, SaveAfter::CloseTab, window, cx);
+                }
+            }
+            CloseScope::Tab(_) => {}
+            CloseScope::Quit => self.save_dirty_then_quit(window, cx),
+        }
+    }
+
+    /// “不保存”。
+    pub fn confirm_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.pending_close.take() else {
+            return;
+        };
+        match confirm.scope {
+            CloseScope::Tab(ix) if ix < self.tabs.len() => self.close_tab_now(ix, window, cx),
+            CloseScope::Tab(_) => {}
+            CloseScope::Quit => cx.quit(),
+        }
+    }
+
+    /// 退出前保存所有脏文档；未命名的文档逐个弹出另存为。
+    fn save_dirty_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for ix in self.dirty_tab_indices(cx) {
+            let ed = self.tabs[ix].clone();
+            if ed.read(cx).doc.path.is_some() {
+                if let Err(err) = ed.update(cx, |e, _| e.doc.save()) {
+                    self.notify_error_toast(format!("保存失败：{err}"), cx);
+                    return;
+                }
+            }
+        }
+        let unnamed = self
+            .dirty_tab_indices(cx)
+            .into_iter()
+            .find(|ix| self.tabs[*ix].read(cx).doc.path.is_none());
+        match unnamed {
+            Some(ix) => self.save_tab_as_then(ix, SaveAfter::Quit, window, cx),
+            None => cx.quit(),
+        }
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -646,6 +814,7 @@ impl ZeroViewApp {
             || self.show_quick_open
             || self.show_preferences
             || self.pending_delete.is_some()
+            || self.pending_close.is_some()
             || self.show_about
     }
 
@@ -1095,7 +1264,19 @@ impl ZeroViewApp {
     }
 
     pub fn prompt_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ed) = self.active_editor() else {
+        let ix = self.active_tab;
+        self.save_tab_as_then(ix, SaveAfter::Nothing, window, cx);
+    }
+
+    /// 为指定标签页弹出另存为对话框，保存成功后继续执行 `after`。
+    fn save_tab_as_then(
+        &mut self,
+        ix: usize,
+        after: SaveAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.tabs.get(ix).cloned() else {
             return;
         };
         let (dir, title) = {
@@ -1122,7 +1303,7 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
-                    let _ = cx.update(|_, cx| {
+                    let _ = cx.update(|window, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| {
                                 let res = ed.update(cx, |e, _| e.doc.save_as(dest.clone()));
@@ -1132,9 +1313,10 @@ impl ZeroViewApp {
                                         let _ = this.config.save();
                                         this.workspace_tree.refresh();
                                         this.notify_toast(format!("Saved {}", dest.display()), cx);
+                                        this.run_save_after(ix, after, window, cx);
                                     }
                                     Err(err) => {
-                                        this.notify_toast(format!("Save failed: {err}"), cx)
+                                        this.notify_error_toast(format!("Save failed: {err}"), cx)
                                     }
                                 }
                             });
@@ -1143,6 +1325,24 @@ impl ZeroViewApp {
                 }
             })
             .detach();
+    }
+
+    fn run_save_after(
+        &mut self,
+        ix: usize,
+        after: SaveAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match after {
+            SaveAfter::Nothing => {}
+            SaveAfter::CloseTab => {
+                if ix < self.tabs.len() {
+                    self.close_tab_now(ix, window, cx);
+                }
+            }
+            SaveAfter::Quit => self.save_dirty_then_quit(window, cx),
+        }
     }
 
     // --- Export Actions ---
@@ -1633,6 +1833,9 @@ impl ZeroViewApp {
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab(self.active_tab, window, cx);
     }
+    fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(cx);
+    }
     fn on_export_docx(&mut self, _: &ExportDocx, window: &mut Window, cx: &mut Context<Self>) {
         self.export_pandoc_format(PandocFormat::Docx, window, cx);
     }
@@ -1692,7 +1895,10 @@ impl ZeroViewApp {
         }
     }
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_delete.is_some() {
+        if self.pending_close.is_some() {
+            self.pending_close = None;
+            self.focus_active_editor(window, cx);
+        } else if self.pending_delete.is_some() {
             self.pending_delete = None;
             self.focus_active_editor(window, cx);
         } else if self.sidebar_inline_edit.is_some() {
@@ -1836,6 +2042,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_as))
             .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::export_html_action))
             .on_action(cx.listener(Self::export_pdf_action))
             .on_action(cx.listener(Self::on_export_docx))
