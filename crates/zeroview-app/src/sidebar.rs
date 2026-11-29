@@ -2,6 +2,7 @@ use crate::actions::ToggleSidebar;
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
+use crate::ui_scale;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Window, div, prelude::*, px,
@@ -79,7 +80,7 @@ impl ZeroViewApp {
         // Typora-style 50/50 Files & Outline tab bar with clean underline
         let header = div()
             .w_full()
-            .h(px(36.0))
+            .h(ui_scale::metric(36.0))
             .flex_shrink_0()
             .flex()
             .flex_row()
@@ -666,8 +667,8 @@ impl ZeroViewApp {
                                 div()
                                     .id(id)
                                     .group(id)
-                                    .w(px(24.0))
-                                    .h(px(22.0))
+                                    .w(ui_scale::metric(24.0))
+                                    .h(ui_scale::metric(22.0))
                                     .rounded(px(4.0))
                                     .flex()
                                     .items_center()
@@ -693,7 +694,7 @@ impl ZeroViewApp {
                             let footer_accent_soft = c.accent_soft.gpui();
 
                             div()
-                                .h(px(32.0))
+                                .h(ui_scale::metric(32.0))
                                 .px_2p5()
                                 .border_t_1()
                                 .border_color(c.border_subtle.gpui())
@@ -989,8 +990,8 @@ impl ZeroViewApp {
                     .child(
                         div()
                             .id("sb-inline-ok")
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(ui_scale::metric(18.0))
+                            .h(ui_scale::metric(18.0))
                             .rounded(px(3.0))
                             .flex()
                             .items_center()
@@ -1008,8 +1009,8 @@ impl ZeroViewApp {
                     .child(
                         div()
                             .id("sb-inline-cancel")
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(ui_scale::metric(18.0))
+                            .h(ui_scale::metric(18.0))
                             .rounded(px(3.0))
                             .flex()
                             .items_center()

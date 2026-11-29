@@ -12,6 +12,7 @@ mod sidebar;
 mod syntax;
 mod text_input;
 mod theme_ext;
+mod ui_scale;
 
 use actions::{Quit, bind_keymaps, build_app_menus};
 use app_state::ZeroViewApp;
@@ -58,6 +59,8 @@ fn main() {
                 .expect("failed to open ZeroView window");
 
             let _ = window.update(cx, |app, window, cx| {
+                // 自绘 UI 的标签尺寸基于 rem，macOS 上按系统字号整体放大。
+                window.set_rem_size(ui_scale::rem_size());
                 app.focus_active_editor(window, cx);
                 cx.activate(true);
             });

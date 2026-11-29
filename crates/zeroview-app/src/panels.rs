@@ -2,6 +2,7 @@ use crate::actions::*;
 use crate::app_state::{ActivePopover, CloseConfirm, CloseScope, TopMenuKind, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
+use crate::ui_scale;
 use gpui::{
     Action, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Window, WindowControlArea, anchored, div, point, prelude::*, px,
@@ -50,7 +51,7 @@ impl ZeroViewApp {
             _ => None,
         };
 
-        let mut bar = div()
+        let bar = div()
             .id("titlebar")
             .w_full()
             .h(px(32.0))
@@ -60,95 +61,118 @@ impl ZeroViewApp {
             .border_color(c.border_subtle.gpui())
             .flex()
             .flex_row()
+            .items_center();
+
+        let menu_group = div()
+            // macOS 左侧让出红黄绿按钮的位置。
+            .ml(px(if cfg!(target_os = "macos") { 72.0 } else { 6.0 }))
+            .h_full()
+            .flex()
+            .flex_row()
             .items_center()
-            .pl(px(if cfg!(target_os = "macos") { 72.0 } else { 6.0 }))
-            .child(
-                div()
-                    .h_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .min_w_0()
-                    .overflow_x_hidden()
-                    .on_children_prepainted(move |bounds, _, _| {
-                        *menu_bounds_ref.borrow_mut() = bounds;
-                    })
-                    .children(TopMenuKind::ALL.iter().enumerate().map(|(ix, &kind)| {
-                        let is_open = active_top_menu == Some(kind);
-                        div()
-                            .id(("tb-menu", ix))
-                            .px_2()
-                            .h(px(23.0))
-                            .rounded(px(4.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(if is_open {
-                                c.accent_soft.gpui()
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .text_color(if is_open {
-                                c.accent.gpui()
-                            } else {
-                                c.text_secondary.gpui()
-                            })
-                            .hover(|s| {
-                                s.bg(c.border_subtle.gpui())
-                                    .text_color(c.text_primary.gpui())
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_popover(ActivePopover::TopMenu(kind), cx);
-                            }))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered
-                                    && matches!(
-                                        this.active_popover,
-                                        Some(ActivePopover::TopMenu(cur)) if cur != kind
-                                    )
-                                {
-                                    this.active_popover = Some(ActivePopover::TopMenu(kind));
-                                    cx.notify();
-                                }
-                            }))
-                            .child(kind.label())
-                    })),
-            )
-            .child(drag_region("drag-left"))
-            .child({
-                let title_el = div()
-                    .id("tb-title")
-                    .px_2()
-                    .h_full()
-                    .min_w_0()
-                    .max_w(px(320.0))
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.text_secondary.gpui())
-                    .child(div().truncate().child(doc_title));
-                #[cfg(target_os = "windows")]
-                {
-                    title_el.window_control_area(WindowControlArea::Drag)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    title_el.on_mouse_down(MouseButton::Left, |ev, window, _| {
-                        if ev.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                }
+            .gap(px(2.0))
+            .min_w_0()
+            .overflow_x_hidden()
+            .on_children_prepainted(move |bounds, _, _| {
+                *menu_bounds_ref.borrow_mut() = bounds;
             })
-            .child(drag_region("drag-right"));
+            .children(TopMenuKind::ALL.iter().enumerate().map(|(ix, &kind)| {
+                let is_open = active_top_menu == Some(kind);
+                div()
+                    .id(("tb-menu", ix))
+                    .px_2()
+                    .h(ui_scale::metric(23.0))
+                    .rounded(px(4.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if is_open {
+                        c.accent_soft.gpui()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if is_open {
+                        c.accent.gpui()
+                    } else {
+                        c.text_secondary.gpui()
+                    })
+                    .hover(|s| {
+                        s.bg(c.border_subtle.gpui())
+                            .text_color(c.text_primary.gpui())
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_popover(ActivePopover::TopMenu(kind), cx);
+                    }))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered
+                            && matches!(
+                                this.active_popover,
+                                Some(ActivePopover::TopMenu(cur)) if cur != kind
+                            )
+                        {
+                            this.active_popover = Some(ActivePopover::TopMenu(kind));
+                            cx.notify();
+                        }
+                    }))
+                    .child(kind.label())
+            }));
+
+        let title_text = div()
+            .id("tb-title")
+            .px_2()
+            .h_full()
+            .min_w_0()
+            .max_w(px(320.0))
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c.text_secondary.gpui())
+            .child(div().truncate().child(doc_title));
+
+        // macOS：标题绝对定位到整条标题栏的中线，不再被左侧菜单宽度挤偏；
+        // 它排在拖拽区之下，拖动标题的文字仍然由拖拽区处理。
+        #[cfg(target_os = "macos")]
+        let centered_title = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(title_text);
+
+        // 其他平台：标题放在菜单与右侧窗口按钮之间参与布局，点击可拖动窗口。
+        #[cfg(not(target_os = "macos"))]
+        let inline_title = {
+            #[cfg(target_os = "windows")]
+            {
+                title_text.window_control_area(WindowControlArea::Drag)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                title_text.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    if ev.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+            }
+        };
+
+        #[cfg(target_os = "macos")]
+        let bar = bar.child(centered_title);
+        let bar = bar.child(menu_group).child(drag_region("drag-left"));
+        #[cfg(not(target_os = "macos"))]
+        let bar = bar.child(inline_title);
+        #[cfg(target_os = "macos")]
+        let bar = bar.child(drag_region("drag-right"));
+        #[cfg(not(target_os = "macos"))]
+        let mut bar = bar.child(drag_region("drag-right"));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -257,7 +281,7 @@ impl ZeroViewApp {
 
         div()
             .w_full()
-            .h(px(28.0))
+            .h(ui_scale::metric(28.0))
             .flex_shrink_0()
             .bg(c.sidebar_bg.gpui())
             .border_b_1()
@@ -291,7 +315,7 @@ impl ZeroViewApp {
                         let path_ctx = path.clone();
                         div()
                             .id(("doc-tab", ix))
-                            .h(px(25.0))
+                            .h(ui_scale::metric(25.0))
                             // 标签宽度上限避免超长文件名吃掉整条标签栏，
                             // 下限与可收缩内容让标签多时先变窄、再横向滚动。
                             .min_w(px(88.0))
@@ -370,8 +394,8 @@ impl ZeroViewApp {
                                 div()
                                     .id(("tab-close", ix))
                                     .flex_shrink_0()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
+                                    .w(ui_scale::metric(16.0))
+                                    .h(ui_scale::metric(16.0))
                                     .rounded(px(3.0))
                                     .flex()
                                     .items_center()
@@ -388,8 +412,8 @@ impl ZeroViewApp {
                 div()
                     .id("tab-new")
                     .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .w(ui_scale::metric(24.0))
+                    .h(ui_scale::metric(24.0))
                     .rounded(px(4.0))
                     .flex()
                     .items_center()
@@ -448,7 +472,7 @@ impl ZeroViewApp {
 
         div()
             .w_full()
-            .h(px(24.0))
+            .h(ui_scale::metric(24.0))
             .flex_shrink_0()
             .bg(c.statusbar_bg.gpui())
             .border_t_1()
@@ -1368,7 +1392,7 @@ impl ZeroViewApp {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(15.0))
+                            .w(ui_scale::metric(15.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2762,7 +2786,7 @@ impl ZeroViewApp {
         let c = &self.theme.colors;
         div()
             .id(id)
-            .h(px(18.0))
+            .h(ui_scale::metric(18.0))
             .px_1p5()
             .rounded(px(3.0))
             .flex()

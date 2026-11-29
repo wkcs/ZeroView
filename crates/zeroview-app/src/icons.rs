@@ -1,5 +1,5 @@
 use anyhow::Result;
-use gpui::{AssetSource, Hsla, SharedString, Svg, prelude::*, px, svg};
+use gpui::{AssetSource, Hsla, SharedString, Svg, prelude::*, svg};
 use std::borrow::Cow;
 
 /// Embedded monochrome line-art icon bundle resolved at compile time so
@@ -195,7 +195,8 @@ impl AssetSource for ZeroViewAssets {
 pub fn ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> Svg {
     svg()
         .path(icon.asset_path())
-        .size(px(size_px))
+        // 统一在这里做平台缩放，各调用点仍按设计尺寸书写。
+        .size(crate::ui_scale::icon(size_px))
         .flex_shrink_0()
         .text_color(color)
 }
