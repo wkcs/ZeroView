@@ -35,6 +35,18 @@
       <Component Id="DocumentationFiles" Guid="3D1B09A2-94C8-46D4-BE11-94F41D0DE4A2">
         <File Id="ReadmeMd" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
       </Component>
+      <!-- Explorer context menu: open folders, folder background and drives with ZeroView -->
+      <Component Id="ExplorerContextMenu" Guid="F2A6B3C1-8D4E-4A7B-9C31-5E8D2B6F4C19">
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\ZeroView" Type="string" Value="Open with ZeroView" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\ZeroView" Name="Icon" Type="string" Value="[INSTALLFOLDER]zeroview.exe,0" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\shell\ZeroView\command" Type="string" Value="&quot;[INSTALLFOLDER]zeroview.exe&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\ZeroView" Type="string" Value="Open with ZeroView" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\ZeroView" Name="Icon" Type="string" Value="[INSTALLFOLDER]zeroview.exe,0" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Directory\Background\shell\ZeroView\command" Type="string" Value="&quot;[INSTALLFOLDER]zeroview.exe&quot; &quot;%V&quot;" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Drive\shell\ZeroView" Type="string" Value="Open with ZeroView" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Drive\shell\ZeroView" Name="Icon" Type="string" Value="[INSTALLFOLDER]zeroview.exe,0" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Drive\shell\ZeroView\command" Type="string" Value="&quot;[INSTALLFOLDER]zeroview.exe&quot; &quot;%1&quot;" />
+      </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="ShortcutComponents">

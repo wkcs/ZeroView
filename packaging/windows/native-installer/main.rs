@@ -20,11 +20,12 @@ const IDC_CHK_DESKTOP: usize = 103;
 const IDC_CHK_STARTMENU: usize = 104;
 const IDC_CHK_ASSOC: usize = 105;
 const IDC_CHK_PATH: usize = 106;
-const IDC_PROGRESS: usize = 107;
-const IDC_STATUS_LBL: usize = 108;
-const IDC_INSTALL_BTN: usize = 109;
-const IDC_CANCEL_BTN: usize = 110;
-const IDC_CHK_LAUNCH: usize = 111;
+const IDC_CHK_CONTEXT: usize = 107;
+const IDC_PROGRESS: usize = 108;
+const IDC_STATUS_LBL: usize = 109;
+const IDC_INSTALL_BTN: usize = 110;
+const IDC_CANCEL_BTN: usize = 111;
+const IDC_CHK_LAUNCH: usize = 112;
 
 const WM_APP_PROGRESS: u32 = WM_APP + 1;
 const WM_APP_DONE: u32 = WM_APP + 2;
@@ -82,6 +83,23 @@ impl Strings {
             "关联 Markdown 文件 (.md / .markdown / .mkd)"
         } else {
             "Associate Markdown files (.md / .markdown / .mkd)"
+        }
+    }
+
+    fn opt_context(&self) -> &'static str {
+        if self.zh {
+            "添加资源管理器右键菜单（通过 ZeroView 打开文件夹）"
+        } else {
+            "Add 'Open with ZeroView' to folder context menu"
+        }
+    }
+
+    /// Windows 资源管理器右键菜单里显示的菜单项文本。
+    fn context_menu_label(&self) -> &'static str {
+        if self.zh {
+            "通过 ZeroView 打开"
+        } else {
+            "Open with ZeroView"
         }
     }
 
@@ -149,6 +167,7 @@ struct InstallOptions {
     start_menu: bool,
     associate_md: bool,
     add_to_path: bool,
+    context_menu: bool,
 }
 
 struct PayloadInfo {
@@ -166,6 +185,7 @@ struct UiState {
     chk_startmenu: HWND,
     chk_assoc: HWND,
     chk_path: HWND,
+    chk_context: HWND,
     progress: HWND,
     lbl_status: HWND,
     btn_install: HWND,
@@ -427,6 +447,30 @@ fn perform_install<F: Fn(u32)>(
         notify_shell_assoc_changed();
     }
 
+    // 资源管理器右键菜单：对文件夹/文件夹空白处/驱动器单右键可直接用 ZeroView 打开
+    if opts.context_menu {
+        let label = Strings::detect().context_menu_label();
+        let icon = format!("\"{}\",0", exe_path.display());
+        let exe = exe_path.display();
+
+        for (key, arg) in [
+            (r"Software\Classes\Directory\shell\ZeroView", "%1"),
+            (r"Software\Classes\Directory\Background\shell\ZeroView", "%V"),
+            (r"Software\Classes\Drive\shell\ZeroView", "%1"),
+        ] {
+            reg_set_sz(key, None, label)?;
+            reg_set_sz(key, Some("Icon"), &icon)?;
+            reg_set_sz(
+                &format!(r"{key}\command"),
+                None,
+                &format!("\"{exe}\" \"{arg}\""),
+            )?;
+        }
+
+        manifest.push_str("context_menu=1\n");
+        notify_shell_assoc_changed();
+    }
+
     // Optional User PATH update
     if opts.add_to_path {
         let dir_str = opts.install_dir.display().to_string();
@@ -497,6 +541,13 @@ fn perform_uninstall(silent: bool) -> Result<(), String> {
             &format!(r"Software\Classes\{ext}\OpenWithProgids"),
             "ZeroView.MarkdownFile",
         );
+    }
+    for key in [
+        r"Software\Classes\Directory\shell\ZeroView",
+        r"Software\Classes\Directory\Background\shell\ZeroView",
+        r"Software\Classes\Drive\shell\ZeroView",
+    ] {
+        reg_delete_tree(key);
     }
     notify_shell_assoc_changed();
 
@@ -610,6 +661,7 @@ unsafe extern "system" fn wnd_proc(
                                 start_menu: SendMessageW(ui.chk_startmenu, BM_GETCHECK, 0, 0) as usize == BST_CHECKED,
                                 associate_md: SendMessageW(ui.chk_assoc, BM_GETCHECK, 0, 0) as usize == BST_CHECKED,
                                 add_to_path: SendMessageW(ui.chk_path, BM_GETCHECK, 0, 0) as usize == BST_CHECKED,
+                                context_menu: SendMessageW(ui.chk_context, BM_GETCHECK, 0, 0) as usize == BST_CHECKED,
                             }
                         };
 
@@ -621,6 +673,7 @@ unsafe extern "system" fn wnd_proc(
                             EnableWindow(ui.chk_startmenu, 0);
                             EnableWindow(ui.chk_assoc, 0);
                             EnableWindow(ui.chk_path, 0);
+                            EnableWindow(ui.chk_context, 0);
                             EnableWindow(ui.btn_install, 0);
                             EnableWindow(ui.btn_cancel, 0);
                         }
@@ -693,6 +746,7 @@ unsafe extern "system" fn wnd_proc(
                     EnableWindow(ui.chk_startmenu, 1);
                     EnableWindow(ui.chk_assoc, 1);
                     EnableWindow(ui.chk_path, 1);
+                    EnableWindow(ui.chk_context, 1);
                     EnableWindow(ui.btn_install, 1);
                     EnableWindow(ui.btn_cancel, 1);
                     SendMessageW(ui.progress, PBM_SETPOS, 0, 0);
@@ -757,7 +811,7 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
     }
 
     let win_w = s(520);
-    let win_h = s(400);
+    let win_h = s(432);
     let screen_w = unsafe { GetSystemMetrics(0) };
     let screen_h = unsafe { GetSystemMetrics(1) };
     let pos_x = (screen_w - win_w) / 2;
@@ -895,13 +949,25 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         IDC_CHK_ASSOC,
         font_normal,
     );
+    let chk_context = make_ctrl(
+        "BUTTON",
+        strings.opt_context(),
+        0,
+        WS_TABSTOP | BS_AUTOCHECKBOX,
+        22,
+        224,
+        460,
+        24,
+        IDC_CHK_CONTEXT,
+        font_normal,
+    );
     let chk_path = make_ctrl(
         "BUTTON",
         strings.opt_path(),
         0,
         WS_TABSTOP | BS_AUTOCHECKBOX,
         22,
-        224,
+        252,
         460,
         24,
         IDC_CHK_PATH,
@@ -912,18 +978,19 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         SendMessageW(chk_desktop, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(chk_startmenu, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(chk_assoc, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(chk_context, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(chk_path, BM_SETCHECK, BST_UNCHECKED, 0);
     }
 
     // Status + Progress bar
-    let lbl_status = make_ctrl("STATIC", strings.ready(), 0, SS_LEFT, 20, 264, 464, 20, IDC_STATUS_LBL, font_normal);
+    let lbl_status = make_ctrl("STATIC", strings.ready(), 0, SS_LEFT, 20, 288, 464, 20, IDC_STATUS_LBL, font_normal);
     let progress = make_ctrl(
         "msctls_progress32",
         "",
         0,
         0,
         20,
-        288,
+        312,
         464,
         18,
         IDC_PROGRESS,
@@ -938,7 +1005,7 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         0,
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
-        322,
+        356,
         240,
         26,
         IDC_CHK_LAUNCH,
@@ -952,7 +1019,7 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         0,
         WS_TABSTOP | BS_DEFPUSHBUTTON,
         286,
-        320,
+        354,
         96,
         30,
         IDC_INSTALL_BTN,
@@ -964,7 +1031,7 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         0,
         WS_TABSTOP | BS_PUSHBUTTON,
         390,
-        320,
+        354,
         94,
         30,
         IDC_CANCEL_BTN,
@@ -980,6 +1047,7 @@ fn run_gui_installer(payload: PayloadInfo) -> Result<(), String> {
         chk_startmenu,
         chk_assoc,
         chk_path,
+        chk_context,
         progress,
         lbl_status,
         btn_install,
@@ -1030,6 +1098,7 @@ fn main() {
     let mut start_menu = true;
     let mut assoc = true;
     let mut add_path = false;
+    let mut context_menu = true;
     for a in &args {
         if let Some(d) = a.strip_prefix("/D=").or_else(|| a.strip_prefix("--dir=")) {
             custom_dir = Some(PathBuf::from(d));
@@ -1041,6 +1110,10 @@ fn main() {
             assoc = false;
         } else if a.eq_ignore_ascii_case("--add-path") {
             add_path = true;
+        } else if a.eq_ignore_ascii_case("--no-context-menu") {
+            context_menu = false;
+        } else if a.eq_ignore_ascii_case("--context-menu") {
+            context_menu = true;
         }
     }
 
@@ -1053,6 +1126,7 @@ fn main() {
                     start_menu,
                     associate_md: assoc,
                     add_to_path: add_path,
+                    context_menu,
                 };
                 perform_install(&payload, &opts, |_| {}).map(|_| ())
             } else {

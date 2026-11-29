@@ -50,7 +50,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "associate_md"; Description: "Associate .md, .markdown, .mkd, .mdown files with ZeroView"; GroupDescription: "File Associations"
-Name: "context_menu"; Description: "Add 'Open with ZeroView' to Windows Explorer context menu"; GroupDescription: "Explorer Integration"; Flags: unchecked
+Name: "context_menu"; Description: "Add 'Open with ZeroView' to Windows Explorer context menu for files and folders"; GroupDescription: "Explorer Integration"
 Name: "add_to_path"; Description: "Add ZeroView installation directory to user PATH"; GroupDescription: "System Integration"; Flags: unchecked
 
 [Files]
@@ -89,6 +89,17 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 Root: HKA; Subkey: "Software\Classes\*\shell\ZeroView"; ValueType: string; ValueName: ""; ValueData: "Open with ZeroView"; Flags: uninsdeletekey; Tasks: context_menu
 Root: HKA; Subkey: "Software\Classes\*\shell\ZeroView"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\zeroview.exe"",0"; Tasks: context_menu
 Root: HKA; Subkey: "Software\Classes\*\shell\ZeroView\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zeroview.exe"" ""%1"""; Tasks: context_menu
+
+; Folder / folder background / drive right-click entries
+Root: HKA; Subkey: "Software\Classes\Directory\shell\ZeroView"; ValueType: string; ValueName: ""; ValueData: "Open with ZeroView"; Flags: uninsdeletekey; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\ZeroView"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\zeroview.exe"",0"; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\ZeroView\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zeroview.exe"" ""%1"""; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\ZeroView"; ValueType: string; ValueName: ""; ValueData: "Open with ZeroView"; Flags: uninsdeletekey; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\ZeroView"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\zeroview.exe"",0"; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\ZeroView\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zeroview.exe"" ""%V"""; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Drive\shell\ZeroView"; ValueType: string; ValueName: ""; ValueData: "Open with ZeroView"; Flags: uninsdeletekey; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Drive\shell\ZeroView"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\zeroview.exe"",0"; Tasks: context_menu
+Root: HKA; Subkey: "Software\Classes\Drive\shell\ZeroView\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zeroview.exe"" ""%1"""; Tasks: context_menu
 
 [Code]
 procedure AddToUserPath(const Dir: string);
