@@ -775,6 +775,7 @@ impl ZeroViewApp {
                     Some(
                         div()
                             .id("theme-popover")
+                            .occlude()
                             .absolute()
                             .bottom(px(28.0))
                             .right(px(90.0))
@@ -874,6 +875,7 @@ impl ZeroViewApp {
                     Some(
                         div()
                             .id("wc-popover")
+                            .occlude()
                             .absolute()
                             .bottom(px(28.0))
                             .right(px(12.0))
@@ -1263,6 +1265,7 @@ impl ZeroViewApp {
         let c = &self.theme.colors;
         div()
             .id(id)
+            .occlude()
             .w(px(width))
             .p_1p5()
             .rounded(px(6.0))
