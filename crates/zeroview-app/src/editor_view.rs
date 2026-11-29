@@ -39,6 +39,13 @@ pub struct ActiveTableCell {
     pub col_ix: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTableSource {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub known_total_lines: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     DocumentChanged,
@@ -74,6 +81,7 @@ pub struct MarkdownEditor {
     pub active_table_cell: Option<ActiveTableCell>,
     pub table_cell_input: Entity<SimpleTextInput>,
     pub active_source_block: Option<usize>,
+    pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
     live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
@@ -112,6 +120,7 @@ impl MarkdownEditor {
             active_table_cell: None,
             table_cell_input,
             active_source_block: None,
+            active_table_source: None,
             toggled_html_details: HashSet::new(),
             html_ast_cache: RefCell::new(HashMap::new()),
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
@@ -319,7 +328,32 @@ impl MarkdownEditor {
         gpui::font(family)
     }
 
+    fn sync_active_table_source_lines(&mut self) {
+        let Some(src) = &mut self.active_table_source else {
+            return;
+        };
+        let cur_total = self.doc.buffer.len_lines().max(1);
+        let delta = cur_total as isize - src.known_total_lines as isize;
+        if delta != 0 {
+            let cur_line = self.doc.cursor_line();
+            if cur_line < src.start_line {
+                src.start_line = (src.start_line as isize + delta).max(0) as usize;
+                src.end_line =
+                    (src.end_line as isize + delta).max(src.start_line as isize + 1) as usize;
+            } else {
+                src.end_line = (src.end_line as isize + delta)
+                    .clamp(src.start_line as isize + 1, cur_total as isize)
+                    as usize;
+            }
+            src.known_total_lines = cur_total;
+        }
+        if src.start_line >= cur_total {
+            self.active_table_source = None;
+        }
+    }
+
     fn emit_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
         if self.config.typewriter_mode {
@@ -794,7 +828,6 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         self.active_table_cell = None;
-        self.active_source_block = None;
         window.focus(&self.focus_handle);
         if event.modifiers.control || event.modifiers.platform {
             if let Some(url) = self.link_at_point(event.position) {
@@ -805,6 +838,22 @@ impl MarkdownEditor {
         self.is_selecting = true;
         self.preferred_x = None;
         let offset = self.hit_test(event.position);
+        let click_line = self.doc.buffer.byte_to_line(offset);
+        if let Some(src) = self.active_table_source {
+            if click_line < src.start_line || click_line >= src.end_line {
+                self.active_table_source = None;
+            }
+        }
+        if let Some(sb_ix) = self.active_source_block {
+            let keep = self
+                .doc
+                .blocks
+                .get(sb_ix)
+                .is_some_and(|b| offset >= b.range.start && offset <= b.range.end);
+            if !keep {
+                self.active_source_block = None;
+            }
+        }
         self.doc.set_cursor(offset, event.modifiers.shift);
         cx.notify();
     }
@@ -1614,44 +1663,12 @@ impl MarkdownEditor {
 
             BlockKind::Table { model, .. } => {
                 if self.active_source_block == Some(block_ix) {
-                    let mut container = div()
-                        .w_full()
-                        .min_w_0()
-                        .my_2()
-                        .p_3()
-                        .rounded(px(6.0))
-                        .bg(self.theme.colors.code_bg.gpui())
-                        .border_1()
-                        .border_color(self.theme.colors.border.gpui())
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(self.theme.colors.text_muted.gpui())
-                                .child("表格源码")
-                                .child(self.table_btn("tbl-visual", block_ix, "← 表格视图", cx, |this, _| {
-                                    this.active_source_block = None;
-                                })),
-                        );
-
-                    for li in block.line_range.clone() {
-                        container = container.child(self.make_raw_line(
-                            li,
-                            mono_font.clone(),
-                            base_sz * 0.88,
-                            text_primary,
-                            None,
-                            None,
-                            cx,
-                        ));
-                    }
-                    container.into_any_element()
+                    self.render_table_source_card(
+                        block.line_range.start,
+                        block.line_range.end,
+                        base_sz,
+                        cx,
+                    )
                 } else {
                     let show_toolbar = is_active
                         || self
@@ -1675,6 +1692,9 @@ impl MarkdownEditor {
                     let m_align_c = model.clone();
                     let m_align_r = model.clone();
                     let m_fmt = model.clone();
+                    let table_start = block.range.start;
+                    let table_lines = block.line_range.clone();
+                    let total_lines = self.doc.buffer.len_lines();
 
                     div()
                         .w_full()
@@ -1755,10 +1775,37 @@ impl MarkdownEditor {
                                                 this.doc.update_table_block(bx, &m_fmt);
                                             })),
                                     )
-                                    .child(self.table_btn("tbl-src", block_ix, "源码", cx, move |this, bx| {
-                                        this.active_table_cell = None;
-                                        this.active_source_block = Some(bx);
-                                    })),
+                                    .child(
+                                        div()
+                                            .id(("tbl-src", block_ix))
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(self.theme.colors.border.gpui())
+                                            .bg(self.theme.colors.editor_bg.gpui())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.active_table_cell = None;
+                                                this.active_source_block = None;
+                                                this.active_table_source = Some(ActiveTableSource {
+                                                    start_line: table_lines.start,
+                                                    end_line: table_lines.end,
+                                                    known_total_lines: total_lines,
+                                                });
+                                                let cur_line = this.doc.cursor_line();
+                                                if cur_line < table_lines.start
+                                                    || cur_line >= table_lines.end
+                                                {
+                                                    this.doc.set_cursor(table_start, false);
+                                                }
+                                                window.focus(&this.focus_handle);
+                                                cx.notify();
+                                            }))
+                                            .child("源码"),
+                                    ),
                             )
                         })
                         .child(self.render_visual_table(block_ix, block.range.start, model, base_sz, cx))
@@ -2263,8 +2310,12 @@ impl MarkdownEditor {
 }
 
 fn index_in_record(rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
-    let local = pos - rec.bounds.origin;
+    let mut local = pos - rec.bounds.origin;
     if let Some(wrapped) = rec.wrapped_lines.first() {
+        let max_y = (wrapped.wrap_boundaries.len() as f32 * f32::from(rec.line_height))
+            + (f32::from(rec.line_height) * 0.5);
+        local.y = px(f32::from(local.y).clamp(1.0, max_y.max(1.0)));
+        local.x = local.x.max(px(0.0));
         let disp = match wrapped.closest_index_for_position(local, rec.line_height) {
             Ok(i) | Err(i) => i,
         };
@@ -2405,11 +2456,112 @@ impl EntityInputHandler for MarkdownEditor {
     }
 }
 
+impl MarkdownEditor {
+    fn render_table_source_card(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        base_sz: f32,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono_font = self.mono_font();
+        let text_primary = self.theme.colors.text_primary.gpui();
+        let clamped_end = end_line.min(self.doc.buffer.len_lines());
+        if start_line >= clamped_end {
+            return div().into_any_element();
+        }
+        let line_count = clamped_end - start_line;
+        let make_back_btn = |id_name: &'static str| {
+            div()
+                .id((id_name, start_line))
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(self.theme.colors.accent.gpui())
+                .bg(self.theme.colors.accent_soft.gpui())
+                .text_color(self.theme.colors.accent.gpui())
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.active_table_source = None;
+                    this.active_source_block = None;
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }))
+                .child("← 表格视图")
+        };
+
+        let mut container = div()
+            .w_full()
+            .min_w_0()
+            .my_2()
+            .p_3()
+            .rounded(px(6.0))
+            .bg(self.theme.colors.code_bg.gpui())
+            .border_1()
+            .border_color(self.theme.colors.border.gpui())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .id(("tbl-src-hdr", start_line))
+                    .w_full()
+                    .min_w_0()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child("表格源码 · 点击任意行可直接编辑")
+                    .child(make_back_btn("tbl-visual")),
+            );
+
+        for li in start_line..clamped_end {
+            container = container.child(self.make_raw_line(
+                li,
+                mono_font.clone(),
+                base_sz * 0.88,
+                text_primary,
+                None,
+                None,
+                cx,
+            ));
+        }
+        if line_count >= 8 {
+            container = container.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(make_back_btn("tbl-visual-btm")),
+            );
+        }
+        container.into_any_element()
+    }
+}
+
 impl Render for MarkdownEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.line_records.borrow_mut().clear();
 
         let active_block = self.doc.active_block_index();
+        let base_sz = self.config.font_size * self.zoom_scale;
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
         let typewriter_pad = if self.config.typewriter_mode {
             px(260.0)
@@ -2422,13 +2574,26 @@ impl Render for MarkdownEditor {
             px(140.0)
         };
 
-        let block_elements: Vec<gpui::AnyElement> = self
-            .doc
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(ix, block)| self.render_block(ix, block, active_block, window, cx))
-            .collect();
+        let mut block_elements: Vec<gpui::AnyElement> =
+            Vec::with_capacity(self.doc.blocks.len());
+        let mut rendered_table_src = false;
+        for (ix, block) in self.doc.blocks.iter().enumerate() {
+            if let Some(src) = self.active_table_source {
+                if block.line_range.end > src.start_line && block.line_range.start < src.end_line {
+                    if !rendered_table_src {
+                        rendered_table_src = true;
+                        block_elements.push(self.render_table_source_card(
+                            src.start_line,
+                            src.end_line,
+                            base_sz,
+                            cx,
+                        ));
+                    }
+                    continue;
+                }
+            }
+            block_elements.push(self.render_block(ix, block, active_block, window, cx));
+        }
 
         div()
             .id("editor-root")

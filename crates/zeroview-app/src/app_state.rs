@@ -3,8 +3,9 @@ use crate::editor_view::{EditorEvent, MarkdownEditor};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, Subscription, Timer, Window,
-    div, prelude::*,
+    App, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Subscription, Timer, Window, div,
+    prelude::*, px,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -93,6 +94,9 @@ pub struct ZeroViewApp {
     pub show_preferences: bool,
     pub active_popover: Option<ActivePopover>,
     pub toast: Option<ToastNotice>,
+    pub is_resizing_sidebar: bool,
+    pub sidebar_resize_start_x: Pixels,
+    pub sidebar_resize_start_w: f32,
     pub focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -159,6 +163,9 @@ impl ZeroViewApp {
             show_preferences: false,
             active_popover: None,
             toast: None,
+            is_resizing_sidebar: false,
+            sidebar_resize_start_x: px(0.0),
+            sidebar_resize_start_w: 256.0,
             focus_handle: cx.focus_handle(),
             _subs: vec![s1, s2, s3],
         };
@@ -784,6 +791,34 @@ impl ZeroViewApp {
 
     // --- Top-level Action Handlers ---
 
+    pub fn sidebar_width_clamped(&self, window: &Window) -> f32 {
+        let max_w = (f32::from(window.viewport_size().width) * 0.48).clamp(320.0, 640.0);
+        self.config.sidebar_width.clamp(160.0, max_w)
+    }
+
+    fn on_app_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_resizing_sidebar {
+            let max_w = (f32::from(window.viewport_size().width) * 0.48).clamp(320.0, 640.0);
+            let delta = f32::from(event.position.x - self.sidebar_resize_start_x);
+            self.config.sidebar_width =
+                (self.sidebar_resize_start_w + delta).clamp(160.0, max_w);
+            cx.notify();
+        }
+    }
+
+    fn on_app_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_resizing_sidebar {
+            self.is_resizing_sidebar = false;
+            let _ = self.config.save();
+            cx.notify();
+        }
+    }
+
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.config.show_sidebar = !self.config.show_sidebar;
         let _ = self.config.save();
@@ -929,9 +964,12 @@ impl ZeroViewApp {
             self.focus_active_editor(window, cx);
         } else if let Some(ed) = self.active_editor() {
             let cleared = ed.update(cx, |e, _| {
-                let had = e.active_table_cell.is_some() || e.active_source_block.is_some();
+                let had = e.active_table_cell.is_some()
+                    || e.active_source_block.is_some()
+                    || e.active_table_source.is_some();
                 e.active_table_cell = None;
                 e.active_source_block = None;
+                e.active_table_source = None;
                 had
             });
             if cleared {
@@ -956,6 +994,56 @@ impl Render for ZeroViewApp {
             div().flex_1().h_full()
         };
 
+        let splitter_el = if self.config.show_sidebar {
+            let c = &self.theme.colors;
+            let resizing = self.is_resizing_sidebar;
+            let start_w = self.sidebar_width_clamped(window);
+            let line_bg = if resizing {
+                c.accent.gpui()
+            } else {
+                c.border_subtle.gpui()
+            };
+            let hover_bg = c.accent.gpui();
+            Some(
+                div()
+                    .id("sidebar-splitter")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group("sb-split")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.config.sidebar_width = 256.0;
+                                this.is_resizing_sidebar = false;
+                                let _ = this.config.save();
+                                cx.notify();
+                            } else {
+                                this.is_resizing_sidebar = true;
+                                this.sidebar_resize_start_x = ev.position.x;
+                                this.sidebar_resize_start_w = start_w;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(if resizing { 2.0 } else { 1.0 }))
+                            .h_full()
+                            .bg(line_bg)
+                            .group_hover("sb-split", move |s| s.w(px(2.0)).bg(hover_bg)),
+                    ),
+            )
+        } else {
+            None
+        };
+
         div()
             .id("zeroview-app")
             .size_full()
@@ -964,6 +1052,9 @@ impl Render for ZeroViewApp {
             .flex()
             .flex_col()
             .relative()
+            .on_mouse_move(cx.listener(Self::on_app_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_file))
             .on_action(cx.listener(Self::on_open_file))
@@ -1021,6 +1112,7 @@ impl Render for ZeroViewApp {
                             .when(self.config.show_sidebar, |d| {
                                 d.child(self.render_sidebar(window, cx))
                             })
+                            .children(splitter_el)
                             .child(editor_area),
                     )
                     .child(self.render_statusbar(window, cx)),

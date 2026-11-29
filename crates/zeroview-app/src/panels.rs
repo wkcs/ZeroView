@@ -57,7 +57,7 @@ impl ZeroViewApp {
                 // Typora hamburger menu button — isolated from window drag region so clicks always fire!
                 div()
                     .id("tb-hamburger")
-                    .w(px(38.0))
+                    .w(px(36.0))
                     .h(px(32.0))
                     .flex()
                     .items_center()
@@ -66,10 +66,39 @@ impl ZeroViewApp {
                     .text_color(c.text_muted.gpui())
                     .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_popover(ActivePopover::MainMenu, cx);
                     }))
                     .child("≡"),
+            )
+            .child(
+                div()
+                    .id("tb-sidebar-toggle")
+                    .h(px(24.0))
+                    .px_2()
+                    .ml_1()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(if self.config.show_sidebar {
+                        c.text_secondary.gpui()
+                    } else {
+                        c.text_muted.gpui()
+                    })
+                    .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_sidebar(&ToggleSidebar, w, cx);
+                    }))
+                    .child(if self.config.show_sidebar {
+                        "« 侧栏"
+                    } else {
+                        "» 侧栏"
+                    }),
             )
             .child(drag_region("drag-left"))
             .child({
@@ -305,7 +334,11 @@ impl ZeroViewApp {
                     .gap_1()
                     .child(self.status_pill(
                         "sb-toggle",
-                        "◧",
+                        if self.config.show_sidebar {
+                            "« 侧栏"
+                        } else {
+                            "» 侧栏"
+                        },
                         self.config.show_sidebar,
                         cx,
                         |this, w, cx| {
@@ -564,6 +597,17 @@ impl ZeroViewApp {
                                 cx.notify();
                             }))
                             .child(div().h(px(1.0)).my_1().bg(c.border_subtle.gpui()))
+                            .child(self.menu_entry(
+                                "mm-sb",
+                                if self.config.show_sidebar {
+                                    "✓ 侧栏 (文件/大纲)"
+                                } else {
+                                    "侧栏 (文件/大纲)"
+                                },
+                                "Ctrl+Shift+L",
+                                cx,
+                                |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
+                            ))
                             .child(self.menu_entry("mm-src", "源代码模式", "Ctrl+/", cx, |this, w, cx| {
                                 this.toggle_source_mode(&ToggleSourceMode, w, cx);
                             }))

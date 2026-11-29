@@ -1,12 +1,13 @@
+use crate::actions::ToggleSidebar;
 use crate::app_state::ZeroViewApp;
 use crate::theme_ext::RgbaExt;
 use gpui::{Context, FontWeight, InteractiveElement, IntoElement, Window, div, prelude::*, px};
 use zeroview_workspace::{SidebarTab, create_markdown_file};
 
 impl ZeroViewApp {
-    pub fn render_sidebar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let width = self.config.sidebar_width.clamp(200.0, 400.0);
+        let width = self.sidebar_width_clamped(window);
 
         let (active_path, outline_items, active_outline_idx) =
             if let Some(ed_handle) = self.active_editor() {
@@ -88,6 +89,24 @@ impl ZeroViewApp {
                         let _ = this.config.save();
                         cx.notify();
                     })),
+            )
+            .child(
+                div()
+                    .id("sb-collapse")
+                    .w(px(28.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(c.text_muted.gpui())
+                    .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_sidebar(&ToggleSidebar, w, cx);
+                    }))
+                    .child("«"),
             );
 
         let body: gpui::AnyElement = match self.config.sidebar_tab {
@@ -351,8 +370,6 @@ impl ZeroViewApp {
             .flex()
             .flex_col()
             .bg(c.sidebar_bg.gpui())
-            .border_r_1()
-            .border_color(c.border_subtle.gpui())
             .child(header)
             .child(body)
     }
