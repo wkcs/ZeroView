@@ -19,6 +19,7 @@ pub enum ViewMode {
 pub struct Document {
     pub id: u64,
     pub path: Option<PathBuf>,
+    pub virtual_title: Option<String>,
     pub buffer: TextBuffer,
     pub selection: Selection,
     pub selection_reversed: bool,
@@ -38,6 +39,7 @@ impl Document {
         Self {
             id,
             path,
+            virtual_title: None,
             buffer,
             selection: Selection::collapsed(0),
             selection_reversed: false,
@@ -47,6 +49,11 @@ impl Document {
             outline,
             stats,
         }
+    }
+
+    pub fn with_virtual_title(mut self, title: impl Into<String>) -> Self {
+        self.virtual_title = Some(title.into());
+        self
     }
 
     pub fn open_file(id: u64, path: &Path) -> std::io::Result<Self> {
@@ -85,6 +92,7 @@ impl Document {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
+            .or_else(|| self.virtual_title.clone())
             .unwrap_or_else(|| "Untitled.md".to_string())
     }
 

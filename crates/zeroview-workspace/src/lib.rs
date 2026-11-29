@@ -26,11 +26,18 @@ mod tests {
     #[test]
     fn default_config_records_recent_files_with_dedup() {
         let mut cfg = AppConfig::default();
+        assert!(!cfg.welcome_shown);
         cfg.record_recent_file(Path::new("a.md"));
         cfg.record_recent_file(Path::new("b.md"));
         cfg.record_recent_file(Path::new("a.md"));
         assert_eq!(cfg.recent_files.len(), 2);
         assert_eq!(cfg.recent_files[0], Path::new("a.md"));
+    }
+
+    #[test]
+    fn old_config_without_welcome_shown_defaults_to_false() {
+        let cfg: AppConfig = toml::from_str("theme_id = \"github\"\n").unwrap();
+        assert!(!cfg.welcome_shown);
     }
 
     #[test]

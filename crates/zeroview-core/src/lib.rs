@@ -300,4 +300,14 @@ mod tests {
         let l_sel = ProjectedLine::project_live(list_line, 0, 2, true, &sel_both, false, 2, false, true);
         assert_eq!(l_sel.display_text, "item [link](https://example.com) and **strong**");
     }
+
+    #[test]
+    fn virtual_title_overrides_untitled_fallback() {
+        let plain = Document::new(1, "", None);
+        assert_eq!(plain.title(), "Untitled.md");
+
+        let readme = Document::new(2, "# ZeroView", None).with_virtual_title("README.md");
+        assert_eq!(readme.title(), "README.md");
+        assert!(readme.path.is_none());
+    }
 }

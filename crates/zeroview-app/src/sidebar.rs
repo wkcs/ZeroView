@@ -1,5 +1,6 @@
 use crate::actions::ToggleSidebar;
 use crate::app_state::ZeroViewApp;
+use crate::icons::sidebar_collapse_icon;
 use crate::theme_ext::RgbaExt;
 use gpui::{Context, FontWeight, InteractiveElement, IntoElement, Window, div, prelude::*, px};
 use zeroview_workspace::{SidebarTab, create_markdown_file};
@@ -106,7 +107,7 @@ impl ZeroViewApp {
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.toggle_sidebar(&ToggleSidebar, w, cx);
                     }))
-                    .child("«"),
+                    .child(sidebar_collapse_icon(c.text_secondary.gpui())),
             );
 
         let body: gpui::AnyElement = match self.config.sidebar_tab {
@@ -331,6 +332,7 @@ impl ZeroViewApp {
                             div()
                                 .id(("sb-outline-item", ix))
                                 .w_full()
+                                .flex_shrink_0()
                                 .pl(indent)
                                 .pr_2()
                                 .py(px(4.0))
@@ -349,12 +351,12 @@ impl ZeroViewApp {
                                     c.text_secondary.gpui()
                                 })
                                 .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
-                                .truncate()
-                                .child(item.title)
+                                .child(div().w_full().truncate().child(item.title))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(ed) = this.active_editor() {
                                         ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
                                         this.focus_active_editor(window, cx);
+                                        cx.notify();
                                     }
                                 }))
                         }))

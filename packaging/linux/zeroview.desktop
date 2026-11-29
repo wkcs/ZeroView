@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=ZeroView
+GenericName=Markdown Editor
+Comment=Lightweight pure-Rust Markdown editor and reader
+Exec=zeroview %F
+Icon=zeroview
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/x-markdown;
+Keywords=markdown;md;editor;notes;writing;
+StartupNotify=true
+StartupWMClass=zeroview

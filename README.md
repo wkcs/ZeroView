@@ -1,31 +1,62 @@
 # ZeroView
 
-A lightweight, fast, ultra-low-memory Markdown editor and reader written in **pure Rust + GPUI** (Zed's GPU-accelerated UI framework), designed as a cross-platform (Windows / macOS / Linux) replacement for Typora.
+一款基于 **纯 Rust + GPUI**（Zed 开源的 GPU 加速 UI 框架）开发的跨平台（Windows / macOS / Linux）轻量级、高速、超低内存占用 Markdown 编辑与阅读软件，致力于提供 Typora 般简洁优雅的无缝写作与阅读体验。
 
-## Highlights
+## 核心特性
 
-- **Instant Rendering (Live Preview)**: Single-surface Markdown editing where syntax markers (`**`, `*`, `#`, `` ` ``, `[text](url)`) collapse cleanly when inactive and reveal smoothly in-place when your cursor enters them.
-- **Source Code Mode (`Ctrl+/`)**: Instant zero-copy toggle between Live Preview and full syntax-highlighted Markdown source.
-- **Typora-Inspired Workspace**:
-  - Collapsible Sidebar (`Ctrl+Shift+L`) with **Files Explorer** and real-time **Outline (`H1`–`H6`)**
-  - **Focus Mode (`F8`)** and **Typewriter Mode (`F9`)**
-  - Built-in classic themes: **GitHub**, **Vue**, **Newsprint**, **Night**, **Gothic** (plus custom `.toml` themes)
-  - Real-time **Word / CJK Character / Reading Time** counter
-  - **Find & Replace (`Ctrl+F` / `Ctrl+H`)** with Regex, Case-Sensitive, and Whole-Word support
-  - **GFM Tables** visual editing + auto-formatting, **Interactive Task Checkboxes**, **Syntax-Highlighted Code Blocks** (`syntect`), and **Inline Images**
-  - Clipboard / Drag-Drop Image Paste saving directly to `./assets/`
-  - Export to self-contained **HTML**, native **PDF**, and **DOCX / LaTeX / EPUB** (via Pandoc when installed)
+- **无缝即时渲染（Live Preview）**：单画布 Markdown 编辑体验，光标离开语法区间时自动折叠 `**`、`*`、`#`、`` ` ``、`[text](url)` 等标记并以纯净排版呈现；光标进入时原位平滑显露，所见即所得。
+- **源码模式（`Ctrl+/`）**：在即时渲染模式与完整语法高亮 Markdown 源码之间零拷贝瞬时切换。
+- **Typora 风格工作区**：
+  - 可折叠侧边栏（`Ctrl+Shift+L`），内置**文件资源管理器**与实时**大纲导航（`H1`–`H6`）**
+  - **专注模式（`F8`）**与**打字机模式（`F9`）**
+  - 内置五大经典主题：**GitHub**、**Vue**、**Newsprint**、**Night**、**Gothic**（支持自定义 `.toml` 主题扩展）
+  - 实时**单词 / 中文字符 / 预计阅读时长**统计
+  - **查找与替换（`Ctrl+F` / `Ctrl+H`）**，支持正则表达式、区分大小写与全词匹配
+  - **GFM 表格**可视化编辑与自动格式化、**交互式任务复选框**、**多语言代码块高亮（`syntect`）**与**内联图片预览**
+  - 支持剪贴板截图粘贴（`Ctrl+V`）与拖放图片自动保存至 `./assets/` 目录
+  - 支持导出自包含样式 **HTML**、纯 Rust 原生 **PDF**，以及通过 Pandoc 导出 **DOCX / LaTeX / EPUB**
 
-## Building & Running
+## 常用快捷键
+
+| 功能 | 快捷键 | 说明 |
+| --- | --- | --- |
+| 加粗 / 斜体 / 行内代码 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | 光标进入标记时自动显露源码 |
+| 标题 `H1`–`H6` / 正文 | `Ctrl+1` .. `Ctrl+6` / `Ctrl+0` | 支持大纲树实时跳转 |
+| 源码模式切换 | `Ctrl+/` | 即时渲染与源码模式零拷贝切换 |
+| 显示 / 隐藏侧边栏 | `Ctrl+Shift+L` | 文件浏览器与大纲视图 |
+| 专注模式 / 打字机模式 | `F8` / `F9` | 沉浸式居中与行聚焦写作 |
+| 查找与替换 / 快速打开 | `Ctrl+F` / `Ctrl+H` / `Ctrl+P` | 支持正则、大小写与全词匹配 |
+
+## 构建与运行
 
 ```bash
-# Run tests across headless core crates
+# 运行无头核心 crate 的单元测试
 cargo test -p zeroview-core -p zeroview-theme -p zeroview-workspace -p zeroview-export
 
-# Run the GPUI desktop application
+# 运行 GPUI 桌面应用
 cargo run -p zeroview-app
 ```
 
-> **Windows Release Build Note**: GPUI release builds compile Direct3D HLSL shaders using `fxc.exe` from the Windows SDK. If `fxc.exe` is not on your `PATH`, set `GPUI_FXC_PATH="C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\fxc.exe"` (or `D:\Windows Kits\...`).
+> **Windows Release 构建说明**：GPUI Release 构建会使用 Windows SDK 中的 `fxc.exe` 编译 Direct3D HLSL 着色器。如果 `fxc.exe` 不在 `PATH` 中，请设置环境变量 `GPUI_FXC_PATH="C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\fxc.exe"`（或 `D:\Windows Kits\...`），或直接使用下方打包脚本自动探测。
 
-> **Linux System Dependencies**: Requires `libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev`, `libfontconfig1-dev`, `libfreetype-dev`, and XCB dev headers (see `.github/workflows/ci.yml`).
+> **Linux 系统依赖**：构建与运行需要安装 `libxkbcommon-dev`、`libwayland-dev`、`libvulkan-dev`、`libfontconfig1-dev`、`libfreetype-dev` 及 XCB 开发头文件（完整列表见 `.github/workflows/ci.yml`）。
+
+## 生成各平台安装包
+
+项目内置统一打包脚本，可将各平台安装包输出至 `dist/` 目录：
+
+```powershell
+# Windows (PowerShell)：自动探测 fxc.exe 与 rc.exe，生成原生 GUI Setup .exe 与便携 .zip
+# （若本机已安装 Inno Setup 或 WiX，也会自动生成对应的安装程序与 .msi）
+.\scripts\package.ps1
+```
+
+```bash
+# macOS（生成 .dmg + .app + .app.zip；添加 --arch universal 可构建 Apple Silicon + Intel 通用包）
+bash scripts/package.sh --arch universal
+
+# Linux（生成 .deb + .tar.gz，若安装有 appimagetool / rpmbuild 也会同步生成 .AppImage / .rpm）
+bash scripts/package.sh
+```
+
+推送 `v*` 标签或手动触发 **ZeroView Release Packages** GitHub Actions 工作流（`.github/workflows/release.yml`），即可自动并行构建 Windows、macOS Universal 与 Linux 全平台安装包。

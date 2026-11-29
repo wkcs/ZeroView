@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Zero Brand Dark Obsidian Canvas -->
+    <linearGradient id="bgGrad" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#17223B"/>
+      <stop offset="52%" stop-color="#0D1426"/>
+      <stop offset="100%" stop-color="#060A14"/>
+    </linearGradient>
+
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.52"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="50%" cy="48%" r="54%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#6366F1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#060A14" stop-opacity="0.0"/>
+    </radialGradient>
+
+    <!-- Reader Document Surface -->
+    <linearGradient id="pageGrad" x1="0%" y1="0%" x2="8%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="72%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#DEE7F3"/>
+    </linearGradient>
+
+    <linearGradient id="foldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <!-- Zero Brand Prism Gradient for Hero Z -->
+    <linearGradient id="zWingTop" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+
+    <linearGradient id="zWingBot" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <linearGradient id="zRibbonGrad" x1="88%" y1="4%" x2="12%" y2="96%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="44%" stop-color="#3B82F6"/>
+      <stop offset="78%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+
+    <linearGradient id="zShine" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="mdAccentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+
+    <clipPath id="squircleClip">
+      <rect x="20" y="20" width="472" height="472" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <!-- Zero Brand Base Squircle -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bgGrad)"/>
+
+  <g clip-path="url(#squircleClip)">
+    <circle cx="256" cy="248" r="224" fill="url(#ambientGlow)"/>
+    <path d="M20 20 L350 20 L130 492 L20 492 Z" fill="#FFFFFF" fill-opacity="0.025"/>
+  </g>
+
+  <rect x="22" y="22" width="468" height="468" rx="110" fill="none" stroke="url(#rimGrad)" stroke-width="3.5"/>
+
+  <!-- Document Shadow -->
+  <path d="M84 86 C84 68.3 98.3 54 116 54 L344 54 L428 138 L428 424 C428 441.7 413.7 456 396 456 L116 456 C98.3 456 84 441.7 84 424 Z"
+        fill="#020617" fill-opacity="0.60" transform="translate(0, 12)"/>
+
+  <!-- Unified Markdown Reader Page -->
+  <path d="M84 84 C84 66.3 98.3 52 116 52 L344 52 L428 136 L428 422 C428 439.7 413.7 454 396 454 L116 454 C98.3 454 84 439.7 84 422 Z"
+        fill="url(#pageGrad)"/>
+
+  <!-- Page Fold Shadow & Dog-Ear -->
+  <path d="M344 136 L428 136 L428 152 L358 152 Z" fill="#0F172A" fill-opacity="0.08"/>
+  <path d="M344 52 L344 116 C344 127.0 353.0 136 364 136 L428 136 Z" fill="url(#foldGrad)"/>
+
+  <!-- Integrated Markdown Header Mark (M↓ + Editorial Rule) -->
+  <!-- Crisp 'M' -->
+  <path d="M124 134 L124 90 C124 85 130 83 134 87 L153 111 L172 87 C176 83 182 85 182 90 L182 134"
+        fill="none" stroke="#0F172A" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Crisp '↓' -->
+  <path d="M214 87 L214 132 M198 118 L214 135 L230 118"
+        fill="none" stroke="url(#mdAccentGrad)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Clean Editorial Title Pill & Divider -->
+  <rect x="256" y="102" width="66" height="16" rx="8" fill="#94A3B8" fill-opacity="0.48"/>
+  <rect x="118" y="156" width="276" height="3" rx="1.5" fill="#CBD5E1" fill-opacity="0.75"/>
+
+  <!-- Hero Unified Zero 'Z' Centerpiece on the Markdown Page -->
+  <!-- Subtle depth shadow under Z -->
+  <g transform="translate(0, 8)" opacity="0.14">
+    <path d="M150 184 L362 184 C376 184 383 201 373 211 L226 352 L360 352 C371 352 380 361 380 372 L380 384 C380 395 371 404 360 404 L148 404 C134 404 127 387 137 377 L284 236 L150 236 C139 236 130 227 130 216 L130 204 C130 193 139 184 150 184 Z"
+          fill="#0F172A"/>
+  </g>
+
+  <!-- Upper Z Wing -->
+  <path d="M150 182 L364 182 L314 234 L150 234 C138 234 130 226 130 214 L130 202 C130 190 138 182 150 182 Z"
+        fill="url(#zWingTop)"/>
+
+  <!-- Lower Z Wing -->
+  <path d="M198 350 L360 350 C372 350 380 358 380 370 L380 382 C380 394 372 402 360 402 L146 402 Z"
+        fill="url(#zWingBot)"/>
+
+  <!-- Fold Crease Shadows on Dark Wings -->
+  <path d="M294 182 L338 182 L288 234 L244 234 Z" fill="#020617" fill-opacity="0.30"/>
+  <path d="M222 350 L266 350 L216 402 L172 402 Z" fill="#020617" fill-opacity="0.30"/>
+
+  <!-- Hero Prism Diagonal Ribbon of Z -->
+  <path d="M316 182 L362 182 C376 182 383 199 373 209 L201 395 C196 400 190 402 183 402 L148 402 C134 402 127 385 137 375 L305 189 C309 184 312 182 316 182 Z"
+        fill="url(#zRibbonGrad)"/>
+  <path d="M316 182 L340 182 L162 402 L148 402 C134 402 127 385 137 375 L305 189 C309 184 312 182 316 182 Z"
+        fill="url(#zShine)"/>
+
+  <!-- Subtle Reader Typography Footer Hint -->
+  <rect x="124" y="422" width="108" height="10" rx="5" fill="#94A3B8" fill-opacity="0.50"/>
+  <rect x="244" y="422" width="52" height="10" rx="5" fill="#38BDF8" fill-opacity="0.65"/>
+</svg>

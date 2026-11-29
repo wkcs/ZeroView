@@ -1,0 +1,67 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ZeroView"
+           Manufacturer="ZeroView Contributors"
+           Version="$(var.AppVersion)"
+           UpgradeCode="7E5E4F0E-59C2-44AB-A72D-1E77A65C9B02"
+           Scope="perUserOrMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ZeroView is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="ZeroViewIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="ZeroViewIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="ZeroView" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="ZeroView" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B8C4E94E-2B2F-4F29-98C4-B67F8B70E601">
+        <File Id="ZeroViewExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <ProgId Id="ZeroView.MarkdownFile" Description="Markdown Document" Icon="ZeroViewExe" IconIndex="0">
+          <Extension Id="md" ContentType="text/markdown">
+            <Verb Id="open" Command="Open" TargetFile="ZeroViewExe" Argument='"%1"' />
+          </Extension>
+          <Extension Id="markdown" ContentType="text/markdown">
+            <Verb Id="open" Command="Open" TargetFile="ZeroViewExe" Argument='"%1"' />
+          </Extension>
+        </ProgId>
+      </Component>
+      <Component Id="DocumentationFiles" Guid="3D1B09A2-94C8-46D4-BE11-94F41D0DE4A2">
+        <File Id="ReadmeMd" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShortcutComponents">
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="8E51B622-6D15-4D85-8E0A-2AF92A3D941C">
+        <Shortcut Id="ApplicationStartMenuShortcut"
+                  Name="ZeroView"
+                  Description="ZeroView Markdown Editor &amp; Reader"
+                  Target="[INSTALLFOLDER]zeroview.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="ZeroViewIcon.ico" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\ZeroView\Install" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="A4D92876-573B-45AC-94E8-9F8B70F12E9C">
+        <Shortcut Id="ApplicationDesktopShortcut"
+                  Name="ZeroView"
+                  Description="ZeroView Markdown Editor &amp; Reader"
+                  Target="[INSTALLFOLDER]zeroview.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="ZeroViewIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\ZeroView\Install" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="ZeroView" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+  </Package>
+</Wix>

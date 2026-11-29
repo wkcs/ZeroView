@@ -32,47 +32,7 @@ pub struct ToastNotice {
     pub duration: Duration,
 }
 
-const WELCOME_MARKDOWN: &str = r#"# Welcome to ZeroView
-
-> **ZeroView** — A lightweight, ultra-fast, pure-Rust Markdown editor & reader built with **GPUI** to bring Typora's calm elegance to Windows, macOS, and Linux.
-
-## Seamless Instant Rendering
-
-Move your cursor into any **bold**, *italic*, ~~strikethrough~~, `inline code`, ==highlight==, or [hyperlink](https://www.rust-lang.org) span to edit its syntax markers in place. Move the cursor away, and syntax dissolves cleanly into formatted typography.
-
-- [x] **Instant Rendering** & one-click **Source Code Mode** (`Ctrl+/`)
-- [x] **Focus Mode (`F8`)** & **Typewriter Mode (`F9`)**
-- [x] **Collapsible Sidebar** with Files Explorer & Live Outline (`Ctrl+Shift+L`)
-- [ ] Click this checkbox or press `Ctrl+Shift+X` to toggle tasks
-
-## Code Blocks with Syntax Highlighting
-
-```rust
-fn main() {
-    let editor = "ZeroView";
-    println!("Hello from pure Rust + GPUI: {editor}");
-}
-```
-
-## GFM Tables & Visual Toolbar
-
-| Feature | Shortcut | Mode |
-| :--- | :---: | ---: |
-| Bold / Italic | `Ctrl+B` / `Ctrl+I` | Live Preview |
-| Headings 1–6 | `Ctrl+1` .. `Ctrl+6` | Instant |
-| Find & Replace | `Ctrl+F` / `Ctrl+H` | Regex / Case |
-| Export | Titlebar → Export | HTML / PDF / DOCX |
-
-## Math Blocks
-
-$$
-E = mc^2 \quad \Longrightarrow \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
-$$
-
----
-
-Drag & drop any `.md` file or image directly into the editor, or paste a screenshot with `Ctrl+V`!
-"#;
+const BUILTIN_README_MD: &str = include_str!("../../../README.md");
 
 pub struct ZeroViewApp {
     pub tabs: Vec<Entity<MarkdownEditor>>,
@@ -97,6 +57,10 @@ pub struct ZeroViewApp {
     pub is_resizing_sidebar: bool,
     pub sidebar_resize_start_x: Pixels,
     pub sidebar_resize_start_w: f32,
+    pub sidebar_anim_progress: f32,
+    pub sidebar_anim_start: f32,
+    pub sidebar_anim_target: f32,
+    pub sidebar_anim_started_at: Option<Instant>,
     pub focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -143,6 +107,8 @@ impl ZeroViewApp {
             cx.notify();
         });
 
+        let init_sidebar_progress = if config.show_sidebar { 1.0 } else { 0.0 };
+
         let mut app = Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -166,6 +132,10 @@ impl ZeroViewApp {
             is_resizing_sidebar: false,
             sidebar_resize_start_x: px(0.0),
             sidebar_resize_start_w: 256.0,
+            sidebar_anim_progress: init_sidebar_progress,
+            sidebar_anim_start: init_sidebar_progress,
+            sidebar_anim_target: init_sidebar_progress,
+            sidebar_anim_started_at: None,
             focus_handle: cx.focus_handle(),
             _subs: vec![s1, s2, s3],
         };
@@ -178,8 +148,16 @@ impl ZeroViewApp {
             }
         }
         if app.tabs.is_empty() {
-            let doc = Document::new(app.alloc_doc_id(), WELCOME_MARKDOWN, None);
-            app.push_tab(doc, cx);
+            if !app.config.welcome_shown {
+                let doc = Document::new(app.alloc_doc_id(), BUILTIN_README_MD, None)
+                    .with_virtual_title("README.md");
+                app.push_tab(doc, cx);
+                app.config.welcome_shown = true;
+                let _ = app.config.save();
+            } else {
+                let doc = Document::new(app.alloc_doc_id(), "", None);
+                app.push_tab(doc, cx);
+            }
         }
 
         // Background task: auto-save, watcher refresh, and toast expiration
@@ -316,6 +294,11 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
+        let closed_readme = self.tabs[ix].read(cx).doc.virtual_title.as_deref() == Some("README.md");
+        if closed_readme && !self.config.welcome_shown {
+            self.config.welcome_shown = true;
+            let _ = self.config.save();
+        }
         self.tabs.remove(ix);
         if self.tabs.is_empty() {
             let doc = Document::new(self.alloc_doc_id(), "", None);
@@ -364,7 +347,7 @@ impl ZeroViewApp {
         self.workspace_tree.set_root(root.clone());
         self.watcher = WorkspaceWatcher::watch(&root).ok();
         self.config.record_recent_folder(&root);
-        self.config.show_sidebar = true;
+        self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         let _ = self.config.save();
         cx.notify();
@@ -724,6 +707,9 @@ impl ZeroViewApp {
             let idx = e.doc.jump_next_match(&matches);
             e.find_matches = matches;
             e.active_find_idx = idx;
+            if idx.is_some() {
+                e.scroll_to_cursor();
+            }
             cx.notify();
             idx
         });
@@ -739,6 +725,9 @@ impl ZeroViewApp {
         let idx = ed.update(cx, |e, cx| {
             let idx = e.doc.jump_next_match(&matches);
             e.active_find_idx = idx;
+            if idx.is_some() {
+                e.scroll_to_cursor();
+            }
             cx.notify();
             idx
         });
@@ -754,6 +743,9 @@ impl ZeroViewApp {
         let idx = ed.update(cx, |e, cx| {
             let idx = e.doc.jump_prev_match(&matches);
             e.active_find_idx = idx;
+            if idx.is_some() {
+                e.scroll_to_cursor();
+            }
             cx.notify();
             idx
         });
@@ -819,8 +811,52 @@ impl ZeroViewApp {
         }
     }
 
+    fn current_sidebar_progress(&self) -> f32 {
+        let Some(started) = self.sidebar_anim_started_at else {
+            return self.sidebar_anim_target;
+        };
+        let duration_secs = 0.22_f32;
+        let t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.sidebar_anim_start + (self.sidebar_anim_target - self.sidebar_anim_start) * eased
+    }
+
+    fn set_sidebar_open(&mut self, open: bool) {
+        let cur = self.current_sidebar_progress();
+        self.config.show_sidebar = open;
+        self.sidebar_anim_start = cur;
+        self.sidebar_anim_progress = cur;
+        self.sidebar_anim_target = if open { 1.0 } else { 0.0 };
+        if (self.sidebar_anim_target - cur).abs() > 0.001 {
+            self.sidebar_anim_started_at = Some(Instant::now());
+        } else {
+            self.sidebar_anim_progress = self.sidebar_anim_target;
+            self.sidebar_anim_started_at = None;
+        }
+    }
+
+    fn step_sidebar_animation(&mut self, window: &Window) -> f32 {
+        if let Some(started) = self.sidebar_anim_started_at {
+            let duration_secs = 0.22_f32;
+            let raw_t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - raw_t).powi(3);
+            let val =
+                self.sidebar_anim_start + (self.sidebar_anim_target - self.sidebar_anim_start) * eased;
+            self.sidebar_anim_progress = val;
+            if raw_t < 1.0 {
+                window.request_animation_frame();
+            } else {
+                self.sidebar_anim_progress = self.sidebar_anim_target;
+                self.sidebar_anim_started_at = None;
+            }
+            self.sidebar_anim_progress
+        } else {
+            self.sidebar_anim_target
+        }
+    }
+
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.config.show_sidebar = !self.config.show_sidebar;
+        self.set_sidebar_open(!self.config.show_sidebar);
         let _ = self.config.save();
         cx.notify();
     }
@@ -914,13 +950,13 @@ impl ZeroViewApp {
         cx.notify();
     }
     fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.config.show_sidebar = true;
+        self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         let _ = self.config.save();
         cx.notify();
     }
     fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.config.show_sidebar = true;
+        self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Outline;
         let _ = self.config.save();
         cx.notify();
@@ -988,16 +1024,20 @@ impl Focusable for ZeroViewApp {
 
 impl Render for ZeroViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sb_progress = self.step_sidebar_animation(window);
+        let full_sb_w = self.sidebar_width_clamped(window);
+        let visible_sb_w = full_sb_w * sb_progress;
+
         let editor_area = if let Some(ed) = self.active_editor() {
             div().flex_1().h_full().min_w_0().min_h_0().child(ed)
         } else {
             div().flex_1().h_full()
         };
 
-        let splitter_el = if self.config.show_sidebar {
+        let splitter_el = if sb_progress > 0.01 {
             let c = &self.theme.colors;
             let resizing = self.is_resizing_sidebar;
-            let start_w = self.sidebar_width_clamped(window);
+            let start_w = full_sb_w;
             let line_bg = if resizing {
                 c.accent.gpui()
             } else {
@@ -1010,6 +1050,7 @@ impl Render for ZeroViewApp {
                     .w(px(6.0))
                     .h_full()
                     .flex_shrink_0()
+                    .opacity(sb_progress)
                     .cursor(CursorStyle::ResizeLeftRight)
                     .flex()
                     .items_center()
@@ -1109,8 +1150,22 @@ impl Render for ZeroViewApp {
                             .min_h_0()
                             .flex()
                             .flex_row()
-                            .when(self.config.show_sidebar, |d| {
-                                d.child(self.render_sidebar(window, cx))
+                            .when(sb_progress > 0.001, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(visible_sb_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .opacity(0.25 + 0.75 * sb_progress)
+                                        .child(
+                                            div()
+                                                .w(px(full_sb_w))
+                                                .h_full()
+                                                .ml(px(visible_sb_w - full_sb_w))
+                                                .child(self.render_sidebar(window, cx)),
+                                        ),
+                                )
                             })
                             .children(splitter_el)
                             .child(editor_area),

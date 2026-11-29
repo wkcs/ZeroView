@@ -65,6 +65,12 @@ pub struct LineLayoutRecord {
     pub wrapped_lines: SmallVec<[WrappedLine; 1]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingScroll {
+    TopOfBlock(usize),
+    EnsureBlockVisible(usize),
+}
+
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
@@ -83,6 +89,7 @@ pub struct MarkdownEditor {
     pub active_source_block: Option<usize>,
     pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
+    pending_scroll: Option<PendingScroll>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
     live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
     _sub: Subscription,
@@ -122,6 +129,7 @@ impl MarkdownEditor {
             active_source_block: None,
             active_table_source: None,
             toggled_html_details: HashSet::new(),
+            pending_scroll: None,
             html_ast_cache: RefCell::new(HashMap::new()),
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
             _sub: sub,
@@ -282,10 +290,19 @@ impl MarkdownEditor {
     }
 
     pub fn jump_to_byte(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
+        self.active_table_cell = None;
+        self.active_table_source = None;
+        self.active_source_block = None;
         self.doc.set_cursor(byte_offset, false);
         let target_block = self.doc.active_block_index().unwrap_or(0);
-        self.scroll_handle.scroll_to_top_of_item(target_block);
+        self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
         cx.notify();
+    }
+
+    pub fn scroll_to_cursor(&mut self) {
+        if let Some(block_ix) = self.doc.active_block_index() {
+            self.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
+        }
     }
 
     fn base_font_size(&self) -> f32 {
@@ -357,9 +374,7 @@ impl MarkdownEditor {
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
         if self.config.typewriter_mode {
-            if let Some(block_ix) = self.doc.active_block_index() {
-                self.scroll_handle.scroll_to_item(block_ix);
-            }
+            self.scroll_to_cursor();
         }
         cx.notify();
     }
@@ -2574,25 +2589,69 @@ impl Render for MarkdownEditor {
             px(140.0)
         };
 
-        let mut block_elements: Vec<gpui::AnyElement> =
-            Vec::with_capacity(self.doc.blocks.len());
-        let mut rendered_table_src = false;
+        let mut scroll_children: Vec<gpui::AnyElement> =
+            Vec::with_capacity(self.doc.blocks.len() + 2);
+        scroll_children.push(div().w_full().h(typewriter_pad).flex_shrink_0().into_any_element());
+
+        let mut block_to_child = vec![1usize; self.doc.blocks.len()];
+        let mut table_card_child_ix: Option<usize> = None;
         for (ix, block) in self.doc.blocks.iter().enumerate() {
             if let Some(src) = self.active_table_source {
                 if block.line_range.end > src.start_line && block.line_range.start < src.end_line {
-                    if !rendered_table_src {
-                        rendered_table_src = true;
-                        block_elements.push(self.render_table_source_card(
+                    let child_ix = *table_card_child_ix.get_or_insert_with(|| {
+                        let c_ix = scroll_children.len();
+                        let card = self.render_table_source_card(
                             src.start_line,
                             src.end_line,
                             base_sz,
                             cx,
-                        ));
-                    }
+                        );
+                        scroll_children.push(
+                            div()
+                                .w_full()
+                                .max_w(px(max_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .child(card)
+                                .into_any_element(),
+                        );
+                        c_ix
+                    });
+                    block_to_child[ix] = child_ix;
                     continue;
                 }
             }
-            block_elements.push(self.render_block(ix, block, active_block, window, cx));
+            block_to_child[ix] = scroll_children.len();
+            let block_el = self.render_block(ix, block, active_block, window, cx);
+            scroll_children.push(
+                div()
+                    .w_full()
+                    .max_w(px(max_w))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(block_el)
+                    .into_any_element(),
+            );
+        }
+        scroll_children.push(div().w_full().h(bottom_pad).flex_shrink_0().into_any_element());
+
+        if let Some(pending) = self.pending_scroll.take() {
+            match pending {
+                PendingScroll::TopOfBlock(block_ix) => {
+                    let child_ix = if block_ix == 0 {
+                        0
+                    } else {
+                        block_to_child.get(block_ix).copied().unwrap_or(1)
+                    };
+                    self.scroll_handle.scroll_to_top_of_item(child_ix);
+                }
+                PendingScroll::EnsureBlockVisible(block_ix) => {
+                    let child_ix = block_to_child.get(block_ix).copied().unwrap_or(1);
+                    self.scroll_handle.scroll_to_item(child_ix);
+                }
+            }
         }
 
         div()
@@ -2665,17 +2724,7 @@ impl Render for MarkdownEditor {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(max_w))
-                            .flex_shrink_0()
-                            .pt(typewriter_pad)
-                            .pb(bottom_pad)
-                            .flex()
-                            .flex_col()
-                            .children(block_elements),
-                    ),
+                    .children(scroll_children),
             )
     }
 }

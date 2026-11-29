@@ -1,5 +1,6 @@
 use crate::actions::*;
 use crate::app_state::{ActivePopover, ZeroViewApp};
+use crate::icons::sidebar_toggle_icon;
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, Window, WindowControlArea,
@@ -71,34 +72,6 @@ impl ZeroViewApp {
                         this.toggle_popover(ActivePopover::MainMenu, cx);
                     }))
                     .child("≡"),
-            )
-            .child(
-                div()
-                    .id("tb-sidebar-toggle")
-                    .h(px(24.0))
-                    .px_2()
-                    .ml_1()
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(if self.config.show_sidebar {
-                        c.text_secondary.gpui()
-                    } else {
-                        c.text_muted.gpui()
-                    })
-                    .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_sidebar(&ToggleSidebar, w, cx);
-                    }))
-                    .child(if self.config.show_sidebar {
-                        "« 侧栏"
-                    } else {
-                        "» 侧栏"
-                    }),
             )
             .child(drag_region("drag-left"))
             .child({
@@ -332,19 +305,22 @@ impl ZeroViewApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(self.status_pill(
-                        "sb-toggle",
-                        if self.config.show_sidebar {
-                            "« 侧栏"
+                    .child({
+                        let icon_col = if self.config.show_sidebar {
+                            c.accent.gpui()
                         } else {
-                            "» 侧栏"
-                        },
-                        self.config.show_sidebar,
-                        cx,
-                        |this, w, cx| {
-                            this.toggle_sidebar(&ToggleSidebar, w, cx);
-                        },
-                    ))
+                            c.text_muted.gpui()
+                        };
+                        self.status_pill(
+                            "sb-toggle",
+                            sidebar_toggle_icon(self.config.show_sidebar, icon_col),
+                            self.config.show_sidebar,
+                            cx,
+                            |this, w, cx| {
+                                this.toggle_sidebar(&ToggleSidebar, w, cx);
+                            },
+                        )
+                    })
                     .child(self.status_pill(
                         "src-toggle",
                         "</>",
@@ -1113,7 +1089,7 @@ impl ZeroViewApp {
     fn status_pill(
         &self,
         id: &'static str,
-        label: &'static str,
+        content: impl IntoElement,
         active: bool,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -1121,14 +1097,17 @@ impl ZeroViewApp {
         let c = &self.theme.colors;
         div()
             .id(id)
+            .h(px(18.0))
             .px_1p5()
-            .py(px(1.0))
             .rounded(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .when(active, |d| d.bg(c.accent_soft.gpui()).text_color(c.accent.gpui()))
             .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, w, cx| handler(this, w, cx)))
-            .child(label)
+            .child(content)
     }
 
     fn small_btn(

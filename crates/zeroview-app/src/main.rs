@@ -4,6 +4,7 @@ mod actions;
 mod app_state;
 mod editor_view;
 mod html_render;
+mod icons;
 mod image_fast;
 mod math_render;
 mod panels;
