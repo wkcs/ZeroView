@@ -1,6 +1,6 @@
 use crate::actions::ToggleSidebar;
 use crate::app_state::ZeroViewApp;
-use crate::icons::sidebar_collapse_icon;
+use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{Context, FontWeight, InteractiveElement, IntoElement, Window, div, prelude::*, px};
 use zeroview_workspace::{SidebarTab, create_markdown_file};
@@ -22,6 +22,19 @@ impl ZeroViewApp {
                 (None, Vec::new(), None)
             };
 
+        let files_active = self.config.sidebar_tab == SidebarTab::Files;
+        let files_fg = if files_active {
+            c.text_primary.gpui()
+        } else {
+            c.text_muted.gpui()
+        };
+        let outline_active = self.config.sidebar_tab == SidebarTab::Outline;
+        let outline_fg = if outline_active {
+            c.text_primary.gpui()
+        } else {
+            c.text_muted.gpui()
+        };
+
         // Typora-style 50/50 Files & Outline tab bar with clean underline
         let header = div()
             .w_full()
@@ -37,23 +50,22 @@ impl ZeroViewApp {
                     .flex_1()
                     .h_full()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap_1()
                     .cursor_pointer()
                     .text_xs()
-                    .font_weight(if self.config.sidebar_tab == SidebarTab::Files {
+                    .font_weight(if files_active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .when(self.config.sidebar_tab == SidebarTab::Files, |d| {
+                    .when(files_active, |d| {
                         d.border_b_2().border_color(c.text_primary.gpui())
                     })
-                    .text_color(if self.config.sidebar_tab == SidebarTab::Files {
-                        c.text_primary.gpui()
-                    } else {
-                        c.text_muted.gpui()
-                    })
+                    .text_color(files_fg)
+                    .child(ui_icon(UiIcon::Folder, 12.5, files_fg))
                     .child("文件")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Files;
@@ -67,23 +79,22 @@ impl ZeroViewApp {
                     .flex_1()
                     .h_full()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_center()
+                    .gap_1()
                     .cursor_pointer()
                     .text_xs()
-                    .font_weight(if self.config.sidebar_tab == SidebarTab::Outline {
+                    .font_weight(if outline_active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .when(self.config.sidebar_tab == SidebarTab::Outline, |d| {
+                    .when(outline_active, |d| {
                         d.border_b_2().border_color(c.text_primary.gpui())
                     })
-                    .text_color(if self.config.sidebar_tab == SidebarTab::Outline {
-                        c.text_primary.gpui()
-                    } else {
-                        c.text_muted.gpui()
-                    })
+                    .text_color(outline_fg)
+                    .child(ui_icon(UiIcon::Outline, 12.5, outline_fg))
                     .child("大纲")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Outline;
@@ -136,11 +147,16 @@ impl ZeroViewApp {
                                 .bg(c.editor_bg.gpui())
                                 .border_1()
                                 .border_color(c.border.gpui())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
                                 .text_xs()
-                                .text_center()
                                 .text_color(c.text_primary.gpui())
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(c.accent.gpui()))
+                                .child(ui_icon(UiIcon::FolderOpen, 13.5, c.text_primary.gpui()))
                                 .child("打开文件夹...")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.prompt_open_folder(window, cx);
@@ -152,11 +168,16 @@ impl ZeroViewApp {
                                 .w_full()
                                 .py_1p5()
                                 .rounded(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
                                 .text_xs()
-                                .text_center()
                                 .text_color(c.text_secondary.gpui())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .child(ui_icon(UiIcon::FileText, 13.5, c.text_secondary.gpui()))
                                 .child("打开 Markdown 文件...")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.prompt_open_file(window, cx);
@@ -195,6 +216,11 @@ impl ZeroViewApp {
                                     let path_clone = node.path.clone();
                                     let is_dir = node.is_dir;
                                     let cloud_offline = node.is_cloud_offline;
+                                    let icon_col = if selected {
+                                        c.accent.gpui()
+                                    } else {
+                                        c.text_muted.gpui()
+                                    };
 
                                     div()
                                         .id(("sb-node", ix))
@@ -224,20 +250,32 @@ impl ZeroViewApp {
                                         })
                                         .hover(|s| s.bg(c.border_subtle.gpui()))
                                         .when(is_dir, |d| {
-                                            d.child(
-                                                div()
-                                                    .w(px(12.0))
-                                                    .text_color(c.text_muted.gpui())
-                                                    .child(if node.expanded { "▾" } else { "▸" }),
-                                            )
+                                            d.child(ui_icon(
+                                                if node.expanded {
+                                                    UiIcon::ChevronDown
+                                                } else {
+                                                    UiIcon::ChevronRight
+                                                },
+                                                11.0,
+                                                c.text_muted.gpui(),
+                                            ))
+                                            .child(ui_icon(
+                                                if node.expanded {
+                                                    UiIcon::FolderOpen
+                                                } else {
+                                                    UiIcon::Folder
+                                                },
+                                                13.0,
+                                                icon_col,
+                                            ))
+                                        })
+                                        .when(!is_dir, |d| {
+                                            d.child(div().w(px(11.0)).flex_shrink_0())
+                                                .child(ui_icon(UiIcon::FileText, 13.0, icon_col))
                                         })
                                         .child(div().flex_1().truncate().child(node.name))
                                         .when(cloud_offline && !is_dir, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_color(c.text_muted.gpui())
-                                                    .child("☁"),
-                                            )
+                                            d.child(ui_icon(UiIcon::Cloud, 12.5, c.text_muted.gpui()))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             if is_dir {
@@ -251,7 +289,7 @@ impl ZeroViewApp {
                         )
                         .child(
                             div()
-                                .h(px(28.0))
+                                .h(px(32.0))
                                 .px_2p5()
                                 .border_t_1()
                                 .border_color(c.border_subtle.gpui())
@@ -259,20 +297,46 @@ impl ZeroViewApp {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .text_xs()
                                 .text_color(c.text_muted.gpui())
-                                .child(div().flex_1().truncate().child(folder_name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(ui_icon(UiIcon::FolderOpen, 13.0, c.text_muted.gpui()))
+                                        .child(div().flex_1().truncate().child(folder_name)),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .gap_2()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
                                         .child(
                                             div()
                                                 .id("sb-ft-new")
+                                                .w(px(24.0))
+                                                .h(px(22.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .cursor_pointer()
-                                                .hover(|s| s.text_color(c.text_primary.gpui()))
-                                                .child("+")
+                                                .hover(|s| {
+                                                    s.bg(c.border_subtle.gpui())
+                                                        .text_color(c.text_primary.gpui())
+                                                })
+                                                .child(ui_icon(
+                                                    UiIcon::FilePlus,
+                                                    13.5,
+                                                    c.text_secondary.gpui(),
+                                                ))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     if let Some(root) = this.workspace_tree.root.clone() {
                                                         for i in 1..999 {
@@ -294,9 +358,28 @@ impl ZeroViewApp {
                                         .child(
                                             div()
                                                 .id("sb-ft-folder")
+                                                .h(px(22.0))
+                                                .px_2()
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(c.border.gpui())
+                                                .bg(c.editor_bg.gpui().opacity(0.65))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_color(c.text_secondary.gpui())
                                                 .cursor_pointer()
-                                                .hover(|s| s.text_color(c.text_primary.gpui()))
-                                                .child("打开...")
+                                                .hover(|s| {
+                                                    s.bg(c.border_subtle.gpui())
+                                                        .text_color(c.text_primary.gpui())
+                                                })
+                                                .child(ui_icon(
+                                                    UiIcon::FolderOpen,
+                                                    12.5,
+                                                    c.text_secondary.gpui(),
+                                                ))
+                                                .child("打开")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.prompt_open_folder(window, cx);
                                                 })),

@@ -18,13 +18,16 @@ use app_state::ZeroViewApp;
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
+use icons::ZeroViewAssets;
 use std::path::PathBuf;
 use text_input::bind_simple_input_keys;
 
 fn main() {
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(ZeroViewAssets)
+        .run(move |cx: &mut App| {
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

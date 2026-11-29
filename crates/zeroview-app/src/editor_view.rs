@@ -1,5 +1,6 @@
 use crate::actions::*;
 use crate::html_render::{HtmlRenderer, render_inline_markup_text};
+use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::fast_local_img;
 use crate::math_render::{MathElement, math_serif_font};
 use crate::syntax::SyntaxEngine;
@@ -1706,15 +1707,13 @@ impl MarkdownEditor {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_xs()
-                        .text_color(gpui::white())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.doc.toggle_task_block(block_ix) {
                                 this.emit_changed(cx);
                             }
                         }))
-                        .child(if *is_checked { "✓" } else { "" })
+                        .when(*is_checked, |d| d.child(ui_icon(UiIcon::Check, 10.5, gpui::white())))
                         .into_any_element()
                 } else if *ordered {
                     div()
@@ -1859,6 +1858,10 @@ impl MarkdownEditor {
                                             .px_1p5()
                                             .py(px(1.0))
                                             .rounded(px(3.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(self.theme.colors.border_subtle.gpui())
@@ -1873,6 +1876,11 @@ impl MarkdownEditor {
                                                 ));
                                                 cx.emit(EditorEvent::Notify("已复制代码".into()));
                                             }))
+                                            .child(ui_icon(
+                                                UiIcon::Copy,
+                                                11.5,
+                                                self.theme.colors.text_muted.gpui(),
+                                            ))
                                             .child("复制"),
                                     ),
                             ),
@@ -2216,9 +2224,35 @@ impl MarkdownEditor {
                                 .text_xs()
                                 .text_color(self.theme.colors.text_muted.gpui())
                                 .child("HTML 源码")
-                                .child(self.table_btn("html-render", block_ix, "← 渲染视图", cx, |this, _| {
-                                    this.active_source_block = None;
-                                })),
+                                .child(
+                                    div()
+                                        .id(("html-render", block_ix))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(self.theme.colors.border.gpui())
+                                        .bg(self.theme.colors.editor_bg.gpui())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_source_block = None;
+                                            cx.notify();
+                                        }))
+                                        .child(ui_icon(
+                                            UiIcon::ArrowLeft,
+                                            11.5,
+                                            self.theme.colors.text_muted.gpui(),
+                                        ))
+                                        .child("渲染视图"),
+                                ),
                         );
                     for li in block.line_range.clone() {
                         container = container.child(self.make_raw_line(
@@ -2862,6 +2896,10 @@ impl MarkdownEditor {
                 .bg(self.theme.colors.accent_soft.gpui())
                 .text_color(self.theme.colors.accent.gpui())
                 .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2871,7 +2909,12 @@ impl MarkdownEditor {
                     window.focus(&this.focus_handle);
                     cx.notify();
                 }))
-                .child("← 表格视图")
+                .child(ui_icon(
+                    UiIcon::ArrowLeft,
+                    11.5,
+                    self.theme.colors.accent.gpui(),
+                ))
+                .child("表格视图")
         };
 
         let mut container = div()

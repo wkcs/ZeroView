@@ -1,96 +1,232 @@
-use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, canvas, div, point, prelude::*, px};
+use anyhow::Result;
+use gpui::{AssetSource, Hsla, SharedString, Svg, prelude::*, px, svg};
+use std::borrow::Cow;
 
-/// Renders a crisp vector sidebar toggle icon:
-/// - `open == true`: left sidebar region is subtly filled with an inward collapse chevron (`‹`).
-/// - `open == false`: left sidebar region is outlined with an outward expand chevron (`›`).
-pub fn sidebar_toggle_icon(open: bool, fg: Hsla) -> impl IntoElement {
-    panel_sidebar_glyph(open, fg)
+/// Embedded monochrome line-art icon bundle resolved at compile time so
+/// portable builds and installers never depend on external asset files.
+pub struct ZeroViewAssets;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiIcon {
+    Menu,
+    SidebarOpen,
+    SidebarClose,
+    SourceCode,
+    WindowMin,
+    WindowMax,
+    WindowRestore,
+    Close,
+    Plus,
+    Minus,
+    ChevronRight,
+    ChevronDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    Check,
+    Folder,
+    FolderOpen,
+    FileText,
+    FilePlus,
+    Cloud,
+    Outline,
+    Focus,
+    Typewriter,
+    Search,
+    Palette,
+    Save,
+    Export,
+    Settings,
+    Copy,
 }
 
-/// Renders the sidebar header's collapse icon (matching the bottom-left toggle icon family).
-pub fn sidebar_collapse_icon(fg: Hsla) -> impl IntoElement {
-    panel_sidebar_glyph(true, fg)
-}
+impl UiIcon {
+    pub const ALL: &'static [Self] = &[
+        Self::Menu,
+        Self::SidebarOpen,
+        Self::SidebarClose,
+        Self::SourceCode,
+        Self::WindowMin,
+        Self::WindowMax,
+        Self::WindowRestore,
+        Self::Close,
+        Self::Plus,
+        Self::Minus,
+        Self::ChevronRight,
+        Self::ChevronDown,
+        Self::ArrowUp,
+        Self::ArrowDown,
+        Self::ArrowLeft,
+        Self::Check,
+        Self::Folder,
+        Self::FolderOpen,
+        Self::FileText,
+        Self::FilePlus,
+        Self::Cloud,
+        Self::Outline,
+        Self::Focus,
+        Self::Typewriter,
+        Self::Search,
+        Self::Palette,
+        Self::Save,
+        Self::Export,
+        Self::Settings,
+        Self::Copy,
+    ];
 
-fn panel_sidebar_glyph(pointing_left: bool, fg: Hsla) -> impl IntoElement {
-    let strip_fill = if pointing_left {
-        Hsla {
-            a: (fg.a * 0.85).min(1.0),
-            ..fg
+    pub const fn asset_path(self) -> &'static str {
+        match self {
+            Self::Menu => "icons/ui/menu.svg",
+            Self::SidebarOpen => "icons/ui/sidebar-open.svg",
+            Self::SidebarClose => "icons/ui/sidebar-close.svg",
+            Self::SourceCode => "icons/ui/source-code.svg",
+            Self::WindowMin => "icons/ui/window-min.svg",
+            Self::WindowMax => "icons/ui/window-max.svg",
+            Self::WindowRestore => "icons/ui/window-restore.svg",
+            Self::Close => "icons/ui/close.svg",
+            Self::Plus => "icons/ui/plus.svg",
+            Self::Minus => "icons/ui/minus.svg",
+            Self::ChevronRight => "icons/ui/chevron-right.svg",
+            Self::ChevronDown => "icons/ui/chevron-down.svg",
+            Self::ArrowUp => "icons/ui/arrow-up.svg",
+            Self::ArrowDown => "icons/ui/arrow-down.svg",
+            Self::ArrowLeft => "icons/ui/arrow-left.svg",
+            Self::Check => "icons/ui/check.svg",
+            Self::Folder => "icons/ui/folder.svg",
+            Self::FolderOpen => "icons/ui/folder-open.svg",
+            Self::FileText => "icons/ui/file-text.svg",
+            Self::FilePlus => "icons/ui/file-plus.svg",
+            Self::Cloud => "icons/ui/cloud.svg",
+            Self::Outline => "icons/ui/outline.svg",
+            Self::Focus => "icons/ui/focus.svg",
+            Self::Typewriter => "icons/ui/typewriter.svg",
+            Self::Search => "icons/ui/search.svg",
+            Self::Palette => "icons/ui/palette.svg",
+            Self::Save => "icons/ui/save.svg",
+            Self::Export => "icons/ui/export.svg",
+            Self::Settings => "icons/ui/settings.svg",
+            Self::Copy => "icons/ui/copy.svg",
         }
+    }
+
+    const fn svg_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Menu => include_bytes!("../../../assets/icons/ui/menu.svg"),
+            Self::SidebarOpen => include_bytes!("../../../assets/icons/ui/sidebar-open.svg"),
+            Self::SidebarClose => include_bytes!("../../../assets/icons/ui/sidebar-close.svg"),
+            Self::SourceCode => include_bytes!("../../../assets/icons/ui/source-code.svg"),
+            Self::WindowMin => include_bytes!("../../../assets/icons/ui/window-min.svg"),
+            Self::WindowMax => include_bytes!("../../../assets/icons/ui/window-max.svg"),
+            Self::WindowRestore => include_bytes!("../../../assets/icons/ui/window-restore.svg"),
+            Self::Close => include_bytes!("../../../assets/icons/ui/close.svg"),
+            Self::Plus => include_bytes!("../../../assets/icons/ui/plus.svg"),
+            Self::Minus => include_bytes!("../../../assets/icons/ui/minus.svg"),
+            Self::ChevronRight => include_bytes!("../../../assets/icons/ui/chevron-right.svg"),
+            Self::ChevronDown => include_bytes!("../../../assets/icons/ui/chevron-down.svg"),
+            Self::ArrowUp => include_bytes!("../../../assets/icons/ui/arrow-up.svg"),
+            Self::ArrowDown => include_bytes!("../../../assets/icons/ui/arrow-down.svg"),
+            Self::ArrowLeft => include_bytes!("../../../assets/icons/ui/arrow-left.svg"),
+            Self::Check => include_bytes!("../../../assets/icons/ui/check.svg"),
+            Self::Folder => include_bytes!("../../../assets/icons/ui/folder.svg"),
+            Self::FolderOpen => include_bytes!("../../../assets/icons/ui/folder-open.svg"),
+            Self::FileText => include_bytes!("../../../assets/icons/ui/file-text.svg"),
+            Self::FilePlus => include_bytes!("../../../assets/icons/ui/file-plus.svg"),
+            Self::Cloud => include_bytes!("../../../assets/icons/ui/cloud.svg"),
+            Self::Outline => include_bytes!("../../../assets/icons/ui/outline.svg"),
+            Self::Focus => include_bytes!("../../../assets/icons/ui/focus.svg"),
+            Self::Typewriter => include_bytes!("../../../assets/icons/ui/typewriter.svg"),
+            Self::Search => include_bytes!("../../../assets/icons/ui/search.svg"),
+            Self::Palette => include_bytes!("../../../assets/icons/ui/palette.svg"),
+            Self::Save => include_bytes!("../../../assets/icons/ui/save.svg"),
+            Self::Export => include_bytes!("../../../assets/icons/ui/export.svg"),
+            Self::Settings => include_bytes!("../../../assets/icons/ui/settings.svg"),
+            Self::Copy => include_bytes!("../../../assets/icons/ui/copy.svg"),
+        }
+    }
+}
+
+impl AssetSource for ZeroViewAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let normalized = path.trim_start_matches('/');
+        for icon in UiIcon::ALL {
+            if icon.asset_path() == normalized {
+                return Ok(Some(Cow::Borrowed(icon.svg_bytes())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let prefix = path.trim_matches('/');
+        Ok(UiIcon::ALL
+            .iter()
+            .map(|i| i.asset_path())
+            .filter(|p| prefix.is_empty() || p.starts_with(prefix))
+            .map(SharedString::from)
+            .collect())
+    }
+}
+
+/// Renders a unified monochrome line-art icon from the ZeroView SVG set.
+pub fn ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> Svg {
+    svg()
+        .path(icon.asset_path())
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// Renders the sidebar state toggle icon in the unified line-art style.
+pub fn sidebar_toggle_icon(open: bool, fg: Hsla) -> Svg {
+    let icon = if open {
+        UiIcon::SidebarClose
     } else {
-        Hsla {
-            a: (fg.a * 0.14).min(1.0),
-            ..fg
-        }
+        UiIcon::SidebarOpen
     };
-    let divider_col = Hsla {
-        a: (fg.a * 0.72).min(1.0),
-        ..fg
-    };
-
-    div()
-        .w(px(16.0))
-        .h(px(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(14.0))
-                .h(px(11.0))
-                .rounded(px(2.5))
-                .border_1()
-                .border_color(fg)
-                .p(px(1.5))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(1.5))
-                .child(
-                    div()
-                        .w(px(3.5))
-                        .h_full()
-                        .rounded(px(1.0))
-                        .bg(strip_fill),
-                )
-                .child(div().w(px(1.0)).h_full().bg(divider_col))
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(chevron_glyph(pointing_left, fg)),
-                ),
-        )
+    ui_icon(icon, 14.0, fg)
 }
 
-fn chevron_glyph(pointing_left: bool, fg: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window, _| {
-            let cx = bounds.origin.x + bounds.size.width * 0.5;
-            let cy = bounds.origin.y + bounds.size.height * 0.5;
-            let dx = px(1.5);
-            let dy = px(2.1);
+/// Renders the sidebar header collapse icon matching the unified line-art set.
+pub fn sidebar_collapse_icon(fg: Hsla) -> Svg {
+    ui_icon(UiIcon::SidebarClose, 14.5, fg)
+}
 
-            let mut pb = PathBuilder::stroke(px(1.25));
-            if pointing_left {
-                pb.move_to(point(cx + dx, cy - dy));
-                pb.line_to(point(cx - dx, cy));
-                pb.line_to(point(cx + dx, cy + dy));
-            } else {
-                pb.move_to(point(cx - dx, cy - dy));
-                pb.line_to(point(cx + dx, cy));
-                pb.line_to(point(cx - dx, cy + dy));
-            }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, fg);
-            }
-        },
-    )
-    .w(px(5.0))
-    .h(px(7.0))
+#[cfg(test)]
+mod tests {
+    use super::{UiIcon, ZeroViewAssets};
+    use gpui::AssetSource;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_ui_icons_are_embedded_with_uniform_monoline_style() {
+        let assets = ZeroViewAssets;
+        let mut seen_paths = HashSet::new();
+        for &icon in UiIcon::ALL {
+            let path = icon.asset_path();
+            assert!(seen_paths.insert(path), "duplicate icon path: {path}");
+            let bytes = assets
+                .load(path)
+                .expect("asset load should succeed")
+                .expect("icon asset missing");
+            let text = std::str::from_utf8(&bytes).expect("icon SVG must be UTF-8");
+            assert!(
+                text.contains(r#"viewBox="0 0 24 24""#),
+                "{path} must use unified 24x24 viewBox"
+            );
+            assert!(
+                text.contains(r#"fill="none""#) && text.contains(r##"stroke="#000000""##),
+                "{path} must use monochrome stroke-only style"
+            );
+            assert!(
+                text.contains(r#"stroke-linecap="round""#)
+                    && text.contains(r#"stroke-linejoin="round""#),
+                "{path} must use round caps and joins"
+            );
+            assert!(
+                text.contains("<path ") || text.contains("<rect ") || text.contains("<circle "),
+                "{path} must contain SVG stroke geometry"
+            );
+        }
+        assert_eq!(assets.list("icons/ui").unwrap().len(), UiIcon::ALL.len());
+    }
 }

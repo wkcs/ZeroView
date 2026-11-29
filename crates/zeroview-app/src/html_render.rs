@@ -1,3 +1,4 @@
+use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::fast_local_img;
 use crate::math_render::math_serif_font;
 use crate::syntax::SyntaxEngine;
@@ -967,12 +968,15 @@ impl<'a> HtmlRenderer<'a> {
                                 .on_click(move |_, _, cx| {
                                     toggle_cb(detail_key, cx);
                                 })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(self.theme.colors.text_muted.gpui())
-                                        .child(if is_open { "▾" } else { "▸" }),
-                                )
+                                .child(ui_icon(
+                                    if is_open {
+                                        UiIcon::ChevronDown
+                                    } else {
+                                        UiIcon::ChevronRight
+                                    },
+                                    12.0,
+                                    self.theme.colors.text_muted.gpui(),
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
