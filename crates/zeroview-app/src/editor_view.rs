@@ -1,7 +1,7 @@
 use crate::actions::*;
 use crate::html_render::{HtmlRenderer, render_inline_markup_text};
 use crate::icons::{UiIcon, ui_icon};
-use crate::image_fast::fast_local_img;
+use crate::image_fast::{fast_local_img, local_image_size};
 use crate::math_render::{MathElement, math_serif_font};
 use crate::syntax::SyntaxEngine;
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
@@ -259,7 +259,8 @@ fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
         (avg_cols / cpr).ceil().max(1.0) * count
     };
     match &block.kind {
-        BlockKind::BlankLine => lh,
+        // 空行在阅读态只占半行高（光标所在空行除外），与渲染保持同步。
+        BlockKind::BlankLine => (lh * 0.5).max(8.0),
         BlockKind::Heading { level, .. } => {
             let scale = match level {
                 1 => 2.00,
@@ -269,9 +270,9 @@ fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
                 5 => 1.00,
                 _ => 0.94,
             };
-            lh * scale + if *level <= 2 { 36.0 } else { 24.0 }
+            lh * scale + if *level <= 2 { 26.0 } else { 20.0 }
         }
-        BlockKind::Paragraph { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 10.0,
+        BlockKind::Paragraph { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 6.0,
         BlockKind::Blockquote { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 14.0,
         BlockKind::ListItem { .. } => {
             (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
@@ -712,6 +713,18 @@ impl MarkdownEditor {
             }
         }
         self.vlayout.borrow().tops.get(block_ix).copied()
+    }
+
+    /// 正文实际可用宽度：窗口比「阅读栏宽」窄时按视口收窄（减去滚动区左右内边距）。
+    /// 百分比宽度图片必须按这个值换算，否则窄窗口下会横向溢出。
+    fn effective_content_width(&self, max_w: f32) -> f32 {
+        const SCROLL_PAD_X: f32 = 96.0;
+        let vp_w = f32::from(self.scroll_handle.bounds().size.width);
+        if vp_w > SCROLL_PAD_X + 160.0 {
+            max_w.min(vp_w - SCROLL_PAD_X)
+        } else {
+            max_w
+        }
     }
 
     fn block_height(&self, block_ix: usize) -> f32 {
@@ -1759,23 +1772,33 @@ impl MarkdownEditor {
         let el = match &block.kind {
             BlockKind::BlankLine => {
                 let line_idx = block.line_range.start;
+                // 空行只承担段落间的呼吸感：阅读态压到半行高收紧版式；
+                // 光标所在空行恢复整行高，插入符与输入体验保持不变。
+                let full_h = base_sz * self.config.line_height;
+                let row_h = if self.doc.cursor_line() == line_idx {
+                    full_h
+                } else {
+                    (full_h * 0.5).max(8.0)
+                };
+                let mut line = self.make_live_line(
+                    line_idx,
+                    0,
+                    false,
+                    0,
+                    body_font,
+                    base_sz,
+                    text_primary,
+                    None,
+                    None,
+                    cx,
+                );
+                line.line_height = px(row_h);
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(self.make_live_line(
-                        line_idx,
-                        0,
-                        false,
-                        0,
-                        body_font,
-                        base_sz,
-                        text_primary,
-                        None,
-                        None,
-                        cx,
-                    ))
+                    .child(line)
                     .into_any_element()
             }
 
@@ -1885,14 +1908,14 @@ impl MarkdownEditor {
                     .flex()
                     .flex_col()
                     .pt(px(if *level == 1 {
-                        20.0
+                        18.0
                     } else if *level == 2 {
-                        16.0
+                        14.0
                     } else {
-                        12.0
+                        10.0
                     }))
-                    .pb(px(if show_border { 6.0 } else { 2.0 }))
-                    .mb(px(8.0))
+                    .pb(px(if show_border { 4.0 } else { 2.0 }))
+                    .mb(px(6.0))
                     .when(show_border, |d| {
                         d.border_b_1()
                             .border_color(self.theme.colors.border_subtle.gpui())
@@ -1931,8 +1954,8 @@ impl MarkdownEditor {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .py(px(3.0))
-                    .mb(px(4.0))
+                    .py(px(2.0))
+                    .mb(px(2.0))
                     .child(self.make_live_line(
                         line_idx,
                         0,
@@ -2647,6 +2670,8 @@ impl MarkdownEditor {
                     if only_comments {
                         div().w_full().h(px(2.0)).into_any_element()
                     } else {
+                        let content_w = self
+                            .effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0));
                         let rendered = HtmlRenderer::render_block_nodes(
                             &html_nodes,
                             &self.theme,
@@ -2654,6 +2679,7 @@ impl MarkdownEditor {
                             mono_font.clone(),
                             base_sz,
                             self.config.line_height,
+                            content_w,
                             self.doc.path.as_deref(),
                             block_ix,
                             &self.toggled_html_details,
@@ -2666,12 +2692,15 @@ impl MarkdownEditor {
                         );
                         let start_byte = block.range.start;
                         div()
+                            .group("html-block")
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .child(rendered)
                             .child(
-                                div().w_full().flex().flex_row().justify_end().child(
+                                div().absolute().top(px(2.0)).right(px(2.0)).child(
                                     div()
                                         .id(("html-edit", block_ix))
                                         .px_1p5()
@@ -2682,8 +2711,8 @@ impl MarkdownEditor {
                                         .border_color(self.theme.colors.border_subtle.gpui())
                                         .text_xs()
                                         .text_color(self.theme.colors.text_muted.gpui())
-                                        .opacity(0.6)
-                                        .hover(|s| {
+                                        .opacity(0.0)
+                                        .group_hover("html-block", |s| {
                                             s.opacity(1.0)
                                                 .text_color(self.theme.colors.text_primary.gpui())
                                         })
@@ -2700,7 +2729,6 @@ impl MarkdownEditor {
                                         .child("HTML"),
                                 ),
                             )
-                            .child(rendered)
                             .into_any_element()
                     }
                 }
@@ -2764,23 +2792,38 @@ impl MarkdownEditor {
                         cx,
                     ));
                     if let Some(local_path) = resolved.filter(|p| p.is_file()) {
+                        let (img_w, img_h) = fitted_image_box(&local_path, base_sz * 26.0, 220.0);
+                        let mut img_el = fast_local_img(local_path).rounded_md();
+                        if let Some(w) = img_w {
+                            img_el = img_el.w(px(w));
+                        }
+                        if let Some(h) = img_h {
+                            img_el = img_el.h(px(h));
+                        }
                         col = col.child(
                             div()
                                 .p_2()
                                 .rounded_md()
                                 .bg(self.theme.colors.code_bg.gpui())
-                                .child(
-                                    fast_local_img(local_path)
-                                        .max_w_full()
-                                        .max_h(px(220.0))
-                                        .rounded_md(),
-                                ),
+                                .child(img_el),
                         );
                     }
                     col.into_any_element()
                 } else if let Some(local_path) = resolved {
                     let jump_offset = block.range.start;
                     let caption = alt.clone();
+                    // 图片按真实可用宽度适配，窗口收窄时不会溢出。
+                    let content_w = self
+                        .effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0));
+                    let max_w = content_w - 4.0;
+                    let (img_w, img_h) = fitted_image_box(&local_path, max_w, 460.0);
+                    let mut img_el = fast_local_img(local_path).rounded(px(6.0));
+                    if let Some(w) = img_w {
+                        img_el = img_el.w(px(w));
+                    }
+                    if let Some(h) = img_h {
+                        img_el = img_el.h(px(h));
+                    }
                     div()
                         .id(("img-block", block_ix))
                         .w_full()
@@ -2797,12 +2840,7 @@ impl MarkdownEditor {
                             this.doc.set_cursor(jump_offset, false);
                             cx.notify();
                         }))
-                        .child(
-                            fast_local_img(local_path)
-                                .max_w_full()
-                                .max_h(px(460.0))
-                                .rounded(px(6.0)),
-                        )
+                        .child(img_el)
                         .when(!caption.is_empty(), |d| {
                             d.child(
                                 div()
@@ -2893,7 +2931,8 @@ impl MarkdownEditor {
             col_widths.push(est);
         }
         let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
-        let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
+        let max_w = self
+            .effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0));
         let use_horizontal_scroll = cols >= 7 && (cols as f32 * 84.0) > max_w;
 
         fn size_table_cell<E: Styled>(
@@ -3659,8 +3698,30 @@ fn apply_pending_mode_anchor(
     (desired_y - cur_y).abs() > 0.5
 }
 
-/// Centers a block within a full-width flex row so Taffy resolves `max_w` before
-/// measuring wrapped text height (preventing flex-column height under-reporting).
+/// 按图片原始宽高比适配到 `max_w` × `max_h` 的容器，返回显式宽高。
+/// 只给上限时 GPUI 会按自然尺寸占位高度，缩放后出现大片留白。
+fn fitted_image_box(path: &std::path::Path, max_w: f32, max_h: f32) -> (Option<f32>, Option<f32>) {
+    let Some((iw, ih)) = local_image_size(path) else {
+        return (None, None);
+    };
+    if iw == 0 || ih == 0 {
+        return (None, None);
+    }
+    let mut w = (iw as f32).min(max_w.max(80.0));
+    let mut h = w * ih as f32 / iw as f32;
+    if h > max_h {
+        h = max_h;
+        w = h * iw as f32 / ih as f32;
+    }
+    (Some(w), Some(h))
+}
+
+/// Centers a block within a full-width flex row so the content column width is
+/// resolved before measuring wrapped text height (preventing flex-column height
+/// under-reporting).
+///
+/// 宽度用显式像素而不靠 `max-width`：GPUI/Taffy 在“宽度受限 + 内容很高”时测量阶段
+/// 与排布阶段会给出不一致的高度，展开后表现为块下方多出一大片空白。
 fn wrap_scroll_block(max_w: f32, content: gpui::AnyElement) -> gpui::AnyElement {
     div()
         .w_full()
@@ -3670,9 +3731,9 @@ fn wrap_scroll_block(max_w: f32, content: gpui::AnyElement) -> gpui::AnyElement 
         .justify_center()
         .child(
             div()
-                .flex_1()
+                .w(px(max_w.max(160.0)))
+                .flex_shrink_0()
                 .min_w_0()
-                .max_w(px(max_w))
                 .flex()
                 .flex_col()
                 .child(content),
@@ -3720,7 +3781,8 @@ impl Render for MarkdownEditor {
         };
 
         // 虚拟滚动：只构建视口（加预取缓冲区）内的块，其余用占位高度撑开滚动条。
-        self.sync_virtual_layout(max_w, base_sz, f32::from(typewriter_pad));
+        let estimate_w = self.effective_content_width(max_w);
+        self.sync_virtual_layout(estimate_w, base_sz, f32::from(typewriter_pad));
         let vp = self.scroll_handle.bounds();
         let real_vp_h = f32::from(vp.size.height);
         let vp_h = if real_vp_h > 1.0 { real_vp_h } else { 1200.0 };
@@ -3785,7 +3847,7 @@ impl Render for MarkdownEditor {
                             base_sz,
                             cx,
                         );
-                        scroll_children.push(wrap_scroll_block(max_w, card));
+                        scroll_children.push(wrap_scroll_block(estimate_w, card));
                         c_ix
                     });
                     block_to_child[ix] = child_ix;
@@ -3794,7 +3856,7 @@ impl Render for MarkdownEditor {
             }
             block_to_child[ix] = scroll_children.len();
             let block_el = self.render_block(ix, block, active_block, window, cx);
-            scroll_children.push(wrap_scroll_block(max_w, block_el));
+            scroll_children.push(wrap_scroll_block(estimate_w, block_el));
         }
         {
             // 未上屏块的高度占位 + 底部留白

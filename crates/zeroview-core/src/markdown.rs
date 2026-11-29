@@ -722,6 +722,12 @@ fn parse_standalone_image(line: &str, base_offset: usize) -> Option<StandaloneIm
 /// Parses inline Markdown/Typora spans (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
 /// `==highlight==`, `$math$`, `[text](url)`, `![alt](url)`) inside a single line or slice.
 pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
+    parse_inline_spans_nested(text, base_offset, 0)
+}
+
+/// 容器样式（粗体/斜体/删除线…）内部仍可能有链接、行内代码等：递归解析内部内容，
+/// 投影时按区间嵌套叠加样式。否则 `**[链接](url)**` 会把 Markdown 原文当字面量渲染。
+fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -830,6 +836,14 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
                     close_marker: (base_offset + content_end)..(base_offset + span_end),
                     url: None,
                 });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
                 i = span_end;
                 continue;
             }
@@ -851,6 +865,14 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
                     close_marker: (base_offset + content_end)..(base_offset + span_end),
                     url: None,
                 });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
                 i = span_end;
                 continue;
             }
@@ -869,6 +891,14 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
                     close_marker: (base_offset + content_end)..(base_offset + span_end),
                     url: None,
                 });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
                 i = span_end;
                 continue;
             }
@@ -887,6 +917,14 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
                     close_marker: (base_offset + content_end)..(base_offset + span_end),
                     url: None,
                 });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
                 i = span_end;
                 continue;
             }
@@ -913,6 +951,14 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
                         close_marker: (base_offset + content_end)..(base_offset + span_end),
                         url: None,
                     });
+                    push_nested_spans(
+                        &mut spans,
+                        text,
+                        base_offset,
+                        content_start,
+                        content_end,
+                        depth,
+                    );
                     i = span_end;
                     continue;
                 }
@@ -923,6 +969,25 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
     }
 
     spans
+}
+
+/// 递归解析容器样式的内容区间（`depth` 限制最大嵌套层数，避免病态输入反复扫描）。
+fn push_nested_spans(
+    spans: &mut Vec<InlineSpan>,
+    text: &str,
+    base_offset: usize,
+    content_start: usize,
+    content_end: usize,
+    depth: usize,
+) {
+    if depth >= 3 || content_start >= content_end {
+        return;
+    }
+    spans.extend(parse_inline_spans_nested(
+        &text[content_start..content_end],
+        base_offset + content_start,
+        depth + 1,
+    ));
 }
 
 fn find_closing_ticks(haystack: &str, tick_count: usize) -> Option<usize> {

@@ -1,5 +1,5 @@
 use crate::icons::{UiIcon, ui_icon};
-use crate::image_fast::fast_local_img;
+use crate::image_fast::{fast_local_img, local_image_size};
 use crate::math_render::math_serif_font;
 use crate::syntax::SyntaxEngine;
 use crate::theme_ext::RgbaExt;
@@ -169,6 +169,8 @@ pub struct HtmlRenderer<'a> {
     mono_font: Font,
     base_sz: f32,
     line_height_mult: f32,
+    /// 正文可用宽度（列宽，单位 px）。百分比宽度图片、表格列宽都要按它换算。
+    content_w: f32,
     doc_path: Option<&'a Path>,
     block_ix: usize,
     seq: usize,
@@ -186,6 +188,7 @@ impl<'a> HtmlRenderer<'a> {
         mono_font: Font,
         base_sz: f32,
         line_height_mult: f32,
+        content_w: f32,
         doc_path: Option<&'a Path>,
         block_ix: usize,
         toggled_details: &'a HashSet<u64>,
@@ -200,6 +203,7 @@ impl<'a> HtmlRenderer<'a> {
             mono_font,
             base_sz,
             line_height_mult,
+            content_w,
             doc_path,
             block_ix,
             toggled_details,
@@ -215,6 +219,7 @@ impl<'a> HtmlRenderer<'a> {
         mono_font: Font,
         base_sz: f32,
         line_height_mult: f32,
+        content_w: f32,
         doc_path: Option<&'a Path>,
         block_ix: usize,
         toggled_details: &'a HashSet<u64>,
@@ -236,6 +241,7 @@ impl<'a> HtmlRenderer<'a> {
             mono_font,
             base_sz,
             line_height_mult,
+            content_w: content_w.max(160.0),
             doc_path,
             block_ix,
             seq: 0,
@@ -701,6 +707,14 @@ impl<'a> HtmlRenderer<'a> {
                     .doc_path
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf);
+                let badge_h = 20.0f32;
+                let badge_w = local_image_size(&local_path)
+                    .and_then(|(w, h)| (h > 0).then(|| badge_h * w as f32 / h as f32))
+                    .filter(|w| *w > 1.0);
+                let mut badge_img = fast_local_img(local_path).h(px(badge_h)).rounded(px(3.0));
+                if let Some(w) = badge_w {
+                    badge_img = badge_img.w(px(w));
+                }
                 row = row.child(
                     div()
                         .id(("html-badge-img", el_id))
@@ -708,61 +722,56 @@ impl<'a> HtmlRenderer<'a> {
                         .on_click(move |_, _, cx| {
                             open_badge_target(&href, doc_dir.as_deref(), cx);
                         })
-                        .child(fast_local_img(local_path).max_h(px(32.0)).rounded(px(4.0))),
+                        .child(badge_img),
                 );
             } else {
-                let (label_part, msg_part, dot_color) = parse_shields_badge(&b.img_url, &b.alt);
-                let dot_rgba = dot_color.unwrap_or(0x4A90D9);
+                let (label_part, msg_part, badge_color) = parse_shields_badge(&b.img_url, &b.alt);
+                // shields.io `flat` 风格：左侧深灰标签 + 右侧彩色值，无圆点、无描边。
+                let value_bg = badge_color.unwrap_or(0x2F81F7);
                 let doc_dir = self
                     .doc_path
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf);
+                let badge_sz = px((self.base_sz * 0.68).clamp(10.0, 13.0));
                 let mut pill = div()
                     .id(("html-badge", el_id))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(self.theme.colors.border_subtle.gpui())
-                    .bg(self.theme.colors.code_bg.gpui())
+                    .h(px(20.0))
+                    .rounded(px(3.0))
+                    // shields.io 用无衬线字体，跟随博客主题的衬线体会显得发胖。
+                    .font_family(self.theme.sans_font.clone())
                     .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
                     .cursor_pointer()
-                    .hover(|s| s.border_color(self.theme.colors.link.gpui()))
+                    .hover(|s| s.opacity(0.85))
                     .on_click(move |_, _, cx| {
                         open_badge_target(&href, doc_dir.as_deref(), cx);
                     })
                     .child(
                         div()
-                            .px_2()
-                            .py(px(2.5))
+                            .h_full()
+                            .px(px(6.0))
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap_1()
-                            .bg(self.theme.colors.sidebar_bg.gpui())
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(4.0))
-                                    .bg(gpui::rgb(dot_rgba)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(self.theme.colors.text_primary.gpui())
-                                    .child(label_part),
-                            ),
+                            .bg(gpui::rgb(0x555555))
+                            .text_size(badge_sz)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .child(label_part),
                     );
                 if let Some(msg) = msg_part {
+                    let fg = badge_value_text_color(value_bg);
                     pill = pill.child(
                         div()
-                            .px_2()
-                            .py(px(2.5))
-                            .text_xs()
-                            .text_color(self.theme.colors.link.gpui())
+                            .h_full()
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .bg(gpui::rgb(value_bg))
+                            .text_size(badge_sz)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(fg))
                             .child(msg),
                     );
                 }
@@ -1127,8 +1136,14 @@ impl<'a> HtmlRenderer<'a> {
     fn render_html_img(&self, node: &HtmlNode, align: HtmlAlign) -> Option<AnyElement> {
         let src = node.attr("src")?.trim();
         let alt = node.attr("alt").unwrap_or("").trim().to_string();
-        let req_w = node.attr("width").and_then(parse_px_attr);
-        let req_h = node.attr("height").and_then(parse_px_attr);
+        let req_w = node
+            .attr("width")
+            .and_then(parse_dim_hint)
+            .or_else(|| style_dim_hint(node, "width"));
+        let req_h = node
+            .attr("height")
+            .and_then(parse_dim_hint)
+            .or_else(|| style_dim_hint(node, "height"));
         let img_align = match node.align() {
             HtmlAlign::Default => align,
             other => other,
@@ -1136,17 +1151,7 @@ impl<'a> HtmlRenderer<'a> {
 
         let resolved = resolve_image_path(self.doc_path, src);
         let content = if let Some(local) = resolved.filter(|p| p.is_file()) {
-            let mut img_el = fast_local_img(local)
-                .max_w_full()
-                .max_h(px(480.0))
-                .rounded(px(6.0));
-            if let Some(w) = req_w {
-                img_el = img_el.w(px(w));
-            }
-            if let Some(h) = req_h {
-                img_el = img_el.h(px(h));
-            }
-            img_el.into_any_element()
+            self.render_local_image(&local, req_w, req_h)
         } else if src.starts_with("http://") || src.starts_with("https://") {
             let (label, msg, dot) =
                 parse_shields_badge(src, if alt.is_empty() { "image" } else { &alt });
@@ -1213,6 +1218,37 @@ impl<'a> HtmlRenderer<'a> {
         )
     }
 
+    /// 按原始宽高比算出显式宽高再上传图片。
+    /// 只给 max_w 时 GPUI 会按自然尺寸占位高度，横向缩放后便留下大片空白。
+    fn render_local_image(
+        &self,
+        path: &Path,
+        req_w: Option<DimHint>,
+        req_h: Option<DimHint>,
+    ) -> AnyElement {
+        let intrinsic = local_image_size(path);
+        let max_w = self.content_w.max(160.0);
+        let width = match req_w {
+            Some(DimHint::Px(v)) => v,
+            Some(DimHint::Percent(p)) => max_w * p / 100.0,
+            None => intrinsic.map(|(w, _)| w as f32).unwrap_or(max_w).min(max_w),
+        };
+        let width = width.clamp(16.0, max_w);
+        let height = match req_h {
+            Some(DimHint::Px(v)) => Some(v),
+            Some(DimHint::Percent(p)) => Some(width * p / 100.0),
+            None => intrinsic.and_then(|(iw, ih)| (iw > 0).then(|| width * ih as f32 / iw as f32)),
+        };
+
+        let mut img_el = fast_local_img(path.to_path_buf())
+            .w(px(width))
+            .rounded(px(6.0));
+        if let Some(h) = height.filter(|h| *h > 0.0) {
+            img_el = img_el.h(px(h.min(2400.0)));
+        }
+        img_el.into_any_element()
+    }
+
     fn render_html_table(
         &mut self,
         table_node: &HtmlNode,
@@ -1221,6 +1257,8 @@ impl<'a> HtmlRenderer<'a> {
         struct CellData<'a> {
             is_header: bool,
             align: HtmlAlign,
+            /// `<td width="50%">` / `style="width:50%"` 声明的列宽。
+            width: Option<DimHint>,
             nodes: &'a [HtmlNode],
         }
         let mut rows: Vec<Vec<CellData<'_>>> = Vec::new();
@@ -1253,6 +1291,10 @@ impl<'a> HtmlRenderer<'a> {
                                 cells.push(CellData {
                                     is_header: in_thead || ctag == "th",
                                     align: c.align(),
+                                    width: c
+                                        .attr("width")
+                                        .and_then(parse_dim_hint)
+                                        .or_else(|| style_dim_hint(c, "width")),
                                     nodes: cc.as_slice(),
                                 });
                             }
@@ -1300,6 +1342,42 @@ impl<'a> HtmlRenderer<'a> {
         }
 
         let mut col_widths = vec![84.0f32; max_cols];
+        // `<td width="50%">` 这类显式列宽优先：图片网格（README 截图墙）全靠它排版。
+        let mut col_fracs = vec![0.0f32; max_cols];
+        let mut has_frac = false;
+        for row in &rows {
+            for (col_ix, cell) in row.iter().enumerate().take(max_cols) {
+                if col_fracs[col_ix] > 0.0 {
+                    continue;
+                }
+                match cell.width {
+                    Some(DimHint::Percent(p)) => {
+                        col_fracs[col_ix] = (p / 100.0).clamp(0.02, 1.0);
+                        has_frac = true;
+                    }
+                    Some(DimHint::Px(p)) => {
+                        col_fracs[col_ix] = (p / self.content_w.max(1.0)).clamp(0.02, 1.0);
+                        has_frac = true;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if has_frac {
+            let specified: f32 = col_fracs.iter().sum();
+            let unspecified = col_fracs.iter().filter(|f| **f <= 0.0).count();
+            let remaining = (1.0 - specified).max(0.0);
+            let per_rest = if unspecified > 0 {
+                remaining / unspecified as f32
+            } else {
+                0.0
+            };
+            for frac in &mut col_fracs {
+                if *frac <= 0.0 {
+                    *frac = per_rest.max(1.0 / max_cols as f32);
+                }
+            }
+        }
         for row in &rows {
             for col_ix in 0..max_cols {
                 if let Some(cell) = row.get(col_ix) {
@@ -1348,6 +1426,14 @@ impl<'a> HtmlRenderer<'a> {
                 } else {
                     FontWeight::NORMAL
                 };
+                let frac = if has_frac {
+                    col_fracs[col_ix]
+                } else {
+                    col_widths[col_ix] / total_est
+                };
+                // 单元格内的百分比图片要按列宽换算，而不是整页列宽。
+                let saved_w = self.content_w;
+                self.content_w = (saved_w * frac - 24.0).max(80.0);
                 let cell_el = if let Some(c) = cell {
                     let has_block = c.nodes.iter().any(
                         |n| matches!(n, HtmlNode::Element { tag, .. } if is_rendered_as_block(tag)),
@@ -1368,6 +1454,17 @@ impl<'a> HtmlRenderer<'a> {
                                 .children(rendered_cell)
                                 .into_any_element()
                         }
+                    } else if cell_is_caption(c.nodes) {
+                        // `<sub>` / `<small>` 图注：小号灰字，贴近 GitHub / Zed 的图注排版。
+                        let refs: Vec<&HtmlNode> = c.nodes.iter().collect();
+                        self.flush_inline(
+                            &refs,
+                            cell_align,
+                            self.base_sz * 0.82,
+                            FontWeight::NORMAL,
+                            self.theme.colors.text_muted.gpui(),
+                        )
+                        .unwrap_or_else(|| div().child(" ").into_any_element())
                     } else {
                         let refs: Vec<&HtmlNode> = c.nodes.iter().collect();
                         self.flush_inline(
@@ -1382,6 +1479,7 @@ impl<'a> HtmlRenderer<'a> {
                 } else {
                     div().child(" ").into_any_element()
                 };
+                self.content_w = saved_w;
                 let cell_box = div()
                     .px_3()
                     .py_2()
@@ -1391,9 +1489,7 @@ impl<'a> HtmlRenderer<'a> {
                 let cell_box = if wide_table {
                     cell_box.w(px(col_widths[col_ix])).flex_shrink_0()
                 } else {
-                    cell_box
-                        .w(gpui::relative(col_widths[col_ix] / total_est))
-                        .min_w(px(48.0))
+                    cell_box.w(gpui::relative(frac)).min_w(px(48.0))
                 };
                 row_div = row_div.child(cell_box);
             }
@@ -2037,6 +2133,19 @@ fn parse_hex_color(s: &str) -> Option<u32> {
     }
 }
 
+/// shields.io 按背景亮度自动选黑/白字，保持徽章在亮色与暗色主题下都可读。
+fn badge_value_text_color(bg: u32) -> u32 {
+    let r = ((bg >> 16) & 0xFF) as f32;
+    let g = ((bg >> 8) & 0xFF) as f32;
+    let b = (bg & 0xFF) as f32;
+    let luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luminance > 165.0 {
+        0x1F2328
+    } else {
+        0xFFFFFF
+    }
+}
+
 fn open_badge_target(href: &str, doc_dir: Option<&Path>, cx: &mut App) {
     if href.is_empty() {
         return;
@@ -2079,15 +2188,62 @@ fn open_path_with_default(path: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn parse_px_attr(val: &str) -> Option<f32> {
-    let trimmed = val.trim().trim_end_matches("px").trim();
-    if trimmed.ends_with('%') {
+/// HTML 尺寸属性：`320`、`320px`、`100%`、`90%` 都常见于 README 图片/表格。
+#[derive(Clone, Copy, Debug)]
+enum DimHint {
+    Px(f32),
+    Percent(f32),
+}
+
+fn parse_dim_hint(val: &str) -> Option<DimHint> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         return None;
     }
-    trimmed
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| DimHint::Percent(v.clamp(1.0, 400.0)));
+    }
+    let numeric = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .trim();
+    numeric
         .parse::<f32>()
         .ok()
-        .filter(|&w| w > 4.0 && w <= 2400.0)
+        .filter(|v| *v > 1.0)
+        .map(DimHint::Px)
+}
+
+/// 单元格是否只是图注（`<sub>` / `<small>` 包裹的说明文字）。
+fn cell_is_caption(nodes: &[HtmlNode]) -> bool {
+    let mut has_caption = false;
+    for node in nodes {
+        match node {
+            HtmlNode::Element { tag, .. } if tag == "sub" || tag == "small" => {
+                has_caption = true;
+            }
+            HtmlNode::Element { .. } => return false,
+            _ => {}
+        }
+    }
+    has_caption
+}
+
+/// 从 `style="width: 90%"` 中取宽度/高度声明（inline style 在 README 中很常见）。
+fn style_dim_hint(node: &HtmlNode, prop: &str) -> Option<DimHint> {
+    let style = node.attr("style")?;
+    for decl in style.split(';') {
+        let Some((name, val)) = decl.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(prop) {
+            return parse_dim_hint(val);
+        }
+    }
+    None
 }
 
 fn normalize_html_whitespace(raw: &str, trim_leading: bool) -> String {
