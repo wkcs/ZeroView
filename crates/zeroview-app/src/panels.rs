@@ -247,8 +247,7 @@ impl ZeroViewApp {
             #[cfg(target_os = "windows")]
             let close_btn = close_btn.window_control_area(WindowControlArea::Close);
             #[cfg(not(target_os = "windows"))]
-            let close_btn =
-                close_btn.on_click(cx.listener(|this, _, _, cx| this.request_quit(cx)));
+            let close_btn = close_btn.on_click(cx.listener(|this, _, _, cx| this.request_quit(cx)));
 
             bar = bar.child(
                 div()
@@ -276,12 +275,7 @@ impl ZeroViewApp {
             .enumerate()
             .map(|(ix, ed_handle)| {
                 let ed = ed_handle.read(cx);
-                (
-                    ix,
-                    ed.doc.title(),
-                    ed.doc.dirty,
-                    ed.doc.path.clone(),
-                )
+                (ix, ed.doc.title(), ed.doc.dirty, ed.doc.path.clone())
             })
             .collect();
 
@@ -478,36 +472,42 @@ impl ZeroViewApp {
                         )
                     })
                     .when(self.config.focus_mode, |d| {
-                        d.child(self.status_pill(
-                            "focus-ind",
-                            "点击退出专注模式 (F8)",
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(ui_icon(UiIcon::Focus, 12.0, c.accent.gpui()))
-                                .child("专注"),
-                            true,
-                            cx,
-                            |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
-                        ))
+                        d.child(
+                            self.status_pill(
+                                "focus-ind",
+                                "点击退出专注模式 (F8)",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(ui_icon(UiIcon::Focus, 12.0, c.accent.gpui()))
+                                    .child("专注"),
+                                true,
+                                cx,
+                                |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
+                            ),
+                        )
                     })
                     .when(self.config.typewriter_mode, |d| {
-                        d.child(self.status_pill(
-                            "tw-ind",
-                            "点击退出打字机模式 (F9)",
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(ui_icon(UiIcon::Typewriter, 12.0, c.accent.gpui()))
-                                .child("打字机"),
-                            true,
-                            cx,
-                            |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
-                        ))
+                        d.child(
+                            self.status_pill(
+                                "tw-ind",
+                                "点击退出打字机模式 (F9)",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(ui_icon(UiIcon::Typewriter, 12.0, c.accent.gpui()))
+                                    .child("打字机"),
+                                true,
+                                cx,
+                                |this, w, cx| {
+                                    this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx)
+                                },
+                            ),
+                        )
                     }),
             )
             .child(
@@ -526,7 +526,10 @@ impl ZeroViewApp {
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                            .hover(|s| {
+                                s.bg(c.border_subtle.gpui())
+                                    .text_color(c.text_primary.gpui())
+                            })
                             .cursor_pointer()
                             .tooltip(self.build_tooltip("切换阅读主题"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -541,7 +544,10 @@ impl ZeroViewApp {
                             .px_1p5()
                             .py(px(1.0))
                             .rounded(px(3.0))
-                            .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                            .hover(|s| {
+                                s.bg(c.border_subtle.gpui())
+                                    .text_color(c.text_primary.gpui())
+                            })
                             .cursor_pointer()
                             .tooltip(self.build_tooltip("查看详细字数统计"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -604,26 +610,48 @@ impl ZeroViewApp {
                             .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
                             .child(div().flex_1().min_w_0().child(self.find_input.clone())),
                     )
-                    .child(self.flag_btn("f-case", "Aa", self.find_options.case_sensitive, cx, |o| {
-                        o.case_sensitive = !o.case_sensitive;
-                    }))
-                    .child(self.flag_btn("f-word", "\\b", self.find_options.whole_word, cx, |o| {
-                        o.whole_word = !o.whole_word;
-                    }))
-                    .child(self.flag_btn("f-regex", ".*", self.find_options.use_regex, cx, |o| {
-                        o.use_regex = !o.use_regex;
-                    }))
-                    .child(div().text_xs().text_color(c.text_muted.gpui()).px_1().child(match_label))
-                    .child(self.icon_btn("f-prev", UiIcon::ArrowUp, 12.5, cx, |this, cx| {
-                        this.find_prev(cx);
-                    }))
-                    .child(self.icon_btn("f-next", UiIcon::ArrowDown, 12.5, cx, |this, cx| {
-                        this.find_next(cx);
-                    }))
-                    .child(self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
-                        this.show_find_bar = false;
-                        this.clear_find_highlights(cx);
-                    })),
+                    .child(self.flag_btn(
+                        "f-case",
+                        "Aa",
+                        self.find_options.case_sensitive,
+                        cx,
+                        |o| {
+                            o.case_sensitive = !o.case_sensitive;
+                        },
+                    ))
+                    .child(
+                        self.flag_btn("f-word", "\\b", self.find_options.whole_word, cx, |o| {
+                            o.whole_word = !o.whole_word;
+                        }),
+                    )
+                    .child(
+                        self.flag_btn("f-regex", ".*", self.find_options.use_regex, cx, |o| {
+                            o.use_regex = !o.use_regex;
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c.text_muted.gpui())
+                            .px_1()
+                            .child(match_label),
+                    )
+                    .child(
+                        self.icon_btn("f-prev", UiIcon::ArrowUp, 12.5, cx, |this, cx| {
+                            this.find_prev(cx);
+                        }),
+                    )
+                    .child(
+                        self.icon_btn("f-next", UiIcon::ArrowDown, 12.5, cx, |this, cx| {
+                            this.find_next(cx);
+                        }),
+                    )
+                    .child(
+                        self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
+                            this.show_find_bar = false;
+                            this.clear_find_highlights(cx);
+                        }),
+                    ),
             )
             .when(self.show_replace_row, |d| {
                 d.child(
@@ -677,22 +705,34 @@ impl ZeroViewApp {
                         .right_0()
                         .bottom_0()
                         .top(if top_menu_or_main { px(32.0) } else { px(0.0) })
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                            this.active_popover = None;
-                            this.focus_active_editor(w, cx);
-                            cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                            this.active_popover = None;
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.active_popover = None;
+                                this.focus_active_editor(w, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_popover = None;
+                                cx.notify();
+                            }),
+                        ),
                 )
             })
             .children(match popover {
                 Some(ActivePopover::MainMenu) => {
                     let custom_dir = AppConfig::custom_themes_dir();
                     let themes = all_themes(Some(&custom_dir));
-                    let recent = self.config.recent_files.iter().take(3).cloned().collect::<Vec<_>>();
+                    let recent = self
+                        .config
+                        .recent_files
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>();
                     let is_source = self
                         .active_editor()
                         .is_some_and(|e| e.read(cx).doc.view_mode == ViewMode::Source);
@@ -703,21 +743,61 @@ impl ZeroViewApp {
                             .snap_to_window_with_margin(px(6.0))
                             .child(
                                 self.popup_menu_box("main-menu-popover", 272.0)
-                                    .child(self.menu_entry("mm-new", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
-                                        this.new_empty_tab(w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-open", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
-                                        this.prompt_open_file(w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-folder", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {
-                                        this.prompt_open_folder(w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-save", Some(UiIcon::Save), "保存", "Ctrl+S", false, cx, |this, w, cx| {
-                                        this.save_active(w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-saveas", Some(UiIcon::Save), "另存为...", "Ctrl+Shift+S", false, cx, |this, w, cx| {
-                                        this.prompt_save_as(w, cx);
-                                    }))
+                                    .child(self.menu_entry(
+                                        "mm-new",
+                                        Some(UiIcon::FilePlus),
+                                        "新建标签页",
+                                        "Ctrl+N",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.new_empty_tab(w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-open",
+                                        Some(UiIcon::FileOpen),
+                                        "打开文件...",
+                                        "Ctrl+O",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.prompt_open_file(w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-folder",
+                                        Some(UiIcon::FolderOpen),
+                                        "打开文件夹...",
+                                        "Ctrl+Shift+O",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.prompt_open_folder(w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-save",
+                                        Some(UiIcon::Save),
+                                        "保存",
+                                        "Ctrl+S",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.save_active(w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-saveas",
+                                        Some(UiIcon::Save),
+                                        "另存为...",
+                                        "Ctrl+Shift+S",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.prompt_save_as(w, cx);
+                                        },
+                                    ))
                                     .when(!recent.is_empty(), |d| {
                                         let mut sub = d.child(self.menu_sep());
                                         for (ix, path) in recent.into_iter().enumerate() {
@@ -737,31 +817,63 @@ impl ZeroViewApp {
                                                     .items_center()
                                                     .gap_2()
                                                     .text_color(c.text_secondary.gpui())
-                                                    .hover(|s| s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui()))
+                                                    .hover(|s| {
+                                                        s.bg(c.accent_soft.gpui())
+                                                            .text_color(c.text_primary.gpui())
+                                                    })
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, w, cx| {
                                                         this.active_popover = None;
                                                         this.open_path(path.clone(), w, cx);
                                                     }))
-                                                    .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
-                                                    .child(div().flex_1().truncate().child(format!("打开最近: {name}"))),
+                                                    .child(ui_icon(
+                                                        UiIcon::FileText,
+                                                        13.5,
+                                                        c.text_muted.gpui(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .child(format!("打开最近: {name}")),
+                                                    ),
                                             );
                                         }
                                         sub
                                     })
                                     .child(self.menu_sep())
-                                    .child(self.menu_entry("mm-find", Some(UiIcon::Search), "查找与替换...", "Ctrl+F", false, cx, |this, w, cx| {
-                                        this.open_find(true, w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-qo", Some(UiIcon::Search), "快速打开...", "Ctrl+P", false, cx, |this, w, cx| {
-                                        this.show_quick_open = true;
-                                        w.focus(&this.quick_open_input.read(cx).focus_handle);
-                                        cx.notify();
-                                    }))
+                                    .child(self.menu_entry(
+                                        "mm-find",
+                                        Some(UiIcon::Search),
+                                        "查找与替换...",
+                                        "Ctrl+F",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.open_find(true, w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-qo",
+                                        Some(UiIcon::Search),
+                                        "快速打开...",
+                                        "Ctrl+P",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.show_quick_open = true;
+                                            w.focus(&this.quick_open_input.read(cx).focus_handle);
+                                            cx.notify();
+                                        },
+                                    ))
                                     .child(self.menu_sep())
                                     .child(self.menu_entry(
                                         "mm-sb",
-                                        Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
+                                        Some(if self.config.show_sidebar {
+                                            UiIcon::SidebarClose
+                                        } else {
+                                            UiIcon::SidebarOpen
+                                        }),
                                         "侧栏 (文件/大纲)",
                                         "Ctrl+Shift+L",
                                         self.config.show_sidebar,
@@ -786,7 +898,9 @@ impl ZeroViewApp {
                                         "F8",
                                         self.config.focus_mode,
                                         cx,
-                                        |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
+                                        |this, w, cx| {
+                                            this.toggle_focus_mode(&ToggleFocusMode, w, cx)
+                                        },
                                     ))
                                     .child(self.menu_entry(
                                         "mm-tw",
@@ -795,18 +909,48 @@ impl ZeroViewApp {
                                         "F9",
                                         self.config.typewriter_mode,
                                         cx,
-                                        |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
+                                        |this, w, cx| {
+                                            this.toggle_typewriter_mode(
+                                                &ToggleTypewriterMode,
+                                                w,
+                                                cx,
+                                            )
+                                        },
                                     ))
                                     .child(self.menu_sep())
-                                    .child(self.menu_entry("mm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
-                                        this.export_html_action(&ExportHtml, w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", "", false, cx, |this, w, cx| {
-                                        this.export_pdf_action(&ExportPdf, w, cx);
-                                    }))
-                                    .child(self.menu_entry("mm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
-                                        this.export_pandoc_format(PandocFormat::Docx, w, cx);
-                                    }))
+                                    .child(self.menu_entry(
+                                        "mm-exp-html",
+                                        Some(UiIcon::Export),
+                                        "导出 HTML...",
+                                        "",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.export_html_action(&ExportHtml, w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-exp-pdf",
+                                        Some(UiIcon::Export),
+                                        "导出 PDF...",
+                                        "",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.export_pdf_action(&ExportPdf, w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-exp-docx",
+                                        Some(UiIcon::Export),
+                                        "导出 Word (.docx)...",
+                                        "",
+                                        false,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.export_pandoc_format(PandocFormat::Docx, w, cx);
+                                        },
+                                    ))
                                     .child(self.menu_sep())
                                     .child(
                                         div()
@@ -817,7 +961,11 @@ impl ZeroViewApp {
                                             .items_center()
                                             .gap_1p5()
                                             .text_color(c.text_muted.gpui())
-                                            .child(ui_icon(UiIcon::Palette, 12.5, c.text_muted.gpui()))
+                                            .child(ui_icon(
+                                                UiIcon::Palette,
+                                                12.5,
+                                                c.text_muted.gpui(),
+                                            ))
                                             .child("主题 (Themes)"),
                                     )
                                     .child(
@@ -828,43 +976,55 @@ impl ZeroViewApp {
                                             .flex_row()
                                             .flex_wrap()
                                             .gap_1()
-                                            .children(themes.into_iter().enumerate().map(|(ix, t)| {
-                                                let is_cur = t.id == self.theme.id;
-                                                let tid = t.id.clone();
-                                                div()
-                                                    .id(("mm-theme", ix))
-                                                    .px_2()
-                                                    .py(px(3.0))
-                                                    .rounded(px(4.0))
-                                                    .border_1()
-                                                    .border_color(if is_cur {
-                                                        c.accent.gpui()
-                                                    } else {
-                                                        c.border_subtle.gpui()
-                                                    })
-                                                    .bg(if is_cur {
-                                                        c.accent_soft.gpui()
-                                                    } else {
-                                                        c.editor_bg.gpui()
-                                                    })
-                                                    .text_color(if is_cur {
-                                                        c.accent.gpui()
-                                                    } else {
-                                                        c.text_primary.gpui()
-                                                    })
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.apply_theme_by_id(&tid, cx);
-                                                        this.active_popover = None;
-                                                    }))
-                                                    .child(t.name)
-                                            })),
+                                            .children(themes.into_iter().enumerate().map(
+                                                |(ix, t)| {
+                                                    let is_cur = t.id == self.theme.id;
+                                                    let tid = t.id.clone();
+                                                    div()
+                                                        .id(("mm-theme", ix))
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(if is_cur {
+                                                            c.accent.gpui()
+                                                        } else {
+                                                            c.border_subtle.gpui()
+                                                        })
+                                                        .bg(if is_cur {
+                                                            c.accent_soft.gpui()
+                                                        } else {
+                                                            c.editor_bg.gpui()
+                                                        })
+                                                        .text_color(if is_cur {
+                                                            c.accent.gpui()
+                                                        } else {
+                                                            c.text_primary.gpui()
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.apply_theme_by_id(&tid, cx);
+                                                                this.active_popover = None;
+                                                            },
+                                                        ))
+                                                        .child(t.name)
+                                                },
+                                            )),
                                     )
                                     .child(self.menu_sep())
-                                    .child(self.menu_entry("mm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
-                                        this.show_preferences = true;
-                                        cx.notify();
-                                    })),
+                                    .child(self.menu_entry(
+                                        "mm-prefs",
+                                        Some(UiIcon::Settings),
+                                        "偏好设置...",
+                                        "Ctrl+,",
+                                        false,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.show_preferences = true;
+                                            cx.notify();
+                                        },
+                                    )),
                             )
                             .into_any_element(),
                     )
@@ -934,8 +1094,7 @@ impl ZeroViewApp {
                                         c.text_primary.gpui()
                                     })
                                     .when(is_cur, |d| {
-                                        d.bg(c.accent_soft.gpui())
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                        d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
                                     })
                                     .hover(|s| s.bg(c.border_subtle.gpui()))
                                     .cursor_pointer()
@@ -944,7 +1103,9 @@ impl ZeroViewApp {
                                         this.active_popover = None;
                                     }))
                                     .child(t.name)
-                                    .when(is_cur, |d| d.child(ui_icon(UiIcon::Check, 12.5, c.accent.gpui())))
+                                    .when(is_cur, |d| {
+                                        d.child(ui_icon(UiIcon::Check, 12.5, c.accent.gpui()))
+                                    })
                             }))
                             .into_any_element(),
                     )
@@ -979,7 +1140,12 @@ impl ZeroViewApp {
                                     .text_color(c.text_primary.gpui())
                                     .child("字数统计"),
                             )
-                            .child(stat_row("词数 (Words)", stats.words, c.text_muted.gpui(), c.text_primary.gpui()))
+                            .child(stat_row(
+                                "词数 (Words)",
+                                stats.words,
+                                c.text_muted.gpui(),
+                                c.text_primary.gpui(),
+                            ))
                             .child(stat_row(
                                 "字符 (含空格)",
                                 stats.chars_with_spaces,
@@ -992,7 +1158,12 @@ impl ZeroViewApp {
                                 c.text_muted.gpui(),
                                 c.text_primary.gpui(),
                             ))
-                            .child(stat_row("行数", stats.lines, c.text_muted.gpui(), c.text_primary.gpui()))
+                            .child(stat_row(
+                                "行数",
+                                stats.lines,
+                                c.text_muted.gpui(),
+                                c.text_primary.gpui(),
+                            ))
                             .child(stat_row(
                                 "段落",
                                 stats.paragraphs,
@@ -1041,11 +1212,14 @@ impl ZeroViewApp {
                         .flex()
                         .justify_center()
                         .pt(px(72.0))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                            this.show_quick_open = false;
-                            this.focus_active_editor(w, cx);
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.show_quick_open = false;
+                                this.focus_active_editor(w, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .w(px(480.0))
@@ -1073,7 +1247,12 @@ impl ZeroViewApp {
                                         .items_center()
                                         .gap_1p5()
                                         .child(ui_icon(UiIcon::Search, 13.5, c.text_muted.gpui()))
-                                        .child(div().flex_1().min_w_0().child(self.quick_open_input.clone())),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(self.quick_open_input.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1084,48 +1263,56 @@ impl ZeroViewApp {
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
-                                        .children(candidates.into_iter().enumerate().map(|(ix, p)| {
-                                            let label = p
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("File")
-                                                .to_string();
-                                            let sub = p.to_string_lossy().to_string();
-                                            div()
-                                                .id(("qo-item", ix))
-                                                .px_2()
-                                                .py(px(5.0))
-                                                .rounded(px(4.0))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .text_xs()
-                                                .hover(|s| s.bg(c.accent_soft.gpui()))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.show_quick_open = false;
-                                                    this.open_path(p.clone(), window, cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(c.text_primary.gpui())
-                                                        .child(ui_icon(UiIcon::FileText, 13.0, c.text_muted.gpui()))
-                                                        .child(label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_color(c.text_muted.gpui())
-                                                        .child(sub),
-                                                )
-                                        })),
+                                        .children(candidates.into_iter().enumerate().map(
+                                            |(ix, p)| {
+                                                let label = p
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("File")
+                                                    .to_string();
+                                                let sub = p.to_string_lossy().to_string();
+                                                div()
+                                                    .id(("qo-item", ix))
+                                                    .px_2()
+                                                    .py(px(5.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .hover(|s| s.bg(c.accent_soft.gpui()))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.show_quick_open = false;
+                                                            this.open_path(p.clone(), window, cx);
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(c.text_primary.gpui())
+                                                            .child(ui_icon(
+                                                                UiIcon::FileText,
+                                                                13.0,
+                                                                c.text_muted.gpui(),
+                                                            ))
+                                                            .child(label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_color(c.text_muted.gpui())
+                                                            .child(sub),
+                                                    )
+                                            },
+                                        )),
                                 ),
                         ),
                 )
@@ -1140,11 +1327,14 @@ impl ZeroViewApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                            this.show_preferences = false;
-                            this.focus_active_editor(w, cx);
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.show_preferences = false;
+                                this.focus_active_editor(w, cx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .id("prefs-dialog")
@@ -1176,13 +1366,23 @@ impl ZeroViewApp {
                                                 .text_base()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(c.text_primary.gpui())
-                                                .child(ui_icon(UiIcon::Settings, 16.0, c.text_primary.gpui()))
+                                                .child(ui_icon(
+                                                    UiIcon::Settings,
+                                                    16.0,
+                                                    c.text_primary.gpui(),
+                                                ))
                                                 .child("偏好设置 (Preferences)"),
                                         )
-                                        .child(self.icon_btn("prefs-close", UiIcon::Close, 13.0, cx, |this, cx| {
-                                            this.show_preferences = false;
-                                            cx.notify();
-                                        })),
+                                        .child(self.icon_btn(
+                                            "prefs-close",
+                                            UiIcon::Close,
+                                            13.0,
+                                            cx,
+                                            |this, cx| {
+                                                this.show_preferences = false;
+                                                cx.notify();
+                                            },
+                                        )),
                                 )
                                 .child(self.pref_stepper(
                                     "正文字号",
@@ -1240,15 +1440,12 @@ impl ZeroViewApp {
                                             !this.config.copy_image_on_drop
                                     },
                                 ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c.text_muted.gpui())
-                                        .child(format!(
-                                            "配置路径: {}",
-                                            AppConfig::config_file_path().display()
-                                        )),
-                                ),
+                                .child(div().text_xs().text_color(c.text_muted.gpui()).child(
+                                    format!(
+                                        "配置路径: {}",
+                                        AppConfig::config_file_path().display()
+                                    ),
+                                )),
                         ),
                 )
             })
@@ -1426,18 +1623,16 @@ impl ZeroViewApp {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .when(checked, |d| d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui())))
+                    .when(checked, |d| {
+                        d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                    })
                     .when(!shortcut.is_empty(), |d| {
                         d.child(div().text_color(c.text_muted.gpui()).child(shortcut))
                     }),
             )
     }
 
-    fn render_top_menu_popover(
-        &self,
-        kind: TopMenuKind,
-        cx: &Context<Self>,
-    ) -> gpui::AnyElement {
+    fn render_top_menu_popover(&self, kind: TopMenuKind, cx: &Context<Self>) -> gpui::AnyElement {
         let idx = TopMenuKind::ALL
             .iter()
             .position(|&k| k == kind)
@@ -1468,32 +1663,72 @@ impl ZeroViewApp {
                     .cloned()
                     .collect::<Vec<_>>();
                 self.popup_menu_box("tm-file-box", 248.0)
-                    .child(self.menu_entry("tm-new-tab", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
-                        this.new_empty_tab(w, cx);
-                    }))
-                    .child(self.menu_entry("tm-open-file", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
-                        this.prompt_open_file(w, cx);
-                    }))
-                    .child(self.menu_entry("tm-open-dir", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {
-                        this.prompt_open_folder(w, cx);
-                    }))
+                    .child(self.menu_entry(
+                        "tm-new-tab",
+                        Some(UiIcon::FilePlus),
+                        "新建标签页",
+                        "Ctrl+N",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.new_empty_tab(w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-open-file",
+                        Some(UiIcon::FileOpen),
+                        "打开文件...",
+                        "Ctrl+O",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.prompt_open_file(w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-open-dir",
+                        Some(UiIcon::FolderOpen),
+                        "打开文件夹...",
+                        "Ctrl+Shift+O",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.prompt_open_folder(w, cx);
+                        },
+                    ))
                     .child(self.menu_sep())
-                    .child(self.menu_entry("tm-ws-doc", Some(UiIcon::FilePlus), "在文件夹内新建文档...", "", false, cx, |this, w, cx| {
-                        if let Some(dir) = this.workspace_create_target_dir(cx) {
-                            this.start_create_doc_in_dir(dir, w, cx);
-                        } else {
-                            this.prompt_open_folder(w, cx);
-                            this.notify_toast("请先打开一个文件夹后再新建文档", cx);
-                        }
-                    }))
-                    .child(self.menu_entry("tm-ws-dir", Some(UiIcon::FolderPlus), "新建文件夹...", "", false, cx, |this, w, cx| {
-                        if let Some(dir) = this.workspace_create_target_dir(cx) {
-                            this.start_create_folder_in_dir(dir, w, cx);
-                        } else {
-                            this.prompt_open_folder(w, cx);
-                            this.notify_toast("请先打开一个文件夹", cx);
-                        }
-                    }))
+                    .child(self.menu_entry(
+                        "tm-ws-doc",
+                        Some(UiIcon::FilePlus),
+                        "在文件夹内新建文档...",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            if let Some(dir) = this.workspace_create_target_dir(cx) {
+                                this.start_create_doc_in_dir(dir, w, cx);
+                            } else {
+                                this.prompt_open_folder(w, cx);
+                                this.notify_toast("请先打开一个文件夹后再新建文档", cx);
+                            }
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-ws-dir",
+                        Some(UiIcon::FolderPlus),
+                        "新建文件夹...",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            if let Some(dir) = this.workspace_create_target_dir(cx) {
+                                this.start_create_folder_in_dir(dir, w, cx);
+                            } else {
+                                this.prompt_open_folder(w, cx);
+                                this.notify_toast("请先打开一个文件夹", cx);
+                            }
+                        },
+                    ))
                     .when(has_active_file, |d| {
                         d.child(self.menu_entry(
                             "tm-rename-cur",
@@ -1503,7 +1738,10 @@ impl ZeroViewApp {
                             false,
                             cx,
                             |this, w, cx| {
-                                if let Some(path) = this.active_editor().and_then(|e| e.read(cx).doc.path.clone()) {
+                                if let Some(path) = this
+                                    .active_editor()
+                                    .and_then(|e| e.read(cx).doc.path.clone())
+                                {
                                     this.start_rename_entry(path, false, w, cx);
                                 }
                             },
@@ -1517,22 +1755,49 @@ impl ZeroViewApp {
                             true,
                             cx,
                             |this, _, cx| {
-                                if let Some(path) = this.active_editor().and_then(|e| e.read(cx).doc.path.clone()) {
+                                if let Some(path) = this
+                                    .active_editor()
+                                    .and_then(|e| e.read(cx).doc.path.clone())
+                                {
                                     this.request_delete_entry(path, false, cx);
                                 }
                             },
                         ))
                     })
                     .child(self.menu_sep())
-                    .child(self.menu_entry("tm-save", Some(UiIcon::Save), "保存", "Ctrl+S", false, cx, |this, w, cx| {
-                        this.save_active(w, cx);
-                    }))
-                    .child(self.menu_entry("tm-saveas", Some(UiIcon::Save), "另存为...", "Ctrl+Shift+S", false, cx, |this, w, cx| {
-                        this.prompt_save_as(w, cx);
-                    }))
-                    .child(self.menu_entry("tm-close-tab", Some(UiIcon::Close), "关闭当前标签页", "Ctrl+W", false, cx, |this, w, cx| {
-                        this.close_tab(this.active_tab, w, cx);
-                    }))
+                    .child(self.menu_entry(
+                        "tm-save",
+                        Some(UiIcon::Save),
+                        "保存",
+                        "Ctrl+S",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.save_active(w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-saveas",
+                        Some(UiIcon::Save),
+                        "另存为...",
+                        "Ctrl+Shift+S",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.prompt_save_as(w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-close-tab",
+                        Some(UiIcon::Close),
+                        "关闭当前标签页",
+                        "Ctrl+W",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.close_tab(this.active_tab, w, cx);
+                        },
+                    ))
                     .when(!recent.is_empty(), |d| {
                         let mut sub = d.child(self.menu_sep());
                         for (ix, path) in recent.into_iter().enumerate() {
@@ -1552,36 +1817,80 @@ impl ZeroViewApp {
                                     .items_center()
                                     .gap_2()
                                     .text_color(c.text_secondary.gpui())
-                                    .hover(|s| s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui()))
+                                    .hover(|s| {
+                                        s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui())
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.active_popover = None;
                                         this.open_path(path.clone(), w, cx);
                                     }))
                                     .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
-                                    .child(div().flex_1().truncate().child(format!("最近: {name}"))),
+                                    .child(
+                                        div().flex_1().truncate().child(format!("最近: {name}")),
+                                    ),
                             );
                         }
                         sub
                     })
                     .child(self.menu_sep())
-                    .child(self.menu_entry("tm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
-                        this.export_html_action(&ExportHtml, w, cx);
-                    }))
-                    .child(self.menu_entry("tm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", "", false, cx, |this, w, cx| {
-                        this.export_pdf_action(&ExportPdf, w, cx);
-                    }))
-                    .child(self.menu_entry("tm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
-                        this.export_pandoc_format(PandocFormat::Docx, w, cx);
-                    }))
+                    .child(self.menu_entry(
+                        "tm-exp-html",
+                        Some(UiIcon::Export),
+                        "导出 HTML...",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.export_html_action(&ExportHtml, w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-exp-pdf",
+                        Some(UiIcon::Export),
+                        "导出 PDF...",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.export_pdf_action(&ExportPdf, w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-exp-docx",
+                        Some(UiIcon::Export),
+                        "导出 Word (.docx)...",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.export_pandoc_format(PandocFormat::Docx, w, cx);
+                        },
+                    ))
                     .child(self.menu_sep())
-                    .child(self.menu_entry("tm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
-                        this.show_preferences = true;
-                        cx.notify();
-                    }))
-                    .child(self.menu_entry("tm-quit", Some(UiIcon::Close), "退出 ZeroView", "Ctrl+Q", false, cx, |this, _, cx| {
-                        this.request_quit(cx);
-                    }))
+                    .child(self.menu_entry(
+                        "tm-prefs",
+                        Some(UiIcon::Settings),
+                        "偏好设置...",
+                        "Ctrl+,",
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.show_preferences = true;
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-quit",
+                        Some(UiIcon::Close),
+                        "退出 ZeroView",
+                        "Ctrl+Q",
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.request_quit(cx);
+                        },
+                    ))
             }
             TopMenuKind::Edit => self
                 .popup_menu_box("tm-edit-box", 218.0)
@@ -1589,21 +1898,52 @@ impl ZeroViewApp {
                 .child(self.editor_menu_entry("tm-redo", None, "重做", "Ctrl+Y", Redo, cx))
                 .child(self.menu_sep())
                 .child(self.editor_menu_entry("tm-cut", None, "剪切", "Ctrl+X", Cut, cx))
-                .child(self.editor_menu_entry("tm-copy", Some(UiIcon::Copy), "复制", "Ctrl+C", Copy, cx))
+                .child(self.editor_menu_entry(
+                    "tm-copy",
+                    Some(UiIcon::Copy),
+                    "复制",
+                    "Ctrl+C",
+                    Copy,
+                    cx,
+                ))
                 .child(self.editor_menu_entry("tm-paste", None, "粘贴", "Ctrl+V", Paste, cx))
                 .child(self.editor_menu_entry("tm-selall", None, "全选", "Ctrl+A", SelectAll, cx))
                 .child(self.menu_sep())
-                .child(self.menu_entry("tm-find", Some(UiIcon::Search), "查找...", "Ctrl+F", false, cx, |this, w, cx| {
-                    this.open_find(false, w, cx);
-                }))
-                .child(self.menu_entry("tm-replace", Some(UiIcon::Search), "替换...", "Ctrl+H", false, cx, |this, w, cx| {
-                    this.open_find(true, w, cx);
-                }))
-                .child(self.menu_entry("tm-qo", Some(UiIcon::FileOpen), "快速打开...", "Ctrl+P", false, cx, |this, w, cx| {
-                    this.show_quick_open = true;
-                    w.focus(&this.quick_open_input.read(cx).focus_handle);
-                    cx.notify();
-                })),
+                .child(self.menu_entry(
+                    "tm-find",
+                    Some(UiIcon::Search),
+                    "查找...",
+                    "Ctrl+F",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.open_find(false, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-replace",
+                    Some(UiIcon::Search),
+                    "替换...",
+                    "Ctrl+H",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.open_find(true, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-qo",
+                    Some(UiIcon::FileOpen),
+                    "快速打开...",
+                    "Ctrl+P",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.show_quick_open = true;
+                        w.focus(&this.quick_open_input.read(cx).focus_handle);
+                        cx.notify();
+                    },
+                )),
             TopMenuKind::Paragraph => self
                 .popup_menu_box("tm-para-box", 224.0)
                 .child(self.editor_menu_entry("tm-h1", None, "一级标题", "Ctrl+1", Heading1, cx))
@@ -1612,45 +1952,157 @@ impl ZeroViewApp {
                 .child(self.editor_menu_entry("tm-h4", None, "四级标题", "Ctrl+4", Heading4, cx))
                 .child(self.editor_menu_entry("tm-p", None, "正文段落", "Ctrl+0", Paragraph, cx))
                 .child(self.menu_sep())
-                .child(self.editor_menu_entry("tm-quote", None, "引用块", "Ctrl+Shift+Q", ToggleBlockquote, cx))
-                .child(self.editor_menu_entry("tm-ul", None, "无序列表", "Ctrl+Shift+]", ToggleBulletList, cx))
-                .child(self.editor_menu_entry("tm-ol", None, "有序列表", "Ctrl+Shift+[", ToggleOrderedList, cx))
-                .child(self.editor_menu_entry("tm-task", Some(UiIcon::Check), "任务列表", "Ctrl+Shift+X", ToggleTaskList, cx))
+                .child(self.editor_menu_entry(
+                    "tm-quote",
+                    None,
+                    "引用块",
+                    "Ctrl+Shift+Q",
+                    ToggleBlockquote,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-ul",
+                    None,
+                    "无序列表",
+                    "Ctrl+Shift+]",
+                    ToggleBulletList,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-ol",
+                    None,
+                    "有序列表",
+                    "Ctrl+Shift+[",
+                    ToggleOrderedList,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-task",
+                    Some(UiIcon::Check),
+                    "任务列表",
+                    "Ctrl+Shift+X",
+                    ToggleTaskList,
+                    cx,
+                ))
                 .child(self.menu_sep())
-                .child(self.editor_menu_entry("tm-codeblk", Some(UiIcon::SourceCode), "代码块", "Ctrl+Shift+K", InsertCodeBlock, cx))
-                .child(self.editor_menu_entry("tm-mathblk", None, "数学公式块", "Ctrl+Shift+M", InsertMathBlock, cx))
-                .child(self.editor_menu_entry("tm-table", None, "插入表格", "Ctrl+T", InsertTable, cx))
+                .child(self.editor_menu_entry(
+                    "tm-codeblk",
+                    Some(UiIcon::SourceCode),
+                    "代码块",
+                    "Ctrl+Shift+K",
+                    InsertCodeBlock,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-mathblk",
+                    None,
+                    "数学公式块",
+                    "Ctrl+Shift+M",
+                    InsertMathBlock,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-table",
+                    None,
+                    "插入表格",
+                    "Ctrl+T",
+                    InsertTable,
+                    cx,
+                ))
                 .child(self.editor_menu_entry("tm-hr", None, "分割线", "", InsertHr, cx)),
             TopMenuKind::Format => self
                 .popup_menu_box("tm-fmt-box", 218.0)
                 .child(self.editor_menu_entry("tm-bold", None, "加粗", "Ctrl+B", FormatBold, cx))
-                .child(self.editor_menu_entry("tm-italic", None, "斜体", "Ctrl+I", FormatItalic, cx))
-                .child(self.editor_menu_entry("tm-code", Some(UiIcon::SourceCode), "行内代码", "Ctrl+`", FormatInlineCode, cx))
-                .child(self.editor_menu_entry("tm-strike", None, "删除线", "Alt+Shift+5", FormatStrikethrough, cx))
-                .child(self.editor_menu_entry("tm-hl", None, "高亮", "Ctrl+Shift+H", FormatHighlight, cx))
+                .child(self.editor_menu_entry(
+                    "tm-italic",
+                    None,
+                    "斜体",
+                    "Ctrl+I",
+                    FormatItalic,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-code",
+                    Some(UiIcon::SourceCode),
+                    "行内代码",
+                    "Ctrl+`",
+                    FormatInlineCode,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-strike",
+                    None,
+                    "删除线",
+                    "Alt+Shift+5",
+                    FormatStrikethrough,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-hl",
+                    None,
+                    "高亮",
+                    "Ctrl+Shift+H",
+                    FormatHighlight,
+                    cx,
+                ))
                 .child(self.menu_sep())
-                .child(self.editor_menu_entry("tm-link", None, "插入超链接", "Ctrl+K", InsertLink, cx)),
+                .child(self.editor_menu_entry(
+                    "tm-link",
+                    None,
+                    "插入超链接",
+                    "Ctrl+K",
+                    InsertLink,
+                    cx,
+                )),
             TopMenuKind::View => self
                 .popup_menu_box("tm-view-box", 232.0)
                 .child(self.menu_entry(
                     "tm-sb",
-                    Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
+                    Some(if self.config.show_sidebar {
+                        UiIcon::SidebarClose
+                    } else {
+                        UiIcon::SidebarOpen
+                    }),
                     "侧栏 (文件/大纲)",
                     "Ctrl+Shift+L",
                     self.config.show_sidebar,
                     cx,
                     |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
                 ))
-                .child(self.menu_entry("tm-files", Some(UiIcon::Folder), "显示文件目录", "", false, cx, |this, w, cx| {
-                    this.on_show_files(&ShowFilesTab, w, cx);
-                }))
-                .child(self.menu_entry("tm-outline", Some(UiIcon::Outline), "显示文档大纲", "", false, cx, |this, w, cx| {
-                    this.on_show_outline(&ShowOutlineTab, w, cx);
-                }))
-                .child(self.menu_entry("tm-refresh", Some(UiIcon::Refresh), "刷新目录树", "", false, cx, |this, _, cx| {
-                    this.workspace_tree.refresh();
-                    this.notify_toast("已刷新目录树", cx);
-                }))
+                .child(self.menu_entry(
+                    "tm-files",
+                    Some(UiIcon::Folder),
+                    "显示文件目录",
+                    "",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.on_show_files(&ShowFilesTab, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-outline",
+                    Some(UiIcon::Outline),
+                    "显示文档大纲",
+                    "",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.on_show_outline(&ShowOutlineTab, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-refresh",
+                    Some(UiIcon::Refresh),
+                    "刷新目录树",
+                    "",
+                    false,
+                    cx,
+                    |this, _, cx| {
+                        this.workspace_tree.refresh();
+                        this.notify_toast("已刷新目录树", cx);
+                    },
+                ))
                 .child(self.menu_sep())
                 .child(self.menu_entry(
                     "tm-src",
@@ -1680,21 +2132,45 @@ impl ZeroViewApp {
                     |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
                 ))
                 .child(self.menu_sep())
-                .child(self.menu_entry("tm-zoomin", Some(UiIcon::Plus), "放大视图", "Ctrl+=", false, cx, |this, w, cx| {
-                    this.on_zoom_in(&ZoomIn, w, cx);
-                }))
-                .child(self.menu_entry("tm-zoomout", Some(UiIcon::Minus), "缩小视图", "Ctrl+-", false, cx, |this, w, cx| {
-                    this.on_zoom_out(&ZoomOut, w, cx);
-                }))
-                .child(self.menu_entry("tm-zoomreset", None, "实际大小", "Ctrl+Shift+0", false, cx, |this, w, cx| {
-                    this.on_zoom_reset(&ZoomReset, w, cx);
-                })),
+                .child(self.menu_entry(
+                    "tm-zoomin",
+                    Some(UiIcon::Plus),
+                    "放大视图",
+                    "Ctrl+=",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.on_zoom_in(&ZoomIn, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-zoomout",
+                    Some(UiIcon::Minus),
+                    "缩小视图",
+                    "Ctrl+-",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.on_zoom_out(&ZoomOut, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-zoomreset",
+                    None,
+                    "实际大小",
+                    "Ctrl+Shift+0",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.on_zoom_reset(&ZoomReset, w, cx);
+                    },
+                )),
             TopMenuKind::Theme => {
                 let c = &self.theme.colors;
                 let custom_dir = AppConfig::custom_themes_dir();
                 let themes = all_themes(Some(&custom_dir));
-                self.popup_menu_box("tm-theme-box", 210.0)
-                    .children(themes.into_iter().enumerate().map(|(ix, t)| {
+                self.popup_menu_box("tm-theme-box", 210.0).children(
+                    themes.into_iter().enumerate().map(|(ix, t)| {
                         let is_cur = t.id == self.theme.id;
                         let tid = t.id.clone();
                         div()
@@ -1708,7 +2184,11 @@ impl ZeroViewApp {
                             .justify_between()
                             .gap_2()
                             .cursor_pointer()
-                            .text_color(if is_cur { c.accent.gpui() } else { c.text_primary.gpui() })
+                            .text_color(if is_cur {
+                                c.accent.gpui()
+                            } else {
+                                c.text_primary.gpui()
+                            })
                             .when(is_cur, |d| {
                                 d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
                             })
@@ -1726,27 +2206,58 @@ impl ZeroViewApp {
                                     .child(ui_icon(
                                         UiIcon::Palette,
                                         13.0,
-                                        if is_cur { c.accent.gpui() } else { c.text_secondary.gpui() },
+                                        if is_cur {
+                                            c.accent.gpui()
+                                        } else {
+                                            c.text_secondary.gpui()
+                                        },
                                     ))
                                     .child(t.name),
                             )
-                            .when(is_cur, |d| d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui())))
-                    }))
+                            .when(is_cur, |d| {
+                                d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                            })
+                    }),
+                )
             }
             TopMenuKind::Help => self
                 .popup_menu_box("tm-help-box", 232.0)
-                .child(self.menu_entry("tm-readme", Some(UiIcon::FileText), "打开内置说明文档 (README)", "", false, cx, |this, w, cx| {
-                    this.open_builtin_readme(w, cx);
-                }))
-                .child(self.menu_entry("tm-about", Some(UiIcon::Info), "快捷键与关于 ZeroView...", "", false, cx, |this, _, cx| {
-                    this.show_about = true;
-                    cx.notify();
-                }))
+                .child(self.menu_entry(
+                    "tm-readme",
+                    Some(UiIcon::FileText),
+                    "打开内置说明文档 (README)",
+                    "",
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        this.open_builtin_readme(w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-about",
+                    Some(UiIcon::Info),
+                    "快捷键与关于 ZeroView...",
+                    "",
+                    false,
+                    cx,
+                    |this, _, cx| {
+                        this.show_about = true;
+                        cx.notify();
+                    },
+                ))
                 .child(self.menu_sep())
-                .child(self.menu_entry("tm-help-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
-                    this.show_preferences = true;
-                    cx.notify();
-                })),
+                .child(self.menu_entry(
+                    "tm-help-prefs",
+                    Some(UiIcon::Settings),
+                    "偏好设置...",
+                    "Ctrl+,",
+                    false,
+                    cx,
+                    |this, _, cx| {
+                        this.show_preferences = true;
+                        cx.notify();
+                    },
+                )),
         };
 
         anchored()
@@ -1885,7 +2396,11 @@ impl ZeroViewApp {
             .child(self.menu_entry(
                 "ctx-new-doc",
                 Some(UiIcon::FilePlus),
-                if is_dir { "在此新建文档..." } else { "同级新建文档..." },
+                if is_dir {
+                    "在此新建文档..."
+                } else {
+                    "同级新建文档..."
+                },
                 "",
                 false,
                 cx,
@@ -1920,7 +2435,11 @@ impl ZeroViewApp {
                 .child(self.menu_entry(
                     "ctx-rename",
                     Some(UiIcon::Edit),
-                    if is_dir { "重命名文件夹..." } else { "重命名文档..." },
+                    if is_dir {
+                        "重命名文件夹..."
+                    } else {
+                        "重命名文档..."
+                    },
                     if is_dir { "" } else { "F2" },
                     false,
                     cx,
@@ -1929,7 +2448,11 @@ impl ZeroViewApp {
                 .child(self.menu_entry_styled(
                     "ctx-delete",
                     Some(UiIcon::Trash),
-                    if is_dir { "删除文件夹..." } else { "删除文档..." },
+                    if is_dir {
+                        "删除文件夹..."
+                    } else {
+                        "删除文档..."
+                    },
                     "",
                     false,
                     true,
@@ -1951,7 +2474,11 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let kind_label = if confirm.is_dir { "文件夹" } else { "文档" };
+        let kind_label = if confirm.is_dir {
+            "文件夹"
+        } else {
+            "文档"
+        };
         let path_text = confirm.path.display().to_string();
         let icon = if confirm.is_dir {
             UiIcon::Folder
@@ -1967,11 +2494,14 @@ impl ZeroViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                this.pending_delete = None;
-                this.focus_active_editor(w, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.pending_delete = None;
+                    this.focus_active_editor(w, cx);
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id("delete-confirm-card")
@@ -2020,19 +2550,24 @@ impl ZeroViewApp {
                                             .child(format!("删除{kind_label}")),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c.text_secondary.gpui())
-                                            .child(format!(
+                                        div().text_xs().text_color(c.text_secondary.gpui()).child(
+                                            format!(
                                                 "将永久删除 “{}”，该操作无法撤销。",
                                                 confirm.name
-                                            )),
+                                            ),
+                                        ),
                                     ),
                             )
-                            .child(self.icon_btn("del-close", UiIcon::Close, 12.0, cx, |this, cx| {
-                                this.pending_delete = None;
-                                cx.notify();
-                            })),
+                            .child(self.icon_btn(
+                                "del-close",
+                                UiIcon::Close,
+                                12.0,
+                                cx,
+                                |this, cx| {
+                                    this.pending_delete = None;
+                                    cx.notify();
+                                },
+                            )),
                     )
                     // 目标路径与未保存提示
                     .child(
@@ -2161,9 +2696,12 @@ impl ZeroViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                this.cancel_pending_close(w, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.cancel_pending_close(w, cx);
+                }),
+            )
             .child(
                 div()
                     .id("close-confirm-card")
@@ -2361,11 +2899,14 @@ impl ZeroViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
-                this.show_about = false;
-                this.focus_active_editor(w, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.show_about = false;
+                    this.focus_active_editor(w, cx);
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(440.0))
@@ -2397,16 +2938,21 @@ impl ZeroViewApp {
                                     .child(ui_icon(UiIcon::Info, 16.0, c.accent.gpui()))
                                     .child(format!("ZeroView v{}", env!("CARGO_PKG_VERSION"))),
                             )
-                            .child(self.icon_btn("about-close", UiIcon::Close, 13.0, cx, |this, cx| {
-                                this.show_about = false;
-                                cx.notify();
-                            })),
+                            .child(self.icon_btn(
+                                "about-close",
+                                UiIcon::Close,
+                                13.0,
+                                cx,
+                                |this, cx| {
+                                    this.show_about = false;
+                                    cx.notify();
+                                },
+                            )),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.text_secondary.gpui())
-                            .child("Zero 品牌轻量 Markdown 阅读与即时渲染编辑器（纯 Rust + GPUI）。"),
+                        div().text_xs().text_color(c.text_secondary.gpui()).child(
+                            "Zero 品牌轻量 Markdown 阅读与即时渲染编辑器（纯 Rust + GPUI）。",
+                        ),
                     )
                     .child(
                         div()
@@ -2426,7 +2972,12 @@ impl ZeroViewApp {
                                     .justify_between()
                                     .gap_2()
                                     .child(div().text_color(c.text_secondary.gpui()).child(desc))
-                                    .child(div().font_weight(FontWeight::MEDIUM).text_color(c.text_primary.gpui()).child(keys))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_primary.gpui())
+                                            .child(keys),
+                                    )
                             })),
                     ),
             )
@@ -2450,8 +3001,13 @@ impl ZeroViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .when(active, |d| d.bg(c.accent_soft.gpui()).text_color(c.accent.gpui()))
-            .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+            .when(active, |d| {
+                d.bg(c.accent_soft.gpui()).text_color(c.accent.gpui())
+            })
+            .hover(|s| {
+                s.bg(c.border_subtle.gpui())
+                    .text_color(c.text_primary.gpui())
+            })
             .cursor_pointer()
             .tooltip(self.build_tooltip(tooltip))
             .on_click(cx.listener(move |this, _, w, cx| handler(this, w, cx)))
@@ -2657,11 +3213,21 @@ impl ZeroViewApp {
     }
 }
 
-fn stat_row(label: &'static str, val: usize, k_col: gpui::Hsla, v_col: gpui::Hsla) -> impl IntoElement {
+fn stat_row(
+    label: &'static str,
+    val: usize,
+    k_col: gpui::Hsla,
+    v_col: gpui::Hsla,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
         .justify_between()
         .child(div().text_color(k_col).child(label))
-        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(v_col).child(val.to_string()))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(v_col)
+                .child(val.to_string()),
+        )
 }

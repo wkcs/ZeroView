@@ -476,7 +476,8 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
-        let closed_readme = self.tabs[ix].read(cx).doc.virtual_title.as_deref() == Some("README.md");
+        let closed_readme =
+            self.tabs[ix].read(cx).doc.virtual_title.as_deref() == Some("README.md");
         if closed_readme && !self.config.welcome_shown {
             self.config.welcome_shown = true;
             let _ = self.config.save();
@@ -673,7 +674,8 @@ impl ZeroViewApp {
         }
         self.find_input.update(cx, |i, _| i.apply_theme(&theme));
         self.replace_input.update(cx, |i, _| i.apply_theme(&theme));
-        self.quick_open_input.update(cx, |i, _| i.apply_theme(&theme));
+        self.quick_open_input
+            .update(cx, |i, _| i.apply_theme(&theme));
         self.sidebar_inline_input
             .update(cx, |i, _| i.apply_theme(&theme));
         cx.notify();
@@ -721,9 +723,7 @@ impl ZeroViewApp {
     }
 
     pub fn copy_path_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-            path.display().to_string(),
-        ));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
         self.notify_toast("已复制完整路径", cx);
     }
 
@@ -779,10 +779,13 @@ impl ZeroViewApp {
                 return Some(sel_dir.clone());
             }
         }
-        if let Some(parent) = self
-            .active_editor()
-            .and_then(|e| e.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
-        {
+        if let Some(parent) = self.active_editor().and_then(|e| {
+            e.read(cx)
+                .doc
+                .path
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+        }) {
             if parent.starts_with(root) && parent.is_dir() {
                 return Some(parent);
             }
@@ -834,10 +837,7 @@ impl ZeroViewApp {
                 }
                 self.workspace_tree.expanded_dirs.insert(target_dir.clone());
                 self.workspace_tree.refresh();
-                let item_name = dest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("文件");
+                let item_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
                 let dir_name = target_dir
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -916,10 +916,7 @@ impl ZeroViewApp {
             .unwrap_or("")
             .to_string();
         let select_end = if !is_dir {
-            target
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.len())
+            target.file_stem().and_then(|s| s.to_str()).map(|s| s.len())
         } else {
             None
         };
@@ -974,10 +971,8 @@ impl ZeroViewApp {
                         } else {
                             self.pending_focus_editor = true;
                         }
-                        let file_label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文档");
+                        let file_label =
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
                         self.notify_toast(format!("已新建文档 {file_label}"), cx);
                     }
                     Err(err) => {
@@ -1021,10 +1016,7 @@ impl ZeroViewApp {
                         } else {
                             self.pending_focus_editor = true;
                         }
-                        let new_label = dest
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文件");
+                        let new_label = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
                         self.notify_toast(format!("已重命名为 {new_label}"), cx);
                     }
                     Err(err) => {
@@ -1044,7 +1036,8 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         if is_dir {
-            let old_dirs: Vec<PathBuf> = self.workspace_tree.expanded_dirs.iter().cloned().collect();
+            let old_dirs: Vec<PathBuf> =
+                self.workspace_tree.expanded_dirs.iter().cloned().collect();
             let mut next_dirs = HashSet::new();
             for dir in old_dirs {
                 if let Ok(rel) = dir.strip_prefix(from) {
@@ -1100,10 +1093,13 @@ impl ZeroViewApp {
         let has_dirty_tab = self.tabs.iter().any(|tab| {
             let doc = &tab.read(cx).doc;
             doc.dirty
-                && doc
-                    .path
-                    .as_ref()
-                    .is_some_and(|p| if is_dir { p.starts_with(&target) } else { p == &target })
+                && doc.path.as_ref().is_some_and(|p| {
+                    if is_dir {
+                        p.starts_with(&target)
+                    } else {
+                        p == &target
+                    }
+                })
         });
         self.pending_delete = Some(DeleteConfirm {
             path: target,
@@ -1120,19 +1116,13 @@ impl ZeroViewApp {
         };
         match delete_entry(&confirm.path) {
             Ok(()) => {
-                if self
-                    .sidebar_inline_edit
-                    .as_ref()
-                    .is_some_and(|e| match e {
-                        SidebarInlineEdit::CreateFile { parent_dir }
-                        | SidebarInlineEdit::CreateFolder { parent_dir } => {
-                            parent_dir.starts_with(&confirm.path)
-                        }
-                        SidebarInlineEdit::Rename { target, .. } => {
-                            target.starts_with(&confirm.path)
-                        }
-                    })
-                {
+                if self.sidebar_inline_edit.as_ref().is_some_and(|e| match e {
+                    SidebarInlineEdit::CreateFile { parent_dir }
+                    | SidebarInlineEdit::CreateFolder { parent_dir } => {
+                        parent_dir.starts_with(&confirm.path)
+                    }
+                    SidebarInlineEdit::Rename { target, .. } => target.starts_with(&confirm.path),
+                }) {
                     self.sidebar_inline_edit = None;
                 }
                 if confirm.is_dir {
@@ -1347,7 +1337,12 @@ impl ZeroViewApp {
 
     // --- Export Actions ---
 
-    pub fn export_html_action(&mut self, _: &ExportHtml, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn export_html_action(
+        &mut self,
+        _: &ExportHtml,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ed) = self.active_editor() else {
             return;
         };
@@ -1361,7 +1356,12 @@ impl ZeroViewApp {
                 .map(Path::to_path_buf)
                 .or_else(|| self.workspace_tree.root.clone());
             let stem = r.doc.title().trim_end_matches(".md").to_string();
-            (r.doc.title(), r.doc.buffer.text(), dir, format!("{stem}.html"))
+            (
+                r.doc.title(),
+                r.doc.buffer.text(),
+                dir,
+                format!("{stem}.html"),
+            )
         };
         let theme = self.theme.clone();
         let weak = cx.entity().downgrade();
@@ -1380,9 +1380,8 @@ impl ZeroViewApp {
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
-                                Ok(()) => {
-                                    this.notify_toast(format!("Exported HTML: {}", dest.display()), cx)
-                                }
+                                Ok(()) => this
+                                    .notify_toast(format!("Exported HTML: {}", dest.display()), cx),
                                 Err(err) => this.notify_toast(format!("Export error: {err}"), cx),
                             });
                         }
@@ -1392,7 +1391,12 @@ impl ZeroViewApp {
             .detach();
     }
 
-    pub fn export_pdf_action(&mut self, _: &ExportPdf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn export_pdf_action(
+        &mut self,
+        _: &ExportPdf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ed) = self.active_editor() else {
             return;
         };
@@ -1422,10 +1426,15 @@ impl ZeroViewApp {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
                                 Ok(info) => this.notify_toast(
-                                    format!("Exported PDF ({:?}, {} bytes)", info.backend, info.bytes_written),
+                                    format!(
+                                        "Exported PDF ({:?}, {} bytes)",
+                                        info.backend, info.bytes_written
+                                    ),
                                     cx,
                                 ),
-                                Err(err) => this.notify_toast(format!("PDF export failed: {err}"), cx),
+                                Err(err) => {
+                                    this.notify_toast(format!("PDF export failed: {err}"), cx)
+                                }
                             });
                         }
                     });
@@ -1476,10 +1485,8 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
-                    let tmp_md = std::env::temp_dir().join(format!(
-                        "zeroview_pandoc_{}.md",
-                        std::process::id()
-                    ));
+                    let tmp_md = std::env::temp_dir()
+                        .join(format!("zeroview_pandoc_{}.md", std::process::id()));
                     let res = std::fs::write(&tmp_md, md)
                         .map_err(|e| e.to_string())
                         .and_then(|_| export_with_pandoc(&tmp_md, &dest, fmt));
@@ -1625,8 +1632,7 @@ impl ZeroViewApp {
         if self.is_resizing_sidebar {
             let max_w = (f32::from(window.viewport_size().width) * 0.48).clamp(320.0, 640.0);
             let delta = f32::from(event.position.x - self.sidebar_resize_start_x);
-            self.config.sidebar_width =
-                (self.sidebar_resize_start_w + delta).clamp(160.0, max_w);
+            self.config.sidebar_width = (self.sidebar_resize_start_w + delta).clamp(160.0, max_w);
             cx.notify();
             return;
         }
@@ -1677,8 +1683,8 @@ impl ZeroViewApp {
             let duration_secs = 0.22_f32;
             let raw_t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - raw_t).powi(3);
-            let val =
-                self.sidebar_anim_start + (self.sidebar_anim_target - self.sidebar_anim_start) * eased;
+            let val = self.sidebar_anim_start
+                + (self.sidebar_anim_target - self.sidebar_anim_start) * eased;
             self.sidebar_anim_progress = val;
             if raw_t < 1.0 {
                 window.request_animation_frame();
@@ -1716,11 +1722,23 @@ impl ZeroViewApp {
         }
     }
 
-    pub fn toggle_focus_mode(&mut self, _: &ToggleFocusMode, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_focus_mode(
+        &mut self,
+        _: &ToggleFocusMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.config.focus_mode = !self.config.focus_mode;
         let on = self.config.focus_mode;
         self.sync_config_to_tabs(cx);
-        self.notify_toast(if on { "Focus Mode: On" } else { "Focus Mode: Off" }, cx);
+        self.notify_toast(
+            if on {
+                "Focus Mode: On"
+            } else {
+                "Focus Mode: Off"
+            },
+            cx,
+        );
     }
 
     pub fn toggle_typewriter_mode(
@@ -1783,7 +1801,10 @@ impl ZeroViewApp {
         if self.sidebar_inline_edit.is_some() {
             return;
         }
-        let Some(path) = self.active_editor().and_then(|e| e.read(cx).doc.path.clone()) else {
+        let Some(path) = self
+            .active_editor()
+            .and_then(|e| e.read(cx).doc.path.clone())
+        else {
             self.notify_toast("当前文档尚未保存到磁盘，请先使用“另存为”", cx);
             return;
         };
@@ -1808,7 +1829,10 @@ impl ZeroViewApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.active_editor().and_then(|e| e.read(cx).doc.path.clone()) else {
+        let Some(path) = self
+            .active_editor()
+            .and_then(|e| e.read(cx).doc.path.clone())
+        else {
             self.notify_toast("未保存的临时文档无磁盘文件可删除", cx);
             return;
         };
@@ -1953,7 +1977,13 @@ impl Render for ZeroViewApp {
         let visible_sb_w = full_sb_w * sb_progress;
 
         let editor_area = if let Some(ed) = self.active_editor() {
-            div().flex_1().h_full().min_w_0().min_h_0().overflow_hidden().child(ed)
+            div()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(ed)
         } else {
             div().flex_1().h_full().min_w_0().min_h_0()
         };

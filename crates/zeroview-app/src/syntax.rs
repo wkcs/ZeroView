@@ -1,6 +1,6 @@
 use gpui::{Hsla, rgba};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,7 +8,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct SyntaxCacheKey {
     lang: Option<String>,
     theme: String,
@@ -22,10 +22,15 @@ struct SyntaxCacheEntry {
     highlights: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
 }
 
+/// 高亮缓存上限。大文档里代码块可达上千个，超出时按插入顺序淘汰最旧的条目，
+/// 而不是整体清空——整体清空会让当前视口内所有代码块在同一帧里重新高亮。
+const HIGHLIGHT_CACHE_LIMIT: usize = 768;
+
 pub struct SyntaxEngine {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
     cache: Mutex<HashMap<SyntaxCacheKey, SyntaxCacheEntry>>,
+    order: Mutex<VecDeque<SyntaxCacheKey>>,
 }
 
 impl SyntaxEngine {
@@ -35,6 +40,7 @@ impl SyntaxEngine {
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
             cache: Mutex::new(HashMap::new()),
+            order: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -111,8 +117,23 @@ impl SyntaxEngine {
 
         let arc = Arc::new(out);
         if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= 256 {
-                guard.clear();
+            if guard.len() >= HIGHLIGHT_CACHE_LIMIT {
+                if let Ok(mut order) = self.order.lock() {
+                    while guard.len() >= HIGHLIGHT_CACHE_LIMIT {
+                        match order.pop_front() {
+                            Some(old) => {
+                                guard.remove(&old);
+                            }
+                            None => {
+                                guard.clear();
+                                break;
+                            }
+                        }
+                    }
+                    order.push_back(key.clone());
+                }
+            } else if let Ok(mut order) = self.order.lock() {
+                order.push_back(key.clone());
             }
             guard.insert(
                 key,

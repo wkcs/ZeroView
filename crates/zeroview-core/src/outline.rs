@@ -30,7 +30,13 @@ pub fn extract_outline(blocks: &[MarkdownBlock]) -> Vec<OutlineItem> {
             }
             BlockKind::HtmlBlock { raw } => {
                 let nodes = parse_html_nodes(raw);
-                collect_html_headings(idx, block.range.start, block.line_range.start, &nodes, &mut out);
+                collect_html_headings(
+                    idx,
+                    block.range.start,
+                    block.line_range.start,
+                    &nodes,
+                    &mut out,
+                );
             }
             _ => {}
         }

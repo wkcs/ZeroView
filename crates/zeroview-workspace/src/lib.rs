@@ -3,13 +3,13 @@ pub mod file_tree;
 pub mod watcher;
 
 pub use config::{AppConfig, SidebarTab};
-pub use file_tree::{
-    FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file,
-    delete_entry, is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
-    next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
-};
 #[cfg(windows)]
 pub use file_tree::is_cloud_offline_attributes;
+pub use file_tree::{
+    FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file, delete_entry,
+    is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
+    next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
+};
 pub use watcher::WorkspaceWatcher;
 
 #[cfg(test)]

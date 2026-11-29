@@ -10,13 +10,21 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let icon_path = manifest_dir.join("..").join("..").join("assets").join("icons").join("zeroview.ico");
+    let icon_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("icons")
+        .join("zeroview.ico");
     println!("cargo:rerun-if-changed={}", icon_path.display());
     println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
     println!("cargo:rerun-if-env-changed=RC");
 
     if !icon_path.exists() {
-        println!("cargo:warning=ZeroView icon not found at {}, skipping Windows resource embedding", icon_path.display());
+        println!(
+            "cargo:warning=ZeroView icon not found at {}, skipping Windows resource embedding",
+            icon_path.display()
+        );
         return;
     }
 
@@ -75,11 +83,15 @@ END
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".into());
-    let sdk_arch = if target_arch == "aarch64" { "arm64" } else { "x64" };
+    let sdk_arch = if target_arch == "aarch64" {
+        "arm64"
+    } else {
+        "x64"
+    };
 
     if target_env == "gnu" {
-        if let Some(windres) = find_in_path("x86_64-w64-mingw32-windres")
-            .or_else(|| find_in_path("windres"))
+        if let Some(windres) =
+            find_in_path("x86_64-w64-mingw32-windres").or_else(|| find_in_path("windres"))
         {
             let status = Command::new(&windres)
                 .arg(&rc_path)
@@ -114,15 +126,22 @@ END
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 println!(
                     "cargo:warning=rc.exe failed (status {}): {} {}",
-                    out.status, stdout.trim(), stderr.trim()
+                    out.status,
+                    stdout.trim(),
+                    stderr.trim()
                 );
             }
             Err(err) => {
-                println!("cargo:warning=Failed to execute {}: {err}", rc_exe.display());
+                println!(
+                    "cargo:warning=Failed to execute {}: {err}",
+                    rc_exe.display()
+                );
             }
         }
     } else {
-        println!("cargo:warning=Windows SDK rc.exe not found, zeroview.exe will be built without embedded icon resource");
+        println!(
+            "cargo:warning=Windows SDK rc.exe not found, zeroview.exe will be built without embedded icon resource"
+        );
     }
 }
 

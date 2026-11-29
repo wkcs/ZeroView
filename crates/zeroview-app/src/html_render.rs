@@ -27,10 +27,20 @@ pub fn render_inline_markup_text(
     theme: &Theme,
     align: HtmlAlign,
 ) -> AnyElement {
-    let projected =
-        ProjectedLine::project_with_mode(raw, 0, 0, true, &Selection::collapsed(0), false, 0, false);
+    let projected = ProjectedLine::project_with_mode(
+        raw,
+        0,
+        0,
+        true,
+        &Selection::collapsed(0),
+        false,
+        0,
+        false,
+    );
     if projected.display_text.is_empty() {
-        return div().min_h(px(font_size * line_height_mult)).into_any_element();
+        return div()
+            .min_h(px(font_size * line_height_mult))
+            .into_any_element();
     }
 
     let mut runs = Vec::with_capacity(projected.runs.len().max(1));
@@ -143,8 +153,12 @@ pub fn render_inline_markup_text(
         .text_size(px(font_size))
         .line_height(px(font_size * line_height_mult))
         .text_color(text_color)
-        .when(align == HtmlAlign::Center, |d| d.text_align(TextAlign::Center))
-        .when(align == HtmlAlign::Right, |d| d.text_align(TextAlign::Right))
+        .when(align == HtmlAlign::Center, |d| {
+            d.text_align(TextAlign::Center)
+        })
+        .when(align == HtmlAlign::Right, |d| {
+            d.text_align(TextAlign::Right)
+        })
         .child(inner)
         .into_any_element()
 }
@@ -251,7 +265,11 @@ impl<'a> HtmlRenderer<'a> {
         (self.block_ix << 12) ^ self.seq
     }
 
-    fn render_children(&mut self, nodes: &[HtmlNode], inherited_align: HtmlAlign) -> Vec<AnyElement> {
+    fn render_children(
+        &mut self,
+        nodes: &[HtmlNode],
+        inherited_align: HtmlAlign,
+    ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let mut inline_buf: Vec<HtmlNode> = Vec::new();
 
@@ -322,14 +340,15 @@ impl<'a> HtmlRenderer<'a> {
         };
 
         let mut badge_group: Vec<BadgeLink> = Vec::new();
-        let flush_badges = |this: &mut Self, badges: &mut Vec<BadgeLink>, out: &mut Vec<AnyElement>| {
-            if !badges.is_empty() {
-                if let Some(row) = this.render_badge_row(badges, align) {
-                    out.push(row);
+        let flush_badges =
+            |this: &mut Self, badges: &mut Vec<BadgeLink>, out: &mut Vec<AnyElement>| {
+                if !badges.is_empty() {
+                    if let Some(row) = this.render_badge_row(badges, align) {
+                        out.push(row);
+                    }
+                    badges.clear();
                 }
-                badges.clear();
-            }
-        };
+            };
 
         let mut in_fence: Option<(String, Vec<String>)> = None;
 
@@ -352,7 +371,11 @@ impl<'a> HtmlRenderer<'a> {
             if let Some(fence_rest) = trimmed.strip_prefix("```") {
                 flush_badges(self, &mut badge_group, out);
                 flush_buf(self, inline_buf, out);
-                let lang = fence_rest.split_whitespace().next().unwrap_or("").to_string();
+                let lang = fence_rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 in_fence = Some((lang, Vec::new()));
                 continue;
             }
@@ -377,7 +400,12 @@ impl<'a> HtmlRenderer<'a> {
                     div()
                         .w_full()
                         .py_3()
-                        .child(div().w_full().h(px(2.0)).bg(self.theme.colors.border_subtle.gpui()))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.0))
+                                .bg(self.theme.colors.border_subtle.gpui()),
+                        )
                         .into_any_element(),
                 );
                 continue;
@@ -461,10 +489,9 @@ impl<'a> HtmlRenderer<'a> {
         }
 
         if let Some((lang, code_lines)) = in_fence.take() {
-            out.push(self.render_code_card(
-                (!lang.is_empty()).then_some(lang.as_str()),
-                &code_lines,
-            ));
+            out.push(
+                self.render_code_card((!lang.is_empty()).then_some(lang.as_str()), &code_lines),
+            );
         }
 
         flush_badges(self, &mut badge_group, out);
@@ -593,7 +620,12 @@ impl<'a> HtmlRenderer<'a> {
         .into_any_element()
     }
 
-    fn render_markdown_heading(&mut self, level: u8, content: &str, align: HtmlAlign) -> AnyElement {
+    fn render_markdown_heading(
+        &mut self,
+        level: u8,
+        content: &str,
+        align: HtmlAlign,
+    ) -> AnyElement {
         let scale = match level {
             1 => 2.00,
             2 => 1.50,
@@ -625,11 +657,18 @@ impl<'a> HtmlRenderer<'a> {
         div()
             .w_full()
             .min_w_0()
-            .pt(px(if level == 1 { 18.0 } else if level == 2 { 14.0 } else { 10.0 }))
+            .pt(px(if level == 1 {
+                18.0
+            } else if level == 2 {
+                14.0
+            } else {
+                10.0
+            }))
             .pb(px(if show_border { 6.0 } else { 2.0 }))
             .mb(px(6.0))
             .when(show_border, |d| {
-                d.border_b_1().border_color(self.theme.colors.border_subtle.gpui())
+                d.border_b_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
             })
             .child(inner)
             .into_any_element()
@@ -654,11 +693,14 @@ impl<'a> HtmlRenderer<'a> {
         for b in badges {
             let el_id = self.next_id();
             let href = b.href.clone();
-            let resolved_local = resolve_image_path(self.doc_path, &b.img_url)
-                .filter(|p| p.is_file());
+            let resolved_local =
+                resolve_image_path(self.doc_path, &b.img_url).filter(|p| p.is_file());
 
             if let Some(local_path) = resolved_local {
-                let doc_dir = self.doc_path.and_then(|p| p.parent()).map(Path::to_path_buf);
+                let doc_dir = self
+                    .doc_path
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf);
                 row = row.child(
                     div()
                         .id(("html-badge-img", el_id))
@@ -669,10 +711,12 @@ impl<'a> HtmlRenderer<'a> {
                         .child(fast_local_img(local_path).max_h(px(32.0)).rounded(px(4.0))),
                 );
             } else {
-                let (label_part, msg_part, dot_color) =
-                    parse_shields_badge(&b.img_url, &b.alt);
+                let (label_part, msg_part, dot_color) = parse_shields_badge(&b.img_url, &b.alt);
                 let dot_rgba = dot_color.unwrap_or(0x4A90D9);
-                let doc_dir = self.doc_path.and_then(|p| p.parent()).map(Path::to_path_buf);
+                let doc_dir = self
+                    .doc_path
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf);
                 let mut pill = div()
                     .id(("html-badge", el_id))
                     .rounded(px(4.0))
@@ -759,16 +803,24 @@ impl<'a> HtmlRenderer<'a> {
                     self.theme.colors.text_primary.gpui()
                 };
                 let refs: Vec<&HtmlNode> = children.iter().collect();
-                let inner = self.flush_inline(&refs, align, self.base_sz * scale, FontWeight::BOLD, color)?;
+                let inner =
+                    self.flush_inline(&refs, align, self.base_sz * scale, FontWeight::BOLD, color)?;
                 Some(
                     div()
                         .w_full()
                         .min_w_0()
-                        .pt(px(if level == 1 { 18.0 } else if level == 2 { 14.0 } else { 10.0 }))
+                        .pt(px(if level == 1 {
+                            18.0
+                        } else if level == 2 {
+                            14.0
+                        } else {
+                            10.0
+                        }))
                         .pb(px(if show_border { 6.0 } else { 2.0 }))
                         .mb(px(6.0))
                         .when(show_border, |d| {
-                            d.border_b_1().border_color(self.theme.colors.border_subtle.gpui())
+                            d.border_b_1()
+                                .border_color(self.theme.colors.border_subtle.gpui())
                         })
                         .child(inner)
                         .into_any_element(),
@@ -819,7 +871,12 @@ impl<'a> HtmlRenderer<'a> {
                 div()
                     .w_full()
                     .py_3()
-                    .child(div().w_full().h(px(2.0)).bg(self.theme.colors.border_subtle.gpui()))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(2.0))
+                            .bg(self.theme.colors.border_subtle.gpui()),
+                    )
                     .into_any_element(),
             ),
             "blockquote" => {
@@ -853,7 +910,12 @@ impl<'a> HtmlRenderer<'a> {
                 let mut rows = Vec::new();
                 let mut num = 1usize;
                 for child in children {
-                    if let HtmlNode::Element { tag: ctag, children: li_children, .. } = child {
+                    if let HtmlNode::Element {
+                        tag: ctag,
+                        children: li_children,
+                        ..
+                    } = child
+                    {
                         if ctag == "li" {
                             let body = self.render_children(li_children, align);
                             let marker = if ordered {
@@ -913,7 +975,12 @@ impl<'a> HtmlRenderer<'a> {
                 let mut body_nodes: Vec<HtmlNode> = Vec::new();
                 for child in children {
                     if summary_nodes.is_none() {
-                        if let HtmlNode::Element { tag: ctag, children: sc, .. } = child {
+                        if let HtmlNode::Element {
+                            tag: ctag,
+                            children: sc,
+                            ..
+                        } = child
+                        {
                             if ctag == "summary" {
                                 summary_nodes = Some(sc.clone());
                                 continue;
@@ -928,7 +995,11 @@ impl<'a> HtmlRenderer<'a> {
                     .map(|sn| {
                         let txt: String = sn.iter().map(HtmlNode::plain_text).collect();
                         let t = txt.trim().to_string();
-                        if t.is_empty() { "Details".to_string() } else { t }
+                        if t.is_empty() {
+                            "Details".to_string()
+                        } else {
+                            t
+                        }
                     })
                     .unwrap_or_else(|| "Details".to_string());
 
@@ -1038,7 +1109,16 @@ impl<'a> HtmlRenderer<'a> {
                 if els.is_empty() {
                     None
                 } else {
-                    Some(div().w_full().min_w_0().flex().flex_col().gap_1().children(els).into_any_element())
+                    Some(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(els)
+                            .into_any_element(),
+                    )
                 }
             }
         }
@@ -1056,7 +1136,10 @@ impl<'a> HtmlRenderer<'a> {
 
         let resolved = resolve_image_path(self.doc_path, src);
         let content = if let Some(local) = resolved.filter(|p| p.is_file()) {
-            let mut img_el = fast_local_img(local).max_w_full().max_h(px(480.0)).rounded(px(6.0));
+            let mut img_el = fast_local_img(local)
+                .max_w_full()
+                .max_h(px(480.0))
+                .rounded(px(6.0));
             if let Some(w) = req_w {
                 img_el = img_el.w(px(w));
             }
@@ -1065,7 +1148,8 @@ impl<'a> HtmlRenderer<'a> {
             }
             img_el.into_any_element()
         } else if src.starts_with("http://") || src.starts_with("https://") {
-            let (label, msg, dot) = parse_shields_badge(src, if alt.is_empty() { "image" } else { &alt });
+            let (label, msg, dot) =
+                parse_shields_badge(src, if alt.is_empty() { "image" } else { &alt });
             let dot_rgba = dot.unwrap_or(0x4A90D9);
             div()
                 .rounded(px(4.0))
@@ -1129,7 +1213,11 @@ impl<'a> HtmlRenderer<'a> {
         )
     }
 
-    fn render_html_table(&mut self, table_node: &HtmlNode, inherited_align: HtmlAlign) -> Option<AnyElement> {
+    fn render_html_table(
+        &mut self,
+        table_node: &HtmlNode,
+        inherited_align: HtmlAlign,
+    ) -> Option<AnyElement> {
         struct CellData<'a> {
             is_header: bool,
             align: HtmlAlign,
@@ -1155,7 +1243,12 @@ impl<'a> HtmlRenderer<'a> {
                 "tr" => {
                     let mut cells = Vec::new();
                     for c in children {
-                        if let HtmlNode::Element { tag: ctag, children: cc, .. } = c {
+                        if let HtmlNode::Element {
+                            tag: ctag,
+                            children: cc,
+                            ..
+                        } = c
+                        {
                             if ctag == "th" || ctag == "td" {
                                 cells.push(CellData {
                                     is_header: in_thead || ctag == "th",
@@ -1211,8 +1304,8 @@ impl<'a> HtmlRenderer<'a> {
             for col_ix in 0..max_cols {
                 if let Some(cell) = row.get(col_ix) {
                     let w = html_nodes_char_len(cell.nodes) + if cell.is_header { 2 } else { 0 };
-                    let est = (w.clamp(4, 52) as f32 * (self.base_sz * 0.64) + 34.0)
-                        .clamp(84.0, 340.0);
+                    let est =
+                        (w.clamp(4, 52) as f32 * (self.base_sz * 0.64) + 34.0).clamp(84.0, 340.0);
                     if est > col_widths[col_ix] {
                         col_widths[col_ix] = est;
                     }
@@ -1256,9 +1349,9 @@ impl<'a> HtmlRenderer<'a> {
                     FontWeight::NORMAL
                 };
                 let cell_el = if let Some(c) = cell {
-                    let has_block = c.nodes.iter().any(|n| {
-                        matches!(n, HtmlNode::Element { tag, .. } if is_rendered_as_block(tag))
-                    });
+                    let has_block = c.nodes.iter().any(
+                        |n| matches!(n, HtmlNode::Element { tag, .. } if is_rendered_as_block(tag)),
+                    );
                     if has_block {
                         let rendered_cell = self.render_children(c.nodes, cell_align);
                         if rendered_cell.is_empty() {
@@ -1277,8 +1370,14 @@ impl<'a> HtmlRenderer<'a> {
                         }
                     } else {
                         let refs: Vec<&HtmlNode> = c.nodes.iter().collect();
-                        self.flush_inline(&refs, cell_align, self.base_sz * 0.92, weight, text_primary)
-                            .unwrap_or_else(|| div().child(" ").into_any_element())
+                        self.flush_inline(
+                            &refs,
+                            cell_align,
+                            self.base_sz * 0.92,
+                            weight,
+                            text_primary,
+                        )
+                        .unwrap_or_else(|| div().child(" ").into_any_element())
                     }
                 } else {
                     div().child(" ").into_any_element()
@@ -1368,8 +1467,10 @@ impl<'a> HtmlRenderer<'a> {
                 HtmlNode::Comment => {}
                 HtmlNode::Text(t) => {
                     // Collapse source newlines inside HTML paragraphs cleanly like HTML browsers
-                    let normalized =
-                        normalize_html_whitespace(t, text.is_empty() || text.ends_with([' ', '\n']));
+                    let normalized = normalize_html_whitespace(
+                        t,
+                        text.is_empty() || text.ends_with([' ', '\n']),
+                    );
                     if normalized.is_empty() {
                         return;
                     }
@@ -1378,14 +1479,22 @@ impl<'a> HtmlRenderer<'a> {
                         text.push_str(&normalized);
                         let end = text.len();
                         let mut f = mono_font.clone();
-                        f.weight = if st.bold { FontWeight::BOLD } else { base_weight };
+                        f.weight = if st.bold {
+                            FontWeight::BOLD
+                        } else {
+                            base_weight
+                        };
                         if st.italic {
                             f.style = FontStyle::Italic;
                         }
                         runs.push(TextRun {
                             len: end - start,
                             font: f,
-                            color: if st.url.is_some() { link_col } else { base_color },
+                            color: if st.url.is_some() {
+                                link_col
+                            } else {
+                                base_color
+                            },
                             background_color: Some(code_bg),
                             underline: None,
                             strikethrough: None,
@@ -1430,7 +1539,11 @@ impl<'a> HtmlRenderer<'a> {
                         } else {
                             body_font.clone()
                         };
-                        f.weight = if is_bold { FontWeight::BOLD } else { base_weight };
+                        f.weight = if is_bold {
+                            FontWeight::BOLD
+                        } else {
+                            base_weight
+                        };
                         if is_italic {
                             f.style = FontStyle::Italic;
                         }
@@ -1499,7 +1612,10 @@ impl<'a> HtmlRenderer<'a> {
                         return;
                     }
                     if tag == "img" {
-                        let alt = node.attr("alt").or_else(|| node.attr("src")).unwrap_or("image");
+                        let alt = node
+                            .attr("alt")
+                            .or_else(|| node.attr("src"))
+                            .unwrap_or("image");
                         let chip = format!("[{alt}]");
                         let start = text.len();
                         text.push_str(&chip);
@@ -1621,8 +1737,12 @@ impl<'a> HtmlRenderer<'a> {
                 .line_height(px(font_size * self.line_height_mult))
                 .font_weight(base_weight)
                 .text_color(base_color)
-                .when(align == HtmlAlign::Center, |d| d.text_align(TextAlign::Center))
-                .when(align == HtmlAlign::Right, |d| d.text_align(TextAlign::Right))
+                .when(align == HtmlAlign::Center, |d| {
+                    d.text_align(TextAlign::Center)
+                })
+                .when(align == HtmlAlign::Right, |d| {
+                    d.text_align(TextAlign::Right)
+                })
                 .child(inner)
                 .into_any_element(),
         )
@@ -1704,7 +1824,10 @@ fn parse_list_line(trimmed: &str) -> Option<(String, &str)> {
             if let Some(task_rest) = body.strip_prefix("[ ] ") {
                 return Some(("☐".to_string(), task_rest));
             }
-            if let Some(task_rest) = body.strip_prefix("[x] ").or_else(|| body.strip_prefix("[X] ")) {
+            if let Some(task_rest) = body
+                .strip_prefix("[x] ")
+                .or_else(|| body.strip_prefix("[X] "))
+            {
                 return Some(("☑".to_string(), task_rest));
             }
             return Some(("•".to_string(), body));
@@ -1814,7 +1937,11 @@ fn parse_shields_badge(img_url: &str, alt: &str) -> (String, Option<String>, Opt
             let label = decode_shields_text(segs[0]);
             let msg = decode_shields_text(&segs[1..segs.len() - 1].join("-"));
             return (
-                if label.is_empty() { alt.to_string() } else { label },
+                if label.is_empty() {
+                    alt.to_string()
+                } else {
+                    label
+                },
                 (!msg.is_empty()).then_some(msg),
                 color,
             );
@@ -1822,7 +1949,11 @@ fn parse_shields_badge(img_url: &str, alt: &str) -> (String, Option<String>, Opt
             let color = parse_hex_color(segs[1]);
             let label = decode_shields_text(segs[0]);
             return (
-                if label.is_empty() { alt.to_string() } else { label },
+                if label.is_empty() {
+                    alt.to_string()
+                } else {
+                    label
+                },
                 None,
                 color,
             );
@@ -1862,7 +1993,11 @@ fn split_shields_segments(input: &str) -> Vec<&str> {
 }
 
 fn decode_shields_text(raw: &str) -> String {
-    let unescaped = raw.replace("--", "-").replace("__", "\x00").replace('_', " ").replace('\x00', "_");
+    let unescaped = raw
+        .replace("--", "-")
+        .replace("__", "\x00")
+        .replace('_', " ")
+        .replace('\x00', "_");
     percent_decode_simple(&unescaped)
 }
 
@@ -1930,12 +2065,18 @@ fn open_path_with_default(path: &Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn open_path_with_default(path: &Path) -> std::io::Result<()> {
-    std::process::Command::new("open").arg(path).spawn().map(|_| ())
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn open_path_with_default(path: &Path) -> std::io::Result<()> {
-    std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 fn parse_px_attr(val: &str) -> Option<f32> {
@@ -1943,7 +2084,10 @@ fn parse_px_attr(val: &str) -> Option<f32> {
     if trimmed.ends_with('%') {
         return None;
     }
-    trimmed.parse::<f32>().ok().filter(|&w| w > 4.0 && w <= 2400.0)
+    trimmed
+        .parse::<f32>()
+        .ok()
+        .filter(|&w| w > 4.0 && w <= 2400.0)
 }
 
 fn normalize_html_whitespace(raw: &str, trim_leading: bool) -> String {

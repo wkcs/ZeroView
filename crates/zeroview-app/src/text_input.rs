@@ -458,8 +458,14 @@ impl EntityInputHandler for SimpleTextInput {
         }
         let last_layout = self.last_layout.as_ref()?;
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(
+                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.top(),
+            ),
+            point(
+                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.bottom(),
+            ),
         ))
     }
 
@@ -561,7 +567,10 @@ impl Element for SimpleInputElement {
         let runs: Vec<TextRun> = if !is_empty {
             if let Some(marked) = marked_range.as_ref() {
                 vec![
-                    TextRun { len: marked.start, ..run.clone() },
+                    TextRun {
+                        len: marked.start,
+                        ..run.clone()
+                    },
                     TextRun {
                         len: marked.end - marked.start,
                         underline: Some(UnderlineStyle {

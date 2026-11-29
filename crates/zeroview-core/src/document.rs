@@ -1,12 +1,106 @@
 use crate::buffer::{CoalesceKind, Selection, TextBuffer};
-use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks};
+use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range};
 use crate::outline::{OutlineItem, active_outline_index, extract_outline};
 use crate::search::{FindMatch, FindOptions, find_matches, next_match_index, prev_match_index};
-use crate::stats::{DocumentStats, compute_stats};
+use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// 字数统计的最短刷新间隔。3MB 级别的文档全量统计约 8~10ms，
+/// 每次按键都跑会让输入明显掉帧，因此改为节流刷新。
+const STATS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+/// 一次编辑需要重新解析的块区间及其覆盖的行范围。
+#[derive(Clone, Copy, Debug)]
+struct ReparseRegion {
+    scan_start_line: usize,
+    scan_end_line: usize,
+    first_block: usize,
+    last_block: usize,
+}
+
+/// 平移一个字节区间（编辑发生在它之前时使用）。
+fn shift_range(range: &Range<usize>, delta: isize) -> Range<usize> {
+    let shift = |v: usize| (v as isize + delta).max(0) as usize;
+    shift(range.start)..shift(range.end)
+}
+
+fn shift_range_opt(range: &Option<Range<usize>>, delta: isize) -> Option<Range<usize>> {
+    range.as_ref().map(|r| shift_range(r, delta))
+}
+
+/// 平移块内所有字节偏移（块本身未被重新解析时使用）。
+fn shift_block_offsets(block: &mut MarkdownBlock, delta: isize) {
+    block.range = shift_range(&block.range, delta);
+    match &mut block.kind {
+        BlockKind::Frontmatter { content_range } => {
+            *content_range = shift_range(content_range, delta);
+        }
+        BlockKind::Heading {
+            marker_range,
+            content_range,
+            ..
+        }
+        | BlockKind::Blockquote {
+            marker_range,
+            content_range,
+            ..
+        } => {
+            *marker_range = shift_range(marker_range, delta);
+            *content_range = shift_range(content_range, delta);
+        }
+        BlockKind::Paragraph { content_range } => {
+            *content_range = shift_range(content_range, delta);
+        }
+        BlockKind::ListItem {
+            marker_range,
+            checkbox_range,
+            content_range,
+            ..
+        } => {
+            *marker_range = shift_range(marker_range, delta);
+            *checkbox_range = shift_range_opt(checkbox_range, delta);
+            *content_range = shift_range(content_range, delta);
+        }
+        BlockKind::CodeBlock {
+            fence_start_range,
+            info_range,
+            code_range,
+            fence_end_range,
+            ..
+        } => {
+            *fence_start_range = shift_range(fence_start_range, delta);
+            *info_range = shift_range(info_range, delta);
+            *code_range = shift_range(code_range, delta);
+            *fence_end_range = shift_range_opt(fence_end_range, delta);
+        }
+        BlockKind::MathBlock {
+            open_range,
+            content_range,
+            close_range,
+            ..
+        } => {
+            *open_range = shift_range(open_range, delta);
+            *content_range = shift_range(content_range, delta);
+            *close_range = shift_range_opt(close_range, delta);
+        }
+        BlockKind::ImageBlock {
+            alt_range,
+            url_range,
+            ..
+        } => {
+            *alt_range = shift_range(alt_range, delta);
+            *url_range = shift_range(url_range, delta);
+        }
+        BlockKind::BlankLine
+        | BlockKind::Table { .. }
+        | BlockKind::ThematicBreak
+        | BlockKind::HtmlBlock { .. } => {}
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
@@ -28,6 +122,8 @@ pub struct Document {
     pub blocks: Vec<MarkdownBlock>,
     pub outline: Vec<OutlineItem>,
     pub stats: DocumentStats,
+    stats_stale: bool,
+    stats_at: Option<Instant>,
 }
 
 impl Document {
@@ -35,7 +131,7 @@ impl Document {
         let buffer = TextBuffer::from_str(content);
         let blocks = parse_blocks(&buffer);
         let outline = extract_outline(&blocks);
-        let stats = compute_stats(content);
+        let stats = compute_stats_buffer(&buffer);
         Self {
             id,
             path,
@@ -48,6 +144,8 @@ impl Document {
             blocks,
             outline,
             stats,
+            stats_stale: false,
+            stats_at: Some(Instant::now()),
         }
     }
 
@@ -106,9 +204,13 @@ impl Document {
 
     pub fn active_block_index(&self) -> Option<usize> {
         let line = self.cursor_line();
+        // `blocks` is ordered by `line_range`, so binary search instead of scanning
+        // thousands of blocks on every frame of very large documents.
+        let ix = self.blocks.partition_point(|b| b.line_range.end <= line);
         self.blocks
-            .iter()
-            .position(|b| line >= b.line_range.start && line < b.line_range.end)
+            .get(ix)
+            .filter(|b| line >= b.line_range.start)
+            .map(|_| ix)
     }
 
     pub fn active_outline(&self) -> Option<usize> {
@@ -118,18 +220,129 @@ impl Document {
     pub fn reparse(&mut self) {
         self.blocks = parse_blocks(&self.buffer);
         self.outline = extract_outline(&self.blocks);
-        self.stats = compute_stats(&self.buffer.text());
+        self.stats_stale = true;
+        self.refresh_stats_if_due(false);
+    }
+
+    /// 定位一次编辑实际影响到的块区间：向前回退 1 块（覆盖表格表头等跨块情形），
+    /// 向后多取 1 块（覆盖新增/删除块边界时的合并）。
+    fn reparse_region_for(&self, range: &Range<usize>) -> Option<ReparseRegion> {
+        let len = self.blocks.len();
+        if len == 0 {
+            return None;
+        }
+        let start_line = self.buffer.byte_to_line(range.start);
+        let end_line = self.buffer.byte_to_line(range.end);
+        let first = self
+            .blocks
+            .partition_point(|b| b.line_range.end <= start_line);
+        let last = self
+            .blocks
+            .partition_point(|b| b.line_range.end <= end_line);
+        let mut first_block = first.saturating_sub(1).min(len - 1);
+        let last_block = last.saturating_add(1).min(len - 1);
+        if last_block < first_block {
+            return None;
+        }
+        let scan_start_line = self.blocks[first_block].line_range.start;
+        // HTML 块的边界靠向前探测 400 行（`detect_html_block_end_from_line`）来确定，
+        // 编辑可能让一个更早的块“向后吃进”新区间，所以要把探测窗口内的 HTML 块
+        // 一并纳入重解析范围。
+        const HTML_LOOKAHEAD_LINES: usize = 400;
+        let floor_line = scan_start_line.saturating_sub(HTML_LOOKAHEAD_LINES);
+        let window_start = self
+            .blocks
+            .partition_point(|b| b.line_range.end <= floor_line);
+        for (ix, block) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .skip(window_start)
+            .take(first_block - window_start)
+        {
+            if matches!(block.kind, BlockKind::HtmlBlock { .. }) {
+                first_block = ix;
+                break;
+            }
+        }
+        Some(ReparseRegion {
+            scan_start_line: self.blocks[first_block].line_range.start,
+            scan_end_line: self.blocks[last_block].line_range.end,
+            first_block,
+            last_block,
+        })
+    }
+
+    /// 只重解析受影响的块，其余块整体平移。凡是可能超出区间的情形都回退到全量解析。
+    fn reparse_incremental(&mut self, region: ReparseRegion, old_lines: usize, old_bytes: usize) {
+        let line_delta = self.buffer.len_lines() as isize - old_lines as isize;
+        let byte_delta = self.buffer.len_bytes() as isize - old_bytes as isize;
+        let new_end_line = ((region.scan_end_line as isize + line_delta).max(0) as usize)
+            .min(self.buffer.len_lines());
+        let (mut fresh, hit_limit) =
+            parse_blocks_range(&self.buffer, region.scan_start_line, new_end_line);
+        let covers_region = fresh.first().map(|b| b.line_range.start)
+            == Some(region.scan_start_line)
+            && fresh.last().map(|b| b.line_range.end) == Some(new_end_line);
+        if hit_limit || fresh.is_empty() || !covers_region {
+            self.reparse();
+            return;
+        }
+
+        let mut tail = self.blocks.split_off(region.last_block + 1);
+        self.blocks.truncate(region.first_block);
+        self.blocks.append(&mut fresh);
+        for block in tail.iter_mut() {
+            block.line_range = shift_range(&block.line_range, line_delta);
+            shift_block_offsets(block, byte_delta);
+        }
+        self.blocks.append(&mut tail);
+        for (ix, block) in self.blocks.iter_mut().enumerate() {
+            block.id = ix;
+        }
+        self.outline = extract_outline(&self.blocks);
+        self.stats_stale = true;
+        self.refresh_stats_if_due(false);
+    }
+
+    /// Recomputes word/character counts if the document changed since the last pass.
+    /// `force` bypasses the throttle (open / save / explicit refresh).
+    pub fn refresh_stats_if_due(&mut self, force: bool) {
+        if !self.stats_stale {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .stats_at
+            .is_none_or(|at| now.duration_since(at) >= STATS_MIN_INTERVAL);
+        if !(force || due) {
+            return;
+        }
+        self.stats = compute_stats_buffer(&self.buffer);
+        self.stats_stale = false;
+        self.stats_at = Some(now);
+    }
+
+    /// `true` while `stats` is older than the buffer contents (waiting for the throttle window).
+    pub fn stats_are_stale(&self) -> bool {
+        self.stats_stale
     }
 
     pub fn replace_range(&mut self, range: Range<usize>, new_text: &str, coalesce: CoalesceKind) {
         let normalized = new_text.replace("\r\n", "\n");
+        let old_lines = self.buffer.len_lines();
+        let old_bytes = self.buffer.len_bytes();
+        let region = self.reparse_region_for(&range);
         let after = self
             .buffer
             .apply_edit(range, &normalized, self.selection.clone(), coalesce);
         self.selection = after;
         self.selection_reversed = false;
         self.dirty = true;
-        self.reparse();
+        match region {
+            Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+            None => self.reparse(),
+        }
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -351,9 +564,7 @@ impl Document {
         }
 
         let selected = self.buffer.slice_string(range.clone());
-        if selected.starts_with(marker)
-            && selected.ends_with(marker)
-            && selected.len() >= mlen * 2
+        if selected.starts_with(marker) && selected.ends_with(marker) && selected.len() >= mlen * 2
         {
             let inner = selected[mlen..selected.len() - mlen].to_string();
             let new_end = range.start + inner.len();
@@ -393,12 +604,8 @@ impl Document {
         let wrapped = format!("{marker}{selected}{marker}");
         let new_start = range.start + mlen;
         let new_end = new_start + selected.len();
-        self.buffer.apply_edit(
-            range,
-            &wrapped,
-            self.selection.clone(),
-            CoalesceKind::None,
-        );
+        self.buffer
+            .apply_edit(range, &wrapped, self.selection.clone(), CoalesceKind::None);
         self.selection = Selection::new(new_start, new_end);
         self.dirty = true;
         self.reparse();
@@ -415,12 +622,8 @@ impl Document {
         let snippet = format!("[{label}](https://)");
         let url_start = range.start + label.len() + 3;
         let url_end = url_start + "https://".len();
-        self.buffer.apply_edit(
-            range,
-            &snippet,
-            self.selection.clone(),
-            CoalesceKind::None,
-        );
+        self.buffer
+            .apply_edit(range, &snippet, self.selection.clone(), CoalesceKind::None);
         self.selection = Selection::new(url_start, url_end);
         self.dirty = true;
         self.reparse();

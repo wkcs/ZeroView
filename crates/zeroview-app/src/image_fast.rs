@@ -45,11 +45,10 @@ impl Asset for FastLocalImageAsset {
             let mut rgba = match image::guess_format(&bytes) {
                 Ok(ImageFormat::Gif) => {
                     let decoder = GifDecoder::new(Cursor::new(&bytes))?;
-                    let first = decoder
-                        .into_frames()
-                        .next()
-                        .transpose()?
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty gif"))?;
+                    let first =
+                        decoder.into_frames().next().transpose()?.ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "empty gif")
+                        })?;
                     first.into_buffer()
                 }
                 Ok(ImageFormat::WebP) => {
@@ -71,7 +70,11 @@ impl Asset for FastLocalImageAsset {
             let (w, h) = rgba.dimensions();
             if w > MAX_DISPLAY_EDGE_PX || h > MAX_DISPLAY_EDGE_PX {
                 rgba = DynamicImage::ImageRgba8(rgba)
-                    .resize(MAX_DISPLAY_EDGE_PX, MAX_DISPLAY_EDGE_PX, FilterType::Triangle)
+                    .resize(
+                        MAX_DISPLAY_EDGE_PX,
+                        MAX_DISPLAY_EDGE_PX,
+                        FilterType::Triangle,
+                    )
                     .into_rgba8();
             }
 

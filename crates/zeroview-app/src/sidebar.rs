@@ -155,7 +155,10 @@ impl ZeroViewApp {
                     .cursor_pointer()
                     .text_xs()
                     .text_color(c.text_muted.gpui())
-                    .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                    .hover(|s| {
+                        s.bg(c.border_subtle.gpui())
+                            .text_color(c.text_primary.gpui())
+                    })
                     .tooltip(self.build_tooltip("收起侧边栏 (Ctrl+Shift+L)"))
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.toggle_sidebar(&ToggleSidebar, w, cx);
@@ -189,14 +192,12 @@ impl ZeroViewApp {
                         .justify_center()
                         .gap_2p5()
                         .when_some(external_rename_is_dir, |d, is_dir| {
-                            d.child(
-                                self.render_sidebar_inline_row(
-                                    0,
-                                    is_dir,
-                                    "sb-inline-external",
-                                    cx,
-                                ),
-                            )
+                            d.child(self.render_sidebar_inline_row(
+                                0,
+                                is_dir,
+                                "sb-inline-external",
+                                cx,
+                            ))
                         })
                         .child(
                             div()
@@ -353,7 +354,9 @@ impl ZeroViewApp {
                             } else {
                                 gpui::transparent_black()
                             })
-                            .when(selected || is_selected_dir, |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(selected || is_selected_dir, |d| {
+                                d.font_weight(FontWeight::MEDIUM)
+                            })
                             .text_color(if selected || is_selected_dir {
                                 c.text_primary.gpui()
                             } else if cloud_offline {
@@ -407,8 +410,9 @@ impl ZeroViewApp {
                             )
                             .when(is_dir, |d| {
                                 d.can_drop(move |val, _, _| {
-                                    val.downcast_ref::<SidebarDragEntry>()
-                                        .is_some_and(|e| can_move_entry(&e.path, e.is_dir, &path_drop_check))
+                                    val.downcast_ref::<SidebarDragEntry>().is_some_and(|e| {
+                                        can_move_entry(&e.path, e.is_dir, &path_drop_check)
+                                    })
                                 })
                                 .drag_over::<SidebarDragEntry>(move |s, _, _, _| {
                                     s.bg(accent_soft).border_1().border_color(drag_border)
@@ -456,8 +460,11 @@ impl ZeroViewApp {
                                 ))
                             })
                             .when(!is_dir, |d| {
-                                d.child(div().w(px(11.0)).flex_shrink_0())
-                                    .child(ui_icon(UiIcon::FileText, 13.0, icon_col))
+                                d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                                    UiIcon::FileText,
+                                    13.0,
+                                    icon_col,
+                                ))
                             })
                             .child(div().flex_1().min_w_0().truncate().child(node.name))
                             .when(cloud_offline && !is_dir && !is_hovered, |d| {
@@ -492,7 +499,11 @@ impl ZeroViewApp {
                                 })
                                 .child(self.tree_row_action_btn(
                                     ("sb-act-ren", ix),
-                                    if is_dir { "重命名文件夹" } else { "重命名文档" },
+                                    if is_dir {
+                                        "重命名文件夹"
+                                    } else {
+                                        "重命名文档"
+                                    },
                                     UiIcon::Edit,
                                     false,
                                     cx,
@@ -507,7 +518,11 @@ impl ZeroViewApp {
                                 ))
                                 .child(self.tree_row_action_btn(
                                     ("sb-act-del", ix),
-                                    if is_dir { "删除文件夹..." } else { "删除文档..." },
+                                    if is_dir {
+                                        "删除文件夹..."
+                                    } else {
+                                        "删除文档..."
+                                    },
                                     UiIcon::Trash,
                                     true,
                                     cx,
@@ -573,7 +588,11 @@ impl ZeroViewApp {
                     let root_scroll_drop_exec = root_path.clone();
                     let target_dir_name = self
                         .workspace_create_target_dir(cx)
-                        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+                        .and_then(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.to_string())
+                        })
                         .unwrap_or_else(|| folder_name.clone());
 
                     div()
@@ -597,8 +616,9 @@ impl ZeroViewApp {
                                 }))
                                 .can_drop(move |val, _, _| {
                                     root_scroll_drop_check.as_ref().is_some_and(|root| {
-                                        val.downcast_ref::<SidebarDragEntry>()
-                                            .is_some_and(|e| can_move_entry(&e.path, e.is_dir, root))
+                                        val.downcast_ref::<SidebarDragEntry>().is_some_and(|e| {
+                                            can_move_entry(&e.path, e.is_dir, root)
+                                        })
                                     })
                                 })
                                 .on_drop::<SidebarDragEntry>(cx.listener(
@@ -636,8 +656,12 @@ impl ZeroViewApp {
                                                    tooltip_text: String,
                                                    icon: UiIcon,
                                                    on_click: Box<
-                                dyn Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>)
-                                    + 'static,
+                                dyn Fn(
+                                        &mut Self,
+                                        &gpui::ClickEvent,
+                                        &mut Window,
+                                        &mut Context<Self>,
+                                    ) + 'static,
                             >| {
                                 div()
                                     .id(id)
@@ -653,7 +677,9 @@ impl ZeroViewApp {
                                     .tooltip(self.build_tooltip(tooltip_text))
                                     .child(
                                         ui_icon(icon, 13.5, c.text_secondary.gpui())
-                                            .group_hover(id, |s| s.text_color(c.text_primary.gpui())),
+                                            .group_hover(id, |s| {
+                                                s.text_color(c.text_primary.gpui())
+                                            }),
                                     )
                                     .on_click(cx.listener(move |this, ev, window, cx| {
                                         on_click(this, ev, window, cx);
@@ -691,15 +717,18 @@ impl ZeroViewApp {
                                         .items_center()
                                         .gap_1p5()
                                         .cursor_pointer()
-                                        .tooltip(self.build_tooltip(format!("选中根目录“{folder_name}”（可拖放文件至此）")))
+                                        .tooltip(self.build_tooltip(format!(
+                                            "选中根目录“{folder_name}”（可拖放文件至此）"
+                                        )))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_tree_dir = root_footer_click.clone();
                                             cx.notify();
                                         }))
                                         .can_drop(move |val, _, _| {
                                             root_footer_drop_check.as_ref().is_some_and(|root| {
-                                                val.downcast_ref::<SidebarDragEntry>()
-                                                    .is_some_and(|e| can_move_entry(&e.path, e.is_dir, root))
+                                                val.downcast_ref::<SidebarDragEntry>().is_some_and(
+                                                    |e| can_move_entry(&e.path, e.is_dir, root),
+                                                )
                                             })
                                         })
                                         .drag_over::<SidebarDragEntry>(move |s, _, _, _| {
@@ -733,7 +762,11 @@ impl ZeroViewApp {
                                                 }
                                             }),
                                         )
-                                        .child(ui_icon(UiIcon::FolderOpen, 13.0, c.text_muted.gpui()))
+                                        .child(ui_icon(
+                                            UiIcon::FolderOpen,
+                                            13.0,
+                                            c.text_muted.gpui(),
+                                        ))
                                         .child(div().flex_1().truncate().child(folder_name)),
                                 )
                                 .child(
@@ -748,7 +781,9 @@ impl ZeroViewApp {
                                             format!("在“{target_dir_name}”中新建文档"),
                                             UiIcon::FilePlus,
                                             Box::new(|this, _, window, cx| {
-                                                if let Some(dir) = this.workspace_create_target_dir(cx) {
+                                                if let Some(dir) =
+                                                    this.workspace_create_target_dir(cx)
+                                                {
                                                     this.start_create_doc_in_dir(dir, window, cx);
                                                 }
                                             }),
@@ -758,11 +793,11 @@ impl ZeroViewApp {
                                             format!("在“{target_dir_name}”中新建文件夹"),
                                             UiIcon::FolderPlus,
                                             Box::new(|this, _, window, cx| {
-                                                if let Some(dir) = this.workspace_create_target_dir(cx) {
+                                                if let Some(dir) =
+                                                    this.workspace_create_target_dir(cx)
+                                                {
                                                     this.start_create_folder_in_dir(
-                                                        dir,
-                                                        window,
-                                                        cx,
+                                                        dir, window, cx,
                                                     );
                                                 }
                                             }),
@@ -832,7 +867,10 @@ impl ZeroViewApp {
                                 } else {
                                     c.text_secondary.gpui()
                                 })
-                                .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
+                                .hover(|s| {
+                                    s.bg(c.border_subtle.gpui())
+                                        .text_color(c.text_primary.gpui())
+                                })
                                 .child(div().w_full().truncate().child(item.title))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(ed) = this.active_editor() {
@@ -892,10 +930,7 @@ impl ZeroViewApp {
                 cx.stop_propagation();
                 handler(this, window, cx);
             }))
-            .child(
-                ui_icon(icon, 11.5, base_fg)
-                    .group_hover(grp, move |s| s.text_color(hover_fg)),
-            )
+            .child(ui_icon(icon, 11.5, base_fg).group_hover(grp, move |s| s.text_color(hover_fg)))
     }
 
     fn render_sidebar_inline_row(
@@ -926,12 +961,18 @@ impl ZeroViewApp {
                     .gap_1p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(is_dir, |d| {
-                        d.child(div().w(px(11.0)).flex_shrink_0())
-                            .child(ui_icon(UiIcon::Folder, 13.0, c.accent.gpui()))
+                        d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                            UiIcon::Folder,
+                            13.0,
+                            c.accent.gpui(),
+                        ))
                     })
                     .when(!is_dir, |d| {
-                        d.child(div().w(px(11.0)).flex_shrink_0())
-                            .child(ui_icon(UiIcon::FileText, 13.0, c.accent.gpui()))
+                        d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                            UiIcon::FileText,
+                            13.0,
+                            c.accent.gpui(),
+                        ))
                     })
                     .child(
                         div()

@@ -1,6 +1,6 @@
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::fs;
 use std::path::Path;
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use syntect::highlighting::ThemeSet;
 use syntect::html::highlighted_html_for_string;
 use syntect::parsing::SyntaxSet;
@@ -46,10 +46,7 @@ pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String 
             Event::End(TagEnd::CodeBlock) => {
                 let lang = in_code_lang.take().unwrap_or_default();
                 let rendered = if lang.eq_ignore_ascii_case("mermaid") {
-                    format!(
-                        "<pre class=\"mermaid\">{}</pre>\n",
-                        escape_html(&code_buf)
-                    )
+                    format!("<pre class=\"mermaid\">{}</pre>\n", escape_html(&code_buf))
                 } else if let Some(syntax) = ss.find_syntax_by_token(&lang)
                     && let Ok(html_block) =
                         highlighted_html_for_string(&code_buf, &ss, syntax, syn_theme)

@@ -10,10 +10,16 @@ const GOTHIC_TOML: &str = include_str!("../../../assets/themes/gothic.toml");
 
 /// Returns all built-in Typora-inspired themes shipped inside the binary.
 pub fn builtin_themes() -> Vec<Theme> {
-    [GITHUB_TOML, VUE_TOML, NEWSPRINT_TOML, NIGHT_TOML, GOTHIC_TOML]
-        .iter()
-        .map(|raw| Theme::from_toml_str(raw).expect("built-in theme TOML must be valid"))
-        .collect()
+    [
+        GITHUB_TOML,
+        VUE_TOML,
+        NEWSPRINT_TOML,
+        NIGHT_TOML,
+        GOTHIC_TOML,
+    ]
+    .iter()
+    .map(|raw| Theme::from_toml_str(raw).expect("built-in theme TOML must be valid"))
+    .collect()
 }
 
 /// Lists all available themes (built-in plus valid `.toml` files in `custom_dir`).

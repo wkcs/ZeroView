@@ -68,10 +68,7 @@ pub fn import_image_file(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("image");
-    let ext = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png");
+    let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("png");
 
     let mut dest = dir.join(format!("{stem}.{ext}"));
     if dest.exists() && dest != source {

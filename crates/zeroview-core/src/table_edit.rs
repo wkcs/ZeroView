@@ -22,9 +22,7 @@ impl TableModel {
         Self {
             headers: (1..=cols).map(|i| format!("Column {i}")).collect(),
             alignments: vec![TableAlign::None; cols],
-            rows: (0..rows)
-                .map(|_| vec![String::new(); cols])
-                .collect(),
+            rows: (0..rows).map(|_| vec![String::new(); cols]).collect(),
         }
     }
 
@@ -184,9 +182,7 @@ pub fn split_table_row(line: &str) -> Option<Vec<String>> {
     if !trimmed.contains('|') {
         return None;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
 
     let mut cells = Vec::new();
@@ -211,9 +207,5 @@ pub fn split_table_row(line: &str) -> Option<Vec<String>> {
         }
     }
     cells.push(current.trim().to_string());
-    if cells.is_empty() {
-        None
-    } else {
-        Some(cells)
-    }
+    if cells.is_empty() { None } else { Some(cells) }
 }

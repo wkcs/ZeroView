@@ -9,11 +9,11 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString,
-    StrikethroughStyle, Style, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, div, fill, point, prelude::*, px, relative, size,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle, Style,
+    Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div,
+    fill, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -207,6 +207,223 @@ impl ScrollbarGeometry {
     }
 }
 
+/// 块的粗略“身份”：类型 + 行数 + 字节长度。
+/// 内容未变时可直接沿用上一帧的高度，避免编辑时全量重估。
+type BlockSig = (u8, u32, u32);
+
+fn block_sig(block: &MarkdownBlock) -> BlockSig {
+    let kind = match &block.kind {
+        BlockKind::Frontmatter { .. } => 0,
+        BlockKind::Heading { .. } => 1,
+        BlockKind::Paragraph { .. } => 2,
+        BlockKind::BlankLine => 3,
+        BlockKind::Blockquote { .. } => 4,
+        BlockKind::ListItem { .. } => 5,
+        BlockKind::CodeBlock { .. } => 6,
+        BlockKind::MathBlock { .. } => 7,
+        BlockKind::Table { .. } => 8,
+        BlockKind::ThematicBreak => 9,
+        BlockKind::ImageBlock { .. } => 10,
+        BlockKind::HtmlBlock { .. } => 11,
+    };
+    (
+        kind,
+        block.line_range.len() as u32,
+        block.range.len().min(u32::MAX as usize) as u32,
+    )
+}
+
+/// 估算块高度所需的版面参数。
+#[derive(Clone, Copy)]
+struct HeightEstimateCtx {
+    content_w: f32,
+    base_sz: f32,
+    line_h: f32,
+    source_mode: bool,
+}
+
+/// 保守估算一个块的高度（像素）。仅用于未上屏块占位，上屏后会以实测值修正。
+fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
+    let line_count = block.line_range.len().max(1);
+    let lines = line_count as f32;
+    let lh = ctx.line_h.max(1.0);
+    if ctx.source_mode {
+        return (lines * lh * 0.92).max(lh * 0.92);
+    }
+    let body_cpr = (ctx.content_w / (ctx.base_sz * 0.52)).max(8.0);
+    let mono_cpr = (ctx.content_w / (ctx.base_sz * 0.60)).max(8.0);
+    // 按平均每行字节数估算换行行数（UTF-8 下 ASCII≈1 列/字节，CJK≈2/3 列/字节）。
+    let rows = |bytes: usize, count: usize, cpr: f32| -> f32 {
+        let count = count.max(1) as f32;
+        let avg_cols = (bytes as f32 / count) * 0.72;
+        (avg_cols / cpr).ceil().max(1.0) * count
+    };
+    match &block.kind {
+        BlockKind::BlankLine => lh,
+        BlockKind::Heading { level, .. } => {
+            let scale = match level {
+                1 => 2.00,
+                2 => 1.50,
+                3 => 1.25,
+                4 => 1.08,
+                5 => 1.00,
+                _ => 0.94,
+            };
+            lh * scale + if *level <= 2 { 36.0 } else { 24.0 }
+        }
+        BlockKind::Paragraph { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 10.0,
+        BlockKind::Blockquote { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 14.0,
+        BlockKind::ListItem { .. } => {
+            (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
+        }
+        BlockKind::CodeBlock { .. } => {
+            let inner = line_count.saturating_sub(2).max(1);
+            rows(block.range.len(), inner, mono_cpr) * lh * 0.92 + 84.0
+        }
+        BlockKind::MathBlock { .. } => lines * lh * 1.35 + 48.0,
+        BlockKind::Table { model, .. } => (model.rows.len() + 1) as f32 * 34.0 + 20.0,
+        BlockKind::ThematicBreak => 26.0,
+        BlockKind::ImageBlock { .. } => 220.0,
+        BlockKind::HtmlBlock { raw } => {
+            // `<details>` 默认折叠渲染，高度只取决于摘要行，与内部正文长度无关。
+            // 若按行数估算，内嵌大段 JSON 的折叠块会被严重高估，导致虚拟窗口与真实布局
+            // 脱节（滚动后出现整屏空白）。展开后的真实高度由 observe_height 修正。
+            let details = raw.matches("<details").count();
+            if details > 0 {
+                let cards = details as f32;
+                return cards * (lh.max(20.0) + 34.0);
+            }
+            rows(raw.len(), line_count, body_cpr) * lh + 16.0
+        }
+        BlockKind::Frontmatter { .. } => {
+            if line_count > 1 {
+                lines * lh * 0.85 + 28.0
+            } else {
+                36.0
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VirtualKey {
+    font_bits: u32,
+    line_h_bits: u32,
+    width_q: u32,
+    source_mode: bool,
+}
+
+/// 大文档的纵向虚拟化模型：只渲染视口附近的块，未上屏的块用估算高度占位。
+#[derive(Default)]
+struct VirtualScrollModel {
+    key: Option<VirtualKey>,
+    heights: Vec<f32>,
+    measured: Vec<bool>,
+    sigs: Vec<BlockSig>,
+    /// 前缀和：`tops[i]` 为第 i 块的内容顶部坐标（含顶部留白），末项为总内容高度。
+    tops: Vec<f32>,
+    top_pad: f32,
+}
+
+impl VirtualScrollModel {
+    fn ensure(
+        &mut self,
+        key: VirtualKey,
+        blocks: &[MarkdownBlock],
+        ctx: HeightEstimateCtx,
+        top_pad: f32,
+    ) {
+        let same_shape = self.key == Some(key) && self.sigs.len() == blocks.len();
+        let needs_rebuild = !same_shape
+            || blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| self.sigs[i] != block_sig(b));
+
+        if needs_rebuild {
+            let carry = self.key == Some(key) && self.sigs.len() == blocks.len();
+            let prev_sigs = std::mem::take(&mut self.sigs);
+            let prev_heights = std::mem::take(&mut self.heights);
+            let prev_measured = std::mem::take(&mut self.measured);
+            self.heights = Vec::with_capacity(blocks.len());
+            self.measured = Vec::with_capacity(blocks.len());
+            self.sigs = Vec::with_capacity(blocks.len());
+            for (i, block) in blocks.iter().enumerate() {
+                let sig = block_sig(block);
+                let keep = carry && prev_sigs.get(i) == Some(&sig);
+                self.heights.push(if keep {
+                    prev_heights[i]
+                } else {
+                    estimate_block_height(block, ctx)
+                });
+                self.measured.push(keep && prev_measured[i]);
+                self.sigs.push(sig);
+            }
+            self.key = Some(key);
+        }
+        self.top_pad = top_pad;
+        self.recompute_tops();
+    }
+
+    fn recompute_tops(&mut self) {
+        if self.tops.len() != self.heights.len() + 1 {
+            self.tops = vec![0.0; self.heights.len() + 1];
+        }
+        let mut acc = self.top_pad;
+        self.tops[0] = acc;
+        for (i, h) in self.heights.iter().enumerate() {
+            acc += h.max(1.0);
+            self.tops[i + 1] = acc;
+        }
+    }
+
+    fn content_height(&self) -> f32 {
+        self.tops.last().copied().unwrap_or(0.0)
+    }
+
+    fn top_of(&self, block_ix: usize) -> f32 {
+        self.tops
+            .get(block_ix)
+            .copied()
+            .unwrap_or_else(|| self.content_height())
+    }
+
+    fn height_of(&self, block_ix: usize) -> f32 {
+        self.heights.get(block_ix).copied().unwrap_or(40.0)
+    }
+
+    /// 返回与 `[win_top, win_bottom]` 相交的块区间。
+    fn block_window(&self, win_top: f32, win_bottom: f32) -> (usize, usize) {
+        if self.heights.is_empty() {
+            return (0, 0);
+        }
+        let first = self
+            .tops
+            .partition_point(|&t| t <= win_top)
+            .saturating_sub(1)
+            .min(self.heights.len() - 1);
+        let last = self
+            .tops
+            .partition_point(|&t| t < win_bottom)
+            .clamp(first + 1, self.heights.len());
+        (first, last)
+    }
+
+    /// 用实际布局高度修正估算值，返回是否发生变化。
+    fn observe_height(&mut self, block_ix: usize, height: f32) -> bool {
+        if block_ix >= self.heights.len() {
+            return false;
+        }
+        let height = height.max(1.0);
+        if self.measured[block_ix] && (self.heights[block_ix] - height).abs() <= 0.5 {
+            return false;
+        }
+        self.heights[block_ix] = height;
+        self.measured[block_ix] = true;
+        true
+    }
+}
+
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
@@ -232,6 +449,9 @@ pub struct MarkdownEditor {
     rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
     live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
+    vlayout: Rc<RefCell<VirtualScrollModel>>,
+    /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
+    vscroll_cover: Rc<Cell<(f32, f32)>>,
     _sub: Subscription,
 }
 
@@ -276,6 +496,8 @@ impl MarkdownEditor {
             rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
             html_ast_cache: RefCell::new(HashMap::new()),
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
+            vlayout: Rc::new(RefCell::new(VirtualScrollModel::default())),
+            vscroll_cover: Rc::new(Cell::new((0.0, 0.0))),
             _sub: sub,
         }
     }
@@ -291,7 +513,7 @@ impl MarkdownEditor {
         }
         let nodes = Rc::new(parse_html_nodes(raw));
         let mut cache = self.html_ast_cache.borrow_mut();
-        if cache.len() >= 256 {
+        if cache.len() >= 1024 {
             cache.clear();
         }
         cache.insert(key, (raw.to_string(), Rc::clone(&nodes)));
@@ -450,8 +672,65 @@ impl MarkdownEditor {
     }
 
     fn bounds_for_block(&self, block_ix: usize) -> Option<Bounds<Pixels>> {
-        let child_ix = self.last_block_to_child.borrow().get(block_ix).copied()?;
+        let child_ix = *self.last_block_to_child.borrow().get(block_ix)?;
+        if child_ix == usize::MAX {
+            return None;
+        }
         self.scroll_handle.bounds_for_item(child_ix)
+    }
+
+    fn height_estimate_ctx(&self, content_w: f32, base_sz: f32) -> HeightEstimateCtx {
+        HeightEstimateCtx {
+            content_w,
+            base_sz,
+            line_h: base_sz * self.config.line_height,
+            source_mode: self.doc.view_mode == ViewMode::Source,
+        }
+    }
+
+    /// 重建/同步虚拟滚动高度模型（仅在版面参数或块结构变化时才重估）。
+    fn sync_virtual_layout(&self, content_w: f32, base_sz: f32, top_pad: f32) {
+        let ctx = self.height_estimate_ctx(content_w, base_sz);
+        let key = VirtualKey {
+            font_bits: base_sz.to_bits(),
+            line_h_bits: ctx.line_h.to_bits(),
+            width_q: (content_w * 4.0).round() as u32,
+            source_mode: ctx.source_mode,
+        };
+        self.vlayout
+            .borrow_mut()
+            .ensure(key, &self.doc.blocks, ctx, top_pad);
+    }
+
+    /// 块的内容顶部坐标（未上屏时回退到高度模型的估算值）。
+    fn block_content_top(&self, block_ix: usize) -> Option<f32> {
+        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix).copied() {
+            if child_ix != usize::MAX {
+                if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
+                    return Some(f32::from(item_b.top()));
+                }
+            }
+        }
+        self.vlayout.borrow().tops.get(block_ix).copied()
+    }
+
+    fn block_height(&self, block_ix: usize) -> f32 {
+        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix).copied() {
+            if child_ix != usize::MAX {
+                if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
+                    return f32::from(item_b.size.height);
+                }
+            }
+        }
+        self.vlayout.borrow().height_of(block_ix)
+    }
+
+    fn scroll_block_to_top(&self, block_ix: usize) {
+        let Some(top) = self.block_content_top(block_ix) else {
+            return;
+        };
+        let cur = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(cur.x, px(-top)));
     }
 
     /// Snapshots the visible viewport anchor (preferring the on-screen cursor line,
@@ -641,40 +920,44 @@ impl MarkdownEditor {
 
     fn ensure_block_or_cursor_visible(
         &self,
-        child_ix: usize,
+        block_ix: usize,
         prev_cursor_band: Option<(Pixels, Pixels)>,
     ) {
         let vp = self.scroll_handle.bounds();
         let vp_h = f32::from(vp.size.height);
-        if vp_h > 1.0 {
-            if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
-                if f32::from(item_b.size.height) > vp_h - 16.0 {
-                    if let Some((line_top, line_bot)) = prev_cursor_band {
-                        let offset = self.scroll_handle.offset();
-                        let margin = px(18.0);
-                        if line_top < vp.top() + margin {
-                            let delta = (vp.top() + margin) - line_top;
-                            self.scroll_handle
-                                .set_offset(point(offset.x, offset.y + delta));
-                        } else if line_bot > vp.bottom() - margin {
-                            let delta = (vp.bottom() - margin) - line_bot;
-                            self.scroll_handle
-                                .set_offset(point(offset.x, offset.y + delta));
-                        }
-                        return;
-                    }
-                    // For large non-LineLayout blocks (e.g. visual tables), avoid snapping back
-                    // to the top if part of the block is already visible in the viewport.
-                    let cur_y = self.scroll_handle.offset().y;
-                    let visible_top = item_b.top() + cur_y;
-                    let visible_bot = item_b.bottom() + cur_y;
-                    if visible_bot > vp.top() && visible_top < vp.bottom() {
-                        return;
-                    }
+        let offset = self.scroll_handle.offset();
+        let offset_y = f32::from(offset.y);
+        let Some(content_top) = self.block_content_top(block_ix) else {
+            return;
+        };
+        let block_h = self.block_height(block_ix);
+        let screen_top = content_top + offset_y;
+        let screen_bottom = screen_top + block_h;
+
+        if vp_h > 1.0 && block_h > vp_h - 16.0 {
+            if let Some((line_top, line_bot)) = prev_cursor_band {
+                let margin = px(18.0);
+                if line_top < vp.top() + margin {
+                    let delta = (vp.top() + margin) - line_top;
+                    self.scroll_handle
+                        .set_offset(point(offset.x, offset.y + delta));
+                } else if line_bot > vp.bottom() - margin {
+                    let delta = (vp.bottom() - margin) - line_bot;
+                    self.scroll_handle
+                        .set_offset(point(offset.x, offset.y + delta));
                 }
+                return;
+            }
+            // 大块（如大型代码块/长行）已部分可见时不要硬拉回顶部
+            if screen_bottom > f32::from(vp.top()) && screen_top < f32::from(vp.bottom()) {
+                return;
             }
         }
-        self.scroll_handle.scroll_to_item(child_ix);
+
+        if screen_top < f32::from(vp.top()) - 1.0 || screen_bottom > f32::from(vp.bottom()) + 1.0 {
+            self.scroll_handle
+                .set_offset(point(offset.x, px(-content_top)));
+        }
     }
 
     fn base_font_size(&self) -> f32 {
@@ -923,7 +1206,11 @@ impl MarkdownEditor {
     }
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
-        let start = self.doc.buffer.line_byte_range(self.doc.cursor_line()).start;
+        let start = self
+            .doc
+            .buffer
+            .line_byte_range(self.doc.cursor_line())
+            .start;
         self.finish_cursor_move(start, false, true, cx);
     }
 
@@ -933,7 +1220,11 @@ impl MarkdownEditor {
     }
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        let start = self.doc.buffer.line_byte_range(self.doc.cursor_line()).start;
+        let start = self
+            .doc
+            .buffer
+            .line_byte_range(self.doc.cursor_line())
+            .start;
         self.finish_cursor_move(start, true, true, cx);
     }
 
@@ -978,7 +1269,11 @@ impl MarkdownEditor {
             return;
         }
         let line_idx = self.doc.cursor_line();
-        if let Some(block) = self.doc.active_block_index().and_then(|i| self.doc.blocks.get(i)) {
+        if let Some(block) = self
+            .doc
+            .active_block_index()
+            .and_then(|i| self.doc.blocks.get(i))
+        {
             if matches!(block.kind, BlockKind::ListItem { .. }) {
                 let line_start = self.doc.buffer.line_byte_range(line_idx).start;
                 let saved = self.doc.cursor_byte();
@@ -1015,8 +1310,7 @@ impl MarkdownEditor {
                 "",
                 CoalesceKind::None,
             );
-            self.doc
-                .set_cursor(saved.saturating_sub(remove_len), false);
+            self.doc.set_cursor(saved.saturating_sub(remove_len), false);
             self.emit_changed(cx);
         }
     }
@@ -1192,7 +1486,12 @@ impl MarkdownEditor {
         self.emit_changed(cx);
     }
 
-    fn on_char_palette(&mut self, _: &ShowCharacterPalette, window: &mut Window, _: &mut Context<Self>) {
+    fn on_char_palette(
+        &mut self,
+        _: &ShowCharacterPalette,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
         window.show_character_palette();
     }
 
@@ -1254,11 +1553,9 @@ impl MarkdownEditor {
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
         for p in paths.paths() {
             if is_image_path(p) {
-                if let Ok((_saved, md_ref)) = import_image_file(
-                    p,
-                    self.doc.path.as_deref(),
-                    &self.config.image_save_folder,
-                ) {
+                if let Ok((_saved, md_ref)) =
+                    import_image_file(p, self.doc.path.as_deref(), &self.config.image_save_folder)
+                {
                     self.doc.insert_text(&format!("{md_ref}\n"));
                     cx.emit(EditorEvent::Notify(format!("Inserted image: {md_ref}")));
                     self.emit_changed(cx);
@@ -1513,7 +1810,9 @@ impl MarkdownEditor {
                                         .rounded(px(3.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(self.theme.colors.border_subtle.gpui()))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.active_source_block = None;
                                             cx.notify();
@@ -1585,11 +1884,18 @@ impl MarkdownEditor {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .pt(px(if *level == 1 { 20.0 } else if *level == 2 { 16.0 } else { 12.0 }))
+                    .pt(px(if *level == 1 {
+                        20.0
+                    } else if *level == 2 {
+                        16.0
+                    } else {
+                        12.0
+                    }))
                     .pb(px(if show_border { 6.0 } else { 2.0 }))
                     .mb(px(8.0))
                     .when(show_border, |d| {
-                        d.border_b_1().border_color(self.theme.colors.border_subtle.gpui())
+                        d.border_b_1()
+                            .border_color(self.theme.colors.border_subtle.gpui())
                     })
                     .child(self.make_live_line_opts(
                         line_idx,
@@ -1713,7 +2019,9 @@ impl MarkdownEditor {
                                 this.emit_changed(cx);
                             }
                         }))
-                        .when(*is_checked, |d| d.child(ui_icon(UiIcon::Check, 10.5, gpui::white())))
+                        .when(*is_checked, |d| {
+                            d.child(ui_icon(UiIcon::Check, 10.5, gpui::white()))
+                        })
                         .into_any_element()
                 } else if *ordered {
                     div()
@@ -1744,18 +2052,17 @@ impl MarkdownEditor {
                     .flex_row()
                     .items_start()
                     .child(marker_widget)
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(self.make_live_line(
-                        line_idx,
-                        prefix_len,
-                        true,
-                        prefix_len,
-                        body_font,
-                        base_sz,
-                        text_col,
-                        None,
-                        None,
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.make_live_line(
+                                line_idx, prefix_len, true, prefix_len, body_font, base_sz,
+                                text_col, None, None, cx,
+                            )),
+                    )
                     .into_any_element()
             }
 
@@ -1837,20 +2144,23 @@ impl MarkdownEditor {
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(self.theme.colors.border_subtle.gpui())
-                                                    .text_color(self.theme.colors.text_primary.gpui())
+                                                    .text_color(
+                                                        self.theme.colors.text_primary.gpui(),
+                                                    )
                                             })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.active_source_block = if show_fences {
-                                                    None
-                                                } else {
-                                                    Some(block_ix)
-                                                };
+                                                this.active_source_block =
+                                                    if show_fences { None } else { Some(block_ix) };
                                                 cx.notify();
                                             }))
-                                            .child(if show_fences { "收起标签" } else { "语言/围栏" }),
+                                            .child(if show_fences {
+                                                "收起标签"
+                                            } else {
+                                                "语言/围栏"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1865,7 +2175,9 @@ impl MarkdownEditor {
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(self.theme.colors.border_subtle.gpui())
-                                                    .text_color(self.theme.colors.text_primary.gpui())
+                                                    .text_color(
+                                                        self.theme.colors.text_primary.gpui(),
+                                                    )
                                             })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
@@ -2120,48 +2432,102 @@ impl MarkdownEditor {
                                             .flex_wrap()
                                             .items_center()
                                             .gap_1()
-                                            .child(self.table_btn("tbl-add-row", block_ix, "+ 行", cx, move |this, bx| {
-                                                let mut m = m_add_row.clone();
-                                                let insert_at = active_row.map(|r| r + 1).unwrap_or(m.rows.len());
-                                                m.insert_row(insert_at);
-                                                this.doc.update_table_block(bx, &m);
-                                            }))
-                                            .child(self.table_btn("tbl-del-row", block_ix, "- 删行", cx, move |this, bx| {
-                                                let mut m = m_del_row.clone();
-                                                let del_ix = active_row.unwrap_or_else(|| m.rows.len().saturating_sub(1));
-                                                m.remove_row(del_ix);
-                                                this.doc.update_table_block(bx, &m);
-                                                this.active_table_cell = None;
-                                            }))
-                                            .child(self.table_btn("tbl-add-col", block_ix, "+ 列", cx, move |this, bx| {
-                                                let mut m = m_add_col.clone();
-                                                m.insert_col((active_col + 1).min(m.col_count()));
-                                                this.doc.update_table_block(bx, &m);
-                                            }))
-                                            .child(self.table_btn("tbl-del-col", block_ix, "- 删列", cx, move |this, bx| {
-                                                let mut m = m_del_col.clone();
-                                                m.remove_col(active_col);
-                                                this.doc.update_table_block(bx, &m);
-                                                this.active_table_cell = None;
-                                            }))
-                                            .child(self.table_btn("tbl-al-l", block_ix, "左", cx, move |this, bx| {
-                                                let mut m = m_align_l.clone();
-                                                m.set_alignment(active_col, TableAlign::Left);
-                                                this.doc.update_table_block(bx, &m);
-                                            }))
-                                            .child(self.table_btn("tbl-al-c", block_ix, "中", cx, move |this, bx| {
-                                                let mut m = m_align_c.clone();
-                                                m.set_alignment(active_col, TableAlign::Center);
-                                                this.doc.update_table_block(bx, &m);
-                                            }))
-                                            .child(self.table_btn("tbl-al-r", block_ix, "右", cx, move |this, bx| {
-                                                let mut m = m_align_r.clone();
-                                                m.set_alignment(active_col, TableAlign::Right);
-                                                this.doc.update_table_block(bx, &m);
-                                            }))
-                                            .child(self.table_btn("tbl-fmt", block_ix, "对齐整理", cx, move |this, bx| {
-                                                this.doc.update_table_block(bx, &m_fmt);
-                                            })),
+                                            .child(self.table_btn(
+                                                "tbl-add-row",
+                                                block_ix,
+                                                "+ 行",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_add_row.clone();
+                                                    let insert_at = active_row
+                                                        .map(|r| r + 1)
+                                                        .unwrap_or(m.rows.len());
+                                                    m.insert_row(insert_at);
+                                                    this.doc.update_table_block(bx, &m);
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-del-row",
+                                                block_ix,
+                                                "- 删行",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_del_row.clone();
+                                                    let del_ix = active_row.unwrap_or_else(|| {
+                                                        m.rows.len().saturating_sub(1)
+                                                    });
+                                                    m.remove_row(del_ix);
+                                                    this.doc.update_table_block(bx, &m);
+                                                    this.active_table_cell = None;
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-add-col",
+                                                block_ix,
+                                                "+ 列",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_add_col.clone();
+                                                    m.insert_col(
+                                                        (active_col + 1).min(m.col_count()),
+                                                    );
+                                                    this.doc.update_table_block(bx, &m);
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-del-col",
+                                                block_ix,
+                                                "- 删列",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_del_col.clone();
+                                                    m.remove_col(active_col);
+                                                    this.doc.update_table_block(bx, &m);
+                                                    this.active_table_cell = None;
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-al-l",
+                                                block_ix,
+                                                "左",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_align_l.clone();
+                                                    m.set_alignment(active_col, TableAlign::Left);
+                                                    this.doc.update_table_block(bx, &m);
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-al-c",
+                                                block_ix,
+                                                "中",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_align_c.clone();
+                                                    m.set_alignment(active_col, TableAlign::Center);
+                                                    this.doc.update_table_block(bx, &m);
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-al-r",
+                                                block_ix,
+                                                "右",
+                                                cx,
+                                                move |this, bx| {
+                                                    let mut m = m_align_r.clone();
+                                                    m.set_alignment(active_col, TableAlign::Right);
+                                                    this.doc.update_table_block(bx, &m);
+                                                },
+                                            ))
+                                            .child(self.table_btn(
+                                                "tbl-fmt",
+                                                block_ix,
+                                                "对齐整理",
+                                                cx,
+                                                move |this, bx| {
+                                                    this.doc.update_table_block(bx, &m_fmt);
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2174,15 +2540,18 @@ impl MarkdownEditor {
                                             .bg(self.theme.colors.editor_bg.gpui())
                                             .cursor_pointer()
                                             .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.active_table_cell = None;
                                                 this.active_source_block = None;
-                                                this.active_table_source = Some(ActiveTableSource {
-                                                    start_line: table_lines.start,
-                                                    end_line: table_lines.end,
-                                                    known_total_lines: total_lines,
-                                                });
+                                                this.active_table_source =
+                                                    Some(ActiveTableSource {
+                                                        start_line: table_lines.start,
+                                                        end_line: table_lines.end,
+                                                        known_total_lines: total_lines,
+                                                    });
                                                 let cur_line = this.doc.cursor_line();
                                                 if cur_line < table_lines.start
                                                     || cur_line >= table_lines.end
@@ -2196,7 +2565,13 @@ impl MarkdownEditor {
                                     ),
                             )
                         })
-                        .child(self.render_visual_table(block_ix, block.range.start, model, base_sz, cx))
+                        .child(self.render_visual_table(
+                            block_ix,
+                            block.range.start,
+                            model,
+                            base_sz,
+                            cx,
+                        ))
                         .into_any_element()
                 }
             }
@@ -2268,9 +2643,7 @@ impl MarkdownEditor {
                     container.into_any_element()
                 } else {
                     let html_nodes = self.cached_html_nodes(raw);
-                    let only_comments = html_nodes
-                        .iter()
-                        .all(|n| matches!(n, HtmlNode::Comment));
+                    let only_comments = html_nodes.iter().all(|n| matches!(n, HtmlNode::Comment));
                     if only_comments {
                         div().w_full().h(px(2.0)).into_any_element()
                     } else {
@@ -2298,39 +2671,34 @@ impl MarkdownEditor {
                             .flex()
                             .flex_col()
                             .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .id(("html-edit", block_ix))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .bg(self.theme.colors.code_bg.gpui())
-                                            .border_1()
-                                            .border_color(self.theme.colors.border_subtle.gpui())
-                                            .text_xs()
-                                            .text_color(self.theme.colors.text_muted.gpui())
-                                            .opacity(0.6)
-                                            .hover(|s| {
-                                                s.opacity(1.0)
-                                                    .text_color(self.theme.colors.text_primary.gpui())
-                                            })
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                this.doc.set_cursor(start_byte, false);
-                                                this.active_source_block = Some(block_ix);
-                                                cx.notify();
-                                            }))
-                                            .child("HTML"),
-                                    ),
+                                div().w_full().flex().flex_row().justify_end().child(
+                                    div()
+                                        .id(("html-edit", block_ix))
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(self.theme.colors.code_bg.gpui())
+                                        .border_1()
+                                        .border_color(self.theme.colors.border_subtle.gpui())
+                                        .text_xs()
+                                        .text_color(self.theme.colors.text_muted.gpui())
+                                        .opacity(0.6)
+                                        .hover(|s| {
+                                            s.opacity(1.0)
+                                                .text_color(self.theme.colors.text_primary.gpui())
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.doc.set_cursor(start_byte, false);
+                                            this.active_source_block = Some(block_ix);
+                                            cx.notify();
+                                        }))
+                                        .child("HTML"),
+                                ),
                             )
                             .child(rendered)
                             .into_any_element()
@@ -2369,7 +2737,12 @@ impl MarkdownEditor {
                             this.doc.set_cursor(jump_offset, false);
                             cx.notify();
                         }))
-                        .child(div().w_full().h(px(2.0)).bg(self.theme.colors.border_subtle.gpui()))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.0))
+                                .bg(self.theme.colors.border_subtle.gpui()),
+                        )
                         .into_any_element()
                 }
             }
@@ -2447,7 +2820,12 @@ impl MarkdownEditor {
 
         let _ = window;
         if dim_opacity < 1.0 {
-            div().w_full().min_w_0().opacity(dim_opacity).child(el).into_any_element()
+            div()
+                .w_full()
+                .min_w_0()
+                .opacity(dim_opacity)
+                .child(el)
+                .into_any_element()
         } else {
             el
         }
@@ -2499,7 +2877,11 @@ impl MarkdownEditor {
 
         let mut col_widths = Vec::with_capacity(cols);
         for col_ix in 0..cols {
-            let hdr_chars = model.headers.get(col_ix).map(|s| s.width() + 2).unwrap_or(4);
+            let hdr_chars = model
+                .headers
+                .get(col_ix)
+                .map(|s| s.width() + 2)
+                .unwrap_or(4);
             let mut max_w_chars = hdr_chars;
             for row in &model.rows {
                 if let Some(c) = row.get(col_ix) {
@@ -2544,7 +2926,11 @@ impl MarkdownEditor {
             .border_b_1()
             .border_color(border);
         for (col_ix, h) in model.headers.iter().enumerate() {
-            let align = model.alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
+            let align = model
+                .alignments
+                .get(col_ix)
+                .copied()
+                .unwrap_or(TableAlign::None);
             let html_align = match align {
                 TableAlign::Center => HtmlAlign::Center,
                 TableAlign::Right => HtmlAlign::Right,
@@ -2604,11 +2990,14 @@ impl MarkdownEditor {
                 .when(col_ix > 0, |d| d.border_l_1().border_color(border))
                 .cursor_text()
                 .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.35)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    let _ = start_byte;
-                    this.focus_table_cell(cell_id, window, cx);
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let _ = start_byte;
+                        this.focus_table_cell(cell_id, window, cx);
+                    }),
+                )
                 .child(cell_body);
             let cell_box = size_table_cell(
                 cell_box,
@@ -2633,7 +3022,11 @@ impl MarkdownEditor {
                 });
             for col_ix in 0..cols {
                 let cell = row.get(col_ix).cloned().unwrap_or_default();
-                let align = model.alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
+                let align = model
+                    .alignments
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(TableAlign::None);
                 let html_align = match align {
                     TableAlign::Center => HtmlAlign::Center,
                     TableAlign::Right => HtmlAlign::Right,
@@ -2692,10 +3085,13 @@ impl MarkdownEditor {
                     .when(col_ix > 0, |d| d.border_l_1().border_color(border))
                     .cursor_text()
                     .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.28)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.focus_table_cell(cell_id, window, cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.focus_table_cell(cell_id, window, cx);
+                        }),
+                    )
                     .child(cell_body);
                 let cell_box = size_table_cell(
                     cell_box,
@@ -2791,11 +3187,12 @@ impl EntityInputHandler for MarkdownEditor {
             .or(self.marked_range.take())
             .unwrap_or_else(|| self.doc.selection.range());
 
-        let coalesce = if range.is_empty() && new_text.chars().count() == 1 && !new_text.contains('\n') {
-            CoalesceKind::InsertWord
-        } else {
-            CoalesceKind::None
-        };
+        let coalesce =
+            if range.is_empty() && new_text.chars().count() == 1 && !new_text.contains('\n') {
+                CoalesceKind::InsertWord
+            } else {
+                CoalesceKind::None
+            };
         self.doc.replace_range(range, new_text, coalesce);
         self.emit_changed(cx);
     }
@@ -2844,7 +3241,10 @@ impl EntityInputHandler for MarkdownEditor {
         let disp_start = rec.projected.buffer_to_display(range.start);
         let disp_end = rec.projected.buffer_to_display(range.end);
         let Some(wrapped) = rec.wrapped_lines.first() else {
-            return Some(Bounds::new(rec.bounds.origin, size(px(2.0), rec.line_height)));
+            return Some(Bounds::new(
+                rec.bounds.origin,
+                size(px(2.0), rec.line_height),
+            ));
         };
         let p1 = wrapped
             .position_for_index(disp_start, rec.line_height)
@@ -3039,6 +3439,157 @@ impl MarkdownEditor {
     }
 }
 
+/// 本帧已上屏块的实际内容与视口的关系（屏幕坐标）。
+#[derive(Clone, Copy, Default)]
+struct WindowCoverage {
+    /// 实际内容顶部 - 视口顶部；>0 表示视口上方出现空白。
+    top_slack: f32,
+    /// 视口底部 - 实际内容底部；>0 表示视口下方出现空白。
+    bot_slack: f32,
+    /// 内容整体在视口之外（完全看不到任何内容）。
+    outside: bool,
+    /// 是否拿到了有效的实测几何。
+    valid: bool,
+}
+
+/// 校验本帧已上屏块的实际内容是否盖住视口。
+///
+/// 高度模型只能估算未上屏的块，当实测高度与估算差得多时窗口会与真实布局脱节，
+/// 靠这两个松弛量在下一帧拉宽预取区或直接贴回内容。
+fn window_coverage(
+    sb: &ScrollHandle,
+    block_to_child: &[usize],
+    window: (usize, usize),
+) -> WindowCoverage {
+    let vp = sb.bounds();
+    if f32::from(vp.size.height) <= 1.0 {
+        return WindowCoverage::default();
+    }
+    let vp_top = f32::from(vp.top());
+    let vp_bot = vp_top + f32::from(vp.size.height);
+    let offset_y = f32::from(sb.offset().y);
+    let child_count = sb.children_count();
+    let mut min_top = f32::MAX;
+    let mut max_bot = f32::MIN;
+    let mut prev_child = usize::MAX;
+    for block_ix in window.0..window.1 {
+        let Some(&child_ix) = block_to_child.get(block_ix) else {
+            break;
+        };
+        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+            continue;
+        }
+        prev_child = child_ix;
+        let Some(item_b) = sb.bounds_for_item(child_ix) else {
+            continue;
+        };
+        min_top = min_top.min(f32::from(item_b.top()));
+        max_bot = max_bot.max(f32::from(item_b.bottom()));
+    }
+    if min_top == f32::MAX {
+        return WindowCoverage::default();
+    }
+    let top_screen = min_top + offset_y;
+    let bot_screen = max_bot + offset_y;
+    WindowCoverage {
+        top_slack: top_screen - vp_top,
+        bot_slack: vp_bot - bot_screen,
+        outside: top_screen > vp_bot || bot_screen < vp_top,
+        valid: true,
+    }
+}
+
+/// 已上屏内容整体落在视口之外（整屏空白）时，把最近的块贴回视口顶部。
+fn snap_viewport_to_blocks(
+    sb: &ScrollHandle,
+    block_to_child: &[usize],
+    window: (usize, usize),
+) -> bool {
+    let vp = sb.bounds();
+    if f32::from(vp.size.height) <= 1.0 {
+        return false;
+    }
+    let vp_top = f32::from(vp.top());
+    let vp_bot = vp_top + f32::from(vp.size.height);
+    let offset = sb.offset();
+    let offset_y = f32::from(offset.y);
+    let child_count = sb.children_count();
+    let mut prev_child = usize::MAX;
+    let mut last_top: Option<f32> = None;
+    for block_ix in window.0..window.1 {
+        let Some(&child_ix) = block_to_child.get(block_ix) else {
+            break;
+        };
+        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+            continue;
+        }
+        prev_child = child_ix;
+        let Some(item_b) = sb.bounds_for_item(child_ix) else {
+            continue;
+        };
+        let top_screen = f32::from(item_b.top()) + offset_y;
+        let bot_screen = f32::from(item_b.bottom()) + offset_y;
+        last_top = Some(top_screen);
+        // 第一个与视口相交或位于视口下方的块
+        if bot_screen > vp_top + 2.0 {
+            sb.set_offset(point(offset.x, offset.y + px(vp_top - top_screen)));
+            return true;
+        }
+    }
+    // 全部在视口上方：把最后一个块的顶部贴到视口底部附近
+    let cur = sb.offset();
+    if let Some(top_screen) = last_top {
+        sb.set_offset(point(cur.x, cur.y + px(vp_bot - top_screen - 24.0)));
+        return true;
+    }
+    false
+}
+
+/// 用本帧实际布局高度修正虚拟滚动高度模型。
+/// 只修正当前视口及其下方的块，避免视口上方高度变化引起画面跳动。
+///
+/// 注意：`ScrollHandle::bounds_for_item` 返回的是**内容坐标**（未叠加滚动偏移）。
+fn measure_blocks(
+    sb: &ScrollHandle,
+    block_to_child: &[usize],
+    model: &Rc<RefCell<VirtualScrollModel>>,
+    window: (usize, usize),
+) -> bool {
+    let vp = sb.bounds();
+    if f32::from(vp.size.height) <= 1.0 {
+        return false;
+    }
+    let vp_top = f32::from(vp.top());
+    let offset_y = f32::from(sb.offset().y);
+    let child_count = sb.children_count();
+    let mut model = model.borrow_mut();
+    let mut changed = false;
+    let mut prev_child = usize::MAX;
+    for block_ix in window.0..window.1 {
+        let Some(&child_ix) = block_to_child.get(block_ix) else {
+            break;
+        };
+        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+            continue;
+        }
+        prev_child = child_ix;
+        let Some(item_b) = sb.bounds_for_item(child_ix) else {
+            continue;
+        };
+        // 视口上方（可能是预取区）的块不参与修正
+        if f32::from(item_b.top()) + offset_y < vp_top - 2.0 {
+            continue;
+        }
+        if model.observe_height(block_ix, f32::from(item_b.size.height)) {
+            changed = true;
+        }
+    }
+    if changed {
+        model.recompute_tops();
+    }
+    changed
+}
+
 /// Adjusts `scroll_handle` after layout prepaint so toggling between Source and
 /// Live Preview mode lands at the exact matching line/block position.
 fn apply_pending_mode_anchor(
@@ -3055,6 +3606,9 @@ fn apply_pending_mode_anchor(
 
     let block_unscrolled_y = |block_ix: usize, frac: f32| -> Option<f32> {
         let child_ix = *block_to_child.get(block_ix)?;
+        if child_ix == usize::MAX {
+            return None;
+        }
         let item_b = sb.bounds_for_item(child_ix)?;
         Some(f32::from(item_b.top()) + frac * f32::from(item_b.size.height))
     };
@@ -3138,6 +3692,19 @@ impl Render for MarkdownEditor {
         };
         self.line_records.borrow_mut().clear();
 
+        // 字数统计按节流刷新：大文档全量统计要 10ms 左右，不能每次按键都跑。
+        // 若仍在节流窗口内，安排下一帧重试，保证停止输入后状态栏很快追上。
+        if self.doc.stats_are_stale() {
+            self.doc.refresh_stats_if_due(false);
+            if self.doc.stats_are_stale() {
+                cx.on_next_frame(window, |this, _window, cx| {
+                    if this.doc.stats_are_stale() {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+
         let active_block = self.doc.active_block_index();
         let base_sz = self.config.font_size * self.zoom_scale;
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
@@ -3152,13 +3719,62 @@ impl Render for MarkdownEditor {
             px(140.0)
         };
 
+        // 虚拟滚动：只构建视口（加预取缓冲区）内的块，其余用占位高度撑开滚动条。
+        self.sync_virtual_layout(max_w, base_sz, f32::from(typewriter_pad));
+        let vp = self.scroll_handle.bounds();
+        let real_vp_h = f32::from(vp.size.height);
+        let vp_h = if real_vp_h > 1.0 { real_vp_h } else { 1200.0 };
+        let cur_off = self.scroll_handle.offset();
+        let mut scrolled = (-f32::from(cur_off.y)).max(0.0);
+        // 高度模型是滚动位置的唯一依据：实测内容可能比模型更高，使 gpui 允许的偏移越过模型范围，
+        // 此时窗口会整屏落到已渲染内容之外（空白）。按模型截断并写回，让两者始终一致。
+        //
+        // 例外：视口顶部仍落在模型内容之内时，窗口已覆盖到文档末尾（底部 spacer 为 0），
+        // 所有块都已按实测高度渲染，无需截断。若一律截到模型末尾，模型略小于实测的累积误差
+        // 会让最后几个块永远滚不到（表现为末尾内容缺失）。
+        if real_vp_h > 1.0 {
+            let model_h = self.vlayout.borrow().content_height();
+            let model_max =
+                (model_h + f32::from(bottom_pad) - vp_h).max(0.0);
+            if scrolled > model_max + 1.0 && scrolled > model_h {
+                scrolled = model_max;
+                self.scroll_handle
+                    .set_offset(point(cur_off.x, px(-model_max)));
+            }
+        }
+        // 预取区：基础值 + 实测几何不足时自适应加大的补偿量（见窗口覆盖校验）。
+        let cover = self.vscroll_cover.get();
+        let base_overscan = (vp_h * 0.75).max(360.0);
+        let overscan_top = base_overscan + cover.0;
+        let overscan_bottom = base_overscan + cover.1;
+        let (win_first, win_last) = self.vlayout.borrow().block_window(
+            (scrolled - overscan_top).max(0.0),
+            scrolled + vp_h + overscan_bottom,
+        );
+        let (top_spacer_h, bottom_spacer_h) = {
+            let model = self.vlayout.borrow();
+            let top = model.top_of(win_first);
+            let bottom = (model.content_height() - model.top_of(win_last)).max(0.0);
+            (top, bottom)
+        };
         let mut scroll_children: Vec<gpui::AnyElement> =
-            Vec::with_capacity(self.doc.blocks.len() + 2);
-        scroll_children.push(div().w_full().h(typewriter_pad).flex_shrink_0().into_any_element());
+            Vec::with_capacity(win_last.saturating_sub(win_first) + 2);
+        if top_spacer_h > 0.5 {
+            scroll_children.push(
+                div()
+                    .w_full()
+                    .h(px(top_spacer_h))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
 
-        let mut block_to_child = vec![1usize; self.doc.blocks.len()];
+        let mut block_to_child = vec![usize::MAX; self.doc.blocks.len()];
         let mut table_card_child_ix: Option<usize> = None;
-        for (ix, block) in self.doc.blocks.iter().enumerate() {
+        for ix in win_first..win_last {
+            let Some(block) = self.doc.blocks.get(ix) else {
+                break;
+            };
             if let Some(src) = self.active_table_source {
                 if block.line_range.end > src.start_line && block.line_range.start < src.end_line {
                     let child_ix = *table_card_child_ix.get_or_insert_with(|| {
@@ -3180,22 +3796,26 @@ impl Render for MarkdownEditor {
             let block_el = self.render_block(ix, block, active_block, window, cx);
             scroll_children.push(wrap_scroll_block(max_w, block_el));
         }
-        scroll_children.push(div().w_full().h(bottom_pad).flex_shrink_0().into_any_element());
-        *self.last_block_to_child.borrow_mut() = block_to_child.clone();
+        {
+            // 未上屏块的高度占位 + 底部留白
+            let tail = bottom_spacer_h + f32::from(bottom_pad);
+            scroll_children.push(
+                div()
+                    .w_full()
+                    .h(px(tail))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
+        *self.last_block_to_child.borrow_mut() = block_to_child;
 
         if let Some(pending) = self.pending_scroll.take() {
             match pending {
                 PendingScroll::TopOfBlock(block_ix) => {
-                    let child_ix = if block_ix == 0 {
-                        0
-                    } else {
-                        block_to_child.get(block_ix).copied().unwrap_or(1)
-                    };
-                    self.scroll_handle.scroll_to_top_of_item(child_ix);
+                    self.scroll_block_to_top(block_ix);
                 }
                 PendingScroll::EnsureBlockVisible(block_ix) => {
-                    let child_ix = block_to_child.get(block_ix).copied().unwrap_or(1);
-                    self.ensure_block_or_cursor_visible(child_ix, prev_cursor_band);
+                    self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
                 }
             }
         } else if let Some(anchor) = self.pending_mode_anchor.get() {
@@ -3210,14 +3830,10 @@ impl Render for MarkdownEditor {
                     self.scroll_handle.scroll_to_bottom();
                 }
                 ModeSwitchAnchor::ViewportTop { block_ix, .. } => {
-                    if let Some(&child_ix) = block_to_child.get(block_ix) {
-                        self.scroll_handle.scroll_to_top_of_item(child_ix);
-                    }
+                    self.scroll_block_to_top(block_ix);
                 }
                 ModeSwitchAnchor::CursorLine { block_ix, .. } => {
-                    if let Some(&child_ix) = block_to_child.get(block_ix) {
-                        self.scroll_handle.scroll_to_item(child_ix);
-                    }
+                    self.ensure_block_or_cursor_visible(block_ix, None);
                 }
             }
         }
@@ -3230,6 +3846,11 @@ impl Render for MarkdownEditor {
         let mode_anchor_ref = self.pending_mode_anchor.clone();
         let line_records_ref = self.line_records.clone();
         let block_to_child_ref = self.last_block_to_child.clone();
+        let vlayout_ref = self.vlayout.clone();
+        let vscroll_cover_ref = self.vscroll_cover.clone();
+        let window_range = (win_first, win_last);
+        let blocks_total = self.doc.blocks.len();
+        let observe_heights = self.active_table_source.is_none();
         let self_entity = cx.entity().downgrade();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
 
@@ -3303,9 +3924,54 @@ impl Render for MarkdownEditor {
                             let btc = block_to_child_ref.borrow();
                             apply_pending_mode_anchor(anchor, &sb_for_sync, &records, &btc)
                         });
+                        let heights_changed = if observe_heights {
+                            let btc = block_to_child_ref.borrow();
+                            measure_blocks(&sb_for_sync, &btc, &vlayout_ref, window_range)
+                        } else {
+                            false
+                        };
+                        // 实测几何校验：预取区不够就下一帧拉宽，完全跑出视口则直接贴回。
+                        let cov = if observe_heights {
+                            let btc = block_to_child_ref.borrow();
+                            window_coverage(&sb_for_sync, &btc, window_range)
+                        } else {
+                            WindowCoverage::default()
+                        };
+                        let vp_h = f32::from(sb_for_sync.bounds().size.height);
+                        let mut cover = vscroll_cover_ref.get();
+                        let cover_before = cover;
+                        if vp_h > 1.0 && cov.valid {
+                            let step = vp_h * 0.5;
+                            let cap = vp_h * 8.0;
+                            // 一次补齐缺口；只有富余较多时才回落，避免来回震荡。
+                            if cov.top_slack > 1.0 && window_range.0 > 0 {
+                                cover.0 = (cover.0 + cov.top_slack.max(step)).min(cap);
+                            } else if cov.top_slack < -(step * 2.0) {
+                                cover.0 = (cover.0 * 0.5 - 100.0).max(0.0);
+                            }
+                            if cov.bot_slack > 1.0 && window_range.1 < blocks_total {
+                                cover.1 = (cover.1 + cov.bot_slack.max(step)).min(cap);
+                            } else if cov.bot_slack < -(step * 2.0) {
+                                cover.1 = (cover.1 * 0.5 - 100.0).max(0.0);
+                            }
+                        }
+                        let cover_changed = (cover.0 - cover_before.0).abs() > 0.5
+                            || (cover.1 - cover_before.1).abs() > 0.5;
+                        if cover_changed {
+                            vscroll_cover_ref.set(cover);
+                        }
+                        let snapped = if cov.outside {
+                            let btc = block_to_child_ref.borrow();
+                            snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
+                        } else {
+                            false
+                        };
                         let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
                         let prev = metrics_ref.get();
                         let changed = anchor_moved
+                            || heights_changed
+                            || cover_changed
+                            || snapped
                             || (new_metrics.0 - prev.0).abs() > 0.5
                             || (new_metrics.1 - prev.1).abs() > 0.5
                             || (new_metrics.2 - prev.2).abs() > 0.5;
@@ -3520,9 +4186,10 @@ impl LiveLineElement {
             } else {
                 self.base_color
             };
-            let has_find = self.find_highlights.iter().any(|fr| {
-                prun.buffer_range.start < fr.end && prun.buffer_range.end > fr.start
-            });
+            let has_find = self
+                .find_highlights
+                .iter()
+                .any(|fr| prun.buffer_range.start < fr.end && prun.buffer_range.end > fr.start);
             let bg = if has_find {
                 Some(self.find_highlight_bg)
             } else if st.highlight {
@@ -3711,7 +4378,9 @@ impl Element for LiveLineElement {
                 let out_sz = size(wrap_width.unwrap_or_else(|| max_w.max(px(1.0))), final_h);
                 {
                     let mut cache = shape_cache.borrow_mut();
-                    if cache.len() >= 4096 {
+                    // 虚拟滚动下每帧只需为视口内的行做 shaping，命中率很高；
+                    // 上限调大后基本不会因为跨屏滚动被整体清空。
+                    if cache.len() >= 16384 {
                         cache.clear();
                     }
                     cache.insert(
@@ -3757,8 +4426,8 @@ impl Element for LiveLineElement {
             let mut guard = layout_state.shared.borrow_mut();
             (std::mem::take(&mut guard.lines), guard.wrap_width)
         };
-        let width_matches = cached_wrap_w
-            .is_some_and(|w| (f32::from(w) - f32::from(target_w)).abs() <= 0.5);
+        let width_matches =
+            cached_wrap_w.is_some_and(|w| (f32::from(w) - f32::from(target_w)).abs() <= 0.5);
         if wrapped_lines.is_empty() || !width_matches {
             if layout_state.is_placeholder {
                 if let Some(ph) = &self.placeholder {
@@ -3809,7 +4478,9 @@ impl Element for LiveLineElement {
             let extends_past_eol = self.selection_range.end > line_buf.end;
 
             if let Some(wl) = wrapped_lines.first() {
-                let p1 = wl.position_for_index(ds, self.line_height).unwrap_or_default();
+                let p1 = wl
+                    .position_for_index(ds, self.line_height)
+                    .unwrap_or_default();
                 let p2 = wl.position_for_index(de, self.line_height).unwrap_or(p1);
                 if f32::from(p1.y - p2.y).abs() < 1.0 {
                     let right_x = if extends_past_eol {
@@ -3820,7 +4491,10 @@ impl Element for LiveLineElement {
                     selection_quads.push(fill(
                         Bounds::from_corners(
                             point(bounds.left() + p1.x, bounds.top() + p1.y),
-                            point(right_x.max(bounds.left() + p1.x + px(4.0)), bounds.top() + p1.y + self.line_height),
+                            point(
+                                right_x.max(bounds.left() + p1.x + px(4.0)),
+                                bounds.top() + p1.y + self.line_height,
+                            ),
                         ),
                         self.selection_bg,
                     ));

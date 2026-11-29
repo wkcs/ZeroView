@@ -197,8 +197,7 @@ impl ProjectedLine {
         let mut runs = Vec::new();
 
         for interval in visible_buf_intervals {
-            if let Some((_, pretty_math)) =
-                math_replacements.iter().find(|(mr, _)| *mr == interval)
+            if let Some((_, pretty_math)) = math_replacements.iter().find(|(mr, _)| *mr == interval)
             {
                 let disp_start = display_text.len();
                 display_text.push_str(pretty_math);
@@ -240,7 +239,8 @@ impl ProjectedLine {
                 }
             }
             for sp in &spans {
-                if sp.content_range.start > interval.start && sp.content_range.start < interval.end {
+                if sp.content_range.start > interval.start && sp.content_range.start < interval.end
+                {
                     cuts.push(sp.content_range.start);
                 }
                 if sp.content_range.end > interval.start && sp.content_range.end < interval.end {

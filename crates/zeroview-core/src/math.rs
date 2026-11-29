@@ -192,8 +192,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Token::Ampersand | Token::Command(_)
-                    if stop == StopMode::EndEnv
-                        && matches!(tok, Token::Ampersand) =>
+                    if stop == StopMode::EndEnv && matches!(tok, Token::Ampersand) =>
                 {
                     break;
                 }
@@ -490,8 +489,8 @@ impl<'a> Parser<'a> {
                     style: MathTextStyle::Punctuation,
                 })
             }
-            "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr" | "Bigr" | "biggr" | "Biggr"
-            | "big" | "Big" | "bigg" | "Bigg" => {
+            "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr" | "Bigr" | "biggr" | "Biggr" | "big"
+            | "Big" | "bigg" | "Bigg" => {
                 let delim = self.parse_delimiter();
                 Some(MathNode::Text {
                     text: delim,
@@ -544,11 +543,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 // Drop trailing completely empty row if user ended with `\\`
-                if rows.len() > 1
-                    && rows
-                        .last()
-                        .is_some_and(|r| r.iter().all(is_empty_node))
-                {
+                if rows.len() > 1 && rows.last().is_some_and(|r| r.iter().all(is_empty_node)) {
                     rows.pop();
                 }
 
@@ -737,7 +732,10 @@ fn extract_plain_text_preserves_spaces(p: &mut Parser<'_>) -> String {
                 need_space = false;
             }
             Token::Char(ch) => {
-                if need_space && ch.is_alphanumeric() && out.chars().last().is_some_and(|l| l == ',') {
+                if need_space
+                    && ch.is_alphanumeric()
+                    && out.chars().last().is_some_and(|l| l == ',')
+                {
                     out.push(' ');
                 }
                 out.push(ch);
@@ -868,34 +866,121 @@ fn to_calligraphic_char(c: char) -> char {
 fn is_upright_function(cmd: &str) -> bool {
     matches!(
         cmd,
-        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
-            | "sinh" | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp"
-            | "lim" | "limsup" | "liminf" | "max" | "min" | "sup" | "inf"
-            | "arg" | "argmax" | "argmin" | "det" | "dim" | "gcd" | "hom" | "ker" | "deg"
-            | "mod" | "bmod" | "Pr"
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "coth"
+            | "log"
+            | "ln"
+            | "lg"
+            | "exp"
+            | "lim"
+            | "limsup"
+            | "liminf"
+            | "max"
+            | "min"
+            | "sup"
+            | "inf"
+            | "arg"
+            | "argmax"
+            | "argmin"
+            | "det"
+            | "dim"
+            | "gcd"
+            | "hom"
+            | "ker"
+            | "deg"
+            | "mod"
+            | "bmod"
+            | "Pr"
     )
 }
 
 fn is_relation_cmd(cmd: &str) -> bool {
     matches!(
         cmd,
-        "leq" | "le" | "geq" | "ge" | "neq" | "ne" | "approx" | "equiv" | "sim" | "simeq"
-            | "cong" | "propto" | "ll" | "gg" | "prec" | "succ" | "preceq" | "succeq"
-            | "in" | "notin" | "ni" | "subset" | "subseteq" | "supset" | "supseteq"
-            | "nsubseteq" | "to" | "gets" | "rightarrow" | "leftarrow" | "leftrightarrow"
-            | "Rightarrow" | "Leftarrow" | "Leftrightarrow" | "longrightarrow"
-            | "longleftarrow" | "longleftrightarrow" | "Longrightarrow" | "Longleftarrow"
-            | "Longleftrightarrow" | "implies" | "iff" | "mapsto" | "models" | "vdash"
-            | "perp" | "parallel" | "mid"
+        "leq"
+            | "le"
+            | "geq"
+            | "ge"
+            | "neq"
+            | "ne"
+            | "approx"
+            | "equiv"
+            | "sim"
+            | "simeq"
+            | "cong"
+            | "propto"
+            | "ll"
+            | "gg"
+            | "prec"
+            | "succ"
+            | "preceq"
+            | "succeq"
+            | "in"
+            | "notin"
+            | "ni"
+            | "subset"
+            | "subseteq"
+            | "supset"
+            | "supseteq"
+            | "nsubseteq"
+            | "to"
+            | "gets"
+            | "rightarrow"
+            | "leftarrow"
+            | "leftrightarrow"
+            | "Rightarrow"
+            | "Leftarrow"
+            | "Leftrightarrow"
+            | "longrightarrow"
+            | "longleftarrow"
+            | "longleftrightarrow"
+            | "Longrightarrow"
+            | "Longleftarrow"
+            | "Longleftrightarrow"
+            | "implies"
+            | "iff"
+            | "mapsto"
+            | "models"
+            | "vdash"
+            | "perp"
+            | "parallel"
+            | "mid"
     )
 }
 
 fn is_binary_cmd(cmd: &str) -> bool {
     matches!(
         cmd,
-        "times" | "div" | "pm" | "mp" | "cdot" | "ast" | "star" | "circ" | "bullet"
-            | "oplus" | "otimes" | "odot" | "cup" | "cap" | "setminus" | "wedge" | "land"
-            | "vee" | "lor"
+        "times"
+            | "div"
+            | "pm"
+            | "mp"
+            | "cdot"
+            | "ast"
+            | "star"
+            | "circ"
+            | "bullet"
+            | "oplus"
+            | "otimes"
+            | "odot"
+            | "cup"
+            | "cap"
+            | "setminus"
+            | "wedge"
+            | "land"
+            | "vee"
+            | "lor"
     )
 }
 
@@ -1173,7 +1258,9 @@ fn render_node_unicode(node: &MathNode, out: &mut String) {
             out.push_str(right);
         }
         MathNode::Accent { body, .. } => render_node_unicode(body, out),
-        MathNode::Matrix { left, right, rows, .. } => {
+        MathNode::Matrix {
+            left, right, rows, ..
+        } => {
             out.push_str(left);
             for (r_ix, row) in rows.iter().enumerate() {
                 if r_ix > 0 {

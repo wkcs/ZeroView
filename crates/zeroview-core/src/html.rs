@@ -186,7 +186,10 @@ pub fn peek_html_tag_name(s: &str) -> Option<(String, bool)> {
         return None;
     }
     let after = bytes.get(i).copied();
-    if !matches!(after, Some(b' ' | b'\t' | b'>' | b'/' | b'\r' | b'\n') | None) {
+    if !matches!(
+        after,
+        Some(b' ' | b'\t' | b'>' | b'/' | b'\r' | b'\n') | None
+    ) {
         return None;
     }
     Some((s[start..i].to_ascii_lowercase(), is_closing))
@@ -194,8 +197,18 @@ pub fn peek_html_tag_name(s: &str) -> Option<(String, bool)> {
 
 /// Detects whether a trimmed Markdown line starts an HTML block and returns the end line (exclusive).
 pub fn detect_html_block_end(buffer: &TextBuffer, start_line: usize) -> Option<usize> {
-    let total_lines = buffer.len_lines();
     let first_line = buffer.line_text(start_line);
+    detect_html_block_end_from_line(buffer, start_line, &first_line)
+}
+
+/// Same as [`detect_html_block_end`], but reuses the already-extracted line text
+/// so block parsing does not allocate the first line twice.
+pub fn detect_html_block_end_from_line(
+    buffer: &TextBuffer,
+    start_line: usize,
+    first_line: &str,
+) -> Option<usize> {
+    let total_lines = buffer.len_lines();
     let trimmed = first_line.trim_start();
     if !trimmed.starts_with('<') {
         return None;
@@ -545,7 +558,11 @@ pub fn find_closing_tag_ci(haystack: &str, tag: &str) -> Option<(usize, usize)> 
                 }
             }
         }
-        i += haystack[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += haystack[i..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
     }
     None
 }

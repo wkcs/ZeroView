@@ -28,38 +28,38 @@ fn main() {
     Application::new()
         .with_assets(ZeroViewAssets)
         .run(move |cx: &mut App| {
-        #[cfg(not(target_os = "macos"))]
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+            #[cfg(not(target_os = "macos"))]
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        bind_keymaps(cx);
-        bind_simple_input_keys(cx);
-        cx.set_menus(build_app_menus());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+            bind_keymaps(cx);
+            bind_simple_input_keys(cx);
+            cx.set_menus(build_app_menus());
+            cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("ZeroView".into()),
-                        appears_transparent: true,
+            let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("ZeroView".into()),
+                            appears_transparent: true,
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| ZeroViewApp::new(initial_paths, window, cx)),
-            )
-            .expect("failed to open ZeroView window");
+                    },
+                    move |window, cx| cx.new(|cx| ZeroViewApp::new(initial_paths, window, cx)),
+                )
+                .expect("failed to open ZeroView window");
 
-        let _ = window.update(cx, |app, window, cx| {
-            app.focus_active_editor(window, cx);
-            cx.activate(true);
+            let _ = window.update(cx, |app, window, cx| {
+                app.focus_active_editor(window, cx);
+                cx.activate(true);
+            });
         });
-    });
 }

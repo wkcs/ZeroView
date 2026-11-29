@@ -118,8 +118,52 @@ impl TextBuffer {
         if line_idx >= self.len_lines() {
             return String::new();
         }
-        let s = self.rope.line(line_idx).to_string();
-        s.trim_end_matches(['\r', '\n']).to_string()
+        let mut s = self.rope.line(line_idx).to_string();
+        while s.ends_with(['\r', '\n']) {
+            s.pop();
+        }
+        s
+    }
+
+    /// Length of a line's editable content, excluding its trailing newline.
+    pub fn line_len_bytes(&self, line_idx: usize) -> usize {
+        if line_idx >= self.len_lines() {
+            return 0;
+        }
+        let line = self.rope.line(line_idx);
+        let mut len = line.len_bytes();
+        if len > 0 && line.byte(len - 1) == b'\n' {
+            len -= 1;
+            if len > 0 && line.byte(len - 1) == b'\r' {
+                len -= 1;
+            }
+        } else if len > 0 && line.byte(len - 1) == b'\r' {
+            len -= 1;
+        }
+        len
+    }
+
+    /// One-pass line accessor: returns the line's editable byte range and its text.
+    /// Avoids the double Rope lookup that `line_byte_range` + `line_text` costs.
+    pub fn line_info(&self, line_idx: usize) -> (Range<usize>, String) {
+        if line_idx >= self.len_lines() {
+            let end = self.len_bytes();
+            return (end..end, String::new());
+        }
+        let start = self.rope.line_to_byte(line_idx);
+        let slice = self.rope.line(line_idx);
+        let mut len = slice.len_bytes();
+        if len > 0 && slice.byte(len - 1) == b'\n' {
+            len -= 1;
+            if len > 0 && slice.byte(len - 1) == b'\r' {
+                len -= 1;
+            }
+        } else if len > 0 && slice.byte(len - 1) == b'\r' {
+            len -= 1;
+        }
+        let mut text: String = slice.into();
+        text.truncate(len);
+        (start..(start + len), text)
     }
 
     pub fn line_byte_range(&self, line_idx: usize) -> Range<usize> {
@@ -128,16 +172,7 @@ impl TextBuffer {
             return end..end;
         }
         let start = self.rope.line_to_byte(line_idx);
-        let line_str = self.rope.line(line_idx);
-        let mut raw_len = line_str.len_bytes();
-        // Exclude trailing \r\n or \n from the editable content range of a line.
-        let s = line_str.to_string();
-        if s.ends_with("\r\n") {
-            raw_len = raw_len.saturating_sub(2);
-        } else if s.ends_with('\n') || s.ends_with('\r') {
-            raw_len = raw_len.saturating_sub(1);
-        }
-        start..(start + raw_len)
+        start..(start + self.line_len_bytes(line_idx))
     }
 
     pub fn line_full_byte_range(&self, line_idx: usize) -> Range<usize> {
@@ -157,6 +192,12 @@ impl TextBuffer {
     pub fn byte_to_line(&self, byte_idx: usize) -> usize {
         let clamped = byte_idx.min(self.len_bytes());
         self.rope.byte_to_line(clamped)
+    }
+
+    /// Byte offset where `line_idx` starts (clamped to the last line).
+    pub fn line_to_byte(&self, line_idx: usize) -> usize {
+        let clamped = line_idx.min(self.len_lines().saturating_sub(1));
+        self.rope.line_to_byte(clamped)
     }
 
     pub fn byte_to_line_col(&self, byte_idx: usize) -> (usize, usize) {

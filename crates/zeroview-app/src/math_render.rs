@@ -1,7 +1,7 @@
 use gpui::{
     App, AvailableSpace, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    Hsla, InspectorElementId, IntoElement, LayoutId, PathBuilder, Pixels, ShapedLine,
-    SharedString, Style, TextRun, Window, fill, point, px, size,
+    Hsla, InspectorElementId, IntoElement, LayoutId, PathBuilder, Pixels, ShapedLine, SharedString,
+    Style, TextRun, Window, fill, point, px, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -203,17 +203,18 @@ impl Element for MathElement {
         let extra_h = (bounds.size.height - (root.ascent + root.descent)).max(px(0.0));
         let root_baseline_y = bounds.top() + extra_h * 0.5 + root.ascent;
         let root_x = bounds.left();
-        paint_content(&root.content, root_x, root_baseline_y, self.color, window, cx);
+        paint_content(
+            &root.content,
+            root_x,
+            root_baseline_y,
+            self.color,
+            window,
+            cx,
+        );
     }
 }
 
-fn shape_atom(
-    text: &str,
-    font: Font,
-    font_size: f32,
-    color: Hsla,
-    window: &mut Window,
-) -> MathBox {
+fn shape_atom(text: &str, font: Font, font_size: f32, color: Hsla, window: &mut Window) -> MathBox {
     if text.is_empty() {
         return MathBox {
             width: px(0.0),
@@ -230,9 +231,12 @@ fn shape_atom(
         underline: None,
         strikethrough: None,
     }];
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(text.to_string()), px(font_size), &runs, None);
+    let shaped = window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(font_size),
+        &runs,
+        None,
+    );
     MathBox {
         width: shaped.width,
         ascent: shaped.ascent,
@@ -272,7 +276,9 @@ fn layout_node(
             descent: px(0.0),
             content: BoxContent::Empty,
         },
-        MathNode::Text { text, style } => layout_text_node(text, *style, min_fs, display, fonts, window),
+        MathNode::Text { text, style } => {
+            layout_text_node(text, *style, min_fs, display, fonts, window)
+        }
         MathNode::Frac { num, den, has_bar } => {
             let child_fs = if display {
                 (min_fs * 0.86).max(10.5)
@@ -329,7 +335,16 @@ fn layout_node(
             sub,
             sup,
             limits,
-        } => layout_scripts(base, sub.as_deref(), sup.as_deref(), *limits, min_fs, display, fonts, window),
+        } => layout_scripts(
+            base,
+            sub.as_deref(),
+            sup.as_deref(),
+            *limits,
+            min_fs,
+            display,
+            fonts,
+            window,
+        ),
         MathNode::Sqrt { index, body } => {
             let b_box = layout_node(body, min_fs, display, fonts, window);
             let stroke_w = px((min_fs * 0.062).clamp(1.15, 2.2));
@@ -445,7 +460,16 @@ fn layout_node(
             right,
             rows,
             align_left,
-        } => layout_matrix(left, right, rows, *align_left, min_fs, display, fonts, window),
+        } => layout_matrix(
+            left,
+            right,
+            rows,
+            *align_left,
+            min_fs,
+            display,
+            fonts,
+            window,
+        ),
         MathNode::Overset { over, base } => {
             let b_box = layout_node(base, min_fs, display, fonts, window);
             let o_box = layout_node(over, (min_fs * 0.68).max(9.5), false, fonts, window);
@@ -598,7 +622,9 @@ fn layout_row(
         let (lead_space, trail_space, is_operand, is_func) = match item {
             MathNode::Space(_) => (px(0.0), px(0.0), false, false),
             MathNode::Text { text, style } => match style {
-                MathTextStyle::Relation => (px(font_size * 0.26), px(font_size * 0.26), false, false),
+                MathTextStyle::Relation => {
+                    (px(font_size * 0.26), px(font_size * 0.26), false, false)
+                }
                 MathTextStyle::BinaryOp => {
                     if prev_is_operand {
                         (px(font_size * 0.20), px(font_size * 0.20), false, false)
@@ -866,7 +892,13 @@ fn layout_delimited(
             },
         })
     } else {
-        Some(shape_atom(left, fonts.serif.clone(), font_size, fonts.color, window))
+        Some(shape_atom(
+            left,
+            fonts.serif.clone(),
+            font_size,
+            fonts.color,
+            window,
+        ))
     };
 
     let r_box = if right.is_empty() {
@@ -886,7 +918,13 @@ fn layout_delimited(
             },
         })
     } else {
-        Some(shape_atom(right, fonts.serif.clone(), font_size, fonts.color, window))
+        Some(shape_atom(
+            right,
+            fonts.serif.clone(),
+            font_size,
+            fonts.color,
+            window,
+        ))
     };
 
     let mut x = px(0.0);
@@ -1091,7 +1129,14 @@ fn paint_content(
         }
         BoxContent::Group(children) => {
             for ch in children {
-                paint_content(&ch.content, x + ch.x, baseline_y + ch.baseline_y, color, window, cx);
+                paint_content(
+                    &ch.content,
+                    x + ch.x,
+                    baseline_y + ch.baseline_y,
+                    color,
+                    window,
+                    cx,
+                );
             }
         }
         BoxContent::Rule { width, height } => {
@@ -1124,9 +1169,23 @@ fn paint_content(
             }
 
             if let Some(ix) = index {
-                paint_content(&ix.content, x + ix.x, baseline_y + ix.baseline_y, color, window, cx);
+                paint_content(
+                    &ix.content,
+                    x + ix.x,
+                    baseline_y + ix.baseline_y,
+                    color,
+                    window,
+                    cx,
+                );
             }
-            paint_content(&body.content, x + body.x, baseline_y + body.baseline_y, color, window, cx);
+            paint_content(
+                &body.content,
+                x + body.x,
+                baseline_y + body.baseline_y,
+                color,
+                window,
+                cx,
+            );
         }
         BoxContent::StretchedDelim {
             delim,

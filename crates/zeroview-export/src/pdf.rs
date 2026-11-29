@@ -65,10 +65,7 @@ fn try_browser_print_pdf(
     let html_content = export_html_string(title, markdown, theme);
     fs::write(&tmp_html, html_content)?;
 
-    let file_url = format!(
-        "file:///{}",
-        tmp_html.to_string_lossy().replace('\\', "/")
-    );
+    let file_url = format!("file:///{}", tmp_html.to_string_lossy().replace('\\', "/"));
     let pdf_arg = format!("--print-to-pdf={}", dest.display());
 
     let output = Command::new(browser)
@@ -116,7 +113,11 @@ fn find_headless_browser() -> Option<&'static str> {
             if p.exists() {
                 return Some(c);
             }
-        } else if Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        } else if Command::new(c)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
             return Some(c);
         }
     }
@@ -242,10 +243,13 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
             BlockKind::Table { model, .. } => {
                 let header_line = model.headers.join(" | ");
                 ensure_space(16.0, &mut pages, &mut y);
-                pages
-                    .last_mut()
-                    .unwrap()
-                    .push_str(&pdf_text_line("F2", 10.0, MARGIN_X, y, &header_line));
+                pages.last_mut().unwrap().push_str(&pdf_text_line(
+                    "F2",
+                    10.0,
+                    MARGIN_X,
+                    y,
+                    &header_line,
+                ));
                 y -= 16.0;
                 for row in &model.rows {
                     ensure_space(15.0, &mut pages, &mut y);
@@ -261,10 +265,13 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
             BlockKind::MathBlock { content_range, .. } => {
                 let expr = doc.buffer.slice_string(content_range.clone());
                 ensure_space(18.0, &mut pages, &mut y);
-                pages
-                    .last_mut()
-                    .unwrap()
-                    .push_str(&pdf_text_line("F3", 10.5, MARGIN_X + 12.0, y, expr.trim()));
+                pages.last_mut().unwrap().push_str(&pdf_text_line(
+                    "F3",
+                    10.5,
+                    MARGIN_X + 12.0,
+                    y,
+                    expr.trim(),
+                ));
                 y -= 18.0;
             }
             BlockKind::ImageBlock { alt, url, .. } => {
@@ -362,7 +369,12 @@ fn assemble_pdf_bytes(pages: &[String], page_w: f32, page_h: f32) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    write_obj(&mut out, &mut offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    write_obj(
+        &mut out,
+        &mut offsets,
+        1,
+        "<< /Type /Catalog /Pages 2 0 R >>",
+    );
     write_obj(
         &mut out,
         &mut offsets,

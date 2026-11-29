@@ -274,19 +274,17 @@ pub fn rename_entry(from: &Path, to_name: &str) -> std::io::Result<PathBuf> {
             "无法重命名根目录",
         ));
     };
-    let final_name = if from.is_file()
-        && is_markdown_file(from)
-        && !is_markdown_file(Path::new(&valid))
-    {
-        let ext = from
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty())
-            .unwrap_or("md");
-        format!("{valid}.{ext}")
-    } else {
-        valid
-    };
+    let final_name =
+        if from.is_file() && is_markdown_file(from) && !is_markdown_file(Path::new(&valid)) {
+            let ext = from
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("md");
+            format!("{valid}.{ext}")
+        } else {
+            valid
+        };
 
     let dest = parent.join(&final_name);
     if dest == from {

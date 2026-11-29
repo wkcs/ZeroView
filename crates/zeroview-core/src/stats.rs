@@ -1,3 +1,4 @@
+use crate::buffer::TextBuffer;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +53,7 @@ pub fn compute_stats(text: &str) -> DocumentStats {
         .split("\n\n")
         .filter(|segment| !segment.trim().is_empty())
         .count();
-    let reading_minutes = if words == 0 {
-        0
-    } else {
-        words.div_ceil(220)
-    };
+    let reading_minutes = if words == 0 { 0 } else { words.div_ceil(220) };
 
     DocumentStats {
         words,
@@ -65,6 +62,90 @@ pub fn compute_stats(text: &str) -> DocumentStats {
         lines,
         paragraphs,
         reading_minutes,
+    }
+}
+
+/// Same counters as [`compute_stats`], but scans the Rope in place so counting a
+/// multi-megabyte document does not require materializing a String copy.
+pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
+    let mut words = 0usize;
+    let mut chars_with_spaces = 0usize;
+    let mut chars_no_spaces = 0usize;
+    let mut in_ascii_word = false;
+    let mut line_nonblank = false;
+    let mut prev_line_blank = true;
+    let mut paragraphs = 0usize;
+
+    for chunk in buffer.rope().chunks() {
+        for ch in chunk.chars() {
+            if ch == '\n' {
+                finish_line(&mut words, &mut in_ascii_word);
+                if line_nonblank {
+                    if prev_line_blank {
+                        paragraphs += 1;
+                    }
+                    prev_line_blank = false;
+                } else {
+                    prev_line_blank = true;
+                }
+                line_nonblank = false;
+                continue;
+            }
+            if ch != '\r' {
+                chars_with_spaces += 1;
+                if !ch.is_whitespace() {
+                    chars_no_spaces += 1;
+                    line_nonblank = true;
+                }
+            }
+            if is_cjk(ch) {
+                if in_ascii_word {
+                    words += 1;
+                    in_ascii_word = false;
+                }
+                words += 1;
+            } else if ch.is_alphanumeric() || ch == '_' || ch == '\'' || ch == '-' {
+                in_ascii_word = true;
+            } else if in_ascii_word {
+                words += 1;
+                in_ascii_word = false;
+            }
+        }
+    }
+    finish_line(&mut words, &mut in_ascii_word);
+    if line_nonblank && prev_line_blank {
+        paragraphs += 1;
+    }
+
+    let lines = if buffer.is_empty() {
+        0
+    } else {
+        let count = buffer.len_lines();
+        let ends_with_newline = buffer.rope().len_chars() > 0
+            && buffer.rope().char(buffer.rope().len_chars() - 1) == '\n';
+        if ends_with_newline {
+            count.saturating_sub(1).max(1)
+        } else {
+            count.max(1)
+        }
+    };
+    let reading_minutes = if words == 0 { 0 } else { words.div_ceil(220) };
+
+    DocumentStats {
+        words,
+        chars_with_spaces,
+        chars_no_spaces,
+        lines,
+        paragraphs,
+        reading_minutes,
+    }
+}
+
+#[inline]
+fn finish_line(words: &mut usize, in_ascii_word: &mut bool) {
+    if *in_ascii_word {
+        *words += 1;
+        *in_ascii_word = false;
     }
 }
 

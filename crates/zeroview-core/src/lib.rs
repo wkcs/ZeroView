@@ -13,7 +13,9 @@ pub use buffer::{CoalesceKind, Selection, TextBuffer};
 pub use document::{Document, ViewMode, format_open_error, is_cloud_provider_error};
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
-pub use markdown::{BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans};
+pub use markdown::{
+    BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans,
+};
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{OutlineItem, active_outline_index, extract_outline};
 pub use search::{FindMatch, FindOptions, find_matches};
@@ -28,15 +30,8 @@ mod tests {
     fn instant_render_hides_and_reveals_markers_losslessly() {
         let line = "Hello **世界** and [ZeroView](https://zeroview.dev)!";
         // Caret outside spans (offset 1) -> markers collapsed
-        let inactive = ProjectedLine::project(
-            line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(1),
-            false,
-            0,
-        );
+        let inactive =
+            ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(1), false, 0);
         assert_eq!(inactive.display_text, "Hello 世界 and ZeroView!");
         // Clicking 'Z' in ZeroView (display offset 15) maps back to buffer offset 20 (`[ZeroView...` -> index 20 is 'Z')
         let z_disp = inactive.display_text.find("ZeroView").unwrap();
@@ -45,15 +40,8 @@ mod tests {
         assert_eq!(inactive.buffer_to_display(z_buf), z_disp);
 
         // Caret inside `**世界**` (offset 9) -> bold markers revealed, link stays collapsed
-        let active_bold = ProjectedLine::project(
-            line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(9),
-            false,
-            0,
-        );
+        let active_bold =
+            ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(9), false, 0);
         assert_eq!(active_bold.display_text, "Hello **世界** and ZeroView!");
         assert!(active_bold.markers_revealed);
     }
@@ -61,7 +49,8 @@ mod tests {
     #[test]
     fn heading_prefix_collapses_when_inactive_and_reveals_on_caret() {
         let line = "## Architecture Overview";
-        let inactive = ProjectedLine::project(line, 0, 3, true, &Selection::collapsed(100), false, 3);
+        let inactive =
+            ProjectedLine::project(line, 0, 3, true, &Selection::collapsed(100), false, 3);
         assert_eq!(inactive.display_text, "Architecture Overview");
 
         let active = ProjectedLine::project(line, 0, 3, true, &Selection::collapsed(5), false, 3);
@@ -75,8 +64,14 @@ mod tests {
         assert!(matches!(doc.blocks[0].kind, BlockKind::Frontmatter { .. }));
         assert_eq!(doc.outline.len(), 1);
         assert_eq!(doc.outline[0].title, "Intro");
-        assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Table { .. })));
-        assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::CodeBlock { lang: Some(ref l), .. } if l == "rust")));
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Table { .. }))
+        );
+        assert!(doc.blocks.iter().any(
+            |b| matches!(b.kind, BlockKind::CodeBlock { lang: Some(ref l), .. } if l == "rust")
+        ));
     }
 
     #[test]
@@ -85,7 +80,15 @@ mod tests {
         let task_idx = doc
             .blocks
             .iter()
-            .position(|b| matches!(b.kind, BlockKind::ListItem { task: Some(false), .. }))
+            .position(|b| {
+                matches!(
+                    b.kind,
+                    BlockKind::ListItem {
+                        task: Some(false),
+                        ..
+                    }
+                )
+            })
             .unwrap();
         assert!(doc.toggle_task_block(task_idx));
         assert_eq!(doc.buffer.text(), "- [x] Write Rust");
@@ -194,7 +197,11 @@ mod tests {
             assert_eq!(nodes.len(), 1);
             assert_eq!(nodes[0].align(), HtmlAlign::Center);
             if let HtmlNode::Element { children, .. } = &nodes[0] {
-                assert!(children.iter().any(|c| matches!(c, HtmlNode::Element { tag, .. } if tag == "picture")));
+                assert!(
+                    children
+                        .iter()
+                        .any(|c| matches!(c, HtmlNode::Element { tag, .. } if tag == "picture"))
+                );
             } else {
                 panic!("expected root div");
             }
@@ -228,7 +235,9 @@ mod tests {
         assert!(matches!(frac_ast, MathNode::Row(_)));
 
         let mat_ast = parse_latex_math(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}");
-        assert!(matches!(mat_ast, MathNode::Matrix { ref rows, .. } if rows.len() == 2 && rows[0].len() == 2));
+        assert!(
+            matches!(mat_ast, MathNode::Matrix { ref rows, .. } if rows.len() == 2 && rows[0].len() == 2)
+        );
 
         let inline_pretty = format_inline_math_unicode(r"\alpha^2 + \beta_i \leq \sqrt{\pi}");
         assert!(inline_pretty.contains('α'));
@@ -241,15 +250,8 @@ mod tests {
     #[test]
     fn inline_math_projects_unicode_and_maps_offsets() {
         let line = r"Area is $A = \pi r^2$ end";
-        let inactive = ProjectedLine::project(
-            line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(1),
-            false,
-            0,
-        );
+        let inactive =
+            ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(1), false, 0);
         assert_eq!(inactive.display_text, "Area is A = πr² end");
         let end_disp = inactive.display_text.find("end").unwrap();
         let end_buf = inactive.display_to_buffer(end_disp);
@@ -258,15 +260,8 @@ mod tests {
 
         // Moving caret inside `$...$` reveals editable LaTeX
         let math_pos = line.find(r"\pi").unwrap();
-        let active = ProjectedLine::project(
-            line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(math_pos),
-            false,
-            0,
-        );
+        let active =
+            ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(math_pos), false, 0);
         assert_eq!(active.display_text, line);
     }
 
@@ -274,7 +269,8 @@ mod tests {
     fn cursor_and_selection_reveal_inline_and_heading_markdown() {
         let heading = "## Title **bold**";
         let off_line = Selection::collapsed(heading.len() + 5);
-        let h_inactive = ProjectedLine::project_live(heading, 0, 3, true, &off_line, false, 3, true, true);
+        let h_inactive =
+            ProjectedLine::project_live(heading, 0, 3, true, &off_line, false, 3, true, true);
         assert_eq!(h_inactive.display_text, "Title bold");
 
         let caret_on_title = Selection::collapsed(5);
@@ -289,16 +285,32 @@ mod tests {
 
         let list_line = "- item [link](https://example.com) and **strong**";
         let caret_in_link = Selection::collapsed(list_line.find("link").unwrap() + 1);
-        let l_active =
-            ProjectedLine::project_live(list_line, 0, 2, true, &caret_in_link, false, 2, false, true);
-        assert_eq!(l_active.display_text, "item [link](https://example.com) and strong");
+        let l_active = ProjectedLine::project_live(
+            list_line,
+            0,
+            2,
+            true,
+            &caret_in_link,
+            false,
+            2,
+            false,
+            true,
+        );
+        assert_eq!(
+            l_active.display_text,
+            "item [link](https://example.com) and strong"
+        );
 
         let sel_both = Selection {
             anchor: list_line.find("link").unwrap(),
             head: list_line.len(),
         };
-        let l_sel = ProjectedLine::project_live(list_line, 0, 2, true, &sel_both, false, 2, false, true);
-        assert_eq!(l_sel.display_text, "item [link](https://example.com) and **strong**");
+        let l_sel =
+            ProjectedLine::project_live(list_line, 0, 2, true, &sel_both, false, 2, false, true);
+        assert_eq!(
+            l_sel.display_text,
+            "item [link](https://example.com) and **strong**"
+        );
     }
 
     #[test]
