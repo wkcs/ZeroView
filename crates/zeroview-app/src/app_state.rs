@@ -3,11 +3,11 @@ use crate::editor_view::{EditorEvent, MarkdownEditor};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Action, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Subscription,
-    Timer, Window, div, prelude::*, px,
+    Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
+    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, Subscription, Timer, Window, div, prelude::*, px,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,7 +20,8 @@ use zeroview_export::{
 use zeroview_theme::{Theme, find_theme};
 use zeroview_workspace::{
     AppConfig, SidebarTab, WorkspaceTree, WorkspaceWatcher, create_folder, create_markdown_file,
-    delete_entry, next_available_folder_name, next_available_markdown_name, rename_entry,
+    delete_entry, move_entry, next_available_folder_name, next_available_markdown_name,
+    rename_entry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,36 @@ pub struct DeleteConfirm {
 }
 
 #[derive(Debug, Clone)]
+pub struct SidebarDragEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+pub struct AppTooltip {
+    pub text: SharedString,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+}
+
+impl gpui::Render for AppTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_xs()
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ToastNotice {
     pub text: String,
     pub is_error: bool,
@@ -116,7 +147,9 @@ pub struct ZeroViewApp {
     pub quick_open_input: Entity<SimpleTextInput>,
     pub sidebar_inline_edit: Option<SidebarInlineEdit>,
     pub sidebar_inline_input: Entity<SimpleTextInput>,
+    pub sidebar_inline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub hovered_tree_path: Option<PathBuf>,
+    pub selected_tree_dir: Option<PathBuf>,
     pub pending_delete: Option<DeleteConfirm>,
     pub pending_focus_editor: bool,
     pub show_about: bool,
@@ -208,7 +241,9 @@ impl ZeroViewApp {
             quick_open_input,
             sidebar_inline_edit: None,
             sidebar_inline_input,
+            sidebar_inline_bounds: Rc::new(Cell::new(None)),
             hovered_tree_path: None,
+            selected_tree_dir: None,
             pending_delete: None,
             pending_focus_editor: false,
             show_about: false,
@@ -439,6 +474,7 @@ impl ZeroViewApp {
 
     pub fn set_workspace_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.workspace_tree.set_root(root.clone());
+        self.selected_tree_dir = Some(root.clone());
         self.watcher = WorkspaceWatcher::watch(&root).ok();
         self.config.record_recent_folder(&root);
         self.set_sidebar_open(true);
@@ -541,6 +577,11 @@ impl ZeroViewApp {
 
     pub fn workspace_create_target_dir(&self, cx: &App) -> Option<PathBuf> {
         let root = self.workspace_tree.root.as_ref()?;
+        if let Some(sel_dir) = self.selected_tree_dir.as_ref() {
+            if sel_dir.starts_with(root) && sel_dir.is_dir() {
+                return Some(sel_dir.clone());
+            }
+        }
         if let Some(parent) = self
             .active_editor()
             .and_then(|e| e.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
@@ -550,6 +591,66 @@ impl ZeroViewApp {
             }
         }
         Some(root.clone())
+    }
+
+    pub fn build_tooltip(
+        &self,
+        text: impl Into<SharedString>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let text = text.into();
+        let bg = self.theme.colors.popup_bg.gpui();
+        let border = self.theme.colors.border.gpui();
+        let fg = self.theme.colors.text_primary.gpui();
+        move |_, cx| {
+            cx.new(|_| AppTooltip {
+                text: text.clone(),
+                bg,
+                border,
+                fg,
+            })
+            .into()
+        }
+    }
+
+    pub fn has_active_overlay(&self) -> bool {
+        self.active_popover.is_some()
+            || self.show_quick_open
+            || self.show_preferences
+            || self.pending_delete.is_some()
+            || self.show_about
+    }
+
+    pub fn move_workspace_entry(
+        &mut self,
+        from: PathBuf,
+        is_dir: bool,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        match move_entry(&from, &target_dir) {
+            Ok(dest) => {
+                self.sync_paths_after_rename(&from, &dest, is_dir, cx);
+                if self.selected_tree_dir.as_ref() == Some(&from) && is_dir {
+                    self.selected_tree_dir = Some(dest.clone());
+                }
+                self.workspace_tree.expanded_dirs.insert(target_dir.clone());
+                self.workspace_tree.refresh();
+                let item_name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件");
+                let dir_name = target_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件夹");
+                self.notify_toast(format!("已将 {item_name} 移动至 {dir_name}"), cx);
+            }
+            Err(err) => {
+                self.notify_error_toast(format!("移动失败: {err}"), cx);
+            }
+        }
+        cx.notify();
     }
 
     pub fn start_create_doc_in_dir(
@@ -568,6 +669,7 @@ impl ZeroViewApp {
             .strip_suffix(".md")
             .map(|s| s.len())
             .unwrap_or(default_name.len());
+        self.sidebar_inline_bounds.set(None);
         self.sidebar_inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(default_name, Some(stem_len), cx);
         });
@@ -588,6 +690,7 @@ impl ZeroViewApp {
         self.workspace_tree.refresh();
 
         let default_name = next_available_folder_name(&parent_dir, "新建文件夹");
+        self.sidebar_inline_bounds.set(None);
         self.sidebar_inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(default_name, None, cx);
         });
@@ -622,6 +725,7 @@ impl ZeroViewApp {
         } else {
             None
         };
+        self.sidebar_inline_bounds.set(None);
         self.sidebar_inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(cur_name, select_end, cx);
         });
@@ -635,11 +739,10 @@ impl ZeroViewApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_inline_bounds.set(None);
         if self.sidebar_inline_edit.take().is_some() {
             if let Some(w) = window {
                 self.focus_active_editor(w, cx);
-            } else {
-                self.pending_focus_editor = true;
             }
             cx.notify();
         }
@@ -664,6 +767,7 @@ impl ZeroViewApp {
                 match create_markdown_file(&parent_dir, &raw_name) {
                     Ok(path) => {
                         self.sidebar_inline_edit = None;
+                        self.sidebar_inline_bounds.set(None);
                         self.workspace_tree.expanded_dirs.insert(parent_dir);
                         self.workspace_tree.refresh();
                         self.open_path_no_window(path.clone(), cx);
@@ -687,6 +791,7 @@ impl ZeroViewApp {
                 match create_folder(&parent_dir, &raw_name) {
                     Ok(dir_path) => {
                         self.sidebar_inline_edit = None;
+                        self.sidebar_inline_bounds.set(None);
                         self.workspace_tree.expanded_dirs.insert(parent_dir);
                         self.workspace_tree.expanded_dirs.insert(dir_path.clone());
                         self.workspace_tree.refresh();
@@ -710,6 +815,7 @@ impl ZeroViewApp {
                 match rename_entry(&target, &raw_name) {
                     Ok(dest) => {
                         self.sidebar_inline_edit = None;
+                        self.sidebar_inline_bounds.set(None);
                         self.sync_paths_after_rename(&target, &dest, is_dir, cx);
                         self.workspace_tree.refresh();
                         if let Some(w) = window {
@@ -1676,6 +1782,17 @@ impl Render for ZeroViewApp {
             .on_mouse_move(cx.listener(Self::on_app_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                if this.sidebar_inline_edit.is_some() {
+                    let inside = this
+                        .sidebar_inline_bounds
+                        .get()
+                        .is_some_and(|b| b.contains(&ev.position));
+                    if !inside {
+                        this.cancel_sidebar_inline_edit(None, cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_file))
             .on_action(cx.listener(Self::on_new_workspace_doc))
@@ -1760,6 +1877,11 @@ impl Render for ZeroViewApp {
             .when(self.show_find_bar, |d| {
                 d.child(self.render_find_bar(window, cx))
             })
-            .child(self.render_popovers_and_modals(window, cx))
+            .when(self.has_active_overlay(), |d| {
+                d.child(self.render_popovers_and_modals(window, cx))
+            })
+            .when_some(self.toast.as_ref(), |d, notice| {
+                d.child(self.render_toast(notice, cx))
+            })
     }
 }

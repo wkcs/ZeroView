@@ -325,3 +325,59 @@ pub fn delete_entry(path: &Path) -> std::io::Result<()> {
         fs::remove_file(path)
     }
 }
+
+pub fn can_move_entry(from: &Path, is_dir: bool, target_dir: &Path) -> bool {
+    if !target_dir.is_dir() {
+        return false;
+    }
+    if from.parent() == Some(target_dir) {
+        return false;
+    }
+    if is_dir && target_dir.starts_with(from) {
+        return false;
+    }
+    true
+}
+
+pub fn move_entry(from: &Path, target_dir: &Path) -> std::io::Result<PathBuf> {
+    if !from.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "源文件或文件夹不存在",
+        ));
+    }
+    if !target_dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "目标路径不是有效文件夹",
+        ));
+    }
+    let is_dir = from.is_dir();
+    if from.parent() == Some(target_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "已在当前文件夹中",
+        ));
+    }
+    if is_dir && target_dir.starts_with(from) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "不能将文件夹移动到自身或其子文件夹内",
+        ));
+    }
+    let Some(name) = from.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "无法获取源名称",
+        ));
+    };
+    let dest = target_dir.join(name);
+    if dest.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "目标文件夹已存在同名项目",
+        ));
+    }
+    fs::rename(from, &dest)?;
+    Ok(dest)
+}

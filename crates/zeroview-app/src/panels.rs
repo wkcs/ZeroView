@@ -76,6 +76,7 @@ impl ZeroViewApp {
                     .hover(|s| s.bg(c.border_subtle.gpui()))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .tooltip(self.build_tooltip("主菜单"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_popover(ActivePopover::MainMenu, cx);
                     }))
@@ -406,6 +407,11 @@ impl ZeroViewApp {
                         };
                         self.status_pill(
                             "sb-toggle",
+                            if self.config.show_sidebar {
+                                "隐藏侧边栏 (Ctrl+Shift+L)"
+                            } else {
+                                "显示侧边栏 (Ctrl+Shift+L)"
+                            },
                             sidebar_toggle_icon(self.config.show_sidebar, icon_col),
                             self.config.show_sidebar,
                             cx,
@@ -422,6 +428,11 @@ impl ZeroViewApp {
                         };
                         self.status_pill(
                             "src-toggle",
+                            if is_source {
+                                "切换为实时预览模式 (Ctrl+/)"
+                            } else {
+                                "切换为源代码模式 (Ctrl+/)"
+                            },
                             ui_icon(UiIcon::SourceCode, 14.0, src_col),
                             is_source,
                             cx,
@@ -433,6 +444,7 @@ impl ZeroViewApp {
                     .when(self.config.focus_mode, |d| {
                         d.child(self.status_pill(
                             "focus-ind",
+                            "点击退出专注模式 (F8)",
                             div()
                                 .flex()
                                 .flex_row()
@@ -448,6 +460,7 @@ impl ZeroViewApp {
                     .when(self.config.typewriter_mode, |d| {
                         d.child(self.status_pill(
                             "tw-ind",
+                            "点击退出打字机模式 (F9)",
                             div()
                                 .flex()
                                 .flex_row()
@@ -479,6 +492,7 @@ impl ZeroViewApp {
                             .gap_1()
                             .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
                             .cursor_pointer()
+                            .tooltip(self.build_tooltip("切换阅读主题"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_popover(ActivePopover::Themes, cx);
                             }))
@@ -493,6 +507,7 @@ impl ZeroViewApp {
                             .rounded(px(3.0))
                             .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
                             .cursor_pointer()
+                            .tooltip(self.build_tooltip("查看详细字数统计"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_popover(ActivePopover::WordCount, cx);
                             }))
@@ -609,16 +624,26 @@ impl ZeroViewApp {
     ) -> impl IntoElement {
         let c = &self.theme.colors;
         let popover = self.active_popover.clone();
+        let top_menu_or_main = matches!(
+            popover,
+            Some(ActivePopover::TopMenu(_) | ActivePopover::MainMenu)
+        );
 
         div()
+            .absolute()
+            .inset_0()
             .when(popover.is_some(), |d| {
                 d.child(
                     div()
                         .id("popover-backdrop")
                         .absolute()
-                        .inset_0()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .top(if top_menu_or_main { px(32.0) } else { px(0.0) })
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
                             this.active_popover = None;
+                            this.focus_active_editor(w, cx);
                             cx.notify();
                         }))
                         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
@@ -637,172 +662,174 @@ impl ZeroViewApp {
                         .is_some_and(|e| e.read(cx).doc.view_mode == ViewMode::Source);
 
                     Some(
-                        self.popup_menu_box("main-menu-popover", 272.0)
-                            .absolute()
-                            .top(px(34.0))
-                            .left(px(6.0))
-                            .child(self.menu_entry("mm-new", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
-                                this.new_empty_tab(w, cx);
-                            }))
-                            .child(self.menu_entry("mm-open", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
-                                this.prompt_open_file(w, cx);
-                            }))
-                            .child(self.menu_entry("mm-folder", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {
-                                this.prompt_open_folder(w, cx);
-                            }))
-                            .child(self.menu_entry("mm-save", Some(UiIcon::Save), "保存", "Ctrl+S", false, cx, |this, w, cx| {
-                                this.save_active(w, cx);
-                            }))
-                            .child(self.menu_entry("mm-saveas", Some(UiIcon::Save), "另存为...", "Ctrl+Shift+S", false, cx, |this, w, cx| {
-                                this.prompt_save_as(w, cx);
-                            }))
-                            .when(!recent.is_empty(), |d| {
-                                let mut sub = d.child(self.menu_sep());
-                                for (ix, path) in recent.into_iter().enumerate() {
-                                    let name = path
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("File")
-                                        .to_string();
-                                    sub = sub.child(
+                        anchored()
+                            .position(point(px(6.0), px(34.0)))
+                            .snap_to_window_with_margin(px(6.0))
+                            .child(
+                                self.popup_menu_box("main-menu-popover", 272.0)
+                                    .child(self.menu_entry("mm-new", Some(UiIcon::FilePlus), "新建标签页", "Ctrl+N", false, cx, |this, w, cx| {
+                                        this.new_empty_tab(w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-open", Some(UiIcon::FileOpen), "打开文件...", "Ctrl+O", false, cx, |this, w, cx| {
+                                        this.prompt_open_file(w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-folder", Some(UiIcon::FolderOpen), "打开文件夹...", "Ctrl+Shift+O", false, cx, |this, w, cx| {
+                                        this.prompt_open_folder(w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-save", Some(UiIcon::Save), "保存", "Ctrl+S", false, cx, |this, w, cx| {
+                                        this.save_active(w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-saveas", Some(UiIcon::Save), "另存为...", "Ctrl+Shift+S", false, cx, |this, w, cx| {
+                                        this.prompt_save_as(w, cx);
+                                    }))
+                                    .when(!recent.is_empty(), |d| {
+                                        let mut sub = d.child(self.menu_sep());
+                                        for (ix, path) in recent.into_iter().enumerate() {
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("File")
+                                                .to_string();
+                                            sub = sub.child(
+                                                div()
+                                                    .id(("mm-rec", ix))
+                                                    .px_2p5()
+                                                    .py(px(5.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .text_color(c.text_secondary.gpui())
+                                                    .hover(|s| s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui()))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                                        this.active_popover = None;
+                                                        this.open_path(path.clone(), w, cx);
+                                                    }))
+                                                    .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
+                                                    .child(div().flex_1().truncate().child(format!("打开最近: {name}"))),
+                                            );
+                                        }
+                                        sub
+                                    })
+                                    .child(self.menu_sep())
+                                    .child(self.menu_entry("mm-find", Some(UiIcon::Search), "查找与替换...", "Ctrl+F", false, cx, |this, w, cx| {
+                                        this.open_find(true, w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-qo", Some(UiIcon::Search), "快速打开...", "Ctrl+P", false, cx, |this, w, cx| {
+                                        this.show_quick_open = true;
+                                        w.focus(&this.quick_open_input.read(cx).focus_handle);
+                                        cx.notify();
+                                    }))
+                                    .child(self.menu_sep())
+                                    .child(self.menu_entry(
+                                        "mm-sb",
+                                        Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
+                                        "侧栏 (文件/大纲)",
+                                        "Ctrl+Shift+L",
+                                        self.config.show_sidebar,
+                                        cx,
+                                        |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-src",
+                                        Some(UiIcon::SourceCode),
+                                        "源代码模式",
+                                        "Ctrl+/",
+                                        is_source,
+                                        cx,
+                                        |this, w, cx| {
+                                            this.toggle_source_mode(&ToggleSourceMode, w, cx);
+                                        },
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-focus",
+                                        Some(UiIcon::Focus),
+                                        "专注模式",
+                                        "F8",
+                                        self.config.focus_mode,
+                                        cx,
+                                        |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
+                                    ))
+                                    .child(self.menu_entry(
+                                        "mm-tw",
+                                        Some(UiIcon::Typewriter),
+                                        "打字机模式",
+                                        "F9",
+                                        self.config.typewriter_mode,
+                                        cx,
+                                        |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
+                                    ))
+                                    .child(self.menu_sep())
+                                    .child(self.menu_entry("mm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
+                                        this.export_html_action(&ExportHtml, w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", "", false, cx, |this, w, cx| {
+                                        this.export_pdf_action(&ExportPdf, w, cx);
+                                    }))
+                                    .child(self.menu_entry("mm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
+                                        this.export_pandoc_format(PandocFormat::Docx, w, cx);
+                                    }))
+                                    .child(self.menu_sep())
+                                    .child(
                                         div()
-                                            .id(("mm-rec", ix))
                                             .px_2p5()
-                                            .py(px(5.0))
-                                            .rounded(px(4.0))
+                                            .py(px(3.0))
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_2()
-                                            .text_color(c.text_secondary.gpui())
-                                            .hover(|s| s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui()))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.active_popover = None;
-                                                this.open_path(path.clone(), w, cx);
-                                            }))
-                                            .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
-                                            .child(div().flex_1().truncate().child(format!("打开最近: {name}"))),
-                                    );
-                                }
-                                sub
-                            })
-                            .child(self.menu_sep())
-                            .child(self.menu_entry("mm-find", Some(UiIcon::Search), "查找与替换...", "Ctrl+F", false, cx, |this, w, cx| {
-                                this.open_find(true, w, cx);
-                            }))
-                            .child(self.menu_entry("mm-qo", Some(UiIcon::Search), "快速打开...", "Ctrl+P", false, cx, |this, w, cx| {
-                                this.show_quick_open = true;
-                                w.focus(&this.quick_open_input.read(cx).focus_handle);
-                                cx.notify();
-                            }))
-                            .child(self.menu_sep())
-                            .child(self.menu_entry(
-                                "mm-sb",
-                                Some(if self.config.show_sidebar { UiIcon::SidebarClose } else { UiIcon::SidebarOpen }),
-                                "侧栏 (文件/大纲)",
-                                "Ctrl+Shift+L",
-                                self.config.show_sidebar,
-                                cx,
-                                |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
-                            ))
-                            .child(self.menu_entry(
-                                "mm-src",
-                                Some(UiIcon::SourceCode),
-                                "源代码模式",
-                                "Ctrl+/",
-                                is_source,
-                                cx,
-                                |this, w, cx| {
-                                    this.toggle_source_mode(&ToggleSourceMode, w, cx);
-                                },
-                            ))
-                            .child(self.menu_entry(
-                                "mm-focus",
-                                Some(UiIcon::Focus),
-                                "专注模式",
-                                "F8",
-                                self.config.focus_mode,
-                                cx,
-                                |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
-                            ))
-                            .child(self.menu_entry(
-                                "mm-tw",
-                                Some(UiIcon::Typewriter),
-                                "打字机模式",
-                                "F9",
-                                self.config.typewriter_mode,
-                                cx,
-                                |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
-                            ))
-                            .child(self.menu_sep())
-                            .child(self.menu_entry("mm-exp-html", Some(UiIcon::Export), "导出 HTML...", "", false, cx, |this, w, cx| {
-                                this.export_html_action(&ExportHtml, w, cx);
-                            }))
-                            .child(self.menu_entry("mm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", "", false, cx, |this, w, cx| {
-                                this.export_pdf_action(&ExportPdf, w, cx);
-                            }))
-                            .child(self.menu_entry("mm-exp-docx", Some(UiIcon::Export), "导出 Word (.docx)...", "", false, cx, |this, w, cx| {
-                                this.export_pandoc_format(PandocFormat::Docx, w, cx);
-                            }))
-                            .child(self.menu_sep())
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .py(px(3.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_color(c.text_muted.gpui())
-                                    .child(ui_icon(UiIcon::Palette, 12.5, c.text_muted.gpui()))
-                                    .child("主题 (Themes)"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .children(themes.into_iter().enumerate().map(|(ix, t)| {
-                                        let is_cur = t.id == self.theme.id;
-                                        let tid = t.id.clone();
+                                            .gap_1p5()
+                                            .text_color(c.text_muted.gpui())
+                                            .child(ui_icon(UiIcon::Palette, 12.5, c.text_muted.gpui()))
+                                            .child("主题 (Themes)"),
+                                    )
+                                    .child(
                                         div()
-                                            .id(("mm-theme", ix))
                                             .px_2()
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .border_1()
-                                            .border_color(if is_cur {
-                                                c.accent.gpui()
-                                            } else {
-                                                c.border_subtle.gpui()
-                                            })
-                                            .bg(if is_cur {
-                                                c.accent_soft.gpui()
-                                            } else {
-                                                c.editor_bg.gpui()
-                                            })
-                                            .text_color(if is_cur {
-                                                c.accent.gpui()
-                                            } else {
-                                                c.text_primary.gpui()
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.apply_theme_by_id(&tid, cx);
-                                                this.active_popover = None;
-                                            }))
-                                            .child(t.name)
+                                            .py_1()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children(themes.into_iter().enumerate().map(|(ix, t)| {
+                                                let is_cur = t.id == self.theme.id;
+                                                let tid = t.id.clone();
+                                                div()
+                                                    .id(("mm-theme", ix))
+                                                    .px_2()
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(if is_cur {
+                                                        c.accent.gpui()
+                                                    } else {
+                                                        c.border_subtle.gpui()
+                                                    })
+                                                    .bg(if is_cur {
+                                                        c.accent_soft.gpui()
+                                                    } else {
+                                                        c.editor_bg.gpui()
+                                                    })
+                                                    .text_color(if is_cur {
+                                                        c.accent.gpui()
+                                                    } else {
+                                                        c.text_primary.gpui()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.apply_theme_by_id(&tid, cx);
+                                                        this.active_popover = None;
+                                                    }))
+                                                    .child(t.name)
+                                            })),
+                                    )
+                                    .child(self.menu_sep())
+                                    .child(self.menu_entry("mm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
+                                        this.show_preferences = true;
+                                        cx.notify();
                                     })),
                             )
-                            .child(self.menu_sep())
-                            .child(self.menu_entry("mm-prefs", Some(UiIcon::Settings), "偏好设置...", "Ctrl+,", false, cx, |this, _, cx| {
-                                this.show_preferences = true;
-                                cx.notify();
-                            }))
                             .into_any_element(),
                     )
                 }
@@ -1079,7 +1106,10 @@ impl ZeroViewApp {
                         }))
                         .child(
                             div()
+                                .id("prefs-dialog")
                                 .w(px(460.0))
+                                .max_h_full()
+                                .overflow_y_scroll()
                                 .p_5()
                                 .rounded(px(8.0))
                                 .bg(c.popup_bg.gpui())
@@ -1185,47 +1215,51 @@ impl ZeroViewApp {
                 d.child(self.render_delete_confirm_modal(confirm, cx))
             })
             .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
-            .when_some(self.toast.as_ref(), |d, notice| {
-                let border_col = if notice.is_error {
-                    c.danger.gpui()
-                } else {
-                    c.border.gpui()
-                };
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(34.0))
-                        .left_0()
-                        .right_0()
-                        .px_6()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .id("toast-banner")
-                                .max_w(px(720.0))
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(6.0))
-                                .bg(c.popup_bg.gpui())
-                                .border_1()
-                                .border_color(border_col)
-                                .shadow_md()
-                                .text_xs()
-                                .text_color(if notice.is_error {
-                                    c.danger.gpui()
-                                } else {
-                                    c.text_primary.gpui()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toast = None;
-                                    cx.notify();
-                                }))
-                                .child(notice.text.clone()),
-                        ),
-                )
-            })
+    }
+
+    pub fn render_toast(
+        &self,
+        notice: &crate::app_state::ToastNotice,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let border_col = if notice.is_error {
+            c.danger.gpui()
+        } else {
+            c.border.gpui()
+        };
+        div()
+            .absolute()
+            .bottom(px(34.0))
+            .left_0()
+            .right_0()
+            .px_6()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("toast-banner")
+                    .max_w(px(720.0))
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(border_col)
+                    .shadow_md()
+                    .text_xs()
+                    .text_color(if notice.is_error {
+                        c.danger.gpui()
+                    } else {
+                        c.text_primary.gpui()
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toast = None;
+                        cx.notify();
+                    }))
+                    .child(notice.text.clone()),
+            )
     }
 
     fn popup_menu_box(&self, id: &'static str, width: f32) -> gpui::Stateful<gpui::Div> {
@@ -2009,6 +2043,7 @@ impl ZeroViewApp {
     fn status_pill(
         &self,
         id: &'static str,
+        tooltip: &'static str,
         content: impl IntoElement,
         active: bool,
         cx: &Context<Self>,
@@ -2026,6 +2061,7 @@ impl ZeroViewApp {
             .when(active, |d| d.bg(c.accent_soft.gpui()).text_color(c.accent.gpui()))
             .hover(|s| s.bg(c.border_subtle.gpui()).text_color(c.text_primary.gpui()))
             .cursor_pointer()
+            .tooltip(self.build_tooltip(tooltip))
             .on_click(cx.listener(move |this, _, w, cx| handler(this, w, cx)))
             .child(content)
     }

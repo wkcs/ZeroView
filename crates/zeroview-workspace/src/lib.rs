@@ -4,8 +4,8 @@ pub mod watcher;
 
 pub use config::{AppConfig, SidebarTab};
 pub use file_tree::{
-    FileTreeNode, WorkspaceTree, create_folder, create_markdown_file, delete_entry,
-    is_cloud_placeholder, is_markdown_file, next_available_folder_name,
+    FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file,
+    delete_entry, is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
     next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
 };
 #[cfg(windows)]
@@ -83,8 +83,16 @@ mod tests {
         assert!(renamed_dir.is_dir());
         assert!(renamed_dir.join("notes.markdown").is_file());
 
-        delete_entry(&renamed_dir).unwrap();
-        assert!(!renamed_dir.exists());
+        let dest_dir = create_folder(&base, "archive").unwrap();
+        let moved_note = move_entry(&renamed_dir.join("notes.markdown"), &dest_dir).unwrap();
+        assert!(moved_note.is_file());
+        assert!(!can_move_entry(&renamed_dir, true, &renamed_dir));
+        assert!(can_move_entry(&renamed_dir, true, &dest_dir));
+        let moved_dir = move_entry(&renamed_dir, &dest_dir).unwrap();
+        assert!(moved_dir.is_dir());
+
+        delete_entry(&dest_dir).unwrap();
+        assert!(!dest_dir.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
