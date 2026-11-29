@@ -800,6 +800,12 @@ impl ZeroViewApp {
             self.config.sidebar_width =
                 (self.sidebar_resize_start_w + delta).clamp(160.0, max_w);
             cx.notify();
+            return;
+        }
+        if let Some(ed) = self.active_editor() {
+            ed.update(cx, |e, cx| {
+                let _ = e.handle_scrollbar_drag_move(event.position.y, cx);
+            });
         }
     }
 
@@ -808,6 +814,9 @@ impl ZeroViewApp {
             self.is_resizing_sidebar = false;
             let _ = self.config.save();
             cx.notify();
+        }
+        if let Some(ed) = self.active_editor() {
+            ed.update(cx, |e, cx| e.end_scrollbar_drag(cx));
         }
     }
 
@@ -1029,9 +1038,9 @@ impl Render for ZeroViewApp {
         let visible_sb_w = full_sb_w * sb_progress;
 
         let editor_area = if let Some(ed) = self.active_editor() {
-            div().flex_1().h_full().min_w_0().min_h_0().child(ed)
+            div().flex_1().h_full().min_w_0().min_h_0().overflow_hidden().child(ed)
         } else {
-            div().flex_1().h_full()
+            div().flex_1().h_full().min_w_0().min_h_0()
         };
 
         let splitter_el = if sb_progress > 0.01 {

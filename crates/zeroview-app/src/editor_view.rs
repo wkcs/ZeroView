@@ -15,7 +15,7 @@ use gpui::{
     Window, WrappedLine, div, fill, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -71,6 +71,82 @@ pub enum PendingScroll {
     EnsureBlockVisible(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarDrag {
+    grab_offset_in_thumb: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollbarGeometry {
+    view_h: f32,
+    max_scroll: f32,
+    offset_y: f32,
+    track_pad_y: f32,
+    track_h: f32,
+    thumb_top: f32,
+    thumb_h: f32,
+    thumb_travel: f32,
+}
+
+impl ScrollbarGeometry {
+    /// Computes thumb size and vertical offset metrics for a scrollable viewport.
+    fn compute(view_h: f32, max_scroll: f32, offset_y: f32) -> Option<Self> {
+        if view_h <= 1.0 || max_scroll <= 1.0 {
+            return None;
+        }
+        let track_pad_y = 6.0_f32;
+        let track_h = (view_h - track_pad_y * 2.0).max(1.0);
+        let total_h = view_h + max_scroll;
+        let thumb_h = ((view_h / total_h) * track_h).clamp(28.0_f32.min(track_h), track_h);
+        let thumb_travel = (track_h - thumb_h).max(0.0);
+        let scrolled = (-offset_y).clamp(0.0, max_scroll);
+        let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
+        let thumb_top = ratio * thumb_travel;
+        Some(Self {
+            view_h,
+            max_scroll,
+            offset_y,
+            track_pad_y,
+            track_h,
+            thumb_top,
+            thumb_h,
+            thumb_travel,
+        })
+    }
+
+    fn from_scroll_handle(handle: &ScrollHandle) -> Option<Self> {
+        Self::compute(
+            f32::from(handle.bounds().size.height),
+            f32::from(handle.max_offset().height),
+            f32::from(handle.offset().y),
+        )
+    }
+
+    fn snapshot(&self) -> (f32, f32, f32) {
+        let scrolled = (-self.offset_y).clamp(0.0, self.max_scroll);
+        (self.view_h, self.max_scroll, -scrolled)
+    }
+
+    fn snapshot_of(handle: &ScrollHandle) -> (f32, f32, f32) {
+        Self::from_scroll_handle(handle)
+            .map(|g| g.snapshot())
+            .unwrap_or((0.0, 0.0, 0.0))
+    }
+
+    fn contains_thumb_y(&self, local_y: f32) -> bool {
+        local_y >= self.thumb_top && local_y <= self.thumb_top + self.thumb_h
+    }
+
+    fn scroll_offset_for_pointer_y(&self, local_y: f32, grab_offset: f32) -> f32 {
+        if self.thumb_travel <= 0.0 || self.max_scroll <= 0.0 {
+            return 0.0;
+        }
+        let new_thumb_top = (local_y - grab_offset).clamp(0.0, self.thumb_travel);
+        let ratio = (new_thumb_top / self.thumb_travel).clamp(0.0, 1.0);
+        -(ratio * self.max_scroll)
+    }
+}
+
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
@@ -90,6 +166,8 @@ pub struct MarkdownEditor {
     pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
     pending_scroll: Option<PendingScroll>,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
     live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
     _sub: Subscription,
@@ -130,6 +208,8 @@ impl MarkdownEditor {
             active_table_source: None,
             toggled_html_details: HashSet::new(),
             pending_scroll: None,
+            scrollbar_drag: None,
+            rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
             html_ast_cache: RefCell::new(HashMap::new()),
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
             _sub: sub,
@@ -305,6 +385,95 @@ impl MarkdownEditor {
         }
     }
 
+    fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        ScrollbarGeometry::from_scroll_handle(&self.scroll_handle)
+    }
+
+    pub fn handle_scrollbar_drag_move(
+        &mut self,
+        pointer_y: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.scrollbar_drag else {
+            return false;
+        };
+        if let Some(geom) = self.scrollbar_geometry() {
+            self.apply_scrollbar_drag(pointer_y, &geom, drag.grab_offset_in_thumb);
+            cx.notify();
+        }
+        true
+    }
+
+    pub fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn scrollbar_local_y(&self, pointer_y: Pixels, geom: &ScrollbarGeometry) -> f32 {
+        let vp_top = self.scroll_handle.bounds().top();
+        f32::from(pointer_y - vp_top) - geom.track_pad_y
+    }
+
+    fn apply_scrollbar_drag(&self, pointer_y: Pixels, geom: &ScrollbarGeometry, grab_offset: f32) {
+        let local_y = self.scrollbar_local_y(pointer_y, geom);
+        let new_y = geom.scroll_offset_for_pointer_y(local_y, grab_offset);
+        let cur_x = self.scroll_handle.offset().x;
+        self.scroll_handle.set_offset(point(cur_x, px(new_y)));
+    }
+
+    fn current_cursor_line_band(&self) -> Option<(Pixels, Pixels)> {
+        let cur_line = self.doc.cursor_line();
+        let records = self.line_records.borrow();
+        let rec = records.iter().find(|r| r.line_index == cur_line)?;
+        if let Some(wl) = rec.wrapped_lines.first() {
+            let disp = rec.projected.buffer_to_display(self.doc.cursor_byte());
+            if let Some(pt) = wl.position_for_index(disp, rec.line_height) {
+                let top = rec.bounds.top() + pt.y;
+                return Some((top, top + rec.line_height));
+            }
+        }
+        Some((rec.bounds.top(), rec.bounds.bottom()))
+    }
+
+    fn ensure_block_or_cursor_visible(
+        &self,
+        child_ix: usize,
+        prev_cursor_band: Option<(Pixels, Pixels)>,
+    ) {
+        let vp = self.scroll_handle.bounds();
+        let vp_h = f32::from(vp.size.height);
+        if vp_h > 1.0 {
+            if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
+                if f32::from(item_b.size.height) > vp_h - 16.0 {
+                    if let Some((line_top, line_bot)) = prev_cursor_band {
+                        let offset = self.scroll_handle.offset();
+                        let margin = px(18.0);
+                        if line_top < vp.top() + margin {
+                            let delta = (vp.top() + margin) - line_top;
+                            self.scroll_handle
+                                .set_offset(point(offset.x, offset.y + delta));
+                        } else if line_bot > vp.bottom() - margin {
+                            let delta = (vp.bottom() - margin) - line_bot;
+                            self.scroll_handle
+                                .set_offset(point(offset.x, offset.y + delta));
+                        }
+                        return;
+                    }
+                    // For large non-LineLayout blocks (e.g. visual tables), avoid snapping back
+                    // to the top if part of the block is already visible in the viewport.
+                    let cur_y = self.scroll_handle.offset().y;
+                    let visible_top = item_b.top() + cur_y;
+                    let visible_bot = item_b.bottom() + cur_y;
+                    if visible_bot > vp.top() && visible_top < vp.bottom() {
+                        return;
+                    }
+                }
+            }
+        }
+        self.scroll_handle.scroll_to_item(child_ix);
+    }
+
     fn base_font_size(&self) -> f32 {
         (self.config.font_size * self.zoom_scale).clamp(11.0, 32.0)
     }
@@ -373,9 +542,7 @@ impl MarkdownEditor {
         self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
-        if self.config.typewriter_mode {
-            self.scroll_to_cursor();
-        }
+        self.scroll_to_cursor();
         cx.notify();
     }
 
@@ -488,34 +655,42 @@ impl MarkdownEditor {
             }
         };
 
-        self.doc.set_cursor(target_offset, extend);
+        self.finish_cursor_move(target_offset, extend, false, cx);
+    }
+
+    fn finish_cursor_move(
+        &mut self,
+        offset: usize,
+        extend: bool,
+        clear_preferred_x: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_preferred_x {
+            self.preferred_x = None;
+        }
+        self.doc.set_cursor(offset, extend);
+        self.scroll_to_cursor();
         cx.notify();
     }
 
     // --- Action handlers ---
 
     fn on_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
-        if self.doc.selection.is_collapsed() {
-            let prev = self.doc.buffer.prev_grapheme(self.doc.cursor_byte());
-            self.doc.set_cursor(prev, false);
+        let target = if self.doc.selection.is_collapsed() {
+            self.doc.buffer.prev_grapheme(self.doc.cursor_byte())
         } else {
-            let start = self.doc.selection.range().start;
-            self.doc.set_cursor(start, false);
-        }
-        cx.notify();
+            self.doc.selection.range().start
+        };
+        self.finish_cursor_move(target, false, true, cx);
     }
 
     fn on_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
-        if self.doc.selection.is_collapsed() {
-            let next = self.doc.buffer.next_grapheme(self.doc.cursor_byte());
-            self.doc.set_cursor(next, false);
+        let target = if self.doc.selection.is_collapsed() {
+            self.doc.buffer.next_grapheme(self.doc.cursor_byte())
         } else {
-            let end = self.doc.selection.range().end;
-            self.doc.set_cursor(end, false);
-        }
-        cx.notify();
+            self.doc.selection.range().end
+        };
+        self.finish_cursor_move(target, false, true, cx);
     }
 
     fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -527,17 +702,13 @@ impl MarkdownEditor {
     }
 
     fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let prev = self.doc.buffer.prev_grapheme(self.doc.cursor_byte());
-        self.doc.set_cursor(prev, true);
-        cx.notify();
+        self.finish_cursor_move(prev, true, true, cx);
     }
 
     fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let next = self.doc.buffer.next_grapheme(self.doc.cursor_byte());
-        self.doc.set_cursor(next, true);
-        cx.notify();
+        self.finish_cursor_move(next, true, true, cx);
     }
 
     fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -549,45 +720,33 @@ impl MarkdownEditor {
     }
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let start = self.doc.buffer.line_byte_range(self.doc.cursor_line()).start;
-        self.doc.set_cursor(start, false);
-        cx.notify();
+        self.finish_cursor_move(start, false, true, cx);
     }
 
     fn on_end(&mut self, _: &MoveEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
-        self.doc.set_cursor(end, false);
-        cx.notify();
+        self.finish_cursor_move(end, false, true, cx);
     }
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let start = self.doc.buffer.line_byte_range(self.doc.cursor_line()).start;
-        self.doc.set_cursor(start, true);
-        cx.notify();
+        self.finish_cursor_move(start, true, true, cx);
     }
 
     fn on_select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
-        self.doc.set_cursor(end, true);
-        cx.notify();
+        self.finish_cursor_move(end, true, true, cx);
     }
 
     fn on_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let prev = self.doc.buffer.prev_word(self.doc.cursor_byte());
-        self.doc.set_cursor(prev, false);
-        cx.notify();
+        self.finish_cursor_move(prev, false, true, cx);
     }
 
     fn on_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.preferred_x = None;
         let next = self.doc.buffer.next_word(self.doc.cursor_byte());
-        self.doc.set_cursor(next, false);
-        cx.notify();
+        self.finish_cursor_move(next, false, true, cx);
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -874,6 +1033,9 @@ impl MarkdownEditor {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_scrollbar_drag_move(event.position.y, cx) {
+            return;
+        }
         if self.is_selecting {
             let offset = self.hit_test(event.position);
             self.doc.set_cursor(offset, true);
@@ -881,8 +1043,9 @@ impl MarkdownEditor {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
+        self.end_scrollbar_drag(cx);
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
@@ -2569,10 +2732,99 @@ impl MarkdownEditor {
         }
         container.into_any_element()
     }
+
+    fn render_vertical_scrollbar(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let geom = self.scrollbar_geometry()?;
+        let dragging = self.scrollbar_drag.is_some();
+        let muted = self.theme.colors.text_muted.gpui();
+        let accent = self.theme.colors.accent.gpui();
+        let track_bg = self.theme.colors.border_subtle.gpui().opacity(0.35);
+        let thumb_color = if dragging {
+            accent.opacity(0.85)
+        } else {
+            muted.opacity(0.45)
+        };
+        let thumb_hover_color = accent.opacity(0.78);
+
+        Some(
+            div()
+                .id("editor-scrollbar")
+                .group("ed-sb")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(14.0))
+                .cursor_default()
+                .when(dragging, |d| d.bg(track_bg))
+                .hover(move |s| s.bg(track_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(g) = this.scrollbar_geometry() {
+                            let local_y = this.scrollbar_local_y(ev.position.y, &g);
+                            let grab_offset = if g.contains_thumb_y(local_y) {
+                                local_y - g.thumb_top
+                            } else {
+                                g.thumb_h * 0.5
+                            };
+                            this.apply_scrollbar_drag(ev.position.y, &g, grab_offset);
+                            this.scrollbar_drag = Some(ScrollbarDrag {
+                                grab_offset_in_thumb: grab_offset,
+                            });
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("editor-scrollbar-thumb")
+                        .absolute()
+                        .top(px(geom.track_pad_y + geom.thumb_top))
+                        .right(px(3.0))
+                        .w(px(if dragging { 7.0 } else { 5.0 }))
+                        .h(px(geom.thumb_h))
+                        .rounded(px(4.0))
+                        .bg(thumb_color)
+                        .group_hover("ed-sb", move |s| s.w(px(7.0)).bg(thumb_hover_color)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Centers a block within a full-width flex row so Taffy resolves `max_w` before
+/// measuring wrapped text height (preventing flex-column height under-reporting).
+fn wrap_scroll_block(max_w: f32, content: gpui::AnyElement) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(max_w))
+                .flex()
+                .flex_col()
+                .child(content),
+        )
+        .into_any_element()
 }
 
 impl Render for MarkdownEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let prev_cursor_band = if matches!(
+            self.pending_scroll,
+            Some(PendingScroll::EnsureBlockVisible(_))
+        ) {
+            self.current_cursor_line_band()
+        } else {
+            None
+        };
         self.line_records.borrow_mut().clear();
 
         let active_block = self.doc.active_block_index();
@@ -2606,16 +2858,7 @@ impl Render for MarkdownEditor {
                             base_sz,
                             cx,
                         );
-                        scroll_children.push(
-                            div()
-                                .w_full()
-                                .max_w(px(max_w))
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .child(card)
-                                .into_any_element(),
-                        );
+                        scroll_children.push(wrap_scroll_block(max_w, card));
                         c_ix
                     });
                     block_to_child[ix] = child_ix;
@@ -2624,16 +2867,7 @@ impl Render for MarkdownEditor {
             }
             block_to_child[ix] = scroll_children.len();
             let block_el = self.render_block(ix, block, active_block, window, cx);
-            scroll_children.push(
-                div()
-                    .w_full()
-                    .max_w(px(max_w))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .child(block_el)
-                    .into_any_element(),
-            );
+            scroll_children.push(wrap_scroll_block(max_w, block_el));
         }
         scroll_children.push(div().w_full().h(bottom_pad).flex_shrink_0().into_any_element());
 
@@ -2649,16 +2883,27 @@ impl Render for MarkdownEditor {
                 }
                 PendingScroll::EnsureBlockVisible(block_ix) => {
                     let child_ix = block_to_child.get(block_ix).copied().unwrap_or(1);
-                    self.scroll_handle.scroll_to_item(child_ix);
+                    self.ensure_block_or_cursor_visible(child_ix, prev_cursor_band);
                 }
             }
         }
+
+        let cur_metrics = ScrollbarGeometry::snapshot_of(&self.scroll_handle);
+        self.rendered_scroll_metrics.set(cur_metrics);
+
+        let sb_for_sync = self.scroll_handle.clone();
+        let metrics_ref = self.rendered_scroll_metrics.clone();
+        let self_entity = cx.entity().downgrade();
+        let scrollbar_el = self.render_vertical_scrollbar(cx);
 
         div()
             .id("editor-root")
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
             .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .relative()
             .bg(self.theme.colors.editor_bg.gpui())
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::on_left))
@@ -2715,6 +2960,21 @@ impl Render for MarkdownEditor {
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
             .child(
                 div()
+                    .on_children_prepainted(move |_, window, _| {
+                        let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
+                        let prev = metrics_ref.get();
+                        let changed = (new_metrics.0 - prev.0).abs() > 0.5
+                            || (new_metrics.1 - prev.1).abs() > 0.5
+                            || (new_metrics.2 - prev.2).abs() > 0.5;
+                        if changed {
+                            let weak = self_entity.clone();
+                            window.on_next_frame(move |_, cx| {
+                                if let Some(ed) = weak.upgrade() {
+                                    let _ = ed.update(cx, |_, cx| cx.notify());
+                                }
+                            });
+                        }
+                    })
                     .id("editor-scroll")
                     .size_full()
                     .overflow_y_scroll()
@@ -2723,9 +2983,9 @@ impl Render for MarkdownEditor {
                     .px(px(48.0))
                     .flex()
                     .flex_col()
-                    .items_center()
                     .children(scroll_children),
             )
+            .children(scrollbar_el)
     }
 }
 
@@ -3337,5 +3597,33 @@ impl Element for LiveLineElement {
         if let Some(caret) = prepaint.caret_quad.take() {
             window.paint_quad(caret);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScrollbarGeometry;
+
+    #[test]
+    fn scrollbar_hidden_when_content_fits_viewport() {
+        assert!(ScrollbarGeometry::compute(744.0, 0.0, 0.0).is_none());
+        assert!(ScrollbarGeometry::compute(744.0, 0.5, 0.0).is_none());
+        assert!(ScrollbarGeometry::compute(0.0, 500.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_maps_top_bottom_and_drag_accurately() {
+        let top = ScrollbarGeometry::compute(800.0, 1600.0, 0.0).expect("scrollable");
+        assert!((top.thumb_top - 0.0).abs() < 1e-4);
+        assert!(top.thumb_h >= 28.0 && top.thumb_h < top.track_h);
+
+        let bot = ScrollbarGeometry::compute(800.0, 1600.0, -1600.0).expect("scrollable");
+        assert!((bot.thumb_top - bot.thumb_travel).abs() < 1e-4);
+
+        let mid_y = top.scroll_offset_for_pointer_y(top.thumb_travel * 0.5, 0.0);
+        assert!((mid_y - (-800.0)).abs() < 1e-3);
+
+        let bottom_y = top.scroll_offset_for_pointer_y(top.track_h, top.thumb_h * 0.5);
+        assert!((bottom_y - (-1600.0)).abs() < 1e-3);
     }
 }
