@@ -41,6 +41,8 @@ cargo run -p zeroview-app
 
 > **Linux 系统依赖**：构建与运行需要安装 `libxkbcommon-dev`、`libwayland-dev`、`libvulkan-dev`、`libfontconfig1-dev`、`libfreetype-dev` 及 XCB 开发头文件（完整列表见 `.github/workflows/ci.yml`）。
 
+> **macOS Metal 着色器**：GPUI 默认在编译期用 `xcrun metal` 预编译 Metal 着色器。该工具在仅有 Command Line Tools 时不存在；从 Xcode 16 起它又变成单独的可下载组件，未安装时会报 `cannot execute tool 'metal' due to missing Metal Toolchain`。可用官方命令安装：`xcodebuild -downloadComponent MetalToolchain`（或在 Xcode 的 Settings → Components 中下载）。若不安装，可加 `--features runtime-shaders` 改为运行期编译着色器：`cargo run -p zeroview-app --features runtime-shaders`；`scripts/package.sh` 在检测到 Metal 工具链不可用时会自动启用该特性。
+
 ## 生成各平台安装包
 
 项目内置统一打包脚本，可将各平台安装包输出至 `dist/` 目录：

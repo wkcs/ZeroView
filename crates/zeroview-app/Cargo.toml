@@ -8,6 +8,13 @@ license.workspace = true
 name = "zeroview"
 path = "src/main.rs"
 
+[features]
+# GPUI compiles its Metal shaders with `xcrun metal`, which only ships with a full
+# Xcode installation. Enabling this compiles the shaders at runtime instead, so the
+# app builds with just the Command Line Tools (scripts/package.sh enables it
+# automatically when the Metal toolchain is missing).
+runtime-shaders = ["gpui/runtime_shaders"]
+
 [dependencies]
 zeroview-core = { path = "../zeroview-core" }
 zeroview-theme = { path = "../zeroview-theme" }

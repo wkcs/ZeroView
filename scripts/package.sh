@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --format)
             IFS=',' read -ra _parts <<< "${2:-}"
-            for p in "${_parts[@]}"; do
+            for p in ${_parts[@]+"${_parts[@]}"}; do
                 [[ -n "$p" ]] && FORMATS+=("$p")
             done
             shift 2
@@ -191,6 +191,9 @@ explicit_format() {
     return 1
 }
 
+# NOTE: bash 3.2 (the /bin/bash shipped with macOS) treats an empty array as an
+# unbound variable under `set -u`, so arrays that may stay empty are expanded
+# with the ${ARR[@]+"${ARR[@]}"} guard instead of plain "${ARR[@]}".
 CARGO_FLAGS=()
 [[ "$OFFLINE" -eq 1 ]] && CARGO_FLAGS+=(--offline)
 
@@ -198,7 +201,7 @@ cd "$REPO_ROOT"
 
 if [[ "$RUN_TESTS" -eq 1 ]]; then
     echo "==> Running headless unit tests..."
-    cargo test "${CARGO_FLAGS[@]}" -p zeroview-core -p zeroview-theme -p zeroview-workspace -p zeroview-export
+    cargo test ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p zeroview-core -p zeroview-theme -p zeroview-workspace -p zeroview-export
 fi
 
 PRODUCED=()
@@ -222,6 +225,18 @@ package_macos() {
     mkdir -p "$stage_dir"
 
     local bin_out="$stage_dir/zeroview"
+
+    # GPUI compiles its Metal shaders at build time with `xcrun metal`. That tool is
+    # absent with only the Command Line Tools, and Xcode >= 16 ships it as a separate
+    # downloadable component (`xcodebuild -downloadComponent MetalToolchain`), so probe
+    # the tool itself rather than its path. Fall back to runtime shader compilation
+    # whenever it is unusable.
+    if [[ "$SKIP_BUILD" -eq 0 ]] && ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+        echo "Note: the Metal shader toolchain is unavailable (install it with"
+        echo "      'xcodebuild -downloadComponent MetalToolchain'); enabling the"
+        echo "      runtime-shaders feature for this build."
+        CARGO_FLAGS+=(--features runtime-shaders)
+    fi
 
     if [[ "$SKIP_BUILD" -eq 1 ]]; then
         if [[ "$ARCH" == "universal" ]]; then
@@ -250,8 +265,8 @@ package_macos() {
         if [[ "$ARCH" == "universal" ]]; then
             echo "==> Building ZeroView v$VERSION (macOS universal: aarch64 + x86_64)..."
             rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null 2>&1 || true
-            cargo build "${CARGO_FLAGS[@]}" --release -p zeroview-app --target aarch64-apple-darwin
-            cargo build "${CARGO_FLAGS[@]}" --release -p zeroview-app --target x86_64-apple-darwin
+            cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release -p zeroview-app --target aarch64-apple-darwin
+            cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release -p zeroview-app --target x86_64-apple-darwin
             lipo -create \
                 "$REPO_ROOT/target/aarch64-apple-darwin/release/zeroview" \
                 "$REPO_ROOT/target/x86_64-apple-darwin/release/zeroview" \
@@ -259,7 +274,7 @@ package_macos() {
         else
             local rust_target="${ARCH}-apple-darwin"
             echo "==> Building ZeroView v$VERSION ($rust_target)..."
-            cargo build "${CARGO_FLAGS[@]}" --release -p zeroview-app --target "$rust_target"
+            cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release -p zeroview-app --target "$rust_target"
             cp "$REPO_ROOT/target/$rust_target/release/zeroview" "$bin_out"
         fi
     fi
@@ -353,9 +368,9 @@ package_linux() {
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "==> Building ZeroView v$VERSION ($rust_target)..."
         if [[ "$use_target_flag" -eq 0 ]]; then
-            cargo build "${CARGO_FLAGS[@]}" --release -p zeroview-app
+            cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release -p zeroview-app
         else
-            cargo build "${CARGO_FLAGS[@]}" --release -p zeroview-app --target "$rust_target"
+            cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release -p zeroview-app --target "$rust_target"
         fi
     elif [[ ! -f "$bin_src" && -f "$REPO_ROOT/target/release/zeroview" ]]; then
         bin_src="$REPO_ROOT/target/release/zeroview"
@@ -593,6 +608,6 @@ esac
 
 echo ""
 echo "Packaged $TARGET artifacts in $OUT_DIR:"
-for item in "${PRODUCED[@]}"; do
+for item in ${PRODUCED[@]+"${PRODUCED[@]}"}; do
     echo "  - $OUT_DIR/$item"
 done
