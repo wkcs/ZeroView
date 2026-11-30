@@ -153,8 +153,8 @@ mod tests {
 
     #[test]
     fn renders_flowchart_bitmap() {
-        let source =
-            "flowchart LR\n    A[开始] --> B{判断}\n    B -->|是| C[完成]\n    B -->|否| D[放弃]";
+        // 与 README「Mermaid 示例」保持一致，防止文档里的写法无法渲染。
+        let source = "flowchart LR\n    A[Markdown 源文件] --> B{ZeroView}\n    B -->|即时渲染| C[排版视图]\n    B -->|源码模式| D[语法高亮源码]\n    C --> E[导出 HTML / PDF]\n    D --> E";
         let diagram = render_mermaid(source, false, 720.0).expect("flowchart should render");
         assert!(
             diagram.width > 40.0 && diagram.height > 20.0,
@@ -167,6 +167,19 @@ mod tests {
         assert!(
             bytes.chunks_exact(4).any(|pixel| pixel[3] > 0),
             "all transparent"
+        );
+    }
+
+    #[test]
+    fn renders_sequence_diagram_bitmap() {
+        // 与 README「Mermaid 示例」保持一致，防止文档里的写法无法渲染。
+        let source = "sequenceDiagram\n    participant U as 作者\n    participant Z as ZeroView\n    participant F as 磁盘文件\n    U->>Z: 输入 Markdown\n    Z->>Z: 即时渲染 + 字数统计\n    U->>Z: 保存\n    Z->>F: 写入文件\n    F-->>Z: 外部修改\n    Z-->>U: 自动同步内容";
+        let diagram = render_mermaid(source, true, 720.0).expect("sequence diagram should render");
+        assert!(
+            diagram.width > 40.0 && diagram.height > 20.0,
+            "unexpected size {}x{}",
+            diagram.width,
+            diagram.height
         );
     }
 

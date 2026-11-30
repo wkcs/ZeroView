@@ -13,8 +13,37 @@
   - 实时**单词 / 中文字符 / 预计阅读时长**统计
   - **查找与替换（`Ctrl+F` / `Ctrl+H`）**，支持正则表达式、区分大小写与全词匹配
   - **GFM 表格**可视化编辑与自动格式化、**交互式任务复选框**、**多语言代码块高亮（`syntect`）**与**内联图片预览**
+  - **Mermaid 图表**：`mermaid` 代码围栏在阅读态直接渲染为彩色矢量图，点击图表即可回到源码编辑
   - 支持剪贴板截图粘贴（`Ctrl+V`）与拖放图片自动保存至 `./assets/` 目录
   - 支持导出自包含样式 **HTML**、纯 Rust 原生 **PDF**，以及通过 Pandoc 导出 **DOCX / LaTeX / EPUB**
+
+## Mermaid 示例
+
+在文档里用 `mermaid` 代码围栏书写即可，阅读态下渲染为图表，光标点进图表回到源码编辑：
+
+```mermaid
+flowchart LR
+    A[Markdown 源文件] --> B{ZeroView}
+    B -->|即时渲染| C[排版视图]
+    B -->|源码模式| D[语法高亮源码]
+    C --> E[导出 HTML / PDF]
+    D --> E
+```
+
+时序图同样支持：
+
+```mermaid
+sequenceDiagram
+    participant U as 作者
+    participant Z as ZeroView
+    participant F as 磁盘文件
+    U->>Z: 输入 Markdown
+    Z->>Z: 即时渲染 + 字数统计
+    U->>Z: 保存
+    Z->>F: 写入文件
+    F-->>Z: 外部修改
+    Z-->>U: 自动同步内容
+```
 
 ## 常用快捷键
 
