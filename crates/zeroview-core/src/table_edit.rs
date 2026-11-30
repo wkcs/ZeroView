@@ -110,6 +110,34 @@ impl TableModel {
         }
     }
 
+    /// 把某一行移动到 `to` 位置（拖动排序用）；`to` 是移动后的最终下标。
+    pub fn move_row(&mut self, from: usize, to: usize) {
+        if from >= self.rows.len() || self.rows.len() < 2 {
+            return;
+        }
+        let row = self.rows.remove(from);
+        let to = to.min(self.rows.len());
+        self.rows.insert(to, row);
+    }
+
+    /// 把某一列（表头、对齐方式、各单元格）移动到 `to` 位置。
+    pub fn move_col(&mut self, from: usize, to: usize) {
+        if from >= self.col_count() || self.col_count() < 2 {
+            return;
+        }
+        let header = self.headers.remove(from);
+        let align = self.alignments.remove(from);
+        let to = to.min(self.headers.len());
+        self.headers.insert(to, header);
+        self.alignments.insert(to, align);
+        for row in &mut self.rows {
+            if from < row.len() {
+                let cell = row.remove(from);
+                row.insert(to.min(row.len()), cell);
+            }
+        }
+    }
+
     pub fn set_alignment(&mut self, col_index: usize, align: TableAlign) {
         if let Some(slot) = self.alignments.get_mut(col_index) {
             *slot = align;

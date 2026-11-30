@@ -117,6 +117,26 @@ mod tests {
     }
 
     #[test]
+    fn table_move_row_and_col_reorders_cells() {
+        let mut model = TableModel::empty(3, 3);
+        model.headers = vec!["A".into(), "B".into(), "C".into()];
+        model.rows = vec![
+            vec!["a1".into(), "b1".into(), "c1".into()],
+            vec!["a2".into(), "b2".into(), "c2".into()],
+        ];
+        model.move_row(0, 1);
+        assert_eq!(model.rows[0][0], "a2");
+        assert_eq!(model.rows[1][0], "a1");
+        model.move_col(2, 0);
+        assert_eq!(model.headers, vec!["C", "A", "B"]);
+        assert_eq!(model.rows[0], vec!["c2", "a2", "b2"]);
+        // 越界调用是安全的空操作
+        model.move_col(9, 0);
+        model.move_row(9, 0);
+        assert_eq!(model.headers, vec!["C", "A", "B"]);
+    }
+
+    #[test]
     fn decodes_utf8_bom_utf16_and_gb18030_markdown() {
         let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
         utf8_bom.extend_from_slice("# 标题\n".as_bytes());

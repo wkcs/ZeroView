@@ -11,9 +11,10 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle,
-    SharedString, StrikethroughStyle, Style, Subscription, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta,
+    ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle, Style, Subscription,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point,
+    prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -45,6 +46,51 @@ pub struct ActiveTableSource {
     pub start_line: usize,
     pub end_line: usize,
     pub known_total_lines: usize,
+}
+
+/// 表格拖动的方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableDragAxis {
+    Row,
+    Col,
+}
+
+/// 正在拖动的表格行/列：`from` 是原下标，`target` 是松手后的最终下标。
+#[derive(Clone, Copy, Debug)]
+pub struct TableDrag {
+    pub block_ix: usize,
+    pub axis: TableDragAxis,
+    pub from: usize,
+    pub target: usize,
+}
+
+/// Mermaid 图表的查看状态：缩放倍数、平移偏移、滚轮缩放开关。
+#[derive(Clone, Copy, Debug)]
+pub struct MermaidView {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    /// 只有点开缩放按钮后，滚轮才缩放图表而不是滚动页面。
+    pub wheel_zoom: bool,
+}
+
+impl Default for MermaidView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            wheel_zoom: false,
+        }
+    }
+}
+
+/// 拖动 Mermaid 图表的起点：指针起点 + 当时的平移量。
+#[derive(Clone, Copy, Debug)]
+struct MermaidPan {
+    block_ix: usize,
+    origin: Point<Pixels>,
+    start: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -448,15 +494,26 @@ pub struct MarkdownEditor {
     pub preferred_x: Option<Pixels>,
     /// 最近一次鼠标位置，修饰键变化时用它重新判定链接悬停。
     last_mouse_pos: Option<Point<Pixels>>,
-    /// 是否处于“按住跳转修饰键 + 悬停在链接上”的状态（决定手型光标）。
+    /// 是否悬停在可跳转链接上（决定手型光标；不再要求按住修饰键）。
     link_cursor_active: bool,
-    /// 跳转修饰键当前是否按住：表格/HTML 里的链接只在按住时才可点击。
+    /// 编辑修饰键（macOS Cmd / 其他平台 Ctrl）是否按住：按住时链接改为编辑内容。
     link_modifier_down: bool,
+    /// 普通点击落在链接上时先挂起，松开且未拖选才跳转。
+    pending_link_click: Option<String>,
+    /// 按下链接时的指针位置与命中偏移，用于区分“点一下”和“拖动拉选”。
+    link_press: Option<(Point<Pixels>, usize)>,
+    /// 本次点击已被链接消费，单元格不再进入编辑。
+    link_click_consumed: bool,
     pub line_records: Rc<RefCell<Vec<LineLayoutRecord>>>,
     pub find_matches: Vec<FindMatch>,
     pub active_find_idx: Option<usize>,
     pub zoom_scale: f32,
     pub active_table_cell: Option<ActiveTableCell>,
+    /// 表格行/列的拖动排序状态。
+    pub table_drag: Option<TableDrag>,
+    /// Mermaid 图表按块保存的缩放/平移状态。
+    pub mermaid_views: HashMap<usize, MermaidView>,
+    mermaid_pan: Option<MermaidPan>,
     pub table_cell_input: Entity<SimpleTextInput>,
     pub active_source_block: Option<usize>,
     pub active_table_source: Option<ActiveTableSource>,
@@ -504,11 +561,17 @@ impl MarkdownEditor {
             last_mouse_pos: None,
             link_cursor_active: false,
             link_modifier_down: false,
+            pending_link_click: None,
+            link_press: None,
+            link_click_consumed: false,
             line_records: Rc::new(RefCell::new(Vec::new())),
             find_matches: Vec::new(),
             active_find_idx: None,
             zoom_scale: 1.0,
             active_table_cell: None,
+            table_drag: None,
+            mermaid_views: HashMap::new(),
+            mermaid_pan: None,
             table_cell_input,
             active_source_block: None,
             active_table_source: None,
@@ -720,6 +783,9 @@ impl MarkdownEditor {
         if target.is_empty() {
             return;
         }
+        // 链接点击已消费本次点击：单元格/文本不再进入编辑。
+        self.link_click_consumed = true;
+        self.active_table_cell = None;
         if let Some(anchor) = target.strip_prefix('#') {
             self.jump_to_anchor(anchor, cx);
             return;
@@ -1650,16 +1716,25 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         self.active_table_cell = None;
+        self.table_drag = None;
+        self.link_click_consumed = false;
         window.focus(&self.focus_handle);
-        if link_modifier_held(&event.modifiers)
-            && let Some(url) = self.link_at_point(event.position)
-        {
-            self.activate_link(&url, cx);
-            return;
-        }
-        self.is_selecting = true;
         self.preferred_x = None;
         let offset = self.hit_test(event.position);
+        self.pending_link_click = if link_modifier_held(&event.modifiers) {
+            None
+        } else {
+            self.link_at_point(event.position)
+        };
+        if self.pending_link_click.is_some() {
+            // 点链接不挪光标（避免把所在块切成编辑态）；拖动时才转为选区。
+            self.link_press = Some((event.position, offset));
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
+        self.link_press = None;
+        self.is_selecting = true;
         let click_line = self.doc.buffer.byte_to_line(offset);
         if let Some(src) = self.active_table_source {
             if click_line < src.start_line || click_line >= src.end_line {
@@ -1680,7 +1755,7 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    /// 按住跳转修饰键并悬停在链接上时，光标切换为手型；松开或移开恢复文本光标。
+    /// 悬停在链接上时光标自动切换为手型；按住编辑修饰键时恢复文本光标。
     /// 修饰键状态同时用于表格/HTML 内链接的可点击区域开关。
     fn refresh_link_cursor(
         &mut self,
@@ -1689,7 +1764,8 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         let modifier_down = link_modifier_held(modifiers);
-        let active = modifier_down && position.is_some_and(|pos| self.link_at_point(pos).is_some());
+        let active =
+            !modifier_down && position.is_some_and(|pos| self.link_at_point(pos).is_some());
         if modifier_down != self.link_modifier_down || active != self.link_cursor_active {
             self.link_modifier_down = modifier_down;
             self.link_cursor_active = active;
@@ -1698,8 +1774,9 @@ impl MarkdownEditor {
     }
 
     /// 构造链接跳转回调：表格与 HTML 预览里的链接统一走 `activate_link`。
+    /// 未按住编辑修饰键时链接可直接点击，按住时交给单元格/文本自己处理。
     fn link_click_handler(&self, cx: &Context<Self>) -> Option<LinkClickHandler> {
-        if !self.link_modifier_down {
+        if self.link_modifier_down {
             return None;
         }
         let weak = cx.entity().downgrade();
@@ -1723,9 +1800,25 @@ impl MarkdownEditor {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.last_mouse_pos = Some(event.position);
         self.refresh_link_cursor(Some(event.position), &event.modifiers, cx);
+        // 点住链接后开始拖动：放弃跳转，改为从链接处拉选。
+        if let Some((start, offset)) = self.link_press {
+            let dx = f32::from(event.position.x - start.x);
+            let dy = f32::from(event.position.y - start.y);
+            if dx * dx + dy * dy > 16.0 {
+                self.link_press = None;
+                self.pending_link_click = None;
+                self.is_selecting = true;
+                self.doc.set_cursor(offset, false);
+                self.doc.set_cursor(self.hit_test(event.position), true);
+                cx.notify();
+            }
+        }
         // 表格/HTML 里的链接由 InteractiveText 在重绘时判定悬停，
-        // 按住跳转修饰键移动鼠标时主动重绘，手型光标才能跟上指针。
-        if self.link_modifier_down {
+        // 移动鼠标时主动重绘，手型光标才能跟上指针。
+        if self.pending_link_click.is_some()
+            || self.table_drag.is_some()
+            || self.mermaid_pan.is_some()
+        {
             cx.notify();
         }
         if self.handle_scrollbar_drag_move(event.position.y, cx) {
@@ -1739,8 +1832,29 @@ impl MarkdownEditor {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let pending_link = self.pending_link_click.take();
+        self.link_press = None;
         self.is_selecting = false;
+        self.table_drag = None;
+        self.mermaid_pan = None;
         self.end_scrollbar_drag(cx);
+        // 点一下就松开、没有拖选出选区，才把它当作链接跳转。
+        if let Some(url) = pending_link
+            && self.doc.selection.is_collapsed()
+        {
+            self.activate_link(&url, cx);
+        }
+    }
+
+    /// 指针在窗口外松开：中止链接跳转与所有拖动，不做跳转。
+    fn on_mouse_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pending_link_click = None;
+        self.link_press = None;
+        self.is_selecting = false;
+        self.table_drag = None;
+        self.mermaid_pan = None;
+        self.end_scrollbar_drag(cx);
+        cx.notify();
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
@@ -2428,28 +2542,172 @@ impl MarkdownEditor {
                     .gap(px(1.0));
 
                 if let Some(diagram) = &mermaid {
-                    body = body.child(
-                        div()
-                            .id(("mermaid-diagram", block_ix))
-                            .w_full()
-                            .min_w_0()
-                            .py_2()
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    // 图表默认按版面宽度显示；缩放/平移状态按块保存，滚动、重绘后不丢。
+                    let view = self
+                        .mermaid_views
+                        .get(&block_ix)
+                        .copied()
+                        .unwrap_or_default();
+                    let zoom = view.zoom.clamp(0.3, 4.0);
+                    let img_w = (diagram.width * zoom).max(24.0);
+                    let img_h = (diagram.height * zoom).max(24.0);
+                    // 容器高度保持自然高度（缩小时跟着缩），放大后靠拖动查看其余部分。
+                    let viewport_h = (diagram.height * zoom.min(1.0)).max(80.0);
+                    let src_start = block.range.start;
+                    let zone = div()
+                        .id(("mermaid-zone", block_ix))
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(viewport_h))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .cursor(CursorStyle::OpenHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_source_block = Some(block_ix);
-                                cx.notify();
-                            }))
-                            .child(
-                                gpui::img(diagram.image.clone())
-                                    .w(px(diagram.width))
-                                    .h(px(diagram.height)),
-                            ),
-                    );
+                                // Cmd/Ctrl + 点击：回到围栏源码编辑。
+                                if link_modifier_held(&event.modifiers) {
+                                    window.focus(&this.focus_handle);
+                                    this.doc.set_cursor(src_start, false);
+                                    this.active_source_block = Some(block_ix);
+                                    cx.notify();
+                                    return;
+                                }
+                                let view = this
+                                    .mermaid_views
+                                    .get(&block_ix)
+                                    .copied()
+                                    .unwrap_or_default();
+                                this.mermaid_pan = Some(MermaidPan {
+                                    block_ix,
+                                    origin: event.position,
+                                    start: (view.pan_x, view.pan_y),
+                                });
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            let Some(pan) = this.mermaid_pan else {
+                                return;
+                            };
+                            if pan.block_ix != block_ix {
+                                return;
+                            }
+                            let dx = f32::from(event.position.x - pan.origin.x);
+                            let dy = f32::from(event.position.y - pan.origin.y);
+                            let view = this.mermaid_views.entry(block_ix).or_default();
+                            view.pan_x = pan.start.0 + dx;
+                            view.pan_y = pan.start.1 + dy;
+                            cx.notify();
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.mermaid_pan.is_some_and(|p| p.block_ix == block_ix) {
+                                    this.mermaid_pan = None;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        // 滚轮只在点开缩放按钮后才接管，否则继续滚动文档。
+                        .when(view.wheel_zoom, |d| {
+                            d.on_scroll_wheel(cx.listener(
+                                move |this, event: &ScrollWheelEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let delta = match event.delta {
+                                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                                        ScrollDelta::Lines(p) => p.y * 24.0,
+                                    };
+                                    if delta.abs() < 0.01 {
+                                        return;
+                                    }
+                                    let view = this.mermaid_views.entry(block_ix).or_default();
+                                    view.zoom =
+                                        (view.zoom * (1.0 - delta * 0.0015)).clamp(0.3, 4.0);
+                                    cx.notify();
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .w_full()
+                                .h(px(viewport_h))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .left(px(view.pan_x))
+                                        .top(px(view.pan_y))
+                                        .child(
+                                            gpui::img(diagram.image.clone())
+                                                .w(px(img_w))
+                                                .h(px(img_h)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(self.mermaid_tool_button(
+                                    ("mermaid-zoom-out", block_ix),
+                                    "−",
+                                    false,
+                                    cx,
+                                    move |this, cx| {
+                                        let view = this.mermaid_views.entry(block_ix).or_default();
+                                        view.zoom = (view.zoom / 1.25).clamp(0.3, 4.0);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.mermaid_tool_button(
+                                    ("mermaid-zoom-reset", block_ix),
+                                    format!("{}%", (zoom * 100.0).round() as i32),
+                                    false,
+                                    cx,
+                                    move |this, cx| {
+                                        let view = this.mermaid_views.entry(block_ix).or_default();
+                                        view.zoom = 1.0;
+                                        view.pan_x = 0.0;
+                                        view.pan_y = 0.0;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.mermaid_tool_button(
+                                    ("mermaid-zoom-in", block_ix),
+                                    "+",
+                                    false,
+                                    cx,
+                                    move |this, cx| {
+                                        let view = this.mermaid_views.entry(block_ix).or_default();
+                                        view.zoom = (view.zoom * 1.25).clamp(0.3, 4.0);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.mermaid_tool_button(
+                                    ("mermaid-wheel-zoom", block_ix),
+                                    "滚轮",
+                                    view.wheel_zoom,
+                                    cx,
+                                    move |this, cx| {
+                                        let view = this.mermaid_views.entry(block_ix).or_default();
+                                        view.wheel_zoom = !view.wheel_zoom;
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                    body = body.child(zone);
                 }
 
                 if mermaid.is_some() {
@@ -3121,6 +3379,281 @@ impl MarkdownEditor {
             .child(label)
     }
 
+    /// 在表格 `at` 位置插入一行（行间加号与拖动共用）。
+    fn insert_table_row_at(&mut self, block_ix: usize, at: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.doc.blocks.get(block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { model, .. } = block.kind {
+            let mut model = model;
+            model.insert_row(at);
+            if self.doc.update_table_block(block_ix, &model) {
+                self.emit_changed(cx);
+            }
+        }
+    }
+
+    /// 在表格 `at` 位置插入一列。
+    fn insert_table_col_at(&mut self, block_ix: usize, at: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.doc.blocks.get(block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { model, .. } = block.kind {
+            let mut model = model;
+            model.insert_col(at);
+            if self.doc.update_table_block(block_ix, &model) {
+                self.emit_changed(cx);
+            }
+        }
+    }
+
+    /// 拖动时更新落点（行/列被指针掠过时高亮）。
+    fn set_table_drag_target(
+        &mut self,
+        block_ix: usize,
+        axis: TableDragAxis,
+        target: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.table_drag.as_mut() else {
+            return;
+        };
+        if drag.block_ix == block_ix && drag.axis == axis && drag.target != target {
+            drag.target = target;
+            cx.notify();
+        }
+    }
+
+    /// 松手完成行/列重排，写回 Markdown 源码。
+    fn finish_table_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.table_drag.take() else {
+            return;
+        };
+        if drag.from == drag.target {
+            return;
+        }
+        let Some(block) = self.doc.blocks.get(drag.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { model, .. } = block.kind {
+            let mut model = model;
+            match drag.axis {
+                TableDragAxis::Row => model.move_row(drag.from, drag.target),
+                TableDragAxis::Col => model.move_col(drag.from, drag.target),
+            }
+            if self.doc.update_table_block(drag.block_ix, &model) {
+                self.active_table_cell = None;
+                self.emit_changed(cx);
+            }
+        }
+    }
+
+    /// 行间插入条：悬停在两行之间时冒出加号，点击在该位置插入空行。
+    /// `at_bottom` 为真时贴在行底边（最后一行的下方插入条）。
+    fn table_row_insert_strip(
+        &self,
+        block_ix: usize,
+        row_ix: usize,
+        boundary: usize,
+        at_bottom: bool,
+        group: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let accent = self.theme.colors.accent.gpui();
+        let pill_fg = self.theme.colors.editor_bg.gpui();
+        div()
+            .id(("tbl-row-add", (block_ix << 20) ^ (row_ix << 8) ^ boundary))
+            .group(group.clone())
+            .absolute()
+            .left_0()
+            .right_0()
+            .when(at_bottom, |d| d.bottom(px(-4.0)))
+            .when(!at_bottom, |d| d.top(px(-4.0)))
+            .h(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent.opacity(0.14)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.insert_table_row_at(block_ix, boundary, cx);
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded(px(6.0))
+                    .bg(accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.0)
+                    .group_hover(group, move |s| s.opacity(1.0))
+                    .child(ui_icon(UiIcon::Plus, 9.0, pill_fg)),
+            )
+            .into_any_element()
+    }
+
+    /// 列间插入条：贴在单元格左/右边缘，悬停时冒出加号，点击在该位置插入空列。
+    fn table_col_insert_strip(
+        &self,
+        block_ix: usize,
+        id_seed: usize,
+        at: usize,
+        on_left: bool,
+        group: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let accent = self.theme.colors.accent.gpui();
+        div()
+            .id(("tbl-col-add", id_seed))
+            .group(group.clone())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(7.0))
+            .when(on_left, |d| d.left_0())
+            .when(!on_left, |d| d.right_0())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent.opacity(0.14)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.insert_table_col_at(block_ix, at, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(accent)
+                    .opacity(0.0)
+                    .group_hover(group, move |s| s.opacity(1.0))
+                    .child("+"),
+            )
+            .into_any_element()
+    }
+
+    /// 行拖动把手：悬停该行时出现在左侧内边距里，按住可拖动排序。
+    fn table_row_grip(
+        &self,
+        block_ix: usize,
+        row_ix: usize,
+        group: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id(("tbl-row-grip", (block_ix << 16) ^ row_ix))
+            .absolute()
+            .left(px(1.0))
+            .top_0()
+            .bottom_0()
+            .w(px(9.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(group, |s| s.opacity(1.0))
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.table_drag = Some(TableDrag {
+                        block_ix,
+                        axis: TableDragAxis::Row,
+                        from: row_ix,
+                        target: row_ix,
+                    });
+                    this.link_click_consumed = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child("⠿"),
+            )
+            .into_any_element()
+    }
+
+    /// 列拖动把手：悬停表头时出现在左上角，按住可拖动换列。
+    fn table_col_grip(
+        &self,
+        block_ix: usize,
+        col_ix: usize,
+        group: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id(("tbl-col-grip", (block_ix << 16) ^ col_ix))
+            .absolute()
+            .left(px(2.0))
+            .top(px(2.0))
+            .w(px(10.0))
+            .h(px(12.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(group, |s| s.opacity(1.0))
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.table_drag = Some(TableDrag {
+                        block_ix,
+                        axis: TableDragAxis::Col,
+                        from: col_ix,
+                        target: col_ix,
+                    });
+                    this.link_click_consumed = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child("⠿"),
+            )
+            .into_any_element()
+    }
+
+    /// Mermaid 图表右上角的小按钮（缩放/复位/滚轮开关）。
+    fn mermaid_tool_button(
+        &self,
+        id: (&'static str, usize),
+        label: impl Into<SharedString>,
+        active: bool,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let bg = self.theme.colors.code_bg.gpui();
+        let accent = self.theme.colors.accent.gpui();
+        let accent_soft = self.theme.colors.accent_soft.gpui();
+        let muted = self.theme.colors.text_muted.gpui();
+        let primary = self.theme.colors.text_primary.gpui();
+        div()
+            .id(id)
+            .px_1p5()
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(self.theme.colors.border_subtle.gpui())
+            .bg(if active { accent_soft } else { bg })
+            .text_color(if active { accent } else { muted })
+            .text_xs()
+            .cursor_pointer()
+            .hover(move |s| s.text_color(primary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label.into())
+    }
+
     fn render_visual_table(
         &self,
         block_ix: usize,
@@ -3188,6 +3721,7 @@ impl MarkdownEditor {
         let mut header_row = div()
             .w_full()
             .min_w_0()
+            .relative()
             .flex()
             .flex_row()
             .bg(header_bg)
@@ -3250,30 +3784,81 @@ impl MarkdownEditor {
                 )
             };
 
-            let cell_box = div()
+            // 列拖动落点：指针扫过哪一列，就把被拖的列放到那一列的位置。
+            let col_drop_target = self.table_drag.is_some_and(|d| {
+                d.block_ix == block_ix
+                    && d.axis == TableDragAxis::Col
+                    && d.target == col_ix
+                    && d.from != col_ix
+            });
+            let cell_group: SharedString = format!("tbl-hdr-{block_ix}-{col_ix}").into();
+            let strip_seed = (block_ix << 20) ^ (col_ix << 4);
+
+            let mut cell_box = div()
                 .id(("tbl-hdr-cell", (block_ix << 10) ^ col_ix))
+                .group(cell_group.clone())
+                .relative()
                 .flex()
                 .flex_col()
                 .px_3()
                 .py_2()
                 .overflow_hidden()
                 .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                .when(col_drop_target, |d| d.bg(accent.opacity(0.14)))
                 .cursor_text()
                 .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.35)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let _ = start_byte;
-                        // 修饰键+点击是链接跳转手势，不进入单元格编辑。
-                        if link_modifier_held(&event.modifiers) {
-                            return;
-                        }
-                        this.focus_table_cell(cell_id, window, cx);
+                        this.table_drag = None;
+                        this.link_click_consumed = false;
                     }),
                 )
-                .child(cell_body);
-            let cell_box = size_table_cell(
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    this.set_table_drag_target(block_ix, TableDragAxis::Col, col_ix, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this
+                            .table_drag
+                            .is_some_and(|d| d.block_ix == block_ix && d.axis == TableDragAxis::Col)
+                        {
+                            this.finish_table_drag(cx);
+                        }
+                    }),
+                )
+                // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.link_click_consumed {
+                        this.link_click_consumed = false;
+                        return;
+                    }
+                    this.focus_table_cell(cell_id, window, cx);
+                }))
+                .child(cell_body)
+                .child(self.table_col_grip(block_ix, col_ix, cell_group.clone(), cx))
+                .when(col_ix == 0, |d| {
+                    d.child(self.table_col_insert_strip(
+                        block_ix,
+                        strip_seed,
+                        0,
+                        true,
+                        format!("tbl-col-add-g{strip_seed}").into(),
+                        cx,
+                    ))
+                })
+                .child(self.table_col_insert_strip(
+                    block_ix,
+                    strip_seed ^ 1,
+                    col_ix + 1,
+                    false,
+                    format!("tbl-col-add-g{}", strip_seed ^ 1).into(),
+                    cx,
+                ));
+            cell_box = size_table_cell(
                 cell_box,
                 col_widths[col_ix],
                 total_est,
@@ -3281,11 +3866,33 @@ impl MarkdownEditor {
             );
             header_row = header_row.child(cell_box);
         }
+        // 表头下沿的插入条：在数据行最前面插入一行。
+        let header_row = header_row.child(self.table_row_insert_strip(
+            block_ix,
+            0,
+            0,
+            false,
+            format!("tbl-row-add-g{block_ix}-head").into(),
+            cx,
+        ));
         table_grid = table_grid.child(header_row);
 
         // Body rows
         for (row_ix, row) in model.rows.iter().enumerate() {
+            let row_group: SharedString = format!("tbl-row-{block_ix}-{row_ix}").into();
+            let dragging_this = self.table_drag.is_some_and(|d| {
+                d.block_ix == block_ix && d.axis == TableDragAxis::Row && d.from == row_ix
+            });
+            let row_drop_target = self.table_drag.is_some_and(|d| {
+                d.block_ix == block_ix
+                    && d.axis == TableDragAxis::Row
+                    && d.target == row_ix
+                    && d.from != row_ix
+            });
             let mut r = div()
+                .id(("tbl-row", (block_ix << 16) ^ (row_ix << 2)))
+                .group(row_group.clone())
+                .relative()
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -3293,7 +3900,23 @@ impl MarkdownEditor {
                 .when(row_ix % 2 == 1, |d| d.bg(stripe_bg))
                 .when(row_ix + 1 < model.rows.len(), |d| {
                     d.border_b_1().border_color(border)
-                });
+                })
+                .when(dragging_this, |d| d.opacity(0.45))
+                .when(row_drop_target, |d| d.bg(accent.opacity(0.14)))
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    this.set_table_drag_target(block_ix, TableDragAxis::Row, row_ix, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this
+                            .table_drag
+                            .is_some_and(|d| d.block_ix == block_ix && d.axis == TableDragAxis::Row)
+                        {
+                            this.finish_table_drag(cx);
+                        }
+                    }),
+                );
             for col_ix in 0..cols {
                 let cell = row.get(col_ix).cloned().unwrap_or_default();
                 let align = model
@@ -3351,35 +3974,106 @@ impl MarkdownEditor {
                     )
                 };
 
-                let cell_box = div()
+                let col_drop_target = self.table_drag.is_some_and(|d| {
+                    d.block_ix == block_ix
+                        && d.axis == TableDragAxis::Col
+                        && d.target == col_ix
+                        && d.from != col_ix
+                });
+                let cell_group: SharedString =
+                    format!("tbl-cell-{block_ix}-{row_ix}-{col_ix}").into();
+                let strip_seed = (block_ix << 20) ^ ((row_ix + 1) << 10) ^ (col_ix << 4);
+
+                let mut cell_box = div()
                     .id(("tbl-cell-box", unique_ix))
+                    .group(cell_group)
+                    .relative()
                     .flex()
                     .flex_col()
                     .px_3()
                     .py_2()
                     .overflow_hidden()
                     .when(col_ix > 0, |d| d.border_l_1().border_color(border))
+                    .when(col_drop_target, |d| d.bg(accent.opacity(0.14)))
                     .cursor_text()
                     .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.28)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            // 修饰键+点击是链接跳转手势，不进入单元格编辑。
-                            if link_modifier_held(&event.modifiers) {
-                                return;
-                            }
-                            this.focus_table_cell(cell_id, window, cx);
+                            this.table_drag = None;
+                            this.link_click_consumed = false;
                         }),
                     )
-                    .child(cell_body);
-                let cell_box = size_table_cell(
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        this.set_table_drag_target(block_ix, TableDragAxis::Col, col_ix, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.table_drag.is_some_and(|d| {
+                                d.block_ix == block_ix && d.axis == TableDragAxis::Col
+                            }) {
+                                this.finish_table_drag(cx);
+                            }
+                        }),
+                    )
+                    // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.link_click_consumed {
+                            this.link_click_consumed = false;
+                            return;
+                        }
+                        this.focus_table_cell(cell_id, window, cx);
+                    }))
+                    .child(cell_body)
+                    .when(col_ix == 0, |d| {
+                        d.child(self.table_col_insert_strip(
+                            block_ix,
+                            strip_seed,
+                            0,
+                            true,
+                            format!("tbl-col-add-g{strip_seed}").into(),
+                            cx,
+                        ))
+                    })
+                    .child(self.table_col_insert_strip(
+                        block_ix,
+                        strip_seed ^ 1,
+                        col_ix + 1,
+                        false,
+                        format!("tbl-col-add-g{}", strip_seed ^ 1).into(),
+                        cx,
+                    ));
+                cell_box = size_table_cell(
                     cell_box,
                     col_widths[col_ix],
                     total_est,
                     use_horizontal_scroll,
                 );
                 r = r.child(cell_box);
+            }
+            // 左侧拖动把手 + 行间插入条（拖动把手在单元格之后，才能盖在内容上方）。
+            r = r
+                .child(self.table_row_grip(block_ix, row_ix, row_group.clone(), cx))
+                .child(self.table_row_insert_strip(
+                    block_ix,
+                    row_ix + 1,
+                    row_ix,
+                    false,
+                    format!("tbl-row-add-g{block_ix}-{row_ix}").into(),
+                    cx,
+                ));
+            if row_ix + 1 == model.rows.len() {
+                // 最后一行下方也能插入新行。
+                r = r.child(self.table_row_insert_strip(
+                    block_ix,
+                    row_ix + 2,
+                    row_ix + 1,
+                    true,
+                    format!("tbl-row-add-g{block_ix}-{row_ix}-tail").into(),
+                    cx,
+                ));
             }
             table_grid = table_grid.child(r);
         }
@@ -4295,7 +4989,7 @@ impl Render for MarkdownEditor {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
             .child(
                 div()

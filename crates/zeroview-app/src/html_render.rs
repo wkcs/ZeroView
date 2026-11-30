@@ -149,6 +149,8 @@ pub fn render_inline_markup_text(
                     on_link(u, cx);
                 }
             })
+            // 悬停字符变化时重绘，链接上的手型光标才能及时出现/消失。
+            .on_hover(|_, _, window, _| window.refresh())
             .into_any_element(),
         _ => styled.into_any_element(),
     };
