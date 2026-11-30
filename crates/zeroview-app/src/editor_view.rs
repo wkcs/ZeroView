@@ -1,5 +1,5 @@
 use crate::actions::*;
-use crate::html_render::{HtmlRenderer, render_inline_markup_text};
+use crate::html_render::{HtmlRenderer, LinkClickHandler, render_inline_markup_text};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{fast_local_img, local_image_size};
 use crate::math_render::{MathElement, math_serif_font};
@@ -450,6 +450,8 @@ pub struct MarkdownEditor {
     last_mouse_pos: Option<Point<Pixels>>,
     /// 是否处于“按住跳转修饰键 + 悬停在链接上”的状态（决定手型光标）。
     link_cursor_active: bool,
+    /// 跳转修饰键当前是否按住：表格/HTML 里的链接只在按住时才可点击。
+    link_modifier_down: bool,
     pub line_records: Rc<RefCell<Vec<LineLayoutRecord>>>,
     pub find_matches: Vec<FindMatch>,
     pub active_find_idx: Option<usize>,
@@ -501,6 +503,7 @@ impl MarkdownEditor {
             preferred_x: None,
             last_mouse_pos: None,
             link_cursor_active: false,
+            link_modifier_down: false,
             line_records: Rc::new(RefCell::new(Vec::new())),
             find_matches: Vec::new(),
             active_find_idx: None,
@@ -1664,18 +1667,33 @@ impl MarkdownEditor {
     }
 
     /// 按住跳转修饰键并悬停在链接上时，光标切换为手型；松开或移开恢复文本光标。
+    /// 修饰键状态同时用于表格/HTML 内链接的可点击区域开关。
     fn refresh_link_cursor(
         &mut self,
         position: Option<Point<Pixels>>,
         modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
-        let active = link_modifier_held(modifiers)
-            && position.is_some_and(|pos| self.link_at_point(pos).is_some());
-        if active != self.link_cursor_active {
+        let modifier_down = link_modifier_held(modifiers);
+        let active = modifier_down && position.is_some_and(|pos| self.link_at_point(pos).is_some());
+        if modifier_down != self.link_modifier_down || active != self.link_cursor_active {
+            self.link_modifier_down = modifier_down;
             self.link_cursor_active = active;
             cx.notify();
         }
+    }
+
+    /// 构造链接跳转回调：表格与 HTML 预览里的链接统一走 `activate_link`。
+    fn link_click_handler(&self, cx: &Context<Self>) -> Option<LinkClickHandler> {
+        if !self.link_modifier_down {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        Some(std::rc::Rc::new(move |url: &str, app: &mut App| {
+            if let Some(entity) = weak.upgrade() {
+                let _ = entity.update(app, |this, cx| this.activate_link(url, cx));
+            }
+        }))
     }
 
     fn on_modifiers_changed(
@@ -1691,6 +1709,11 @@ impl MarkdownEditor {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.last_mouse_pos = Some(event.position);
         self.refresh_link_cursor(Some(event.position), &event.modifiers, cx);
+        // 表格/HTML 里的链接由 InteractiveText 在重绘时判定悬停，
+        // 按住跳转修饰键移动鼠标时主动重绘，手型光标才能跟上指针。
+        if self.link_modifier_down {
+            cx.notify();
+        }
         if self.handle_scrollbar_drag_move(event.position.y, cx) {
             return;
         }
@@ -2877,6 +2900,7 @@ impl MarkdownEditor {
                                     this.toggled_html_details.remove(&key);
                                 }
                             },
+                            self.link_click_handler(cx),
                         );
                         let start_byte = block.range.start;
                         div()
@@ -3100,6 +3124,8 @@ impl MarkdownEditor {
         let body_font = self.body_font();
         let mono_font = self.mono_font();
         let italic_body_font = crate::fonts::italic_font(&cx.text_system(), &body_font);
+        // 只有按住跳转修饰键时，单元格内的链接才可点击（否则保持普通文本）。
+        let on_link = self.link_click_handler(cx);
         let cols = model.col_count().max(1);
 
         let mut col_widths = Vec::with_capacity(cols);
@@ -3206,6 +3232,7 @@ impl MarkdownEditor {
                     text_primary,
                     &self.theme,
                     html_align,
+                    on_link.clone(),
                 )
             };
 
@@ -3221,9 +3248,13 @@ impl MarkdownEditor {
                 .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.35)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let _ = start_byte;
+                        // 修饰键+点击是链接跳转手势，不进入单元格编辑。
+                        if link_modifier_held(&event.modifiers) {
+                            return;
+                        }
                         this.focus_table_cell(cell_id, window, cx);
                     }),
                 )
@@ -3302,6 +3333,7 @@ impl MarkdownEditor {
                         text_primary,
                         &self.theme,
                         html_align,
+                        on_link.clone(),
                     )
                 };
 
@@ -3317,8 +3349,12 @@ impl MarkdownEditor {
                     .hover(|s| s.bg(self.theme.colors.accent_soft.gpui().opacity(0.28)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            // 修饰键+点击是链接跳转手势，不进入单元格编辑。
+                            if link_modifier_held(&event.modifiers) {
+                                return;
+                            }
                             this.focus_table_cell(cell_id, window, cx);
                         }),
                     )

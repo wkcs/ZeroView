@@ -16,6 +16,9 @@ use zeroview_core::{HtmlAlign, HtmlNode, ProjectedLine, Selection, parse_html_no
 use zeroview_export::resolve_image_path;
 use zeroview_theme::Theme;
 
+/// 链接点击回调：由编辑器注入，统一处理锚点/相对路径/外链跳转。
+pub type LinkClickHandler = std::rc::Rc<dyn Fn(&str, &mut App)>;
+
 /// Renders a single-line or table-cell Markdown/HTML inline snippet cleanly using GPUI `StyledText`/`InteractiveText`.
 pub fn render_inline_markup_text(
     id_base: (&'static str, usize),
@@ -28,6 +31,7 @@ pub fn render_inline_markup_text(
     text_color: Hsla,
     theme: &Theme,
     align: HtmlAlign,
+    on_link: Option<LinkClickHandler>,
 ) -> AnyElement {
     let projected = ProjectedLine::project_with_mode(
         raw,
@@ -136,18 +140,17 @@ pub fn render_inline_markup_text(
         });
     }
     let styled = StyledText::new(text).with_runs(runs);
-    let inner: AnyElement = if clickable_ranges.is_empty() {
-        styled.into_any_element()
-    } else {
-        InteractiveText::new(id_base, styled)
+    let inner: AnyElement = match on_link {
+        Some(on_link) if !clickable_ranges.is_empty() => InteractiveText::new(id_base, styled)
             .on_click(clickable_ranges, move |ix, _, cx| {
-                if let Some(u) = urls.get(ix) {
-                    if !u.is_empty() {
-                        cx.open_url(u);
-                    }
+                if let Some(u) = urls.get(ix)
+                    && !u.is_empty()
+                {
+                    on_link(u, cx);
                 }
             })
-            .into_any_element()
+            .into_any_element(),
+        _ => styled.into_any_element(),
     };
 
     div()
@@ -182,6 +185,8 @@ pub struct HtmlRenderer<'a> {
     detail_seq: usize,
     toggled_details: &'a HashSet<u64>,
     on_toggle_details: std::rc::Rc<dyn Fn(u64, &mut App) + 'static>,
+    /// 仅在按住跳转修饰键时由编辑器注入，未注入时链接不可点击。
+    on_link: Option<LinkClickHandler>,
 }
 
 impl<'a> HtmlRenderer<'a> {
@@ -199,6 +204,7 @@ impl<'a> HtmlRenderer<'a> {
         toggled_details: &'a HashSet<u64>,
         cx: &Context<V>,
         on_toggle: impl Fn(&mut V, u64) + 'static,
+        on_link: Option<LinkClickHandler>,
     ) -> AnyElement {
         let nodes = parse_html_nodes(raw);
         Self::render_block_nodes(
@@ -214,6 +220,7 @@ impl<'a> HtmlRenderer<'a> {
             toggled_details,
             cx,
             on_toggle,
+            on_link,
         )
     }
 
@@ -230,6 +237,7 @@ impl<'a> HtmlRenderer<'a> {
         toggled_details: &'a HashSet<u64>,
         cx: &Context<V>,
         on_toggle: impl Fn(&mut V, u64) + 'static,
+        on_link: Option<LinkClickHandler>,
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let toggle_rc: std::rc::Rc<dyn Fn(u64, &mut App)> = std::rc::Rc::new(move |key, app| {
@@ -254,6 +262,7 @@ impl<'a> HtmlRenderer<'a> {
             detail_seq: 0,
             toggled_details,
             on_toggle_details: toggle_rc,
+            on_link,
         };
         let rendered = renderer.render_children(nodes, HtmlAlign::Default);
         if rendered.is_empty() {
@@ -448,6 +457,7 @@ impl<'a> HtmlRenderer<'a> {
                     self.theme.colors.quote_text.gpui(),
                     self.theme,
                     align,
+                    self.on_link.clone(),
                 );
                 out.push(
                     div()
@@ -479,6 +489,7 @@ impl<'a> HtmlRenderer<'a> {
                     self.theme.colors.text_primary.gpui(),
                     self.theme,
                     HtmlAlign::Default,
+                    self.on_link.clone(),
                 );
                 out.push(
                     div()
@@ -701,6 +712,7 @@ impl<'a> HtmlRenderer<'a> {
             color,
             self.theme,
             align,
+            self.on_link.clone(),
         );
         div()
             .w_full()
@@ -1863,18 +1875,19 @@ impl<'a> HtmlRenderer<'a> {
         let shared_text: SharedString = text.into();
         let styled = StyledText::new(shared_text).with_runs(runs);
         let el_id = self.next_id();
-        let inner: AnyElement = if clickable_ranges.is_empty() {
-            styled.into_any_element()
-        } else {
-            InteractiveText::new(("html-inline", el_id), styled)
-                .on_click(clickable_ranges, move |ix, _, cx| {
-                    if let Some(url) = urls.get(ix) {
-                        if !url.is_empty() {
-                            cx.open_url(url);
+        let inner: AnyElement = match self.on_link.clone() {
+            Some(on_link) if !clickable_ranges.is_empty() => {
+                InteractiveText::new(("html-inline", el_id), styled)
+                    .on_click(clickable_ranges, move |ix, _, cx| {
+                        if let Some(url) = urls.get(ix)
+                            && !url.is_empty()
+                        {
+                            on_link(url, cx);
                         }
-                    }
-                })
-                .into_any_element()
+                    })
+                    .into_any_element()
+            }
+            _ => styled.into_any_element(),
         };
 
         Some(
