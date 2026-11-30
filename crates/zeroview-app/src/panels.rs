@@ -297,17 +297,21 @@ impl ZeroViewApp {
                         let path_ctx = path.clone();
                         div()
                             .id(("doc-tab", ix))
+                            // 光标悬停在标签上时显示关闭按钮（VS Code 行为）。
+                            .group("doc-tab")
                             .h(ui_scale::metric(25.0))
                             // 标签宽度上限避免超长文件名吃掉整条标签栏，
                             // 下限与可收缩内容让标签多时先变窄、再横向滚动。
                             .min_w(px(88.0))
                             .max_w(px(220.0))
-                            .px_3()
+                            .pl(ui_scale::metric(10.0))
+                            // 右侧只留一点内边距，让关闭按钮贴近标签右缘。
+                            .pr(ui_scale::metric(3.0))
                             .rounded_t(px(4.0))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
+                            .gap(ui_scale::metric(4.0))
                             .overflow_hidden()
                             .text_xs()
                             .bg(if is_active {
@@ -346,35 +350,19 @@ impl ZeroViewApp {
                                 this.switch_tab(ix, window, cx);
                             }))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .min_w_0()
-                                    .gap(px(5.0))
-                                    .child(
-                                        // 标题过长时以省略号截断，随标签宽度收缩。
-                                        div()
-                                            .min_w_0()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(title),
-                                    )
-                                    // 未保存修改用小圆点标识，保存后自动消失。
-                                    .when(dirty, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(c.accent.gpui()),
-                                        )
-                                    }),
+                                // 标题：flex_1 + min_w_0 才能让省略号真正生效；
+                                // truncate 额外带上 overflow_hidden，标签收缩时
+                                // 文字会被硬裁剪，不会盖到右侧的关闭按钮上。
+                                div().flex_1().min_w_0().truncate().child(title),
                             )
                             .child(
+                                // 关闭/未保存指示区，借鉴 VS Code：
+                                // 未改动 → 悬停标签显示 X；有改动 → 固定显示圆点，
+                                // 悬停圆点再换成 X。点击都执行关闭。
                                 div()
                                     .id(("tab-close", ix))
+                                    .group("tab-indicator")
+                                    .relative()
                                     .flex_shrink_0()
                                     .w(ui_scale::metric(16.0))
                                     .h(ui_scale::metric(16.0))
@@ -382,11 +370,52 @@ impl ZeroViewApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .cursor_pointer()
                                     .hover(|s| s.bg(c.border_subtle.gpui()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.close_tab(ix, window, cx);
                                     }))
-                                    .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
+                                    .when(dirty, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(c.accent.gpui())
+                                                .group_hover("tab-indicator", |s| s.opacity(0.0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .w_full()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .opacity(0.0)
+                                                .group_hover("tab-indicator", |s| s.opacity(1.0))
+                                                .child(ui_icon(
+                                                    UiIcon::Close,
+                                                    10.5,
+                                                    c.text_muted.gpui(),
+                                                )),
+                                        )
+                                    })
+                                    .when(!dirty, |d| {
+                                        d.child(
+                                            div()
+                                                .opacity(0.0)
+                                                .group_hover("doc-tab", |s| s.opacity(1.0))
+                                                .child(ui_icon(
+                                                    UiIcon::Close,
+                                                    10.5,
+                                                    c.text_muted.gpui(),
+                                                )),
+                                        )
+                                    }),
                             )
                     })),
             )

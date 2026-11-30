@@ -322,4 +322,53 @@ mod tests {
         assert_eq!(readme.title(), "README.md");
         assert!(readme.path.is_none());
     }
+
+    #[test]
+    fn dirty_flag_clears_when_content_reverts_to_saved() {
+        let mut doc = Document::new(1, "first\nsecond", None);
+        assert!(!doc.dirty);
+
+        // 追加后撤销回保存点，不再算未保存；重做后又算未保存。
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("!");
+        assert!(doc.dirty);
+        assert!(doc.undo());
+        assert!(!doc.dirty);
+        assert!(doc.redo());
+        assert!(doc.dirty);
+
+        // 手动敲一个字再删掉，同样回到保存点。
+        doc.undo();
+        doc.set_cursor(0, false);
+        doc.insert_text("x");
+        assert!(doc.dirty);
+        doc.set_cursor(0, false);
+        doc.delete_forward();
+        assert!(!doc.dirty);
+    }
+
+    #[test]
+    fn saving_moves_the_dirty_baseline() {
+        let dir = std::env::temp_dir().join(format!("zeroview-dirty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dirty.md");
+        std::fs::write(&path, "hello").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        assert!(!doc.dirty);
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text(" world");
+        assert!(doc.dirty);
+
+        doc.save().unwrap();
+        assert!(!doc.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
+
+        // 保存后再撤销回上一次内容，依然算未保存。
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello");
+        assert!(doc.dirty);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

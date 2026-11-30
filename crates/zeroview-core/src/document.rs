@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 /// 每次按键都跑会让输入明显掉帧，因此改为节流刷新。
 const STATS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
+/// 回退检测的文档体积上限：同长度替换（覆盖输入、表格改字）每次编辑都会
+/// 触发哈希比对，超大文档上不值得为了圆点精确到每一笔而拖慢输入，
+/// 超过这个体积直接按“有改动”处理。
+const DIRTY_CHECK_MAX_BYTES: usize = 512 * 1024;
+
 /// 一次编辑需要重新解析的块区间及其覆盖的行范围。
 #[derive(Clone, Copy, Debug)]
 struct ReparseRegion {
@@ -26,6 +31,19 @@ struct ReparseRegion {
 fn shift_range(range: &Range<usize>, delta: isize) -> Range<usize> {
     let shift = |v: usize| (v as isize + delta).max(0) as usize;
     shift(range.start)..shift(range.end)
+}
+
+/// 缓冲区内容的 FNV-1a 哈希，用于判断编辑是否已完全回退到保存点。
+/// 直接在 rope 分块上计算，避免为了比较再拼一份完整字符串。
+fn content_hash(buffer: &TextBuffer) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in buffer.rope().chunks() {
+        for &byte in chunk.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 fn shift_range_opt(range: &Option<Range<usize>>, delta: isize) -> Option<Range<usize>> {
@@ -118,6 +136,9 @@ pub struct Document {
     pub selection: Selection,
     pub selection_reversed: bool,
     pub dirty: bool,
+    /// 上次保存（或打开）时的内容快照：长度 + 哈希，用来判断是否已完全回退。
+    saved_len: usize,
+    saved_hash: u64,
     pub view_mode: ViewMode,
     pub blocks: Vec<MarkdownBlock>,
     pub outline: Vec<OutlineItem>,
@@ -132,6 +153,8 @@ impl Document {
         let blocks = parse_blocks(&buffer);
         let outline = extract_outline(&blocks);
         let stats = compute_stats_buffer(&buffer);
+        let saved_len = buffer.len_bytes();
+        let saved_hash = content_hash(&buffer);
         Self {
             id,
             path,
@@ -140,6 +163,8 @@ impl Document {
             selection: Selection::collapsed(0),
             selection_reversed: false,
             dirty: false,
+            saved_len,
+            saved_hash,
             view_mode: ViewMode::LivePreview,
             blocks,
             outline,
@@ -175,8 +200,28 @@ impl Document {
             }
         }
         fs::write(path, self.buffer.text())?;
-        self.dirty = false;
+        self.mark_saved();
         Ok(())
+    }
+
+    /// 记录当前内容为已保存状态（写完盘或刚打开文件时调用）。
+    fn mark_saved(&mut self) {
+        self.saved_len = self.buffer.len_bytes();
+        self.saved_hash = content_hash(&self.buffer);
+        self.dirty = false;
+    }
+
+    /// 内容变化后刷新未保存标记。
+    /// 长度先回到保存点的长度时再比对哈希，能识别「全部改回原样」的情形
+    /// （逐字删回、撤销/重做回到保存点都不再算未保存）。
+    fn mark_modified(&mut self) {
+        self.dirty = true;
+        if self.saved_len == self.buffer.len_bytes()
+            && self.saved_len <= DIRTY_CHECK_MAX_BYTES
+            && content_hash(&self.buffer) == self.saved_hash
+        {
+            self.dirty = false;
+        }
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
@@ -338,7 +383,7 @@ impl Document {
             .apply_edit(range, &normalized, self.selection.clone(), coalesce);
         self.selection = after;
         self.selection_reversed = false;
-        self.dirty = true;
+        self.mark_modified();
         match region {
             Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
             None => self.reparse(),
@@ -407,7 +452,7 @@ impl Document {
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
-            self.dirty = true;
+            self.mark_modified();
             self.reparse();
             true
         } else {
@@ -419,7 +464,7 @@ impl Document {
         if let Some(sel) = self.buffer.redo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
-            self.dirty = true;
+            self.mark_modified();
             self.reparse();
             true
         } else {
@@ -539,7 +584,7 @@ impl Document {
             self.buffer
                 .apply_edit(cb_range, replacement, saved_sel.clone(), CoalesceKind::None);
             self.selection = saved_sel;
-            self.dirty = true;
+            self.mark_modified();
             self.reparse();
             true
         } else {
@@ -558,7 +603,7 @@ impl Document {
             self.buffer
                 .apply_edit(pos..pos, &insert, saved, CoalesceKind::None);
             self.selection = Selection::collapsed(pos + mlen);
-            self.dirty = true;
+            self.mark_modified();
             self.reparse();
             return;
         }
@@ -575,7 +620,7 @@ impl Document {
                 CoalesceKind::None,
             );
             self.selection = Selection::new(range.start, new_end);
-            self.dirty = true;
+            self.mark_modified();
             self.reparse();
             return;
         }
@@ -595,7 +640,7 @@ impl Document {
                     CoalesceKind::None,
                 );
                 self.selection = Selection::new(new_start, new_end);
-                self.dirty = true;
+                self.mark_modified();
                 self.reparse();
                 return;
             }
@@ -607,7 +652,7 @@ impl Document {
         self.buffer
             .apply_edit(range, &wrapped, self.selection.clone(), CoalesceKind::None);
         self.selection = Selection::new(new_start, new_end);
-        self.dirty = true;
+        self.mark_modified();
         self.reparse();
     }
 
@@ -625,7 +670,7 @@ impl Document {
         self.buffer
             .apply_edit(range, &snippet, self.selection.clone(), CoalesceKind::None);
         self.selection = Selection::new(url_start, url_end);
-        self.dirty = true;
+        self.mark_modified();
         self.reparse();
     }
 
