@@ -7,7 +7,7 @@ use crate::table_edit::TableModel;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// 字数统计的最短刷新间隔。3MB 级别的文档全量统计约 8~10ms，
 /// 每次按键都跑会让输入明显掉帧，因此改为节流刷新。
@@ -127,6 +127,34 @@ pub enum ViewMode {
     Source,
 }
 
+/// 磁盘文件的版本标识：修改时间 + 长度。外部修改靠它判断，
+/// 版本没变就不必把整个文件读进内存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    fs::metadata(path).ok().map(|meta| DiskStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+/// 外部修改检测的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    /// 未命名文档，没有可追随的磁盘文件。
+    NoFile,
+    /// 磁盘内容与当前文档一致，或文件暂不可读。
+    Unchanged,
+    /// 已用磁盘内容替换当前文档。
+    Reloaded,
+    /// 磁盘内容已变化，但本地有未保存修改，保留本地内容。
+    Conflict,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: u64,
@@ -139,6 +167,8 @@ pub struct Document {
     /// 上次保存（或打开）时的内容快照：长度 + 哈希，用来判断是否已完全回退。
     saved_len: usize,
     saved_hash: u64,
+    /// 上次读写磁盘时的文件版本，用来检测外部修改。
+    disk_stamp: Option<DiskStamp>,
     pub view_mode: ViewMode,
     pub blocks: Vec<MarkdownBlock>,
     pub outline: Vec<OutlineItem>,
@@ -165,6 +195,7 @@ impl Document {
             dirty: false,
             saved_len,
             saved_hash,
+            disk_stamp: None,
             view_mode: ViewMode::LivePreview,
             blocks,
             outline,
@@ -184,7 +215,9 @@ impl Document {
         let decoded = decode_markdown_bytes(&bytes);
         // Normalize CRLF -> LF internally so Rope offsets and line parsing stay consistent across OSes
         let normalized = decoded.replace("\r\n", "\n");
-        Ok(Self::new(id, &normalized, Some(path.to_path_buf())))
+        let mut doc = Self::new(id, &normalized, Some(path.to_path_buf()));
+        doc.disk_stamp = disk_stamp(path);
+        Ok(doc)
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
@@ -200,8 +233,54 @@ impl Document {
             }
         }
         fs::write(path, self.buffer.text())?;
+        // 立刻记下写入后的版本，自动保存/手动保存都不会被当成外部修改。
+        self.disk_stamp = disk_stamp(path);
         self.mark_saved();
         Ok(())
+    }
+
+    /// 检测磁盘文件是否被其他程序改写，必要时重载内容。
+    /// 本地存在未保存修改时绝不覆盖，只报告 `Conflict`。
+    pub fn reload_if_changed(&mut self) -> ReloadOutcome {
+        let Some(path) = self.path.clone() else {
+            return ReloadOutcome::NoFile;
+        };
+        let Some(stamp) = disk_stamp(&path) else {
+            // 文件被删除或暂时不可读：保留当前内容，等它重新出现。
+            return ReloadOutcome::Unchanged;
+        };
+        if self.disk_stamp == Some(stamp) {
+            return ReloadOutcome::Unchanged;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            return ReloadOutcome::Unchanged;
+        };
+        // 先记下读取前的版本：若读取期间文件又被改写，下一轮仍能检测到。
+        self.disk_stamp = Some(stamp);
+        let decoded = decode_markdown_bytes(&bytes);
+        let normalized = decoded.replace("\r\n", "\n");
+        if normalized == self.buffer.text() {
+            // 内容其实没变（改写后原样写回、或路径刚被重命名）：只需要刷新基线。
+            self.mark_saved();
+            return ReloadOutcome::Unchanged;
+        }
+        if self.dirty {
+            return ReloadOutcome::Conflict;
+        }
+        self.replace_with_disk_content(&normalized);
+        ReloadOutcome::Reloaded
+    }
+
+    /// 用磁盘内容整体替换文档：尽可能保住光标位置，撤销历史随旧缓冲一起丢弃。
+    fn replace_with_disk_content(&mut self, text: &str) {
+        let cursor = self.selection.head;
+        self.buffer = TextBuffer::from_str(text);
+        let clamped = self.buffer.clamp_byte_to_char_boundary(cursor);
+        self.selection = Selection::collapsed(clamped);
+        self.selection_reversed = false;
+        self.mark_saved();
+        self.reparse();
+        self.refresh_stats_if_due(true);
     }
 
     /// 记录当前内容为已保存状态（写完盘或刚打开文件时调用）。

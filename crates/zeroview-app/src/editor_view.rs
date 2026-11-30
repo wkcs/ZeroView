@@ -26,7 +26,7 @@ use std::rc::Rc;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockKind, CoalesceKind, Document, FindMatch, HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock,
-    ProjectedLine, TableAlign, TableModel, ViewMode, parse_html_nodes,
+    ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode, parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
@@ -550,6 +550,20 @@ impl MarkdownEditor {
         self.config = config;
         self.table_cell_input
             .update(cx, |i, _| i.apply_theme(&theme));
+    }
+
+    /// 磁盘文件被外部修改后重载内容；指向旧内容的临时编辑态一并复位。
+    /// 重载由外层轮询驱动，这里不 emit 事件，避免在宿主自身更新中重入回调。
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) -> ReloadOutcome {
+        let outcome = self.doc.reload_if_changed();
+        if outcome == ReloadOutcome::Reloaded {
+            self.active_table_cell = None;
+            self.active_table_source = None;
+            self.active_source_block = None;
+            self.marked_range = None;
+            cx.notify();
+        }
+        outcome
     }
 
     fn commit_active_table_cell(&mut self, new_text: &str, cx: &mut Context<Self>) {

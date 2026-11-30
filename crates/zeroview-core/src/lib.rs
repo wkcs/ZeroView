@@ -10,7 +10,7 @@ pub mod stats;
 pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
-pub use document::{Document, ViewMode, format_open_error, is_cloud_provider_error};
+pub use document::{Document, ReloadOutcome, ViewMode, format_open_error, is_cloud_provider_error};
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
 pub use markdown::{
@@ -368,6 +368,42 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), "hello");
         assert!(doc.dirty);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn follows_external_file_modifications() {
+        let dir = std::env::temp_dir().join(format!("zeroview-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("external.md");
+        std::fs::write(&path, "first\n").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
+
+        // 外部改写：没有本地修改时直接跟随磁盘内容。
+        std::fs::write(&path, "second\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Reloaded);
+        assert_eq!(doc.buffer.text(), "second\n");
+        assert!(!doc.dirty);
+
+        // 自己保存写盘后不能被当成外部修改。
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("local\n");
+        doc.save().unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
+        assert!(!doc.dirty);
+
+        // 有未保存修改时保留本地内容，只报告一次冲突。
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("edit\n");
+        std::fs::write(&path, "external change\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.buffer.text().ends_with("edit\n"));
+        assert!(doc.dirty);
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
 
         std::fs::remove_dir_all(&dir).ok();
     }

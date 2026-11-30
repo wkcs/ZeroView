@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use zeroview_core::{Document, FindMatch, FindOptions, ViewMode, format_open_error};
+use zeroview_core::{Document, FindMatch, FindOptions, ReloadOutcome, ViewMode, format_open_error};
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
     pandoc_available,
@@ -404,6 +404,41 @@ impl ZeroViewApp {
         if fs_changed {
             self.workspace_tree.refresh();
             cx.notify();
+        }
+
+        // 已打开的文件被外部程序改写时同步内容（本地有未保存修改时只提示）。
+        self.sync_external_changes(cx);
+    }
+
+    /// 轮询已打开文件的磁盘版本，发现外部修改后重载。
+    /// 打开与每次保存都会记下版本，因此自动保存不会被误判成外部修改。
+    fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() || self.pending_close.is_some() {
+            return;
+        }
+        let mut reloaded: Vec<String> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
+        for tab in &self.tabs {
+            tab.update(cx, |ed, cx| match ed.reload_from_disk(cx) {
+                ReloadOutcome::Reloaded => reloaded.push(ed.doc.title()),
+                ReloadOutcome::Conflict => conflicts.push(ed.doc.title()),
+                ReloadOutcome::NoFile | ReloadOutcome::Unchanged => {}
+            });
+        }
+        if !reloaded.is_empty() {
+            if self.show_find_bar {
+                self.refresh_find(cx);
+            }
+            self.notify_toast(format!("已同步「{}」的磁盘内容", reloaded.join("、")), cx);
+        }
+        if !conflicts.is_empty() {
+            self.notify_error_toast(
+                format!(
+                    "「{}」已被外部修改，但有未保存的编辑，已保留本地版本",
+                    conflicts.join("、")
+                ),
+                cx,
+            );
         }
     }
 
