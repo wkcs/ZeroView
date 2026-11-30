@@ -2101,6 +2101,33 @@ impl ZeroViewApp {
                         false,
                         cx,
                         move |this, window, cx| this.close_tab(tab_index, window, cx),
+                    ))
+                    .child(self.menu_entry(
+                        "tab-ctx-close-others",
+                        Some(UiIcon::Close),
+                        "关闭其他标签页",
+                        "",
+                        false,
+                        cx,
+                        move |this, window, cx| this.close_other_tabs(tab_index, window, cx),
+                    ))
+                    .child(self.menu_entry(
+                        "tab-ctx-close-saved",
+                        Some(UiIcon::Check),
+                        "关闭已保存的标签页",
+                        "",
+                        false,
+                        cx,
+                        |this, window, cx| this.close_saved_tabs(window, cx),
+                    ))
+                    .child(self.menu_entry(
+                        "tab-ctx-close-all",
+                        Some(UiIcon::Trash),
+                        "关闭所有标签页",
+                        "",
+                        false,
+                        cx,
+                        |this, window, cx| this.close_all_tabs(window, cx),
                     )),
             )
             .into_any_element()
@@ -2455,6 +2482,8 @@ impl ZeroViewApp {
             } else {
                 "退出前该文档尚未保存，选择“不保存”将丢失修改。".to_string()
             }
+        } else if count > 1 {
+            format!("关闭前有 {count} 个文档尚未保存，选择“不保存”将丢失这些修改。")
         } else {
             "关闭前该文档尚未保存，选择“不保存”将丢失修改。".to_string()
         };

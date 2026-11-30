@@ -92,10 +92,11 @@ pub struct DeleteConfirm {
     pub has_dirty_tab: bool,
 }
 
-/// 关闭范围：单个标签页或整个应用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 关闭范围：单个标签页、一组标签页或整个应用。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseScope {
     Tab(usize),
+    Tabs(Vec<usize>),
     Quit,
 }
 
@@ -107,10 +108,11 @@ pub struct CloseConfirm {
 }
 
 /// 另存为成功后需要继续执行的收尾动作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SaveAfter {
     Nothing,
     CloseTab,
+    CloseTabs(Vec<usize>),
     Quit,
 }
 
@@ -506,6 +508,16 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
+        self.remove_tab_at(ix, cx);
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    /// 移除指定标签页并修正活动标签索引（不负责焦点与重绘）。
+    fn remove_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
         let closed_readme =
             self.tabs[ix].read(cx).doc.virtual_title.as_deref() == Some("README.md");
         if closed_readme && !self.config.welcome_shown {
@@ -515,11 +527,97 @@ impl ZeroViewApp {
         self.tabs.remove(ix);
         if self.tabs.is_empty() {
             self.enter_empty_state();
+        } else if ix < self.active_tab {
+            self.active_tab -= 1;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+    }
+
+    /// 一次性关闭多个标签页：按下标从后往前移除，避免索引错位。
+    fn close_tabs_now(&mut self, indices: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for &ix in sorted.iter().rev() {
+            self.remove_tab_at(ix, cx);
+        }
         self.focus_active_editor(window, cx);
         cx.notify();
+    }
+
+    /// 批量关闭：目标都干净时直接关闭，否则汇总脏文档弹窗确认。
+    fn request_close_tabs(
+        &mut self,
+        targets: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut targets: Vec<usize> = targets
+            .into_iter()
+            .filter(|ix| *ix < self.tabs.len())
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return;
+        }
+        let dirty_titles: Vec<String> = targets
+            .iter()
+            .filter(|ix| self.tabs[**ix].read(cx).doc.dirty)
+            .map(|ix| self.tabs[*ix].read(cx).doc.title())
+            .collect();
+        if dirty_titles.is_empty() {
+            self.close_tabs_now(&targets, window, cx);
+            return;
+        }
+        self.active_popover = None;
+        self.pending_close = Some(CloseConfirm {
+            scope: CloseScope::Tabs(targets),
+            titles: dirty_titles,
+        });
+        cx.notify();
+    }
+
+    /// 关闭除 `keep_ix` 之外的所有标签页。
+    pub fn close_other_tabs(
+        &mut self,
+        keep_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if keep_ix >= self.tabs.len() || self.tabs.len() <= 1 {
+            self.notify_toast("没有其他标签页可关闭", cx);
+            return;
+        }
+        let targets = (0..self.tabs.len()).filter(|&ix| ix != keep_ix).collect();
+        self.request_close_tabs(targets, window, cx);
+    }
+
+    /// 关闭所有没有未保存修改的标签页；有未保存修改的标签页保留。
+    pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.notify_toast("没有可关闭的标签页", cx);
+            return;
+        }
+        let targets: Vec<usize> = (0..self.tabs.len())
+            .filter(|&ix| !self.tabs[ix].read(cx).doc.dirty)
+            .collect();
+        if targets.is_empty() {
+            self.notify_toast("没有已保存的标签页可关闭", cx);
+            return;
+        }
+        self.close_tabs_now(&targets, window, cx);
+    }
+
+    /// 关闭全部标签页。
+    pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<usize> = (0..self.tabs.len()).collect();
+        if targets.is_empty() {
+            self.notify_toast("没有可关闭的标签页", cx);
+            return;
+        }
+        self.request_close_tabs(targets, window, cx);
     }
 
     // --- 关闭与退出时的保存确认 ---
@@ -598,6 +696,7 @@ impl ZeroViewApp {
                 }
             }
             CloseScope::Tab(_) => {}
+            CloseScope::Tabs(targets) => self.save_dirty_then_close_tabs(targets, window, cx),
             CloseScope::Quit => self.save_dirty_then_quit(window, cx),
         }
     }
@@ -610,7 +709,38 @@ impl ZeroViewApp {
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => self.close_tab_now(ix, window, cx),
             CloseScope::Tab(_) => {}
+            CloseScope::Tabs(targets) => self.close_tabs_now(&targets, window, cx),
             CloseScope::Quit => cx.quit(),
+        }
+    }
+
+    /// 批量关闭前保存所有脏文档；未命名的文档逐个弹出另存为。
+    fn save_dirty_then_close_tabs(
+        &mut self,
+        targets: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty: Vec<usize> = targets
+            .iter()
+            .copied()
+            .filter(|&ix| ix < self.tabs.len() && self.tabs[ix].read(cx).doc.dirty)
+            .collect();
+        for &ix in &dirty {
+            let ed = self.tabs[ix].clone();
+            if ed.read(cx).doc.path.is_some() {
+                if let Err(err) = ed.update(cx, |e, _| e.doc.save()) {
+                    self.notify_error_toast(format!("保存失败：{err}"), cx);
+                    return;
+                }
+            }
+        }
+        let unnamed = dirty
+            .into_iter()
+            .find(|&ix| self.tabs[ix].read(cx).doc.path.is_none());
+        match unnamed {
+            Some(ix) => self.save_tab_as_then(ix, SaveAfter::CloseTabs(targets), window, cx),
+            None => self.close_tabs_now(&targets, window, cx),
         }
     }
 
@@ -1358,6 +1488,9 @@ impl ZeroViewApp {
                 if ix < self.tabs.len() {
                     self.close_tab_now(ix, window, cx);
                 }
+            }
+            SaveAfter::CloseTabs(targets) => {
+                self.save_dirty_then_close_tabs(targets, window, cx);
             }
             SaveAfter::Quit => self.save_dirty_then_quit(window, cx),
         }
