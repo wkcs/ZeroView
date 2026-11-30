@@ -53,7 +53,7 @@
       <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="8E51B622-6D15-4D85-8E0A-2AF92A3D941C">
         <Shortcut Id="ApplicationStartMenuShortcut"
                   Name="ZeroView"
-                  Description="ZeroView Markdown Editor &amp; Reader"
+                  Description="ZeroView"
                   Target="[INSTALLFOLDER]zeroview.exe"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="ZeroViewIcon.ico" />
@@ -63,7 +63,7 @@
       <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="A4D92876-573B-45AC-94E8-9F8B70F12E9C">
         <Shortcut Id="ApplicationDesktopShortcut"
                   Name="ZeroView"
-                  Description="ZeroView Markdown Editor &amp; Reader"
+                  Description="ZeroView"
                   Target="[INSTALLFOLDER]zeroview.exe"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="ZeroViewIcon.ico" />

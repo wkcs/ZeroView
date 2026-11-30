@@ -78,7 +78,7 @@ Root: HKA; Subkey: "Software\Classes\.mdown\OpenWithProgids"; ValueType: string;
 
 ; Registered Applications (Default Apps integration)
 Root: HKA; Subkey: "Software\ZeroView\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "ZeroView"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\ZeroView\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "ZeroView Markdown Editor & Reader"
+Root: HKA; Subkey: "Software\ZeroView\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "ZeroView"
 Root: HKA; Subkey: "Software\ZeroView\Capabilities\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "ZeroView.MarkdownFile"
 Root: HKA; Subkey: "Software\ZeroView\Capabilities\FileAssociations"; ValueType: string; ValueName: ".markdown"; ValueData: "ZeroView.MarkdownFile"
 Root: HKA; Subkey: "Software\ZeroView\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mkd"; ValueData: "ZeroView.MarkdownFile"

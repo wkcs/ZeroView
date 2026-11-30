@@ -59,7 +59,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "ZeroView"
-            VALUE "FileDescription", "ZeroView Markdown Editor & Reader"
+            VALUE "FileDescription", "ZeroView"
             VALUE "FileVersion", "{pkg_version}"
             VALUE "InternalName", "zeroview"
             VALUE "LegalCopyright", "Copyright (C) 2026 ZeroView Contributors (MIT OR Apache-2.0)"

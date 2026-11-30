@@ -363,7 +363,7 @@ fn perform_install<F: Fn(u32)>(
                 &exe_path,
                 None,
                 Some(&opts.install_dir),
-                "ZeroView Markdown Editor & Reader",
+                "ZeroView",
                 Some(&exe_path),
             );
             let _ = create_shortcut(
@@ -386,7 +386,7 @@ fn perform_install<F: Fn(u32)>(
                 &exe_path,
                 None,
                 Some(&opts.install_dir),
-                "ZeroView Markdown Editor & Reader",
+                "ZeroView",
                 Some(&exe_path),
             );
             manifest.push_str(&format!("desktop_lnk={}\n", lnk.display()));
@@ -428,7 +428,7 @@ fn perform_install<F: Fn(u32)>(
         reg_set_sz(
             r"Software\ZeroView\Capabilities",
             Some("ApplicationDescription"),
-            "ZeroView Markdown Editor & Reader",
+            "ZeroView",
         )?;
         for ext in [".md", ".markdown", ".mkd", ".mdown"] {
             reg_set_sz(
