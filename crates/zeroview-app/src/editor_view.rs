@@ -10,10 +10,10 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle, Style,
-    Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div,
-    fill, point, prelude::*, px, relative, size,
+    InteractiveElement, IntoElement, LayoutId, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle,
+    SharedString, StrikethroughStyle, Style, Subscription, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -425,6 +425,18 @@ impl VirtualScrollModel {
     }
 }
 
+/// 链接跳转修饰键：macOS 只用 Cmd（platform），其他平台只用 Ctrl。
+fn link_modifier_held(modifiers: &Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers.control
+    }
+}
+
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
@@ -434,6 +446,10 @@ pub struct MarkdownEditor {
     pub marked_range: Option<Range<usize>>,
     pub is_selecting: bool,
     pub preferred_x: Option<Pixels>,
+    /// 最近一次鼠标位置，修饰键变化时用它重新判定链接悬停。
+    last_mouse_pos: Option<Point<Pixels>>,
+    /// 是否处于“按住跳转修饰键 + 悬停在链接上”的状态（决定手型光标）。
+    link_cursor_active: bool,
     pub line_records: Rc<RefCell<Vec<LineLayoutRecord>>>,
     pub find_matches: Vec<FindMatch>,
     pub active_find_idx: Option<usize>,
@@ -483,6 +499,8 @@ impl MarkdownEditor {
             marked_range: None,
             is_selecting: false,
             preferred_x: None,
+            last_mouse_pos: None,
+            link_cursor_active: false,
             line_records: Rc::new(RefCell::new(Vec::new())),
             find_matches: Vec::new(),
             active_find_idx: None,
@@ -1616,11 +1634,11 @@ impl MarkdownEditor {
     ) {
         self.active_table_cell = None;
         window.focus(&self.focus_handle);
-        if event.modifiers.control || event.modifiers.platform {
-            if let Some(url) = self.link_at_point(event.position) {
-                self.activate_link(&url, cx);
-                return;
-            }
+        if link_modifier_held(&event.modifiers)
+            && let Some(url) = self.link_at_point(event.position)
+        {
+            self.activate_link(&url, cx);
+            return;
         }
         self.is_selecting = true;
         self.preferred_x = None;
@@ -1645,21 +1663,34 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    /// macOS 上 Ctrl+左键会被系统当成右键（gpui 也会做这个转换），
-    /// 所以右键落在链接上同样激活链接，让 Ctrl+点击可用。
-    fn on_right_mouse_down(
+    /// 按住跳转修饰键并悬停在链接上时，光标切换为手型；松开或移开恢复文本光标。
+    fn refresh_link_cursor(
         &mut self,
-        event: &MouseDownEvent,
-        _: &mut Window,
+        position: Option<Point<Pixels>>,
+        modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) {
-        if let Some(url) = self.link_at_point(event.position) {
-            self.activate_link(&url, cx);
-            cx.stop_propagation();
+        let active = link_modifier_held(modifiers)
+            && position.is_some_and(|pos| self.link_at_point(pos).is_some());
+        if active != self.link_cursor_active {
+            self.link_cursor_active = active;
+            cx.notify();
         }
     }
 
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = self.last_mouse_pos;
+        self.refresh_link_cursor(position, &event.modifiers, cx);
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_mouse_pos = Some(event.position);
+        self.refresh_link_cursor(Some(event.position), &event.modifiers, cx);
         if self.handle_scrollbar_drag_move(event.position.y, cx) {
             return;
         }
@@ -4158,7 +4189,11 @@ impl Render for MarkdownEditor {
             .overflow_hidden()
             .relative()
             .bg(self.theme.colors.editor_bg.gpui())
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.link_cursor_active {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -4207,8 +4242,8 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_insert_hr))
             .on_action(cx.listener(Self::on_char_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
@@ -4924,10 +4959,33 @@ impl Element for LiveLineElement {
 mod tests {
     use super::{
         ActiveTableCell, ScrollbarGeometry, block_fraction_for_line, has_url_scheme, heading_slug,
-        loose_slug, percent_decode, resolve_anchor_scroll_offset, table_cell_fraction,
-        table_row_line_index,
+        link_modifier_held, loose_slug, percent_decode, resolve_anchor_scroll_offset,
+        table_cell_fraction, table_row_line_index,
     };
+    use gpui::Modifiers;
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
+
+    #[test]
+    fn link_modifier_is_platform_specific() {
+        let command = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let control = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            assert!(link_modifier_held(&command));
+            assert!(!link_modifier_held(&control));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!link_modifier_held(&command));
+            assert!(link_modifier_held(&control));
+        }
+    }
 
     #[test]
     fn heading_slug_matches_github_anchor_style() {
