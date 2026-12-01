@@ -258,14 +258,12 @@ impl IntoElement for SlotProbe {
     }
 }
 
-/// Mermaid 图表的查看状态：缩放倍数、平移偏移、滚轮缩放开关。
+/// Mermaid 图表的查看状态：缩放倍数与平移偏移。
 #[derive(Clone, Copy, Debug)]
 pub struct MermaidView {
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
-    /// 只有点开缩放按钮后，滚轮才缩放图表而不是滚动页面。
-    pub wheel_zoom: bool,
 }
 
 impl Default for MermaidView {
@@ -274,7 +272,6 @@ impl Default for MermaidView {
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
-            wheel_zoom: false,
         }
     }
 }
@@ -715,6 +712,8 @@ pub struct MarkdownEditor {
     suppress_cell_click: bool,
     /// Mermaid 图表按块保存的缩放/平移状态。
     pub mermaid_views: HashMap<usize, MermaidView>,
+    /// 当前接管滚轮的图表：点中图表后滚轮缩放它，点击其他区域后交还页面。
+    mermaid_active: Option<usize>,
     mermaid_pan: Option<MermaidPan>,
     pub table_cell_input: Entity<SimpleTextInput>,
     pub active_source_block: Option<usize>,
@@ -777,6 +776,7 @@ impl MarkdownEditor {
             table_frame_pending: false,
             suppress_cell_click: false,
             mermaid_views: HashMap::new(),
+            mermaid_active: None,
             mermaid_pan: None,
             table_cell_input,
             active_source_block: None,
@@ -1936,6 +1936,8 @@ impl MarkdownEditor {
         self.active_table_cell = None;
         self.table_drag = None;
         self.link_click_consumed = false;
+        // 点到图表以外：把滚轮还给页面滚动。
+        self.mermaid_active = None;
         window.focus(&self.focus_handle);
         self.preferred_x = None;
         let offset = self.hit_test(event.position);
@@ -2655,13 +2657,25 @@ impl MarkdownEditor {
                 let is_mermaid = lang
                     .as_deref()
                     .is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid"));
+                // 图表可用的内容宽度，缩放时位图密度按它来算。
+                let mermaid_max_w = (self
+                    .effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0))
+                    - 48.0)
+                    .max(160.0);
                 let mermaid = if is_mermaid && !show_fences {
                     let source = self.doc.buffer.slice_string(code_range.clone());
-                    let max_w = (self.effective_content_width(
-                        self.config.content_max_width.clamp(560.0, 1400.0),
-                    ) - 48.0)
-                        .max(160.0);
-                    crate::mermaid::render_mermaid(&source, self.theme.is_dark, max_w)
+                    // 位图密度跟着缩放走：放大后重新栅格化，不会拉伸发糊。
+                    let zoom = self
+                        .mermaid_views
+                        .get(&block_ix)
+                        .map(|v| v.zoom.clamp(0.3, 4.0))
+                        .unwrap_or(1.0);
+                    crate::mermaid::render_mermaid(
+                        &source,
+                        self.theme.is_dark,
+                        mermaid_max_w,
+                        crate::mermaid::RASTER_SCALE * zoom,
+                    )
                 } else {
                     None
                 };
@@ -2782,8 +2796,14 @@ impl MarkdownEditor {
                     let zoom = view.zoom.clamp(0.3, 4.0);
                     let img_w = (diagram.width * zoom).max(24.0);
                     let img_h = (diagram.height * zoom).max(24.0);
-                    // 容器高度保持自然高度（缩小时跟着缩），放大后靠拖动查看其余部分。
-                    let viewport_h = (diagram.height * zoom.min(1.0)).max(80.0);
+                    // 视口高度固定为图表自然高度：缩放时卡片边框不跟着动。
+                    let viewport_h = diagram.height.max(80.0);
+                    // 「适应宽度」：比容器窄的图放大到满宽。
+                    let fit_zoom = (mermaid_max_w / diagram.width.max(1.0)).clamp(1.0, 4.0);
+                    // 点中图表后滚轮才接管，点其他区域立即交还页面。
+                    let active = self.mermaid_active == Some(block_ix);
+                    let panning = self.mermaid_pan.is_some_and(|p| p.block_ix == block_ix);
+                    let accent = self.theme.colors.accent.gpui();
                     let src_start = block.range.start;
                     let zone = div()
                         .id(("mermaid-zone", block_ix))
@@ -2793,7 +2813,11 @@ impl MarkdownEditor {
                         .h(px(viewport_h))
                         .rounded(px(4.0))
                         .overflow_hidden()
-                        .cursor(CursorStyle::OpenHand)
+                        .cursor(if panning {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -2803,9 +2827,12 @@ impl MarkdownEditor {
                                     window.focus(&this.focus_handle);
                                     this.doc.set_cursor(src_start, false);
                                     this.active_source_block = Some(block_ix);
+                                    this.mermaid_active = None;
                                     cx.notify();
                                     return;
                                 }
+                                // 点中图表：滚轮从这里开始作用在图表上。
+                                this.mermaid_active = Some(block_ix);
                                 let view = this
                                     .mermaid_views
                                     .get(&block_ix)
@@ -2816,6 +2843,7 @@ impl MarkdownEditor {
                                     origin: event.position,
                                     start: (view.pan_x, view.pan_y),
                                 });
+                                cx.notify();
                             }),
                         )
                         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
@@ -2841,8 +2869,8 @@ impl MarkdownEditor {
                                 }
                             }),
                         )
-                        // 滚轮只在点开缩放按钮后才接管，否则继续滚动文档。
-                        .when(view.wheel_zoom, |d| {
+                        // 只有点中图表后滚轮才缩放它，否则继续滚动文档。
+                        .when(active, |d| {
                             d.on_scroll_wheel(cx.listener(
                                 move |this, event: &ScrollWheelEvent, _, cx| {
                                     cx.stop_propagation();
@@ -2853,9 +2881,10 @@ impl MarkdownEditor {
                                     if delta.abs() < 0.01 {
                                         return;
                                     }
+                                    // 向上滚放大、向下滚缩小。
                                     let view = this.mermaid_views.entry(block_ix).or_default();
                                     view.zoom =
-                                        (view.zoom * (1.0 - delta * 0.0015)).clamp(0.3, 4.0);
+                                        (view.zoom * (1.0 + delta * 0.0015)).clamp(0.3, 4.0);
                                     cx.notify();
                                 },
                             ))
@@ -2882,6 +2911,20 @@ impl MarkdownEditor {
                                         ),
                                 ),
                         )
+                        .when(active, |d| {
+                            // 激活态只画一圈描边：绝对定位不参与布局，不会挤动图表。
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(accent),
+                            )
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -2890,24 +2933,36 @@ impl MarkdownEditor {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(3.0))
+                                .gap(px(2.0))
                                 .child(self.mermaid_tool_button(
-                                    ("mermaid-zoom-out", block_ix),
-                                    "−",
-                                    false,
+                                    ("mermaid-fit", block_ix),
+                                    UiIcon::Fit,
                                     cx,
-                                    move |this, cx| {
+                                    move |this, _, cx| {
                                         let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = (view.zoom / 1.25).clamp(0.3, 4.0);
+                                        view.zoom = fit_zoom;
+                                        view.pan_x = 0.0;
+                                        view.pan_y = 0.0;
                                         cx.notify();
                                     },
                                 ))
                                 .child(self.mermaid_tool_button(
-                                    ("mermaid-zoom-reset", block_ix),
-                                    format!("{}%", (zoom * 100.0).round() as i32),
-                                    false,
+                                    ("mermaid-source", block_ix),
+                                    UiIcon::SourceCode,
                                     cx,
-                                    move |this, cx| {
+                                    move |this, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.doc.set_cursor(src_start, false);
+                                        this.active_source_block = Some(block_ix);
+                                        this.mermaid_active = None;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.mermaid_tool_button(
+                                    ("mermaid-reset", block_ix),
+                                    UiIcon::Reset,
+                                    cx,
+                                    move |this, _, cx| {
                                         let view = this.mermaid_views.entry(block_ix).or_default();
                                         view.zoom = 1.0;
                                         view.pan_x = 0.0;
@@ -2916,24 +2971,22 @@ impl MarkdownEditor {
                                     },
                                 ))
                                 .child(self.mermaid_tool_button(
-                                    ("mermaid-zoom-in", block_ix),
-                                    "+",
-                                    false,
+                                    ("mermaid-zoom-out", block_ix),
+                                    UiIcon::ZoomOut,
                                     cx,
-                                    move |this, cx| {
+                                    move |this, _, cx| {
                                         let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = (view.zoom * 1.25).clamp(0.3, 4.0);
+                                        view.zoom = (view.zoom / 1.25).clamp(0.3, 4.0);
                                         cx.notify();
                                     },
                                 ))
                                 .child(self.mermaid_tool_button(
-                                    ("mermaid-wheel-zoom", block_ix),
-                                    "滚轮",
-                                    view.wheel_zoom,
+                                    ("mermaid-zoom-in", block_ix),
+                                    UiIcon::ZoomIn,
                                     cx,
-                                    move |this, cx| {
+                                    move |this, _, cx| {
                                         let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.wheel_zoom = !view.wheel_zoom;
+                                        view.zoom = (view.zoom * 1.25).clamp(0.3, 4.0);
                                         cx.notify();
                                     },
                                 )),
@@ -3958,35 +4011,29 @@ impl MarkdownEditor {
         grip.child(dots).into_any_element()
     }
 
-    /// Mermaid 图表右上角的小按钮（缩放/复位/滚轮开关）。
+    /// Mermaid 图表右上角的图标按钮：平时无底色，悬停才给一层浅底。
     fn mermaid_tool_button(
         &self,
         id: (&'static str, usize),
-        label: impl Into<SharedString>,
-        active: bool,
+        icon: UiIcon,
         cx: &Context<Self>,
-        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
-        let bg = self.theme.colors.code_bg.gpui();
-        let accent = self.theme.colors.accent.gpui();
-        let accent_soft = self.theme.colors.accent_soft.gpui();
-        let muted = self.theme.colors.text_muted.gpui();
-        let primary = self.theme.colors.text_primary.gpui();
+        let fg = self.theme.colors.text_muted.gpui();
+        let hover_bg = self.theme.colors.border_subtle.gpui();
         div()
             .id(id)
-            .px_1p5()
-            .py(px(1.0))
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(self.theme.colors.border_subtle.gpui())
-            .bg(if active { accent_soft } else { bg })
-            .text_color(if active { accent } else { muted })
-            .text_xs()
+            .px(px(4.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .hover(move |s| s.text_color(primary))
+            .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
-            .child(label.into())
+            .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+            .child(ui_icon(icon, 13.0, fg))
     }
 
     fn render_visual_table(

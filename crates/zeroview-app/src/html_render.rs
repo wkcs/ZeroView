@@ -535,9 +535,12 @@ impl<'a> HtmlRenderer<'a> {
         if lang.is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid")) {
             let source = code_lines.join("\n");
             let max_w = (self.content_w - 48.0).max(160.0);
-            if let Some(diagram) =
-                crate::mermaid::render_mermaid(&source, self.theme.is_dark, max_w)
-            {
+            if let Some(diagram) = crate::mermaid::render_mermaid(
+                &source,
+                self.theme.is_dark,
+                max_w,
+                crate::mermaid::RASTER_SCALE,
+            ) {
                 return div()
                     .w_full()
                     .min_w_0()

@@ -44,6 +44,10 @@ pub enum UiIcon {
     Export,
     Settings,
     Copy,
+    Fit,
+    Reset,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl UiIcon {
@@ -84,6 +88,10 @@ impl UiIcon {
         Self::Export,
         Self::Settings,
         Self::Copy,
+        Self::Fit,
+        Self::Reset,
+        Self::ZoomIn,
+        Self::ZoomOut,
     ];
 
     pub const fn asset_path(self) -> &'static str {
@@ -124,6 +132,10 @@ impl UiIcon {
             Self::Export => "icons/ui/export.svg",
             Self::Settings => "icons/ui/settings.svg",
             Self::Copy => "icons/ui/copy.svg",
+            Self::Fit => "icons/ui/fit.svg",
+            Self::Reset => "icons/ui/reset.svg",
+            Self::ZoomIn => "icons/ui/zoom-in.svg",
+            Self::ZoomOut => "icons/ui/zoom-out.svg",
         }
     }
 
@@ -165,6 +177,10 @@ impl UiIcon {
             Self::Export => include_bytes!("../../../assets/icons/ui/export.svg"),
             Self::Settings => include_bytes!("../../../assets/icons/ui/settings.svg"),
             Self::Copy => include_bytes!("../../../assets/icons/ui/copy.svg"),
+            Self::Fit => include_bytes!("../../../assets/icons/ui/fit.svg"),
+            Self::Reset => include_bytes!("../../../assets/icons/ui/reset.svg"),
+            Self::ZoomIn => include_bytes!("../../../assets/icons/ui/zoom-in.svg"),
+            Self::ZoomOut => include_bytes!("../../../assets/icons/ui/zoom-out.svg"),
         }
     }
 }
