@@ -59,6 +59,13 @@ impl TopMenuKind {
     }
 }
 
+/// 偏好设置中正在展开的字体选择器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontPickTarget {
+    Body,
+    Code,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
     TopMenu(TopMenuKind),
@@ -183,6 +190,12 @@ pub struct ZeroViewApp {
     pub pending_focus_editor: bool,
     pub show_about: bool,
     pub show_preferences: bool,
+    /// 偏好设置里展开的字体选择器；关闭偏好设置时一并收起。
+    pub font_picker: Option<FontPickTarget>,
+    /// 字体选择器的搜索过滤输入。
+    pub font_filter_input: Entity<SimpleTextInput>,
+    /// 系统已安装字族，按字典序排序去重，供字体选择器过滤。
+    pub font_families: Vec<String>,
     pub active_popover: Option<ActivePopover>,
     pub top_menu_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub toast: Option<ToastNotice>,
@@ -230,6 +243,17 @@ impl ZeroViewApp {
             inp.apply_theme(&theme);
             inp
         });
+        let font_filter_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("搜索字体...", cx);
+            inp.apply_theme(&theme);
+            inp
+        });
+        // 系统字体列表在启动时取一次：字体选择器每帧过滤都复用这份数据。
+        // 以 `.` 开头的是平台内部隐藏字族（如 .SystemUIFont），不适合展示给用户。
+        let mut font_families = cx.text_system().all_font_names();
+        font_families.retain(|name| !name.is_empty() && !name.starts_with('.'));
+        font_families.sort_by_key(|name| name.to_lowercase());
+        font_families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
         // 双击 .md 等文件关联启动（或命令行只传了文件）时，不恢复上次的目录，
         // 避免顺带展开一个与本次打开无关的目录树；此时侧栏保持空白占位。
@@ -261,6 +285,9 @@ impl ZeroViewApp {
             if let SimpleInputEvent::Submitted(_) = event {
                 this.commit_sidebar_inline_edit_with_window(None, cx);
             }
+        });
+        let s5 = cx.subscribe(&font_filter_input, |_, _, _, cx| {
+            cx.notify();
         });
 
         // 双击 .md 等文件关联启动时直接进入专注阅读：隐藏侧栏，
@@ -298,6 +325,9 @@ impl ZeroViewApp {
             pending_focus_editor: false,
             show_about: false,
             show_preferences: false,
+            font_picker: None,
+            font_filter_input,
+            font_families,
             active_popover: None,
             top_menu_bounds: Rc::new(RefCell::new(Vec::new())),
             toast: None,
@@ -312,7 +342,7 @@ impl ZeroViewApp {
             focus_handle: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             tab_scroll_revealed: Cell::new(None),
-            _subs: vec![s1, s2, s3, s4],
+            _subs: vec![s1, s2, s3, s4, s5],
         };
 
         for path in initial_paths {
@@ -854,6 +884,62 @@ impl ZeroViewApp {
         self.config.theme_id = theme.id.clone();
         let _ = self.config.save();
         self.sync_config_to_tabs(cx);
+    }
+
+    pub fn set_font_override(
+        &mut self,
+        target: FontPickTarget,
+        family: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let family = family.filter(|name| !name.trim().is_empty());
+        match target {
+            FontPickTarget::Body => self.config.body_font = family,
+            FontPickTarget::Code => self.config.code_font = family,
+        }
+        self.close_font_picker(cx);
+        self.sync_config_to_tabs(cx);
+    }
+
+    pub fn close_font_picker(&mut self, cx: &mut Context<Self>) {
+        self.font_picker = None;
+        self.font_filter_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+    }
+
+    /// 用户自选的字族；`None` 表示跟随主题。
+    pub fn font_override(&self, target: FontPickTarget) -> Option<&str> {
+        match target {
+            FontPickTarget::Body => self.config.body_font.as_deref(),
+            FontPickTarget::Code => self.config.code_font.as_deref(),
+        }
+        .filter(|name| !name.is_empty())
+    }
+
+    pub fn theme_font_family(&self, target: FontPickTarget) -> &str {
+        match target {
+            FontPickTarget::Body => &self.theme.sans_font,
+            FontPickTarget::Code => &self.theme.mono_font,
+        }
+    }
+
+    /// 偏好设置里展示的当前字族（已选字体或主题默认值）。
+    pub fn current_font_family(&self, target: FontPickTarget) -> String {
+        self.font_override(target)
+            .unwrap_or_else(|| self.theme_font_family(target))
+            .to_string()
+    }
+
+    /// 导出时把用户自选字族写进主题，保证导出件与编辑器观感一致。
+    pub fn export_theme(&self) -> Theme {
+        let mut theme = self.theme.clone();
+        if let Some(family) = self.font_override(FontPickTarget::Body) {
+            theme.sans_font = family.to_string();
+        }
+        if let Some(family) = self.font_override(FontPickTarget::Code) {
+            theme.mono_font = family.to_string();
+        }
+        theme
     }
 
     pub fn sync_config_to_tabs(&mut self, cx: &mut Context<Self>) {
@@ -1559,7 +1645,7 @@ impl ZeroViewApp {
                 format!("{stem}.html"),
             )
         };
-        let theme = self.theme.clone();
+        let theme = self.export_theme();
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1604,7 +1690,7 @@ impl ZeroViewApp {
             .map(Path::to_path_buf)
             .or_else(|| self.workspace_tree.root.clone());
         let suggested = format!("{}.pdf", doc_clone.title().trim_end_matches(".md"));
-        let theme = self.theme.clone();
+        let theme = self.export_theme();
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -2081,6 +2167,9 @@ impl ZeroViewApp {
     }
     fn on_toggle_prefs(&mut self, _: &TogglePreferences, _: &mut Window, cx: &mut Context<Self>) {
         self.show_preferences = !self.show_preferences;
+        if !self.show_preferences {
+            self.close_font_picker(cx);
+        }
         cx.notify();
     }
     pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -2132,8 +2221,13 @@ impl ZeroViewApp {
             self.show_quick_open = false;
             self.focus_active_editor(window, cx);
         } else if self.show_preferences {
-            self.show_preferences = false;
-            self.focus_active_editor(window, cx);
+            // 字体选择器展开时，Esc 先收起选择器，再按一次才关弹窗。
+            if self.font_picker.is_some() {
+                self.close_font_picker(cx);
+            } else {
+                self.show_preferences = false;
+                self.focus_active_editor(window, cx);
+            }
         } else if self.show_about {
             self.show_about = false;
             self.focus_active_editor(window, cx);

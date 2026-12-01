@@ -1,5 +1,7 @@
 use crate::actions::*;
-use crate::app_state::{ActivePopover, CloseConfirm, CloseScope, TopMenuKind, ZeroViewApp};
+use crate::app_state::{
+    ActivePopover, CloseConfirm, CloseScope, FontPickTarget, TopMenuKind, ZeroViewApp,
+};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
@@ -1001,6 +1003,10 @@ impl ZeroViewApp {
                         .id("quick-open-backdrop")
                         .absolute()
                         .inset_0()
+                        // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
+                        .occlude()
+                        // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .bg(gpui::black().opacity(0.22))
                         .flex()
                         .justify_center()
@@ -1116,6 +1122,10 @@ impl ZeroViewApp {
                         .id("prefs-modal")
                         .absolute()
                         .inset_0()
+                        // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
+                        .occlude()
+                        // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .bg(gpui::black().opacity(0.24))
                         .flex()
                         .items_center()
@@ -1124,6 +1134,7 @@ impl ZeroViewApp {
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
                                 this.show_preferences = false;
+                                this.close_font_picker(cx);
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1173,10 +1184,19 @@ impl ZeroViewApp {
                                             cx,
                                             |this, cx| {
                                                 this.show_preferences = false;
+                                                this.close_font_picker(cx);
                                                 cx.notify();
                                             },
                                         )),
                                 )
+                                .child(self.pref_font_row("正文字体", FontPickTarget::Body, cx))
+                                .when(self.font_picker == Some(FontPickTarget::Body), |d| {
+                                    d.child(self.render_font_picker(FontPickTarget::Body, cx))
+                                })
+                                .child(self.pref_font_row("代码字体", FontPickTarget::Code, cx))
+                                .when(self.font_picker == Some(FontPickTarget::Code), |d| {
+                                    d.child(self.render_font_picker(FontPickTarget::Code, cx))
+                                })
                                 .child(self.pref_stepper(
                                     "正文字号",
                                     format!("{:.0} px", self.config.font_size),
@@ -2319,6 +2339,10 @@ impl ZeroViewApp {
             .id("delete-confirm-backdrop")
             .absolute()
             .inset_0()
+            // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
+            .occlude()
+            // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .bg(gpui::black().opacity(0.24))
             .flex()
             .items_center()
@@ -2523,6 +2547,10 @@ impl ZeroViewApp {
             .id("close-confirm-backdrop")
             .absolute()
             .inset_0()
+            // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
+            .occlude()
+            // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .bg(gpui::black().opacity(0.24))
             .flex()
             .items_center()
@@ -2726,6 +2754,10 @@ impl ZeroViewApp {
             .id("about-modal")
             .absolute()
             .inset_0()
+            // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
+            .occlude()
+            // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .bg(gpui::black().opacity(0.24))
             .flex()
             .items_center()
@@ -2930,6 +2962,216 @@ impl ZeroViewApp {
                 this.refresh_find(cx);
             }))
             .child(label)
+    }
+
+    /// 字体选择器一次最多列出的字族数：先用关键词缩小范围再浏览。
+    const FONT_PICKER_LIMIT: usize = 80;
+
+    fn pref_font_row(
+        &self,
+        label: &'static str,
+        target: FontPickTarget,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let open = self.font_picker == Some(target);
+        let selected = self.font_override(target).is_some();
+        let current = self.current_font_family(target);
+        let value = if selected {
+            current
+        } else {
+            format!("{current}（主题）")
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .child(div().text_color(c.text_primary.gpui()).child(label))
+            .child(
+                div()
+                    .id(("pref-font", target as usize))
+                    .max_w(px(220.0))
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if open {
+                        c.accent.gpui()
+                    } else {
+                        c.border.gpui()
+                    })
+                    .bg(if open {
+                        c.accent_soft.gpui()
+                    } else {
+                        c.editor_bg.gpui()
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.font_picker == Some(target) {
+                            this.close_font_picker(cx);
+                        } else {
+                            this.font_picker = Some(target);
+                            this.font_filter_input
+                                .update(cx, |inp, cx| inp.set_text("", cx));
+                            let focus = this.font_filter_input.read(cx).focus_handle.clone();
+                            window.focus(&focus);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(c.text_secondary.gpui())
+                            .child(value),
+                    )
+                    .child(ui_icon(UiIcon::ChevronDown, 11.0, c.text_muted.gpui())),
+            )
+    }
+
+    fn render_font_picker(&self, target: FontPickTarget, cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let theme_family = self.theme_font_family(target).to_string();
+        let query = self.font_filter_input.read(cx).text().trim().to_lowercase();
+        let matches_query = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+        let matched = self
+            .font_families
+            .iter()
+            .filter(|name| matches_query(name))
+            .cloned()
+            .collect::<Vec<String>>();
+        let truncated = matched.len() > Self::FONT_PICKER_LIMIT;
+
+        let mut rows: Vec<AnyElement> =
+            Vec::with_capacity(matched.len().min(Self::FONT_PICKER_LIMIT) + 1);
+        rows.push(
+            self.font_choice_row(
+                target,
+                0,
+                None,
+                format!("跟随主题 · {theme_family}"),
+                Some(theme_family.clone()),
+                cx,
+            )
+            .into_any_element(),
+        );
+        for (ix, name) in matched
+            .into_iter()
+            .take(Self::FONT_PICKER_LIMIT)
+            .enumerate()
+        {
+            rows.push(
+                self.font_choice_row(
+                    target,
+                    ix + 1,
+                    Some(name.clone()),
+                    name.clone(),
+                    Some(name),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1p5()
+            .rounded(px(4.0))
+            .bg(c.editor_bg.gpui())
+            .border_1()
+            .border_color(c.border.gpui())
+            // gpui 的嵌套滚动容器会同时处理同一个滚轮事件；
+            // 阻断其后命中框后，列表滚动不会再带着外层弹窗内容一起动。
+            .occlude()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(c.text_muted.gpui())
+                    .child("选择系统已安装字体"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(c.border.gpui())
+                    .child(self.font_filter_input.clone()),
+            )
+            .child(
+                div()
+                    .id(("font-picker-list", target as usize))
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(rows),
+            )
+            .when(truncated, |d| {
+                d.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(c.text_muted.gpui())
+                        .child(format!(
+                            "仅列出前 {} 个匹配，输入关键字可缩小范围",
+                            Self::FONT_PICKER_LIMIT
+                        )),
+                )
+            })
+    }
+
+    /// 字体候选行：整行用候选字族本身渲染，方便直接比较字形。
+    fn font_choice_row(
+        &self,
+        target: FontPickTarget,
+        ix: usize,
+        value: Option<String>,
+        label: String,
+        preview: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let is_current = self.font_override(target) == value.as_deref();
+        let click_value = value;
+        div()
+            .id(("font-choice", ix))
+            .px_2()
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .when_some(preview, |d, family| d.font_family(family))
+            .when(is_current, |d| {
+                d.bg(c.accent_soft.gpui())
+                    .text_color(c.accent.gpui())
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!is_current, |d| d.text_color(c.text_primary.gpui()))
+            .hover(|s| s.bg(c.border_subtle.gpui()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_font_override(target, click_value.clone(), cx);
+                cx.notify();
+            }))
+            .child(div().truncate().child(label))
+            .when(is_current, |d| {
+                d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+            })
     }
 
     fn pref_stepper(

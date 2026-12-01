@@ -14,6 +14,10 @@ pub enum SidebarTab {
 #[serde(default)]
 pub struct AppConfig {
     pub theme_id: String,
+    /// 正文字族；`None` 表示跟随当前主题的 `sans_font`。
+    pub body_font: Option<String>,
+    /// 代码字族；`None` 表示跟随当前主题的 `mono_font`。
+    pub code_font: Option<String>,
     pub font_size: f32,
     pub line_height: f32,
     pub content_max_width: f32,
@@ -38,6 +42,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_id: "github".to_string(),
+            body_font: None,
+            code_font: None,
             font_size: 16.0,
             line_height: 1.65,
             content_max_width: 860.0,

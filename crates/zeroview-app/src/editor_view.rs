@@ -455,6 +455,41 @@ impl ScrollbarGeometry {
 /// 内容未变时可直接沿用上一帧的高度，避免编辑时全量重估。
 type BlockSig = (u8, u32, u32);
 
+/// 用户自选字族：把平台惯用字族放进 fallback 列表，
+/// 避免选中只有拉丁字形的字体后中文变成豆腐块。
+fn user_font(family: &str, fallbacks: &[&str]) -> gpui::Font {
+    let mut font = gpui::font(family.to_string());
+    let mut families = vec![family.to_string()];
+    families.extend(
+        fallbacks
+            .iter()
+            .filter(|name| !name.eq_ignore_ascii_case(family))
+            .map(|name| (*name).to_string()),
+    );
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(families));
+    font
+}
+
+fn platform_body_fallbacks() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    const FAMILIES: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Arial"];
+    #[cfg(target_os = "macos")]
+    const FAMILIES: &[&str] = &["PingFang SC", "Helvetica Neue", "Arial"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILIES: &[&str] = &["Noto Sans CJK SC", "DejaVu Sans"];
+    FAMILIES
+}
+
+fn platform_mono_fallbacks() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    const FAMILIES: &[&str] = &["Consolas", "Cascadia Mono"];
+    #[cfg(target_os = "macos")]
+    const FAMILIES: &[&str] = &["Menlo", "Monaco"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILIES: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono"];
+    FAMILIES
+}
+
 fn block_sig(block: &MarkdownBlock) -> BlockSig {
     let kind = match &block.kind {
         BlockKind::Frontmatter { .. } => 0,
@@ -1360,6 +1395,10 @@ impl MarkdownEditor {
     }
 
     fn body_font(&self) -> Font {
+        // 用户在偏好设置里选了字族时直接用它，主题的 sans_font 只作为默认值。
+        if let Some(family) = self.config.body_font.as_deref().filter(|f| !f.is_empty()) {
+            return user_font(family, platform_body_fallbacks());
+        }
         #[cfg(target_os = "windows")]
         let family = self.theme.sans_font.clone();
         #[cfg(target_os = "macos")]
@@ -1378,6 +1417,9 @@ impl MarkdownEditor {
     }
 
     fn mono_font(&self) -> Font {
+        if let Some(family) = self.config.code_font.as_deref().filter(|f| !f.is_empty()) {
+            return user_font(family, platform_mono_fallbacks());
+        }
         #[cfg(target_os = "windows")]
         let family = self.theme.mono_font.clone();
         #[cfg(target_os = "macos")]

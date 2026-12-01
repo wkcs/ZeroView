@@ -42,6 +42,24 @@ mod tests {
     }
 
     #[test]
+    fn font_overrides_default_to_follow_theme_and_round_trip() {
+        // 旧配置没有字体字段时默认跟随主题，不能因反序列化失败而丢配置。
+        let cfg: AppConfig = toml::from_str("theme_id = \"github\"\n").unwrap();
+        assert!(cfg.body_font.is_none());
+        assert!(cfg.code_font.is_none());
+
+        let cfg = AppConfig {
+            body_font: Some("Georgia".to_string()),
+            code_font: Some("Menlo".to_string()),
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let restored: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.body_font.as_deref(), Some("Georgia"));
+        assert_eq!(restored.code_font.as_deref(), Some("Menlo"));
+    }
+
+    #[test]
     fn detects_cloud_placeholder_attributes() {
         assert!(!is_cloud_placeholder(Path::new("Cargo.toml")));
         #[cfg(windows)]
