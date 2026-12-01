@@ -13,8 +13,8 @@ use gpui::{
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle,
-    Style, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    div, fill, hsla, point, prelude::*, px, relative, size,
+    Style, Subscription, TextAlign, TextRun, Timer, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, div, fill, hsla, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -24,6 +24,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockKind, CoalesceKind, Document, FindMatch, HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock,
@@ -262,6 +263,10 @@ impl IntoElement for SlotProbe {
 #[derive(Clone, Copy, Debug)]
 pub struct MermaidView {
     pub zoom: f32,
+    /// 位图已按这个倍数栅格化；滚轮期间只拉伸显示，停下后才追上 zoom。
+    pub committed_zoom: f32,
+    /// 缩放代钩：每次滚轮递增，迟到的重栅格化据此丢弃自己。
+    pub render_epoch: u64,
     pub pan_x: f32,
     pub pan_y: f32,
 }
@@ -270,6 +275,8 @@ impl Default for MermaidView {
     fn default() -> Self {
         Self {
             zoom: 1.0,
+            committed_zoom: 1.0,
+            render_epoch: 0,
             pan_x: 0.0,
             pan_y: 0.0,
         }
@@ -2664,17 +2671,17 @@ impl MarkdownEditor {
                     .max(160.0);
                 let mermaid = if is_mermaid && !show_fences {
                     let source = self.doc.buffer.slice_string(code_range.clone());
-                    // 位图密度跟着缩放走：放大后重新栅格化，不会拉伸发糊。
-                    let zoom = self
+                    // 位图密度跟着「已提交」的缩放走：滚轮期间只拉伸不重栅格化，停下后才追一次。
+                    let committed = self
                         .mermaid_views
                         .get(&block_ix)
-                        .map(|v| v.zoom.clamp(0.3, 4.0))
+                        .map(|v| v.committed_zoom.clamp(0.3, 4.0))
                         .unwrap_or(1.0);
                     crate::mermaid::render_mermaid(
                         &source,
                         self.theme.is_dark,
                         mermaid_max_w,
-                        crate::mermaid::RASTER_SCALE * zoom,
+                        crate::mermaid::RASTER_SCALE * committed,
                     )
                 } else {
                     None
@@ -2712,67 +2719,137 @@ impl MarkdownEditor {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id(("toggle-code-fence", block_ix))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(self.theme.colors.border_subtle.gpui())
-                                                    .text_color(
-                                                        self.theme.colors.text_primary.gpui(),
-                                                    )
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.active_source_block =
-                                                    if show_fences { None } else { Some(block_ix) };
+                                    .gap_1()
+                                    // 图表渲染控制放在默认按钮左侧，用竖线隔开。
+                                    .when(mermaid.is_some(), |d| {
+                                        let diagram = mermaid.clone();
+                                        // 预览窗口与后台重栅格化都要源码。
+                                        let source =
+                                            self.doc.buffer.slice_string(code_range.clone());
+                                        let source_reset = source.clone();
+                                        let source_zoom_out = source.clone();
+                                        let source_zoom_in = source.clone();
+                                        let max_width = mermaid_max_w;
+                                        let committed = self
+                                            .mermaid_views
+                                            .get(&block_ix)
+                                            .map(|v| v.committed_zoom.clamp(0.3, 4.0))
+                                            .unwrap_or(1.0);
+                                        d.child(self.card_tool_button(
+                                            ("mermaid-pop-out", block_ix),
+                                            UiIcon::PopOut,
+                                            cx,
+                                            move |this, _, cx| {
+                                                let Some(diagram) = diagram.as_ref() else {
+                                                    return;
+                                                };
+                                                let colors = crate::mermaid_window::PreviewColors {
+                                                    bg: this.theme.colors.editor_bg.gpui(),
+                                                };
+                                                if crate::mermaid_window::open(
+                                                    source.clone(),
+                                                    diagram.clone(),
+                                                    this.theme.is_dark,
+                                                    max_width,
+                                                    committed,
+                                                    colors,
+                                                    cx,
+                                                )
+                                                .is_err()
+                                                {
+                                                    cx.emit(EditorEvent::Notify(
+                                                        "无法打开预览窗口".into(),
+                                                    ));
+                                                }
+                                            },
+                                        ))
+                                        .child(self.card_tool_button(
+                                            ("mermaid-reset", block_ix),
+                                            UiIcon::Reset,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.queue_mermaid_zoom(
+                                                    block_ix,
+                                                    1.0,
+                                                    cx,
+                                                    source_reset.clone(),
+                                                    max_width,
+                                                );
+                                                let view =
+                                                    this.mermaid_views.entry(block_ix).or_default();
+                                                view.pan_x = 0.0;
+                                                view.pan_y = 0.0;
                                                 cx.notify();
-                                            }))
-                                            .child(if show_fences {
-                                                "收起标签"
-                                            } else {
-                                                "语言/围栏"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("copy-code", block_ix))
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(self.theme.colors.border_subtle.gpui())
-                                                    .text_color(
-                                                        self.theme.colors.text_primary.gpui(),
-                                                    )
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(move |_this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    code_to_copy.clone(),
-                                                ));
-                                                cx.emit(EditorEvent::Notify("已复制代码".into()));
-                                            }))
-                                            .child(ui_icon(
-                                                UiIcon::Copy,
-                                                11.5,
-                                                self.theme.colors.text_muted.gpui(),
-                                            ))
-                                            .child("复制"),
-                                    ),
+                                            },
+                                        ))
+                                        .child(self.card_tool_button(
+                                            ("mermaid-zoom-out", block_ix),
+                                            UiIcon::ZoomOut,
+                                            cx,
+                                            move |this, _, cx| {
+                                                let current = this
+                                                    .mermaid_views
+                                                    .get(&block_ix)
+                                                    .map(|v| v.zoom)
+                                                    .unwrap_or(1.0);
+                                                this.queue_mermaid_zoom(
+                                                    block_ix,
+                                                    current / 1.25,
+                                                    cx,
+                                                    source_zoom_out.clone(),
+                                                    max_width,
+                                                );
+                                            },
+                                        ))
+                                        .child(self.card_tool_button(
+                                            ("mermaid-zoom-in", block_ix),
+                                            UiIcon::ZoomIn,
+                                            cx,
+                                            move |this, _, cx| {
+                                                let current = this
+                                                    .mermaid_views
+                                                    .get(&block_ix)
+                                                    .map(|v| v.zoom)
+                                                    .unwrap_or(1.0);
+                                                this.queue_mermaid_zoom(
+                                                    block_ix,
+                                                    current * 1.25,
+                                                    cx,
+                                                    source_zoom_in.clone(),
+                                                    max_width,
+                                                );
+                                            },
+                                        ))
+                                        .child(
+                                            div().w(px(1.0)).h(px(12.0)).mx(px(2.0)).bg(self
+                                                .theme
+                                                .colors
+                                                .border_subtle
+                                                .gpui()),
+                                        )
+                                    })
+                                    .child(self.card_tool_button_tinted(
+                                        ("toggle-code-fence", block_ix),
+                                        UiIcon::SourceCode,
+                                        show_fences,
+                                        cx,
+                                        move |this, _, cx| {
+                                            this.active_source_block =
+                                                if show_fences { None } else { Some(block_ix) };
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(self.card_tool_button(
+                                        ("copy-code", block_ix),
+                                        UiIcon::Copy,
+                                        cx,
+                                        move |_this, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_to_copy.clone(),
+                                            ));
+                                            cx.emit(EditorEvent::Notify("已复制代码".into()));
+                                        },
+                                    )),
                             ),
                     );
 
@@ -2798,8 +2875,6 @@ impl MarkdownEditor {
                     let img_h = (diagram.height * zoom).max(24.0);
                     // 视口高度固定为图表自然高度：缩放时卡片边框不跟着动。
                     let viewport_h = diagram.height.max(80.0);
-                    // 「适应宽度」：比容器窄的图放大到满宽。
-                    let fit_zoom = (mermaid_max_w / diagram.width.max(1.0)).clamp(1.0, 4.0);
                     // 点中图表后滚轮才接管，点其他区域立即交还页面。
                     let active = self.mermaid_active == Some(block_ix);
                     let panning = self.mermaid_pan.is_some_and(|p| p.block_ix == block_ix);
@@ -2871,6 +2946,7 @@ impl MarkdownEditor {
                         )
                         // 只有点中图表后滚轮才缩放它，否则继续滚动文档。
                         .when(active, |d| {
+                            let zoom_range = code_range.clone();
                             d.on_scroll_wheel(cx.listener(
                                 move |this, event: &ScrollWheelEvent, _, cx| {
                                     cx.stop_propagation();
@@ -2881,11 +2957,20 @@ impl MarkdownEditor {
                                     if delta.abs() < 0.01 {
                                         return;
                                     }
-                                    // 向上滚放大、向下滚缩小。
-                                    let view = this.mermaid_views.entry(block_ix).or_default();
-                                    view.zoom =
-                                        (view.zoom * (1.0 + delta * 0.0015)).clamp(0.3, 4.0);
-                                    cx.notify();
+                                    // 向上滚放大、向下滚缩小；重栅格化交给防抖，滚的时候只拉伸。
+                                    let current = this
+                                        .mermaid_views
+                                        .get(&block_ix)
+                                        .map(|v| v.zoom)
+                                        .unwrap_or(1.0);
+                                    let source = this.doc.buffer.slice_string(zoom_range.clone());
+                                    this.queue_mermaid_zoom(
+                                        block_ix,
+                                        current * (1.0 + delta * 0.0015),
+                                        cx,
+                                        source,
+                                        mermaid_max_w,
+                                    );
                                 },
                             ))
                         })
@@ -2924,73 +3009,7 @@ impl MarkdownEditor {
                                     .border_1()
                                     .border_color(accent),
                             )
-                        })
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(4.0))
-                                .right(px(4.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(self.mermaid_tool_button(
-                                    ("mermaid-fit", block_ix),
-                                    UiIcon::Fit,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = fit_zoom;
-                                        view.pan_x = 0.0;
-                                        view.pan_y = 0.0;
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.mermaid_tool_button(
-                                    ("mermaid-source", block_ix),
-                                    UiIcon::SourceCode,
-                                    cx,
-                                    move |this, window, cx| {
-                                        window.focus(&this.focus_handle);
-                                        this.doc.set_cursor(src_start, false);
-                                        this.active_source_block = Some(block_ix);
-                                        this.mermaid_active = None;
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.mermaid_tool_button(
-                                    ("mermaid-reset", block_ix),
-                                    UiIcon::Reset,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = 1.0;
-                                        view.pan_x = 0.0;
-                                        view.pan_y = 0.0;
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.mermaid_tool_button(
-                                    ("mermaid-zoom-out", block_ix),
-                                    UiIcon::ZoomOut,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = (view.zoom / 1.25).clamp(0.3, 4.0);
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(self.mermaid_tool_button(
-                                    ("mermaid-zoom-in", block_ix),
-                                    UiIcon::ZoomIn,
-                                    cx,
-                                    move |this, _, cx| {
-                                        let view = this.mermaid_views.entry(block_ix).or_default();
-                                        view.zoom = (view.zoom * 1.25).clamp(0.3, 4.0);
-                                        cx.notify();
-                                    },
-                                )),
-                        );
+                        });
                     body = body.child(zone);
                 }
 
@@ -4011,15 +4030,32 @@ impl MarkdownEditor {
         grip.child(dots).into_any_element()
     }
 
-    /// Mermaid 图表右上角的图标按钮：平时无底色，悬停才给一层浅底。
-    fn mermaid_tool_button(
+    /// 卡片头右侧的图标按钮：源码/复制等默认按钮与图表渲染控制共用。
+    /// 平时无底色，悬停才给一层浅底。
+    fn card_tool_button(
         &self,
         id: (&'static str, usize),
         icon: UiIcon,
         cx: &Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
-        let fg = self.theme.colors.text_muted.gpui();
+        self.card_tool_button_tinted(id, icon, false, cx, action)
+    }
+
+    /// 带选中态的图标按钮：选中时图标用强调色，提示当前处于该模式。
+    fn card_tool_button_tinted(
+        &self,
+        id: (&'static str, usize),
+        icon: UiIcon,
+        selected: bool,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let fg = if selected {
+            self.theme.colors.accent.gpui()
+        } else {
+            self.theme.colors.text_muted.gpui()
+        };
         let hover_bg = self.theme.colors.border_subtle.gpui();
         div()
             .id(id)
@@ -4034,6 +4070,91 @@ impl MarkdownEditor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
             .child(ui_icon(icon, 13.0, fg))
+    }
+
+    /// 改缩放并排队后台重栅格化：滚轮与卡片头按钮共用，主线程不跑 resvg。
+    fn queue_mermaid_zoom(
+        &mut self,
+        block_ix: usize,
+        zoom: f32,
+        cx: &mut Context<Self>,
+        source: String,
+        max_width: f32,
+    ) {
+        let view = self.mermaid_views.entry(block_ix).or_default();
+        view.zoom = zoom.clamp(0.3, 4.0);
+        view.render_epoch = view.render_epoch.wrapping_add(1);
+        let epoch = view.render_epoch;
+        let zoom = view.zoom;
+        Self::schedule_mermaid_sharpen(
+            cx,
+            block_ix,
+            epoch,
+            source,
+            self.theme.is_dark,
+            max_width,
+            zoom,
+        );
+        cx.notify();
+    }
+
+    /// 滚轮停下（180ms 无新事件）后，按最终倍数重栅格化一次。
+    ///
+    /// 滚轮期间只对已有位图做拉伸；停手后的重算丢到后台线程，算完写进 mermaid 的
+    /// 位图缓存，主线程下一帧直接命中——resvg 不会阻塞渲染，缩放不会一卡一卡。
+    /// 代钩保证只有最后一次缩放会触发重算。
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_mermaid_sharpen(
+        cx: &Context<Self>,
+        block_ix: usize,
+        epoch: u64,
+        source: String,
+        dark: bool,
+        max_width: f32,
+        zoom: f32,
+    ) {
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(180)).await;
+            let still_wanted = this
+                .update(cx, |this, _| {
+                    this.mermaid_views
+                        .get(&block_ix)
+                        .is_some_and(|v| v.render_epoch == epoch)
+                })
+                .unwrap_or(false);
+            if !still_wanted {
+                return;
+            }
+            // 后台栅格化：这里只预热 mermaid 的静态缓存，不碰 UI 状态。
+            let rendered = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::mermaid::render_mermaid(
+                        &source,
+                        dark,
+                        max_width,
+                        crate::mermaid::RASTER_SCALE * zoom,
+                    )
+                })
+                .await;
+            if rendered.is_none() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let Some(view) = this.mermaid_views.get_mut(&block_ix) else {
+                    return;
+                };
+                if view.render_epoch != epoch {
+                    return;
+                }
+                if (view.committed_zoom - zoom).abs() < 0.01 {
+                    return;
+                }
+                view.committed_zoom = zoom;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_visual_table(

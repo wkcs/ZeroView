@@ -9,6 +9,7 @@ mod icons;
 mod image_fast;
 mod math_render;
 mod mermaid;
+mod mermaid_window;
 mod panels;
 mod sidebar;
 mod syntax;
