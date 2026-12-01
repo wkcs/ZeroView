@@ -3258,7 +3258,7 @@ impl MarkdownEditor {
                                             .child(self.table_btn(
                                                 "tbl-del-row",
                                                 block_ix,
-                                                "- 删行",
+                                                "- 行",
                                                 cx,
                                                 move |this, bx| {
                                                     let mut m = m_del_row.clone();
@@ -3286,7 +3286,7 @@ impl MarkdownEditor {
                                             .child(self.table_btn(
                                                 "tbl-del-col",
                                                 block_ix,
-                                                "- 删列",
+                                                "- 列",
                                                 cx,
                                                 move |this, bx| {
                                                     let mut m = m_del_col.clone();
