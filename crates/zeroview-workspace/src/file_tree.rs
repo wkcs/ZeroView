@@ -1,8 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+/// 外部原子替换（先删后建）目录时保留展开状态的宽限时间。
+const EXPANDED_MISSING_GRACE: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTreeNode {
     pub name: String,
     pub path: PathBuf,
@@ -17,11 +21,43 @@ pub struct WorkspaceTree {
     pub root: Option<PathBuf>,
     pub expanded_dirs: HashSet<PathBuf>,
     pub visible_nodes: Vec<FileTreeNode>,
+    /// 记录已展开目录首次从磁盘消失的时间，避免瞬时原子替换误折叠。
+    missing_expanded_since: HashMap<PathBuf, Instant>,
+}
+
+/// 将工作区根目录规范化为消除 `.` / `..` 的绝对路径，保留末段名称供 UI 展示。
+pub fn normalize_workspace_root(root: PathBuf) -> PathBuf {
+    let abs = if root.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&root))
+            .unwrap_or(root)
+    } else {
+        root
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        abs
+    } else {
+        out
+    }
 }
 
 impl WorkspaceTree {
     pub fn set_root(&mut self, root: PathBuf) {
+        let root = normalize_workspace_root(root);
         self.expanded_dirs.clear();
+        self.missing_expanded_since.clear();
         self.expanded_dirs.insert(root.clone());
         self.root = Some(root);
         self.refresh();
@@ -30,18 +66,78 @@ impl WorkspaceTree {
     pub fn toggle_dir(&mut self, dir: &Path) {
         if self.expanded_dirs.contains(dir) {
             self.expanded_dirs.remove(dir);
+            self.missing_expanded_since.remove(dir);
         } else {
             self.expanded_dirs.insert(dir.to_path_buf());
+            self.missing_expanded_since.remove(dir);
         }
         self.refresh();
     }
 
     pub fn refresh(&mut self) {
-        self.visible_nodes.clear();
+        let _ = self.refresh_with_grace(Instant::now(), EXPANDED_MISSING_GRACE);
+    }
+
+    /// 重新扫描可见目录树；仅当展示节点集合确实发生变化时更新并返回 `true`。
+    pub fn refresh_if_changed(&mut self) -> bool {
+        self.refresh_with_grace(Instant::now(), EXPANDED_MISSING_GRACE)
+    }
+
+    /// 带缺失宽限期的目录树增量比对刷新：持续消失超过 `missing_grace` 的展开目录会被清理。
+    pub fn refresh_with_grace(&mut self, now: Instant, missing_grace: Duration) -> bool {
         let Some(root) = self.root.clone() else {
-            return;
+            let had_nodes = !self.visible_nodes.is_empty();
+            self.visible_nodes.clear();
+            self.missing_expanded_since.clear();
+            return had_nodes;
         };
-        collect_dir_nodes(&root, 0, &self.expanded_dirs, &mut self.visible_nodes);
+
+        let mut expired = Vec::new();
+        for dir in &self.expanded_dirs {
+            if dir == &root {
+                continue;
+            }
+            if dir.is_dir() {
+                self.missing_expanded_since.remove(dir);
+            } else {
+                let first_seen = *self
+                    .missing_expanded_since
+                    .entry(dir.clone())
+                    .or_insert(now);
+                if now.saturating_duration_since(first_seen) >= missing_grace {
+                    expired.push(dir.clone());
+                }
+            }
+        }
+        for dir in expired {
+            self.expanded_dirs.remove(&dir);
+            self.missing_expanded_since.remove(&dir);
+        }
+        self.missing_expanded_since
+            .retain(|dir, _| self.expanded_dirs.contains(dir));
+
+        let mut next_nodes = Vec::new();
+        collect_dir_nodes(&root, 0, &self.expanded_dirs, &mut next_nodes);
+        if next_nodes == self.visible_nodes {
+            return false;
+        }
+        self.visible_nodes = next_nodes;
+        true
+    }
+
+    /// 返回当前实际可见并处于展开状态的目录列表（根目录 + 可达展开子目录），
+    /// 供监听器的软链接追加监听及降级模式使用。
+    pub fn visible_watch_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(root) = self.root.as_ref().filter(|p| p.is_dir()) {
+            dirs.push(root.clone());
+        }
+        for node in &self.visible_nodes {
+            if node.is_dir && node.expanded {
+                dirs.push(node.path.clone());
+            }
+        }
+        dirs
     }
 }
 
@@ -142,7 +238,7 @@ pub fn is_markdown_file(path: &Path) -> bool {
     )
 }
 
-fn should_ignore_entry(name: &str) -> bool {
+pub fn should_ignore_entry(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
             name,

@@ -8,14 +8,15 @@ pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
     FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file, delete_entry,
     is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
-    next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
+    next_available_markdown_name, normalize_workspace_root, rename_entry, search_markdown_files,
+    should_ignore_entry, validate_entry_name,
 };
 pub use watcher::WorkspaceWatcher;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn recognizes_markdown_extensions() {
@@ -111,6 +112,89 @@ mod tests {
 
         delete_entry(&dest_dir).unwrap();
         assert!(!dest_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tree_refresh_if_changed_dedups_and_prunes_missing_expanded_dirs() {
+        use std::time::{Duration, Instant};
+
+        let base = std::env::temp_dir().join(format!("zeroview_tree_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.md"), "# A").unwrap();
+
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(base.clone());
+        assert!(!tree.refresh_if_changed());
+
+        // 展开 sub 并新增文件后，refresh_if_changed 应返回 true，再次刷新无变动返回 false。
+        tree.toggle_dir(&base.join("sub"));
+        assert!(!tree.refresh_if_changed());
+        std::fs::write(base.join("sub").join("b.md"), "# B").unwrap();
+        assert!(tree.refresh_if_changed());
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "b.md"));
+        assert!(!tree.refresh_if_changed());
+
+        // 验证 visible_watch_dirs 包含 root 与已展开目录。
+        let watch_dirs = tree.visible_watch_dirs();
+        assert!(watch_dirs.contains(&base));
+        assert!(watch_dirs.contains(&base.join("sub")));
+
+        // 外部删除 sub：宽限期内保留展开记录；超过宽限期后自动清理 expanded_dirs。
+        std::fs::remove_dir_all(base.join("sub")).unwrap();
+        let t0 = Instant::now();
+        assert!(tree.refresh_with_grace(t0, Duration::from_millis(1500)));
+        assert!(tree.expanded_dirs.contains(&base.join("sub")));
+        assert!(!tree.refresh_with_grace(t0 + Duration::from_millis(1600), Duration::from_millis(1500)));
+        assert!(!tree.expanded_dirs.contains(&base.join("sub")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalizes_relative_workspace_root_and_preserves_dot_parent_segments() {
+        let cwd = std::env::current_dir().unwrap();
+        let norm = normalize_workspace_root(PathBuf::from("."));
+        assert!(norm.is_absolute());
+        assert_eq!(norm, cwd);
+        assert!(norm.file_name().is_some());
+
+        let normalized_parent = normalize_workspace_root(PathBuf::from("sub/../target_dir"));
+        assert_eq!(normalized_parent, cwd.join("target_dir"));
+        assert!(should_ignore_entry(".git"));
+        assert!(should_ignore_entry("target"));
+        assert!(!should_ignore_entry("docs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traverses_and_refreshes_symlinked_subdirectories() {
+        let base =
+            std::env::temp_dir().join(format!("zeroview_symlink_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let external = base.join("external_notes");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("linked.md"), "# Linked").unwrap();
+
+        let link_path = root.join("linked_dir");
+        std::os::unix::fs::symlink(&external, &link_path).unwrap();
+
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(root.clone());
+        assert!(tree.visible_nodes.iter().any(|n| n.is_dir && n.path == link_path));
+
+        tree.toggle_dir(&link_path);
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "linked.md"));
+        assert!(tree.visible_watch_dirs().contains(&link_path));
+        assert!(!tree.refresh_if_changed());
+
+        std::fs::write(external.join("added.md"), "# Added").unwrap();
+        assert!(tree.refresh_if_changed());
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "added.md"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
