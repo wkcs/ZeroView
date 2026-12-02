@@ -1,5 +1,6 @@
 /target/
 /dist/
+/.worktrees/
 **/*.rs.bk
 .DS_Store
 Thumbs.db
