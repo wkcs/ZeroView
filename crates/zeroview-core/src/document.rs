@@ -147,12 +147,16 @@ fn disk_stamp(path: &Path) -> Option<DiskStamp> {
 pub enum ReloadOutcome {
     /// 未命名文档，没有可追随的磁盘文件。
     NoFile,
-    /// 磁盘内容与当前文档一致，或文件暂不可读。
+    /// 磁盘状态无新变化（包括文件持续处于缺失状态）。
     Unchanged,
     /// 已用磁盘内容替换当前文档。
     Reloaded,
     /// 磁盘内容已变化，但本地有未保存修改，保留本地内容。
     Conflict,
+    /// 磁盘文件首次被检测到删除或移走。
+    Missing,
+    /// 此前缺失的磁盘文件以一致内容恢复。
+    Restored,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +168,10 @@ pub struct Document {
     pub selection: Selection,
     pub selection_reversed: bool,
     pub dirty: bool,
+    /// 磁盘文件已被外部删除或移走（仅在本地保留内存版本）。
+    pub disk_missing: bool,
+    /// 本地正文相对上次保存点是否存在未保存修改。
+    local_dirty: bool,
     /// 上次保存（或打开）时的内容快照：长度 + 哈希，用来判断是否已完全回退。
     saved_len: usize,
     saved_hash: u64,
@@ -193,6 +201,8 @@ impl Document {
             selection: Selection::collapsed(0),
             selection_reversed: false,
             dirty: false,
+            disk_missing: false,
+            local_dirty: false,
             saved_len,
             saved_hash,
             disk_stamp: None,
@@ -239,32 +249,45 @@ impl Document {
         Ok(())
     }
 
-    /// 检测磁盘文件是否被其他程序改写，必要时重载内容。
+    /// 检测磁盘文件是否被其他程序改写或删除，必要时重载或标记缺失。
     /// 本地存在未保存修改时绝不覆盖，只报告 `Conflict`。
     pub fn reload_if_changed(&mut self) -> ReloadOutcome {
         let Some(path) = self.path.clone() else {
             return ReloadOutcome::NoFile;
         };
         let Some(stamp) = disk_stamp(&path) else {
-            // 文件被删除或暂时不可读：保留当前内容，等它重新出现。
+            if !self.disk_missing {
+                self.disk_missing = true;
+                self.dirty = true;
+                return ReloadOutcome::Missing;
+            }
             return ReloadOutcome::Unchanged;
         };
-        if self.disk_stamp == Some(stamp) {
+
+        let was_missing = self.disk_missing;
+        if !was_missing && self.disk_stamp == Some(stamp) {
             return ReloadOutcome::Unchanged;
         }
         let Ok(bytes) = fs::read(&path) else {
             return ReloadOutcome::Unchanged;
         };
+
         // 先记下读取前的版本：若读取期间文件又被改写，下一轮仍能检测到。
         self.disk_stamp = Some(stamp);
+        self.disk_missing = false;
         let decoded = decode_markdown_bytes(&bytes);
         let normalized = decoded.replace("\r\n", "\n");
         if normalized == self.buffer.text() {
-            // 内容其实没变（改写后原样写回、或路径刚被重命名）：只需要刷新基线。
+            // 内容与当前内存一致：同步刷新保存基线并消除缺失/脏标。
             self.mark_saved();
-            return ReloadOutcome::Unchanged;
+            return if was_missing {
+                ReloadOutcome::Restored
+            } else {
+                ReloadOutcome::Unchanged
+            };
         }
-        if self.dirty {
+        if self.local_dirty {
+            self.dirty = true;
             return ReloadOutcome::Conflict;
         }
         self.replace_with_disk_content(&normalized);
@@ -287,20 +310,21 @@ impl Document {
     fn mark_saved(&mut self) {
         self.saved_len = self.buffer.len_bytes();
         self.saved_hash = content_hash(&self.buffer);
+        self.local_dirty = false;
+        self.disk_missing = false;
         self.dirty = false;
     }
 
     /// 内容变化后刷新未保存标记。
     /// 长度先回到保存点的长度时再比对哈希，能识别「全部改回原样」的情形
     /// （逐字删回、撤销/重做回到保存点都不再算未保存）。
+    /// 若磁盘文件当前缺失，则总体 `dirty` 仍保持为 true。
     fn mark_modified(&mut self) {
-        self.dirty = true;
-        if self.saved_len == self.buffer.len_bytes()
+        let reverted = self.saved_len == self.buffer.len_bytes()
             && self.saved_len <= DIRTY_CHECK_MAX_BYTES
-            && content_hash(&self.buffer) == self.saved_hash
-        {
-            self.dirty = false;
-        }
+            && content_hash(&self.buffer) == self.saved_hash;
+        self.local_dirty = !reverted;
+        self.dirty = self.local_dirty || self.disk_missing;
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {

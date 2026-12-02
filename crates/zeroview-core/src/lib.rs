@@ -427,4 +427,67 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn tracks_external_deletion_and_restoration() {
+        let dir = std::env::temp_dir().join(format!("zeroview-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "hello\n").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        assert!(!doc.disk_missing);
+        assert!(!doc.dirty);
+
+        // 磁盘文件被外部删除：首次返回 Missing 并标脏，重复轮询不再刷屏。
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Missing);
+        assert!(doc.disk_missing);
+        assert!(doc.dirty);
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
+
+        // 缺失期间即便本地编辑后撤销回原点，dirty 仍保持 true。
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("!");
+        assert!(doc.undo());
+        assert!(doc.disk_missing);
+        assert!(doc.dirty);
+
+        // 磁盘文件以原内容恢复：自动清除缺失标记并回到干净态。
+        std::fs::write(&path, "hello\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Restored);
+        assert!(!doc.disk_missing);
+        assert!(!doc.dirty);
+
+        // 再次删除后由外部以新内容写回（且本地无未保存修改）：直接重载并清标。
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Missing);
+        std::fs::write(&path, "recreated\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Reloaded);
+        assert!(!doc.disk_missing);
+        assert!(!doc.dirty);
+        assert_eq!(doc.buffer.text(), "recreated\n");
+
+        // 再次删除后本地也做了修改：新版本出现时报 Conflict 并保留本地内容；手动保存可写回。
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Missing);
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("mine\n");
+        std::fs::write(&path, "theirs\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(!doc.disk_missing);
+        assert!(doc.dirty);
+        assert!(doc.buffer.text().ends_with("mine\n"));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Missing);
+        assert!(doc.disk_missing);
+        doc.save().unwrap();
+        assert!(!doc.disk_missing);
+        assert!(!doc.dirty);
+        assert!(path.exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
