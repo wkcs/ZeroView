@@ -65,7 +65,7 @@ impl WorkspaceWatcher {
             root.clone(),
             canonical_root.clone(),
             extra_roots.clone(),
-            tx,
+            tx.clone(),
         ) {
             Ok(w) => w,
             Err(_) => {
@@ -82,28 +82,34 @@ impl WorkspaceWatcher {
         };
 
         let mut watched_extra_dirs = HashSet::new();
-        let mode = if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
-            WatchMode::FullRecursive
-        } else if watcher.watch(&root, RecursiveMode::NonRecursive).is_ok() {
-            watched_extra_dirs.insert(root.clone());
-            WatchMode::DegradedVisibleOnly
+        let (mode, watcher) = if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+            (WatchMode::FullRecursive, Some(watcher))
         } else {
-            return Self {
-                root,
-                canonical_root,
-                mode: WatchMode::PollingOnly,
-                watcher: None,
-                watched_extra_dirs,
-                extra_roots,
-                events: rx,
-            };
+            // `notify`（尤其是 Linux `inotify`）在 `RecursiveMode::Recursive` 中途因 watch 上限或子目录权限报错失败时，
+            // 不会回滚此前已成功注册的部分子目录监听；因此必须先 `drop(watcher)` 关闭旧实例并释放残留 OS 句柄，
+            // 再新建干净的 `RecommendedWatcher` 执行根目录非递归降级监听。
+            drop(watcher);
+            if let Ok(mut fallback_watcher) = create_recommended_watcher(
+                root.clone(),
+                canonical_root.clone(),
+                extra_roots.clone(),
+                tx,
+            ) && fallback_watcher
+                .watch(&root, RecursiveMode::NonRecursive)
+                .is_ok()
+            {
+                watched_extra_dirs.insert(root.clone());
+                (WatchMode::DegradedVisibleOnly, Some(fallback_watcher))
+            } else {
+                (WatchMode::PollingOnly, None)
+            }
         };
 
         Self {
             root,
             canonical_root,
             mode,
-            watcher: Some(watcher),
+            watcher,
             watched_extra_dirs,
             extra_roots,
             events: rx,
