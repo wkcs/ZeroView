@@ -540,9 +540,7 @@ impl ZeroViewApp {
                         row = row.on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if is_dir {
-                                this.selected_tree_dir = Some(path_click.clone());
-                                this.workspace_tree.toggle_dir(&path_click);
-                                cx.notify();
+                                this.toggle_workspace_dir(&path_click, cx);
                             } else {
                                 if let Some(parent) = path_click.parent() {
                                     this.selected_tree_dir = Some(parent.to_path_buf());

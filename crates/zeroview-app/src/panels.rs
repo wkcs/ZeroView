@@ -246,13 +246,19 @@ impl ZeroViewApp {
 
     pub fn render_tabbar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let tabs_meta: Vec<(usize, String, bool, Option<std::path::PathBuf>)> = self
+        let tabs_meta: Vec<(usize, String, bool, bool, Option<std::path::PathBuf>)> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(ix, ed_handle)| {
                 let ed = ed_handle.read(cx);
-                (ix, ed.doc.title(), ed.doc.dirty, ed.doc.path.clone())
+                (
+                    ix,
+                    ed.doc.title(),
+                    ed.doc.dirty,
+                    ed.doc.disk_missing,
+                    ed.doc.path.clone(),
+                )
             })
             .collect();
 
@@ -289,137 +295,146 @@ impl ZeroViewApp {
                     .gap(px(2.0))
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
-                    .children(tabs_meta.into_iter().map(|(ix, title, dirty, path)| {
-                        let is_active = ix == self.active_tab;
-                        // 悬停显示完整磁盘路径，右键弹出标签页菜单。
-                        let path_tip = path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "尚未保存到磁盘".to_string());
-                        let path_ctx = path.clone();
-                        div()
-                            .id(("doc-tab", ix))
-                            // 光标悬停在标签上时显示关闭按钮（VS Code 行为）。
-                            .group("doc-tab")
-                            .h(ui_scale::metric(25.0))
-                            // 标签宽度上限避免超长文件名吃掉整条标签栏，
-                            // 下限与可收缩内容让标签多时先变窄、再横向滚动。
-                            .min_w(px(88.0))
-                            .max_w(px(220.0))
-                            .pl(ui_scale::metric(10.0))
-                            // 右侧只留一点内边距，让关闭按钮贴近标签右缘。
-                            .pr(ui_scale::metric(3.0))
-                            .rounded_t(px(4.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(ui_scale::metric(4.0))
-                            .overflow_hidden()
-                            .text_xs()
-                            .bg(if is_active {
-                                c.editor_bg.gpui()
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .when(is_active, |d| {
-                                d.border_t_1()
-                                    .border_l_1()
-                                    .border_r_1()
-                                    .border_color(c.border_subtle.gpui())
-                                    .font_weight(FontWeight::MEDIUM)
-                            })
-                            .text_color(if is_active {
-                                c.text_primary.gpui()
-                            } else {
-                                c.text_muted.gpui()
-                            })
-                            .hover(|s| s.bg(c.editor_bg.gpui()))
-                            .cursor_pointer()
-                            .tooltip(self.build_tooltip(path_tip))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    match path_ctx.clone() {
-                                        Some(p) => {
-                                            this.open_tab_context_menu(ix, p, ev.position, cx)
-                                        }
-                                        None => this.notify_toast("未保存的文档没有磁盘路径", cx),
-                                    }
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_tab(ix, window, cx);
-                            }))
-                            .child(
-                                // 标题：flex_1 + min_w_0 才能让省略号真正生效；
-                                // truncate 额外带上 overflow_hidden，标签收缩时
-                                // 文字会被硬裁剪，不会盖到右侧的关闭按钮上。
-                                div().flex_1().min_w_0().truncate().child(title),
-                            )
-                            .child(
-                                // 关闭/未保存指示区，借鉴 VS Code：
-                                // 未改动 → 悬停标签显示 X；有改动 → 固定显示圆点，
-                                // 悬停圆点再换成 X。点击都执行关闭。
-                                div()
-                                    .id(("tab-close", ix))
-                                    .group("tab-indicator")
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .w(ui_scale::metric(16.0))
-                                    .h(ui_scale::metric(16.0))
-                                    .rounded(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c.border_subtle.gpui()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .children(tabs_meta.into_iter().map(
+                        |(ix, title, dirty, disk_missing, path)| {
+                            let is_active = ix == self.active_tab;
+                            // 悬停显示完整磁盘路径，若外部已删除或移动则追加警示说明；右键弹出标签页菜单。
+                            let path_tip = format_tab_tooltip(path.as_deref(), disk_missing);
+                            let path_ctx = path.clone();
+                            div()
+                                .id(("doc-tab", ix))
+                                // 光标悬停在标签上时显示关闭按钮（VS Code 行为）。
+                                .group("doc-tab")
+                                .h(ui_scale::metric(25.0))
+                                // 标签宽度上限避免超长文件名吃掉整条标签栏，
+                                // 下限与可收缩内容让标签多时先变窄、再横向滚动。
+                                .min_w(px(88.0))
+                                .max_w(px(220.0))
+                                .pl(ui_scale::metric(10.0))
+                                // 右侧只留一点内边距，让关闭按钮贴近标签右缘。
+                                .pr(ui_scale::metric(3.0))
+                                .rounded_t(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(ui_scale::metric(4.0))
+                                .overflow_hidden()
+                                .text_xs()
+                                .bg(if is_active {
+                                    c.editor_bg.gpui()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .when(is_active, |d| {
+                                    d.border_t_1()
+                                        .border_l_1()
+                                        .border_r_1()
+                                        .border_color(c.border_subtle.gpui())
+                                        .font_weight(FontWeight::MEDIUM)
+                                })
+                                .text_color(if is_active {
+                                    c.text_primary.gpui()
+                                } else {
+                                    c.text_muted.gpui()
+                                })
+                                .hover(|s| s.bg(c.editor_bg.gpui()))
+                                .cursor_pointer()
+                                .tooltip(self.build_tooltip(path_tip))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(ix, window, cx);
-                                    }))
-                                    .when(dirty, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(c.accent.gpui())
-                                                .group_hover("tab-indicator", |s| s.opacity(0.0)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .w_full()
-                                                .h_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .opacity(0.0)
-                                                .group_hover("tab-indicator", |s| s.opacity(1.0))
-                                                .child(ui_icon(
-                                                    UiIcon::Close,
-                                                    10.5,
-                                                    c.text_muted.gpui(),
-                                                )),
-                                        )
-                                    })
-                                    .when(!dirty, |d| {
-                                        d.child(
-                                            div()
-                                                .opacity(0.0)
-                                                .group_hover("doc-tab", |s| s.opacity(1.0))
-                                                .child(ui_icon(
-                                                    UiIcon::Close,
-                                                    10.5,
-                                                    c.text_muted.gpui(),
-                                                )),
-                                        )
+                                        match path_ctx.clone() {
+                                            Some(p) => {
+                                                this.open_tab_context_menu(ix, p, ev.position, cx)
+                                            }
+                                            None => {
+                                                this.notify_toast("未保存的文档没有磁盘路径", cx)
+                                            }
+                                        }
                                     }),
-                            )
-                    })),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_tab(ix, window, cx);
+                                }))
+                                .child(
+                                    // 标题：flex_1 + min_w_0 才能让省略号真正生效；
+                                    // truncate 额外带上 overflow_hidden，标签收缩时
+                                    // 文字会被硬裁剪，不会盖到右侧的关闭按钮上。
+                                    div().flex_1().min_w_0().truncate().child(title),
+                                )
+                                .child(
+                                    // 关闭/未保存指示区，借鉴 VS Code：
+                                    // 未改动 → 悬停标签显示 X；有改动 → 固定显示圆点，
+                                    // 悬停圆点再换成 X。点击都执行关闭。
+                                    div()
+                                        .id(("tab-close", ix))
+                                        .group("tab-indicator")
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .w(ui_scale::metric(16.0))
+                                        .h(ui_scale::metric(16.0))
+                                        .rounded(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c.border_subtle.gpui()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(ix, window, cx);
+                                        }))
+                                        .when(dirty, |d| {
+                                            d.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if disk_missing {
+                                                        c.danger.gpui()
+                                                    } else {
+                                                        c.accent.gpui()
+                                                    })
+                                                    .group_hover("tab-indicator", |s| {
+                                                        s.opacity(0.0)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .w_full()
+                                                    .h_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.0)
+                                                    .group_hover("tab-indicator", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                    .child(ui_icon(
+                                                        UiIcon::Close,
+                                                        10.5,
+                                                        c.text_muted.gpui(),
+                                                    )),
+                                            )
+                                        })
+                                        .when(!dirty, |d| {
+                                            d.child(
+                                                div()
+                                                    .opacity(0.0)
+                                                    .group_hover("doc-tab", |s| s.opacity(1.0))
+                                                    .child(ui_icon(
+                                                        UiIcon::Close,
+                                                        10.5,
+                                                        c.text_muted.gpui(),
+                                                    )),
+                                            )
+                                        }),
+                                )
+                        },
+                    )),
             )
             .child(
                 div()
@@ -1914,6 +1929,8 @@ impl ZeroViewApp {
                     cx,
                     |this, _, cx| {
                         this.workspace_tree.refresh();
+                        this.sync_watcher_visible_dirs();
+                        this.sync_external_changes(cx);
                         this.notify_toast("已刷新目录树", cx);
                     },
                 ))
@@ -2275,6 +2292,8 @@ impl ZeroViewApp {
                 cx,
                 |this, _, cx| {
                     this.workspace_tree.refresh();
+                    this.sync_watcher_visible_dirs();
+                    this.sync_external_changes(cx);
                     cx.notify();
                 },
             ));
@@ -3303,4 +3322,33 @@ fn stat_row(
                 .text_color(v_col)
                 .child(val.to_string()),
         )
+}
+
+/// 生成标签页悬停提示文本：有磁盘路径时显示路径，外部删除或移动后追加警示说明。
+fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> String {
+    path.map(|p| {
+        if disk_missing {
+            format!("{}（磁盘文件已删除或移动）", p.display())
+        } else {
+            p.display().to_string()
+        }
+    })
+    .unwrap_or_else(|| "尚未保存到磁盘".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tab_tooltip;
+    use std::path::Path;
+
+    #[test]
+    fn formats_tab_tooltip_for_normal_missing_and_unnamed_tabs() {
+        let path = Path::new("/tmp/notes/demo.md");
+        assert_eq!(format_tab_tooltip(Some(path), false), "/tmp/notes/demo.md");
+        assert_eq!(
+            format_tab_tooltip(Some(path), true),
+            "/tmp/notes/demo.md（磁盘文件已删除或移动）"
+        );
+        assert_eq!(format_tab_tooltip(None, false), "尚未保存到磁盘");
+    }
 }

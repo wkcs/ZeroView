@@ -863,16 +863,22 @@ impl MarkdownEditor {
             .update(cx, |i, _| i.apply_theme(&theme));
     }
 
-    /// 磁盘文件被外部修改后重载内容；指向旧内容的临时编辑态一并复位。
-    /// 重载由外层轮询驱动，这里不 emit 事件，避免在宿主自身更新中重入回调。
+    /// 磁盘文件被外部修改或删改后同步内容与磁盘状态；内容重载时一并复位临时编辑态。
+    /// 同步由外层监听与巡检驱动，这里不 emit 事件，避免在宿主自身更新中重入回调。
     pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) -> ReloadOutcome {
         let outcome = self.doc.reload_if_changed();
-        if outcome == ReloadOutcome::Reloaded {
-            self.active_table_cell = None;
-            self.active_table_source = None;
-            self.active_source_block = None;
-            self.marked_range = None;
-            cx.notify();
+        match outcome {
+            ReloadOutcome::Reloaded => {
+                self.active_table_cell = None;
+                self.active_table_source = None;
+                self.active_source_block = None;
+                self.marked_range = None;
+                cx.notify();
+            }
+            ReloadOutcome::Missing | ReloadOutcome::Restored => {
+                cx.notify();
+            }
+            ReloadOutcome::NoFile | ReloadOutcome::Unchanged | ReloadOutcome::Conflict => {}
         }
         outcome
     }

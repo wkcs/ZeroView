@@ -5,7 +5,7 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, Timer, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Task, Timer, Window, div, prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -19,9 +19,9 @@ use zeroview_export::{
 };
 use zeroview_theme::{Theme, find_theme};
 use zeroview_workspace::{
-    AppConfig, SidebarTab, WorkspaceTree, WorkspaceWatcher, create_folder, create_markdown_file,
-    delete_entry, move_entry, next_available_folder_name, next_available_markdown_name,
-    rename_entry,
+    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree, WorkspaceWatcher, create_folder,
+    create_markdown_file, delete_entry, move_entry, next_available_folder_name,
+    next_available_markdown_name, rename_entry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +171,8 @@ pub struct ZeroViewApp {
     pub theme: Theme,
     pub workspace_tree: WorkspaceTree,
     pub watcher: Option<WorkspaceWatcher>,
+    watcher_task: Option<Task<()>>,
+    last_tree_reconcile_at: Instant,
     pub show_find_bar: bool,
     pub show_replace_row: bool,
     pub find_input: Entity<SimpleTextInput>,
@@ -259,14 +261,12 @@ impl ZeroViewApp {
         // 避免顺带展开一个与本次打开无关的目录树；此时侧栏保持空白占位。
         let restore_last_workspace = initial_paths.is_empty();
         let mut workspace_tree = WorkspaceTree::default();
-        let mut watcher = None;
         if let Some(root) = config
             .last_workspace
             .clone()
             .filter(|p| restore_last_workspace && p.is_dir())
         {
-            workspace_tree.set_root(root.clone());
-            watcher = WorkspaceWatcher::watch(&root).ok();
+            workspace_tree.set_root(root);
         }
 
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
@@ -305,7 +305,9 @@ impl ZeroViewApp {
             config,
             theme,
             workspace_tree,
-            watcher,
+            watcher: None,
+            watcher_task: None,
+            last_tree_reconcile_at: Instant::now(),
             show_find_bar: false,
             show_replace_row: false,
             find_input,
@@ -352,6 +354,10 @@ impl ZeroViewApp {
                 app.open_path(path, window, cx);
             }
         }
+        // 未通过命令行指定目录但恢复了上次工作区时，补充挂接监听器。
+        if !has_dir_arg && let Some(root) = app.workspace_tree.root.clone() {
+            app.attach_workspace_watcher(&root, cx);
+        }
         // 首次启动用内置 README 做引导；之后启动不再自动创建空白文档，
         // 主区域交给空状态提示引导用户打开 Markdown。
         if app.tabs.is_empty() && !app.config.welcome_shown {
@@ -392,6 +398,15 @@ impl ZeroViewApp {
             None => true,
         });
 
+        // 窗口重新获得焦点时主动核对目录树与已打开文档的外部变更。
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_workspace_from_fs(cx);
+                this.sync_external_changes(cx);
+            }
+        });
+        app._subs.push(activation_sub);
+
         app
     }
 
@@ -399,6 +414,132 @@ impl ZeroViewApp {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         id
+    }
+
+    /// 为指定根目录创建文件系统监听器并启动异步防抖接收任务。
+    fn attach_workspace_watcher(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let mut watcher = WorkspaceWatcher::watch(root);
+        watcher.sync_visible_dirs(&self.workspace_tree.visible_watch_dirs());
+        self.last_tree_reconcile_at = Instant::now();
+        if watcher.mode() == WatchMode::PollingOnly {
+            self.watcher = Some(watcher);
+            self.watcher_task = None;
+            return;
+        }
+        let rx = watcher.receiver();
+        self.watcher = Some(watcher);
+
+        let task = cx.spawn(async move |this, cx| {
+            const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
+            const MAX_BATCH_WAIT: Duration = Duration::from_millis(400);
+            loop {
+                let Ok(first) = rx.recv().await else {
+                    break;
+                };
+                let mut need_tree_refresh = false;
+                let mut need_doc_sync = false;
+                accumulate_watch_signal(&first, &mut need_tree_refresh, &mut need_doc_sync);
+
+                let batch_start = Instant::now();
+                loop {
+                    let elapsed = batch_start.elapsed();
+                    if elapsed >= MAX_BATCH_WAIT {
+                        break;
+                    }
+                    let wait = DEBOUNCE_WINDOW.min(MAX_BATCH_WAIT - elapsed);
+                    let next =
+                        smol::future::race(async { rx.recv().await.ok().map(Some) }, async {
+                            Timer::after(wait).await;
+                            Some(None)
+                        })
+                        .await;
+                    match next {
+                        Some(Some(sig)) => {
+                            accumulate_watch_signal(
+                                &sig,
+                                &mut need_tree_refresh,
+                                &mut need_doc_sync,
+                            );
+                            while let Ok(more) = rx.try_recv() {
+                                accumulate_watch_signal(
+                                    &more,
+                                    &mut need_tree_refresh,
+                                    &mut need_doc_sync,
+                                );
+                            }
+                        }
+                        Some(None) | None => break,
+                    }
+                }
+
+                let ok = this
+                    .update(cx, |this, cx| {
+                        if need_tree_refresh {
+                            this.refresh_workspace_from_fs(cx);
+                        }
+                        if need_doc_sync {
+                            this.sync_external_changes(cx);
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
+        self.watcher_task = Some(task);
+    }
+
+    pub fn sync_watcher_visible_dirs(&mut self) {
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.sync_visible_dirs(&self.workspace_tree.visible_watch_dirs());
+        }
+    }
+
+    pub fn toggle_workspace_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.selected_tree_dir = Some(dir.to_path_buf());
+        self.workspace_tree.toggle_dir(dir);
+        self.sync_watcher_visible_dirs();
+        cx.notify();
+    }
+
+    /// 从磁盘重新核对可见目录树：仅在列表结构变化时重绘，并清理已失效的树交互状态。
+    pub fn refresh_workspace_from_fs(&mut self, cx: &mut Context<Self>) -> bool {
+        self.last_tree_reconcile_at = Instant::now();
+        if self.workspace_tree.root.is_none() {
+            return false;
+        }
+        let changed = self.workspace_tree.refresh_if_changed();
+        if changed {
+            self.sync_watcher_visible_dirs();
+            if self
+                .selected_tree_dir
+                .as_ref()
+                .is_some_and(|dir| !dir.is_dir())
+            {
+                self.selected_tree_dir = self.workspace_tree.root.clone();
+            }
+            if self.hovered_tree_path.as_ref().is_some_and(|p| {
+                !self
+                    .workspace_tree
+                    .visible_nodes
+                    .iter()
+                    .any(|n| &n.path == p)
+            }) {
+                self.hovered_tree_path = None;
+            }
+            cx.notify();
+        }
+        if let Some(msg) = self
+            .sidebar_inline_edit
+            .as_ref()
+            .and_then(stale_inline_edit_notice)
+        {
+            self.sidebar_inline_edit = None;
+            self.sidebar_inline_bounds.set(None);
+            self.notify_toast(msg, cx);
+        }
+        changed
     }
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
@@ -409,12 +550,19 @@ impl ZeroViewApp {
             }
         }
 
+        // 先同步磁盘删改状态，避免 auto_save 误将外部刚删除的文件重新写回磁盘。
+        self.sync_external_changes(cx);
+
         // 关闭确认弹窗显示期间暂停自动保存，避免弹窗内容与实际状态不一致。
         if self.config.auto_save && self.pending_close.is_none() {
             let mut saved_any = false;
             for tab in &self.tabs {
                 tab.update(cx, |ed, _| {
-                    if ed.doc.dirty && ed.doc.path.is_some() && ed.doc.save().is_ok() {
+                    if ed.doc.dirty
+                        && !ed.doc.disk_missing
+                        && ed.doc.path.is_some()
+                        && ed.doc.save().is_ok()
+                    {
                         saved_any = true;
                     }
                 });
@@ -425,43 +573,46 @@ impl ZeroViewApp {
             }
         }
 
-        let mut fs_changed = false;
-        if let Some(w) = &self.watcher {
-            while w.events.try_recv().is_ok() {
-                fs_changed = true;
-            }
+        // 轻量兜底巡检：仅核对当前展开的可见目录，覆盖网络盘、云盘与软链接等无事件场景。
+        let reconcile_interval = tree_reconcile_interval(self.watcher.as_ref().map(|w| w.mode()));
+        if self.workspace_tree.root.is_some()
+            && self.last_tree_reconcile_at.elapsed() >= reconcile_interval
+        {
+            self.refresh_workspace_from_fs(cx);
         }
-        if fs_changed {
-            self.workspace_tree.refresh();
-            cx.notify();
-        }
-
-        // 已打开的文件被外部程序改写时同步内容（本地有未保存修改时只提示）。
-        self.sync_external_changes(cx);
     }
 
-    /// 轮询已打开文件的磁盘版本，发现外部修改后重载。
+    /// 轮询已打开文件的磁盘版本，发现外部改写、删除或恢复后同步状态。
     /// 打开与每次保存都会记下版本，因此自动保存不会被误判成外部修改。
-    fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
         if self.tabs.is_empty() || self.pending_close.is_some() {
             return;
         }
         let mut reloaded: Vec<String> = Vec::new();
         let mut conflicts: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut restored: Vec<String> = Vec::new();
         for tab in &self.tabs {
             tab.update(cx, |ed, cx| match ed.reload_from_disk(cx) {
                 ReloadOutcome::Reloaded => reloaded.push(ed.doc.title()),
                 ReloadOutcome::Conflict => conflicts.push(ed.doc.title()),
+                ReloadOutcome::Missing => missing.push(ed.doc.title()),
+                ReloadOutcome::Restored => restored.push(ed.doc.title()),
                 ReloadOutcome::NoFile | ReloadOutcome::Unchanged => {}
             });
         }
-        if !reloaded.is_empty() {
-            if self.show_find_bar {
-                self.refresh_find(cx);
-            }
-            self.notify_toast(format!("已同步「{}」的磁盘内容", reloaded.join("、")), cx);
+        if !reloaded.is_empty() && self.show_find_bar {
+            self.refresh_find(cx);
         }
-        if !conflicts.is_empty() {
+        if !missing.is_empty() {
+            self.notify_error_toast(
+                format!(
+                    "「{}」已在磁盘上被删除或移走，已保留当前内容并标为未保存",
+                    missing.join("、")
+                ),
+                cx,
+            );
+        } else if !conflicts.is_empty() {
             self.notify_error_toast(
                 format!(
                     "「{}」已被外部修改，但有未保存的编辑，已保留本地版本",
@@ -469,6 +620,17 @@ impl ZeroViewApp {
                 ),
                 cx,
             );
+        } else if !reloaded.is_empty() {
+            self.notify_toast(format!("已同步「{}」的磁盘内容", reloaded.join("、")), cx);
+        } else if !restored.is_empty() {
+            self.notify_toast(format!("「{}」已在磁盘恢复", restored.join("、")), cx);
+        }
+        if !missing.is_empty()
+            || !conflicts.is_empty()
+            || !reloaded.is_empty()
+            || !restored.is_empty()
+        {
+            cx.notify();
         }
     }
 
@@ -867,10 +1029,13 @@ impl ZeroViewApp {
     }
 
     pub fn set_workspace_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.workspace_tree.set_root(root.clone());
-        self.selected_tree_dir = Some(root.clone());
-        self.watcher = WorkspaceWatcher::watch(&root).ok();
-        self.config.record_recent_folder(&root);
+        self.workspace_tree.set_root(root);
+        let Some(norm_root) = self.workspace_tree.root.clone() else {
+            return;
+        };
+        self.selected_tree_dir = Some(norm_root.clone());
+        self.attach_workspace_watcher(&norm_root, cx);
+        self.config.record_recent_folder(&norm_root);
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         let _ = self.config.save();
@@ -1117,6 +1282,7 @@ impl ZeroViewApp {
                 }
                 self.workspace_tree.expanded_dirs.insert(target_dir.clone());
                 self.workspace_tree.refresh();
+                self.sync_watcher_visible_dirs();
                 let item_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
                 let dir_name = target_dir
                     .file_name()
@@ -1141,6 +1307,7 @@ impl ZeroViewApp {
         self.ensure_files_sidebar_visible(cx);
         self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
         self.workspace_tree.refresh();
+        self.sync_watcher_visible_dirs();
 
         let default_name = next_available_markdown_name(&parent_dir, "Note");
         let stem_len = default_name
@@ -1166,6 +1333,7 @@ impl ZeroViewApp {
         self.ensure_files_sidebar_visible(cx);
         self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
         self.workspace_tree.refresh();
+        self.sync_watcher_visible_dirs();
 
         let default_name = next_available_folder_name(&parent_dir, "新建文件夹");
         self.sidebar_inline_bounds.set(None);
@@ -1245,6 +1413,7 @@ impl ZeroViewApp {
                         self.sidebar_inline_bounds.set(None);
                         self.workspace_tree.expanded_dirs.insert(parent_dir);
                         self.workspace_tree.refresh();
+                        self.sync_watcher_visible_dirs();
                         self.open_path_no_window(path.clone(), cx);
                         if let Some(w) = window {
                             self.focus_active_editor(w, cx);
@@ -1268,6 +1437,7 @@ impl ZeroViewApp {
                         self.workspace_tree.expanded_dirs.insert(parent_dir);
                         self.workspace_tree.expanded_dirs.insert(dir_path.clone());
                         self.workspace_tree.refresh();
+                        self.sync_watcher_visible_dirs();
                         if let Some(w) = window {
                             self.focus_active_editor(w, cx);
                         } else {
@@ -1291,6 +1461,7 @@ impl ZeroViewApp {
                         self.sidebar_inline_bounds.set(None);
                         self.sync_paths_after_rename(&target, &dest, is_dir, cx);
                         self.workspace_tree.refresh();
+                        self.sync_watcher_visible_dirs();
                         if let Some(w) = window {
                             self.focus_active_editor(w, cx);
                         } else {
@@ -1443,6 +1614,7 @@ impl ZeroViewApp {
                 });
                 let _ = self.config.save();
                 self.workspace_tree.refresh();
+                self.sync_watcher_visible_dirs();
                 self.focus_active_editor(window, cx);
                 self.notify_toast(format!("已删除 {}", confirm.name), cx);
             }
@@ -1581,6 +1753,7 @@ impl ZeroViewApp {
                                         this.config.record_recent_file(&dest);
                                         let _ = this.config.save();
                                         this.workspace_tree.refresh();
+                                        this.sync_watcher_visible_dirs();
                                         this.notify_toast(format!("Saved {}", dest.display()), cx);
                                         this.run_save_after(ix, after, window, cx);
                                     }
@@ -2106,6 +2279,7 @@ impl ZeroViewApp {
                     .expanded_dirs
                     .insert(parent.to_path_buf());
                 self.workspace_tree.refresh();
+                self.sync_watcher_visible_dirs();
             }
         }
         self.start_rename_entry(path, false, window, cx);
@@ -2489,5 +2663,137 @@ fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
             .arg(target)
             .spawn()
             .map(|_| ())
+    }
+}
+
+/// 将单个文件系统监听信号合并进批处理刷新标志：
+/// 结构变化与模糊重扫同时触发目录树刷新与文档核对，纯内容修改仅同步已打开文档。
+fn accumulate_watch_signal(
+    signal: &WatchSignal,
+    need_tree_refresh: &mut bool,
+    need_doc_sync: &mut bool,
+) {
+    match signal {
+        WatchSignal::TreeChanged | WatchSignal::Rescan => {
+            *need_tree_refresh = true;
+            *need_doc_sync = true;
+        }
+        WatchSignal::ContentChanged(_) => {
+            *need_doc_sync = true;
+        }
+    }
+}
+
+/// 根据当前监听降级模式返回目录树兜底巡检周期。
+fn tree_reconcile_interval(mode: Option<WatchMode>) -> Duration {
+    match mode {
+        Some(WatchMode::FullRecursive) => Duration::from_secs(4),
+        _ => Duration::from_millis(1200),
+    }
+}
+
+/// 当外部删除了行内编辑目标或其父目录时，返回需提示用户的失效原因。
+fn stale_inline_edit_notice(edit: &SidebarInlineEdit) -> Option<&'static str> {
+    match edit {
+        SidebarInlineEdit::CreateFile { parent_dir }
+        | SidebarInlineEdit::CreateFolder { parent_dir }
+            if !parent_dir.is_dir() =>
+        {
+            Some("目标文件夹已不存在")
+        }
+        SidebarInlineEdit::Rename { target, .. } if !target.exists() => Some("目标项目已不存在"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SidebarInlineEdit, accumulate_watch_signal, stale_inline_edit_notice,
+        tree_reconcile_interval,
+    };
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use zeroview_workspace::{WatchMode, WatchSignal};
+
+    #[test]
+    fn accumulates_watch_signals_into_refresh_flags() {
+        let mut tree = false;
+        let mut doc = false;
+        accumulate_watch_signal(
+            &WatchSignal::ContentChanged(PathBuf::from("a.md")),
+            &mut tree,
+            &mut doc,
+        );
+        assert!(!tree);
+        assert!(doc);
+
+        accumulate_watch_signal(&WatchSignal::TreeChanged, &mut tree, &mut doc);
+        assert!(tree);
+        assert!(doc);
+
+        let mut tree2 = false;
+        let mut doc2 = false;
+        accumulate_watch_signal(&WatchSignal::Rescan, &mut tree2, &mut doc2);
+        assert!(tree2);
+        assert!(doc2);
+    }
+
+    #[test]
+    fn selects_reconcile_interval_by_watch_mode() {
+        assert_eq!(
+            tree_reconcile_interval(Some(WatchMode::FullRecursive)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            tree_reconcile_interval(Some(WatchMode::DegradedVisibleOnly)),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            tree_reconcile_interval(Some(WatchMode::PollingOnly)),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(tree_reconcile_interval(None), Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn detects_stale_sidebar_inline_edits() {
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_app_inline_edit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("note.md");
+        std::fs::write(&file, "# hi").unwrap();
+
+        assert_eq!(
+            stale_inline_edit_notice(&SidebarInlineEdit::CreateFile {
+                parent_dir: base.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            stale_inline_edit_notice(&SidebarInlineEdit::Rename {
+                target: file.clone(),
+                is_dir: false
+            }),
+            None
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            stale_inline_edit_notice(&SidebarInlineEdit::Rename {
+                target: file,
+                is_dir: false
+            }),
+            Some("目标项目已不存在")
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(
+            stale_inline_edit_notice(&SidebarInlineEdit::CreateFolder { parent_dir: base }),
+            Some("目标文件夹已不存在")
+        );
     }
 }
