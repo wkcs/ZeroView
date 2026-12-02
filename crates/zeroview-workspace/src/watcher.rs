@@ -130,43 +130,15 @@ impl WorkspaceWatcher {
     /// - `FullRecursive` 下补充监听指向工作区外部的软链接目录；
     /// - `DegradedVisibleOnly` 下为每个可见展开目录维护非递归监听。
     pub fn sync_visible_dirs(&mut self, visible_dirs: &[PathBuf]) {
+        if self.mode == WatchMode::PollingOnly {
+            return;
+        }
         let Some(watcher) = self.watcher.as_mut() else {
             return;
         };
 
-        let mut desired: HashSet<PathBuf> = HashSet::new();
-        let mut next_extra_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
-
-        match self.mode {
-            WatchMode::PollingOnly => return,
-            WatchMode::FullRecursive => {
-                for dir in visible_dirs {
-                    if let Ok(canon) = fs::canonicalize(dir)
-                        && canon.is_dir()
-                        && !canon.starts_with(&self.canonical_root)
-                    {
-                        desired.insert(canon.clone());
-                        next_extra_roots.push((dir.clone(), canon));
-                    }
-                }
-            }
-            WatchMode::DegradedVisibleOnly => {
-                // 降级模式下始终保留对工作区根目录本身的非递归监听（只要其仍在磁盘存在）。
-                if self.root.is_dir() {
-                    desired.insert(self.root.clone());
-                }
-                for dir in visible_dirs {
-                    if dir.is_dir() {
-                        desired.insert(dir.clone());
-                        if let Ok(canon) = fs::canonicalize(dir)
-                            && canon != *dir
-                        {
-                            next_extra_roots.push((dir.clone(), canon));
-                        }
-                    }
-                }
-            }
-        }
+        let (desired, next_extra_roots) =
+            plan_visible_watches(self.mode, &self.root, &self.canonical_root, visible_dirs);
 
         // 即使锁曾中毒也恢复内部状态，避免后续目录同步停止更新附加根目录映射。
         {
@@ -192,6 +164,51 @@ impl WorkspaceWatcher {
             }
         }
     }
+}
+
+/// 根据监听模式与当前可见目录列表，规划需要额外维护的监听目录集合及路径映射。
+/// 返回 `(desired_watch_dirs, next_extra_roots)`，纯函数以便单元测试。
+pub fn plan_visible_watches(
+    mode: WatchMode,
+    root: &Path,
+    canonical_root: &Path,
+    visible_dirs: &[PathBuf],
+) -> (HashSet<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+    let mut desired: HashSet<PathBuf> = HashSet::new();
+    let mut next_extra_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    match mode {
+        WatchMode::PollingOnly => {}
+        WatchMode::FullRecursive => {
+            for dir in visible_dirs {
+                if let Ok(canon) = fs::canonicalize(dir)
+                    && canon.is_dir()
+                    && !canon.starts_with(canonical_root)
+                {
+                    desired.insert(canon.clone());
+                    next_extra_roots.push((dir.clone(), canon));
+                }
+            }
+        }
+        WatchMode::DegradedVisibleOnly => {
+            // 降级模式下始终保留对工作区根目录本身的非递归监听（只要其仍在磁盘存在）。
+            if root.is_dir() {
+                desired.insert(root.to_path_buf());
+            }
+            for dir in visible_dirs {
+                if dir.is_dir() {
+                    desired.insert(dir.clone());
+                    if let Ok(canon) = fs::canonicalize(dir)
+                        && canon != *dir
+                    {
+                        next_extra_roots.push((dir.clone(), canon));
+                    }
+                }
+            }
+        }
+    }
+
+    (desired, next_extra_roots)
 }
 
 /// 构造底层 `notify` 监听器并在回调线程完成事件过滤与信号投递。
@@ -222,6 +239,9 @@ pub fn classify_notify_event(
     canonical_root: &Path,
     extra_roots: &[(PathBuf, PathBuf)],
 ) -> Vec<WatchSignal> {
+    if event.need_rescan() {
+        return vec![WatchSignal::Rescan];
+    }
     match event.kind {
         EventKind::Other | EventKind::Any => vec![WatchSignal::Rescan],
         EventKind::Create(_)

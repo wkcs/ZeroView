@@ -488,6 +488,22 @@ mod tests {
         assert!(!doc.dirty);
         assert!(path.exists());
 
+        // 删除后本地存在未撤销修改，若磁盘又以删除前原内容恢复（与本地缓冲不一致），
+        // 必须报 Conflict、清除缺失标记、保持 dirty 且保留本地修改，后续轮询返回 Unchanged。
+        let original_content = doc.buffer.text();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Missing);
+        assert!(doc.disk_missing);
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("unsaved\n");
+        assert!(doc.dirty);
+        std::fs::write(&path, &original_content).unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(!doc.disk_missing);
+        assert!(doc.dirty);
+        assert_eq!(doc.buffer.text(), format!("{original_content}unsaved\n"));
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

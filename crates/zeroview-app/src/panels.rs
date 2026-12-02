@@ -1928,8 +1928,7 @@ impl ZeroViewApp {
                     false,
                     cx,
                     |this, _, cx| {
-                        this.workspace_tree.refresh();
-                        this.sync_watcher_visible_dirs();
+                        this.refresh_workspace_from_fs(cx);
                         this.sync_external_changes(cx);
                         this.notify_toast("已刷新目录树", cx);
                     },
@@ -2291,8 +2290,7 @@ impl ZeroViewApp {
                 false,
                 cx,
                 |this, _, cx| {
-                    this.workspace_tree.refresh();
-                    this.sync_watcher_visible_dirs();
+                    this.refresh_workspace_from_fs(cx);
                     this.sync_external_changes(cx);
                     cx.notify();
                 },

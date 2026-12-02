@@ -425,4 +425,114 @@ mod tests {
         watcher.sync_visible_dirs(std::slice::from_ref(&root));
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn plans_visible_watches_across_modes_and_handles_rescan_flag() {
+        use notify::event::{Flag, MetadataKind, ModifyKind};
+        use notify::{Event, EventKind};
+
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_plan_watches_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // 先规范化 base，使普通子目录的原始路径与 canonical 路径一致（避免 macOS /var -> /private/var 干扰断言）。
+        let base_canon = std::fs::canonicalize(&base).unwrap();
+        let root = base_canon.join("root");
+        let sub = root.join("sub");
+        let external = base_canon.join("external");
+        let regular_file = root.join("note.md");
+        let missing_dir = root.join("missing");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(&regular_file, "# note").unwrap();
+
+        #[cfg(unix)]
+        let link_dir = {
+            let link = root.join("linked_dir");
+            std::os::unix::fs::symlink(&external, &link).unwrap();
+            link
+        };
+
+        // PollingOnly 始终返回空集合与空映射。
+        let (polling_dirs, polling_extra) = watcher::plan_visible_watches(
+            WatchMode::PollingOnly,
+            &root,
+            &root,
+            std::slice::from_ref(&sub),
+        );
+        assert!(polling_dirs.is_empty());
+        assert!(polling_extra.is_empty());
+
+        // DegradedVisibleOnly：即便 visible_dirs 不含 root 也始终保留 root；过滤非目录；记录软链接映射。
+        let mut degraded_input = vec![sub.clone(), regular_file.clone(), missing_dir.clone()];
+        #[cfg(unix)]
+        degraded_input.push(link_dir.clone());
+
+        let (degraded_dirs, degraded_extra) =
+            watcher::plan_visible_watches(WatchMode::DegradedVisibleOnly, &root, &root, &degraded_input);
+        assert!(degraded_dirs.contains(&root));
+        assert!(degraded_dirs.contains(&sub));
+        assert!(!degraded_dirs.contains(&regular_file));
+        assert!(!degraded_dirs.contains(&missing_dir));
+        #[cfg(unix)]
+        {
+            assert!(degraded_dirs.contains(&link_dir));
+            assert_eq!(degraded_extra, vec![(link_dir.clone(), external.clone())]);
+        }
+        #[cfg(not(unix))]
+        assert!(degraded_extra.is_empty());
+
+        // 若 root 已不存在，DegradedVisibleOnly 不再保留失效的 root。
+        let (ghost_dirs, _) = watcher::plan_visible_watches(
+            WatchMode::DegradedVisibleOnly,
+            &missing_dir,
+            &missing_dir,
+            &[],
+        );
+        assert!(ghost_dirs.is_empty());
+
+        // FullRecursive：仅纳入工作区外部有效目录的 canonical 路径并记录映射，内部目录与非目录不重复加入。
+        let mut full_input = vec![
+            root.clone(),
+            sub.clone(),
+            regular_file.clone(),
+            missing_dir.clone(),
+        ];
+        #[cfg(unix)]
+        full_input.push(link_dir.clone());
+
+        let (full_dirs, full_extra) =
+            watcher::plan_visible_watches(WatchMode::FullRecursive, &root, &root, &full_input);
+        #[cfg(unix)]
+        {
+            assert_eq!(full_dirs.len(), 1);
+            assert!(full_dirs.contains(&external));
+            assert_eq!(full_extra, vec![(link_dir, external)]);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(full_dirs.is_empty());
+            assert!(full_extra.is_empty());
+        }
+
+        // Flag::Rescan 无论 EventKind 与路径是否被忽略，都应直接触发 WatchSignal::Rescan。
+        let flag_rescan = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+            .set_flag(Flag::Rescan);
+        assert_eq!(
+            watcher::classify_notify_event(&flag_rescan, &root, &root, &[]),
+            vec![WatchSignal::Rescan]
+        );
+        let flag_rescan_ignored =
+            Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+                .set_flag(Flag::Rescan)
+                .add_path(root.join(".git/index"));
+        assert_eq!(
+            watcher::classify_notify_event(&flag_rescan_ignored, &root, &root, &[]),
+            vec![WatchSignal::Rescan]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

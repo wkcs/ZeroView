@@ -447,14 +447,13 @@ impl ZeroViewApp {
                         break;
                     }
                     let wait = DEBOUNCE_WINDOW.min(MAX_BATCH_WAIT - elapsed);
-                    let next =
-                        smol::future::race(async { rx.recv().await.ok().map(Some) }, async {
-                            Timer::after(wait).await;
-                            Some(None)
-                        })
-                        .await;
+                    let next = smol::future::race(async { rx.recv().await.ok() }, async {
+                        Timer::after(wait).await;
+                        None
+                    })
+                    .await;
                     match next {
-                        Some(Some(sig)) => {
+                        Some(sig) => {
                             accumulate_watch_signal(
                                 &sig,
                                 &mut need_tree_refresh,
@@ -468,7 +467,7 @@ impl ZeroViewApp {
                                 );
                             }
                         }
-                        Some(None) | None => break,
+                        None => break,
                     }
                 }
 
@@ -1693,9 +1692,15 @@ impl ZeroViewApp {
             return;
         };
         if ed.read(cx).doc.path.is_some() {
+            let was_missing = ed.read(cx).doc.disk_missing;
             let res = ed.update(cx, |e, _| e.doc.save());
             match res {
-                Ok(()) => self.notify_toast("Saved", cx),
+                Ok(()) => {
+                    if was_missing {
+                        self.refresh_workspace_from_fs(cx);
+                    }
+                    self.notify_toast("Saved", cx);
+                }
                 Err(err) => self.notify_toast(format!("Save failed: {err}"), cx),
             }
             cx.notify();
