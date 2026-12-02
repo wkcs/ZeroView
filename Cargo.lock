@@ -7617,6 +7617,7 @@ dependencies = [
  "directories",
  "notify",
  "serde",
+ "smol",
  "toml 0.8.23",
 ]
 

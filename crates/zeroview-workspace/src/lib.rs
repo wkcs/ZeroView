@@ -8,14 +8,15 @@ pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
     FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file, delete_entry,
     is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
-    next_available_markdown_name, rename_entry, search_markdown_files, validate_entry_name,
+    next_available_markdown_name, normalize_workspace_root, rename_entry, search_markdown_files,
+    should_ignore_entry, validate_entry_name,
 };
-pub use watcher::WorkspaceWatcher;
+pub use watcher::{WatchMode, WatchSignal, WorkspaceWatcher};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn recognizes_markdown_extensions() {
@@ -111,6 +112,426 @@ mod tests {
 
         delete_entry(&dest_dir).unwrap();
         assert!(!dest_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tree_refresh_if_changed_dedups_and_prunes_missing_expanded_dirs() {
+        use std::time::{Duration, Instant};
+
+        let base = std::env::temp_dir().join(format!("zeroview_tree_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.md"), "# A").unwrap();
+
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(base.clone());
+        assert!(!tree.refresh_if_changed());
+
+        // 展开 sub 并新增文件后，refresh_if_changed 应返回 true，再次刷新无变动返回 false。
+        tree.toggle_dir(&base.join("sub"));
+        assert!(!tree.refresh_if_changed());
+        std::fs::write(base.join("sub").join("b.md"), "# B").unwrap();
+        assert!(tree.refresh_if_changed());
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "b.md"));
+        assert!(!tree.refresh_if_changed());
+
+        // 验证 visible_watch_dirs 包含 root 与已展开目录。
+        let watch_dirs = tree.visible_watch_dirs();
+        assert!(watch_dirs.contains(&base));
+        assert!(watch_dirs.contains(&base.join("sub")));
+
+        // 外部删除 sub：宽限期内保留展开记录；超过宽限期后自动清理 expanded_dirs。
+        std::fs::remove_dir_all(base.join("sub")).unwrap();
+        let t0 = Instant::now();
+        assert!(tree.refresh_with_grace(t0, Duration::from_millis(1500)));
+        assert!(tree.expanded_dirs.contains(&base.join("sub")));
+        assert!(!tree.refresh_with_grace(t0 + Duration::from_millis(1600), Duration::from_millis(1500)));
+        assert!(!tree.expanded_dirs.contains(&base.join("sub")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalizes_relative_workspace_root_and_preserves_dot_parent_segments() {
+        let cwd = std::env::current_dir().unwrap();
+        let norm = normalize_workspace_root(PathBuf::from("."));
+        assert!(norm.is_absolute());
+        assert_eq!(norm, cwd);
+        assert!(norm.file_name().is_some());
+
+        let normalized_parent = normalize_workspace_root(PathBuf::from("sub/../target_dir"));
+        assert_eq!(normalized_parent, cwd.join("target_dir"));
+        assert!(should_ignore_entry(".git"));
+        assert!(should_ignore_entry("target"));
+        assert!(!should_ignore_entry("docs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traverses_and_refreshes_symlinked_subdirectories() {
+        let base =
+            std::env::temp_dir().join(format!("zeroview_symlink_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let external = base.join("external_notes");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("linked.md"), "# Linked").unwrap();
+
+        let link_path = root.join("linked_dir");
+        std::os::unix::fs::symlink(&external, &link_path).unwrap();
+
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(root.clone());
+        assert!(tree.visible_nodes.iter().any(|n| n.is_dir && n.path == link_path));
+
+        tree.toggle_dir(&link_path);
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "linked.md"));
+        assert!(tree.visible_watch_dirs().contains(&link_path));
+        assert!(!tree.refresh_if_changed());
+
+        std::fs::write(external.join("added.md"), "# Added").unwrap();
+        assert!(tree.refresh_if_changed());
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "added.md"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classifies_watcher_events_and_filters_ignored_relative_paths() {
+        use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
+        use notify::{Event, EventKind};
+
+        // 即使工作区自身处于带 `.` 的祖先目录下，工作区内部正常文件也不应被过滤。
+        let root = PathBuf::from("/tmp/.hidden-parent/notes");
+        let canonical_root = PathBuf::from("/private/tmp/.hidden-parent/notes");
+        let extra = Vec::new();
+
+        let create_md = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(canonical_root.join("sub/hello.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&create_md, &root, &canonical_root, &extra),
+            vec![WatchSignal::TreeChanged]
+        );
+
+        let create_git = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(canonical_root.join(".git/index.lock"));
+        assert!(
+            watcher::classify_notify_event(&create_git, &root, &canonical_root, &extra).is_empty()
+        );
+
+        let create_target =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("target/debug/out"));
+        assert!(
+            watcher::classify_notify_event(&create_target, &root, &canonical_root, &extra)
+                .is_empty()
+        );
+
+        let modify_md = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(canonical_root.join("readme.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&modify_md, &root, &canonical_root, &extra),
+            vec![WatchSignal::ContentChanged(
+                canonical_root.join("readme.md")
+            )]
+        );
+
+        let rename_md = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+            .add_path(canonical_root.join("renamed.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&rename_md, &root, &canonical_root, &extra),
+            vec![WatchSignal::TreeChanged]
+        );
+
+        let remove_md = Event::new(EventKind::Remove(RemoveKind::File))
+            .add_path(canonical_root.join("gone.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&remove_md, &root, &canonical_root, &extra),
+            vec![WatchSignal::TreeChanged]
+        );
+
+        // 空路径的 Rescan / Other 事件必须放行。
+        let rescan = Event::new(EventKind::Other);
+        assert_eq!(
+            watcher::classify_notify_event(&rescan, &root, &canonical_root, &extra),
+            vec![WatchSignal::Rescan]
+        );
+    }
+
+    #[test]
+    fn watcher_falls_back_cleanly_for_missing_dir_and_emits_signals_for_real_dir() {
+        let missing =
+            std::env::temp_dir().join(format!("zeroview_missing_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let fallback = WorkspaceWatcher::watch(&missing);
+        assert_eq!(fallback.mode(), WatchMode::PollingOnly);
+
+        let dir = std::env::temp_dir().join(format!("zeroview_watch_live_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut watcher = WorkspaceWatcher::watch(&dir);
+        assert_eq!(watcher.mode(), WatchMode::FullRecursive);
+        let rx = watcher.receiver();
+
+        std::fs::write(dir.join("added.md"), "# added").unwrap();
+        let sig = smol::block_on(async {
+            smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                None
+            })
+            .await
+        });
+        assert!(sig.is_some());
+
+        watcher.sync_visible_dirs(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_rescan_metadata_access_extra_roots_and_fallback_paths() {
+        use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, ModifyKind};
+        use notify::{Event, EventKind};
+
+        let root = PathBuf::from("/tmp/.hidden-parent/notes");
+        let canonical_root = PathBuf::from("/private/tmp/.hidden-parent/notes");
+        let extra = vec![(
+            root.join("linked_dir"),
+            PathBuf::from("/private/tmp/.hidden-ext/shared"),
+        )];
+
+        // EventKind::Any 与带路径的 EventKind::Other 均应放行 Rescan，不被相对路径过滤吞掉。
+        let any_ev = Event::new(EventKind::Any);
+        assert_eq!(
+            watcher::classify_notify_event(&any_ev, &root, &canonical_root, &extra),
+            vec![WatchSignal::Rescan]
+        );
+        let rescan_with_ignored =
+            Event::new(EventKind::Other).add_path(canonical_root.join(".git/index"));
+        assert_eq!(
+            watcher::classify_notify_event(&rescan_with_ignored, &root, &canonical_root, &extra),
+            vec![WatchSignal::Rescan]
+        );
+
+        // 空路径的 Create / Metadata / ModifyKind::Other 应触发 TreeChanged。
+        let empty_create = Event::new(EventKind::Create(CreateKind::File));
+        assert_eq!(
+            watcher::classify_notify_event(&empty_create, &root, &canonical_root, &extra),
+            vec![WatchSignal::TreeChanged]
+        );
+
+        let meta_ok = Event::new(EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::WriteTime,
+        )))
+        .add_path(canonical_root.join("doc.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&meta_ok, &root, &canonical_root, &extra),
+            vec![WatchSignal::TreeChanged]
+        );
+
+        let modify_other_ignored = Event::new(EventKind::Modify(ModifyKind::Other))
+            .add_path(canonical_root.join("node_modules/pkg/index.js"));
+        assert!(
+            watcher::classify_notify_event(&modify_other_ignored, &root, &canonical_root, &extra)
+                .is_empty()
+        );
+
+        // 纯访问事件与被忽略目录的内容修改应被过滤。
+        let access_ev =
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(canonical_root.join("doc.md"));
+        assert!(
+            watcher::classify_notify_event(&access_ev, &root, &canonical_root, &extra).is_empty()
+        );
+        let ignored_data = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(canonical_root.join(".git/COMMIT_EDITMSG"));
+        assert!(
+            watcher::classify_notify_event(&ignored_data, &root, &canonical_root, &extra)
+                .is_empty()
+        );
+
+        // 附加监听软链接目标即便处于带 `.` 祖先目录下，内部正常文件也应放行，内部 `.git` 仍需过滤。
+        let ext_ok = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(PathBuf::from("/private/tmp/.hidden-ext/shared/note.md"));
+        assert_eq!(
+            watcher::classify_notify_event(&ext_ok, &root, &canonical_root, &extra),
+            vec![WatchSignal::ContentChanged(PathBuf::from(
+                "/private/tmp/.hidden-ext/shared/note.md"
+            ))]
+        );
+        let ext_git = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(PathBuf::from("/private/tmp/.hidden-ext/shared/.git/HEAD"));
+        assert!(
+            watcher::classify_notify_event(&ext_git, &root, &canonical_root, &extra).is_empty()
+        );
+
+        // 根目录自身事件与未命中前缀路径的兜底过滤。
+        assert!(!watcher::should_ignore_event_path(
+            &canonical_root,
+            &root,
+            &canonical_root,
+            &extra
+        ));
+        assert!(watcher::should_ignore_event_path(
+            Path::new("/elsewhere/.DS_Store"),
+            &root,
+            &canonical_root,
+            &extra
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_syncs_external_symlink_subdir_and_handles_non_dir_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_watch_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let external = base.join(".hidden_external").join("shared");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        let regular_file = base.join("single.md");
+        std::fs::write(&regular_file, "# file").unwrap();
+
+        // 非目录路径应安全降级为 PollingOnly。
+        assert_eq!(
+            WorkspaceWatcher::watch(&regular_file).mode(),
+            WatchMode::PollingOnly
+        );
+
+        let link_path = root.join("linked_dir");
+        std::os::unix::fs::symlink(&external, &link_path).unwrap();
+
+        let mut watcher = WorkspaceWatcher::watch(&root);
+        assert_eq!(watcher.mode(), WatchMode::FullRecursive);
+        watcher.sync_visible_dirs(&[root.clone(), link_path.clone()]);
+        let rx = watcher.receiver();
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(external.join("linked.md"), "# linked").unwrap();
+        let sig = smol::block_on(async {
+            smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                None
+            })
+            .await
+        });
+        assert!(sig.is_some());
+
+        // 折叠软链接目录后同步移除附加监听不应报错。
+        watcher.sync_visible_dirs(std::slice::from_ref(&root));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plans_visible_watches_across_modes_and_handles_rescan_flag() {
+        use notify::event::{Flag, MetadataKind, ModifyKind};
+        use notify::{Event, EventKind};
+
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_plan_watches_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // 先规范化 base，使普通子目录的原始路径与 canonical 路径一致（避免 macOS /var -> /private/var 干扰断言）。
+        let base_canon = std::fs::canonicalize(&base).unwrap();
+        let root = base_canon.join("root");
+        let sub = root.join("sub");
+        let external = base_canon.join("external");
+        let regular_file = root.join("note.md");
+        let missing_dir = root.join("missing");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(&regular_file, "# note").unwrap();
+
+        #[cfg(unix)]
+        let link_dir = {
+            let link = root.join("linked_dir");
+            std::os::unix::fs::symlink(&external, &link).unwrap();
+            link
+        };
+
+        // PollingOnly 始终返回空集合与空映射。
+        let (polling_dirs, polling_extra) = watcher::plan_visible_watches(
+            WatchMode::PollingOnly,
+            &root,
+            &root,
+            std::slice::from_ref(&sub),
+        );
+        assert!(polling_dirs.is_empty());
+        assert!(polling_extra.is_empty());
+
+        // DegradedVisibleOnly：即便 visible_dirs 不含 root 也始终保留 root；过滤非目录；记录软链接映射。
+        let mut degraded_input = vec![sub.clone(), regular_file.clone(), missing_dir.clone()];
+        #[cfg(unix)]
+        degraded_input.push(link_dir.clone());
+
+        let (degraded_dirs, degraded_extra) =
+            watcher::plan_visible_watches(WatchMode::DegradedVisibleOnly, &root, &root, &degraded_input);
+        assert!(degraded_dirs.contains(&root));
+        assert!(degraded_dirs.contains(&sub));
+        assert!(!degraded_dirs.contains(&regular_file));
+        assert!(!degraded_dirs.contains(&missing_dir));
+        #[cfg(unix)]
+        {
+            assert!(degraded_dirs.contains(&link_dir));
+            assert_eq!(degraded_extra, vec![(link_dir.clone(), external.clone())]);
+        }
+        #[cfg(not(unix))]
+        assert!(degraded_extra.is_empty());
+
+        // 若 root 已不存在，DegradedVisibleOnly 不再保留失效的 root。
+        let (ghost_dirs, _) = watcher::plan_visible_watches(
+            WatchMode::DegradedVisibleOnly,
+            &missing_dir,
+            &missing_dir,
+            &[],
+        );
+        assert!(ghost_dirs.is_empty());
+
+        // FullRecursive：仅纳入工作区外部有效目录的 canonical 路径并记录映射，内部目录与非目录不重复加入。
+        let mut full_input = vec![
+            root.clone(),
+            sub.clone(),
+            regular_file.clone(),
+            missing_dir.clone(),
+        ];
+        #[cfg(unix)]
+        full_input.push(link_dir.clone());
+
+        let (full_dirs, full_extra) =
+            watcher::plan_visible_watches(WatchMode::FullRecursive, &root, &root, &full_input);
+        #[cfg(unix)]
+        {
+            assert_eq!(full_dirs.len(), 1);
+            assert!(full_dirs.contains(&external));
+            assert_eq!(full_extra, vec![(link_dir, external)]);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(full_dirs.is_empty());
+            assert!(full_extra.is_empty());
+        }
+
+        // Flag::Rescan 无论 EventKind 与路径是否被忽略，都应直接触发 WatchSignal::Rescan。
+        let flag_rescan = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+            .set_flag(Flag::Rescan);
+        assert_eq!(
+            watcher::classify_notify_event(&flag_rescan, &root, &root, &[]),
+            vec![WatchSignal::Rescan]
+        );
+        let flag_rescan_ignored =
+            Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+                .set_flag(Flag::Rescan)
+                .add_path(root.join(".git/index"));
+        assert_eq!(
+            watcher::classify_notify_event(&flag_rescan_ignored, &root, &root, &[]),
+            vec![WatchSignal::Rescan]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
