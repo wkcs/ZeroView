@@ -10,7 +10,10 @@ pub mod stats;
 pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
-pub use document::{Document, ReloadOutcome, ViewMode, format_open_error, is_cloud_provider_error};
+pub use document::{
+    AsyncSavePayload, DiskProbeResult, DiskStamp, Document, ReloadOutcome, ViewMode,
+    format_open_error, is_cloud_provider_error, probe_external_file_change, save_rope_to_disk,
+};
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
 pub use markdown::{
@@ -503,6 +506,77 @@ mod tests {
         assert!(doc.dirty);
         assert_eq!(doc.buffer.text(), format!("{original_content}unsaved\n"));
         assert_eq!(doc.reload_if_changed(), ReloadOutcome::Unchanged);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn async_save_preserves_dirty_flag_when_edited_in_flight() {
+        let dir = std::env::temp_dir().join(format!("zeroview-async-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("async.md");
+        std::fs::write(&path, "initial").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text(" v1");
+        assert!(doc.dirty);
+
+        let payload = doc.prepare_async_save().expect("should build payload");
+        // 模拟后台写盘期间用户继续编辑文档
+        doc.insert_text(" v2");
+        let stamp = save_rope_to_disk(&payload.path, &payload.rope).unwrap();
+        doc.finish_async_save(
+            payload.revision,
+            payload.saved_len,
+            payload.saved_hash,
+            Some(stamp),
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "initial v1");
+        assert!(doc.dirty, "写盘期间新增编辑必须继续保持未保存标记");
+
+        // 无并发新编辑时提交写盘应清除 dirty
+        let payload2 = doc.prepare_async_save().expect("should build payload2");
+        let stamp2 = save_rope_to_disk(&payload2.path, &payload2.rope).unwrap();
+        doc.finish_async_save(
+            payload2.revision,
+            payload2.saved_len,
+            payload2.saved_hash,
+            Some(stamp2),
+        );
+        assert!(!doc.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "initial v1 v2");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn async_disk_probe_detects_change_and_missing() {
+        let dir = std::env::temp_dir().join(format!("zeroview-async-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.md");
+        std::fs::write(&path, "hello").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        let (p, stamp, was_missing) = doc.disk_probe_args().unwrap();
+        assert!(matches!(
+            probe_external_file_change(&p, stamp, was_missing),
+            DiskProbeResult::Unchanged
+        ));
+
+        std::fs::write(&path, "updated\r\nline").unwrap();
+        let res = probe_external_file_change(&p, stamp, was_missing);
+        assert_eq!(doc.apply_disk_probe(res), ReloadOutcome::Reloaded);
+        assert_eq!(doc.buffer.text(), "updated\nline");
+
+        std::fs::remove_file(&path).unwrap();
+        let (p2, stamp2, was_missing2) = doc.disk_probe_args().unwrap();
+        let res2 = probe_external_file_change(&p2, stamp2, was_missing2);
+        assert_eq!(doc.apply_disk_probe(res2), ReloadOutcome::Missing);
+        assert!(doc.disk_missing);
 
         std::fs::remove_dir_all(&dir).ok();
     }

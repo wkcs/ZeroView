@@ -5,6 +5,7 @@ use crate::search::{FindMatch, FindOptions, find_matches, next_match_index, prev
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -130,9 +131,29 @@ pub enum ViewMode {
 /// 磁盘文件的版本标识：修改时间 + 长度。外部修改靠它判断，
 /// 版本没变就不必把整个文件读进内存。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiskStamp {
-    mtime: Option<SystemTime>,
-    len: u64,
+pub struct DiskStamp {
+    pub mtime: Option<SystemTime>,
+    pub len: u64,
+}
+
+/// 后台外部变更探测的结果，供主线程无阻塞合并进 `Document`。
+#[derive(Debug, Clone)]
+pub enum DiskProbeResult {
+    Unchanged,
+    Missing,
+    Changed {
+        stamp: DiskStamp,
+        normalized_text: String,
+    },
+}
+
+/// 异步流式写盘所需的数据快照（通过 Rope O(1) 克隆获得，不阻塞编辑主线程）。
+pub struct AsyncSavePayload {
+    pub revision: u64,
+    pub path: PathBuf,
+    pub rope: ropey::Rope,
+    pub saved_len: usize,
+    pub saved_hash: u64,
 }
 
 fn disk_stamp(path: &Path) -> Option<DiskStamp> {
@@ -140,6 +161,66 @@ fn disk_stamp(path: &Path) -> Option<DiskStamp> {
         mtime: meta.modified().ok(),
         len: meta.len(),
     })
+}
+
+/// 在后台 I/O 线程中执行外部文件变更探测：仅当时间戳或大小变化时才读取并解码正文。
+pub fn probe_external_file_change(
+    path: &Path,
+    known_stamp: Option<DiskStamp>,
+    was_missing: bool,
+) -> DiskProbeResult {
+    let Some(stamp) = disk_stamp(path) else {
+        return DiskProbeResult::Missing;
+    };
+    if !was_missing && known_stamp == Some(stamp) {
+        return DiskProbeResult::Unchanged;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return DiskProbeResult::Unchanged;
+    };
+    let decoded = decode_markdown_bytes(&bytes);
+    let normalized_text = decoded.replace("\r\n", "\n");
+    DiskProbeResult::Changed {
+        stamp,
+        normalized_text,
+    }
+}
+
+/// 零拷贝逐 chunk 流式写入磁盘，避免为大文档分配整份 `String` 副本。
+pub fn save_rope_to_disk(path: &Path, rope: &ropey::Rope) -> std::io::Result<DiskStamp> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    {
+        let file = fs::File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        for chunk in rope.chunks() {
+            writer.write_all(chunk.as_bytes())?;
+        }
+        writer.flush()?;
+    }
+    Ok(disk_stamp(path).unwrap_or(DiskStamp {
+        mtime: None,
+        len: rope.len_bytes() as u64,
+    }))
+}
+
+/// 逐 chunk 对比 Rope 与目标字符串，无需将 Rope 物化为完整 `String`。
+fn rope_equals_str(rope: &ropey::Rope, target: &str) -> bool {
+    if rope.len_bytes() != target.len() {
+        return false;
+    }
+    let mut rest = target.as_bytes();
+    for chunk in rope.chunks() {
+        let cb = chunk.as_bytes();
+        if rest.len() < cb.len() || &rest[..cb.len()] != cb {
+            return false;
+        }
+        rest = &rest[cb.len()..];
+    }
+    rest.is_empty()
 }
 
 /// 外部修改检测的结果。
@@ -168,6 +249,8 @@ pub struct Document {
     pub selection: Selection,
     pub selection_reversed: bool,
     pub dirty: bool,
+    /// 每次正文变更/保存基线更新递增，用于校验异步写盘期间是否发生新编辑。
+    pub edit_revision: u64,
     /// 磁盘文件已被外部删除或移走（仅在本地保留内存版本）。
     pub disk_missing: bool,
     /// 本地正文相对上次保存点是否存在未保存修改。
@@ -192,7 +275,11 @@ impl Document {
         let outline = extract_outline(&blocks);
         let stats = compute_stats_buffer(&buffer);
         let saved_len = buffer.len_bytes();
-        let saved_hash = content_hash(&buffer);
+        let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
+            content_hash(&buffer)
+        } else {
+            0
+        };
         Self {
             id,
             path,
@@ -201,6 +288,7 @@ impl Document {
             selection: Selection::collapsed(0),
             selection_reversed: false,
             dirty: false,
+            edit_revision: 0,
             disk_missing: false,
             local_dirty: false,
             saved_len,
@@ -237,61 +325,108 @@ impl Document {
                 "document has no file path",
             ));
         };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        fs::write(path, self.buffer.text())?;
+        let stamp = save_rope_to_disk(path, self.buffer.rope())?;
         // 立刻记下写入后的版本，自动保存/手动保存都不会被当成外部修改。
-        self.disk_stamp = disk_stamp(path);
+        self.disk_stamp = Some(stamp);
         self.mark_saved();
         Ok(())
+    }
+
+    /// 构造异步流式写盘快照（主线程仅做 O(1) Rope 引用计数克隆）。
+    pub fn prepare_async_save(&self) -> Option<AsyncSavePayload> {
+        let path = self.path.clone()?;
+        let saved_len = self.buffer.len_bytes();
+        let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
+            content_hash(&self.buffer)
+        } else {
+            0
+        };
+        Some(AsyncSavePayload {
+            revision: self.edit_revision,
+            path,
+            rope: self.buffer.rope_snapshot(),
+            saved_len,
+            saved_hash,
+        })
+    }
+
+    /// 异步写盘完成后在主线程提交状态；若写盘期间发生过新编辑，保留未保存标记。
+    pub fn finish_async_save(
+        &mut self,
+        payload_revision: u64,
+        saved_len: usize,
+        saved_hash: u64,
+        stamp: Option<DiskStamp>,
+    ) {
+        self.disk_stamp = stamp;
+        self.saved_len = saved_len;
+        self.saved_hash = saved_hash;
+        self.disk_missing = false;
+        if self.edit_revision == payload_revision {
+            self.local_dirty = false;
+            self.dirty = false;
+        } else {
+            self.local_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    /// 提取供后台线程执行的磁盘探针参数；无关联路径时返回 `None`。
+    pub fn disk_probe_args(&self) -> Option<(PathBuf, Option<DiskStamp>, bool)> {
+        self.path
+            .as_ref()
+            .map(|p| (p.clone(), self.disk_stamp, self.disk_missing))
+    }
+
+    /// 将后台探测到的磁盘状态合并进内存文档（纯内存操作，零 I/O）。
+    pub fn apply_disk_probe(&mut self, probe: DiskProbeResult) -> ReloadOutcome {
+        if self.path.is_none() {
+            return ReloadOutcome::NoFile;
+        }
+        match probe {
+            DiskProbeResult::Missing => {
+                if !self.disk_missing {
+                    self.disk_missing = true;
+                    self.dirty = true;
+                    return ReloadOutcome::Missing;
+                }
+                ReloadOutcome::Unchanged
+            }
+            DiskProbeResult::Unchanged => ReloadOutcome::Unchanged,
+            DiskProbeResult::Changed {
+                stamp,
+                normalized_text,
+            } => {
+                let was_missing = self.disk_missing;
+                // 先记下读取前的版本：若读取期间文件又被改写，下一轮仍能检测到。
+                self.disk_stamp = Some(stamp);
+                self.disk_missing = false;
+                if rope_equals_str(self.buffer.rope(), &normalized_text) {
+                    self.mark_saved();
+                    return if was_missing {
+                        ReloadOutcome::Restored
+                    } else {
+                        ReloadOutcome::Unchanged
+                    };
+                }
+                if self.local_dirty {
+                    self.dirty = true;
+                    return ReloadOutcome::Conflict;
+                }
+                self.replace_with_disk_content(&normalized_text);
+                ReloadOutcome::Reloaded
+            }
+        }
     }
 
     /// 检测磁盘文件是否被其他程序改写或删除，必要时重载或标记缺失。
     /// 本地存在未保存修改时绝不覆盖，只报告 `Conflict`。
     pub fn reload_if_changed(&mut self) -> ReloadOutcome {
-        let Some(path) = self.path.clone() else {
+        let Some((path, known_stamp, was_missing)) = self.disk_probe_args() else {
             return ReloadOutcome::NoFile;
         };
-        let Some(stamp) = disk_stamp(&path) else {
-            if !self.disk_missing {
-                self.disk_missing = true;
-                self.dirty = true;
-                return ReloadOutcome::Missing;
-            }
-            return ReloadOutcome::Unchanged;
-        };
-
-        let was_missing = self.disk_missing;
-        if !was_missing && self.disk_stamp == Some(stamp) {
-            return ReloadOutcome::Unchanged;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            return ReloadOutcome::Unchanged;
-        };
-
-        // 先记下读取前的版本：若读取期间文件又被改写，下一轮仍能检测到。
-        self.disk_stamp = Some(stamp);
-        self.disk_missing = false;
-        let decoded = decode_markdown_bytes(&bytes);
-        let normalized = decoded.replace("\r\n", "\n");
-        if normalized == self.buffer.text() {
-            // 内容与当前内存一致：同步刷新保存基线并消除缺失/脏标。
-            self.mark_saved();
-            return if was_missing {
-                ReloadOutcome::Restored
-            } else {
-                ReloadOutcome::Unchanged
-            };
-        }
-        if self.local_dirty {
-            self.dirty = true;
-            return ReloadOutcome::Conflict;
-        }
-        self.replace_with_disk_content(&normalized);
-        ReloadOutcome::Reloaded
+        let probe = probe_external_file_change(&path, known_stamp, was_missing);
+        self.apply_disk_probe(probe)
     }
 
     /// 用磁盘内容整体替换文档：尽可能保住光标位置，撤销历史随旧缓冲一起丢弃。
@@ -309,7 +444,11 @@ impl Document {
     /// 记录当前内容为已保存状态（写完盘或刚打开文件时调用）。
     fn mark_saved(&mut self) {
         self.saved_len = self.buffer.len_bytes();
-        self.saved_hash = content_hash(&self.buffer);
+        self.saved_hash = if self.saved_len <= DIRTY_CHECK_MAX_BYTES {
+            content_hash(&self.buffer)
+        } else {
+            0
+        };
         self.local_dirty = false;
         self.disk_missing = false;
         self.dirty = false;
@@ -320,6 +459,7 @@ impl Document {
     /// （逐字删回、撤销/重做回到保存点都不再算未保存）。
     /// 若磁盘文件当前缺失，则总体 `dirty` 仍保持为 true。
     fn mark_modified(&mut self) {
+        self.edit_revision = self.edit_revision.wrapping_add(1);
         let reverted = self.saved_len == self.buffer.len_bytes()
             && self.saved_len <= DIRTY_CHECK_MAX_BYTES
             && content_hash(&self.buffer) == self.saved_hash;

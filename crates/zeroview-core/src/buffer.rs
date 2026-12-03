@@ -87,6 +87,11 @@ impl TextBuffer {
         &self.rope
     }
 
+    /// 返回 O(1) 原子引用计数的 Rope 快照，供后台异步流式写盘或搜索使用。
+    pub fn rope_snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
     pub fn len_bytes(&self) -> usize {
         self.rope.len_bytes()
     }

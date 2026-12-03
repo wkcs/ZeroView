@@ -16,13 +16,149 @@ pub struct FileTreeNode {
     pub is_cloud_offline: bool,
 }
 
+/// 后台扫描工作区可见目录树后产出的纯内存快照，供 UI 主线程无阻塞应用。
+#[derive(Debug, Clone)]
+pub struct WorkspaceScanSnapshot {
+    pub root: PathBuf,
+    pub visible_nodes: Vec<FileTreeNode>,
+    pub expired_expanded_dirs: Vec<PathBuf>,
+    pub next_missing_expanded_since: HashMap<PathBuf, Instant>,
+    pub elapsed: Duration,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceTree {
     pub root: Option<PathBuf>,
     pub expanded_dirs: HashSet<PathBuf>,
     pub visible_nodes: Vec<FileTreeNode>,
     /// 记录已展开目录首次从磁盘消失的时间，避免瞬时原子替换误折叠。
-    missing_expanded_since: HashMap<PathBuf, Instant>,
+    pub missing_expanded_since: HashMap<PathBuf, Instant>,
+}
+
+/// 判断原始路径字符串是否为 Windows UNC 网络路径（如 `\\server\share` 或 `\\?\UNC\server\share`）。
+pub fn is_unc_path_str(raw: &str) -> bool {
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+        return true;
+    }
+    false
+}
+
+/// 探测给定路径是否位于远程/网络文件系统（如 SMB / CIFS / NFS / WebDAV / FUSE 等）。
+/// 该函数会进行轻量的系统调用，应在后台线程或初始化路径时调用，避免在每帧渲染中调用。
+pub fn is_remote_filesystem(path: &Path) -> bool {
+    if is_unc_path_str(&path.to_string_lossy()) {
+        return true;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut probe = Some(path);
+        while let Some(cur) = probe {
+            if let Ok(c_path) = CString::new(cur.as_os_str().as_bytes()) {
+                let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+                    let is_local = (stat.f_flags & (libc::MNT_LOCAL as u32)) != 0;
+                    let fs_type = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    if !is_local
+                        || matches!(
+                            fs_type.as_str(),
+                            "smbfs"
+                                | "cifs"
+                                | "nfs"
+                                | "afpfs"
+                                | "webdav"
+                                | "osxfuse"
+                                | "macfuse"
+                                | "fuse"
+                        )
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            probe = cur.parent();
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        // Linux statfs::f_type 常见网络盘/用户态文件系统魔数
+        const SMB_SUPER_MAGIC: u64 = 0x517B;
+        const CIFS_MAGIC_NUMBER: u64 = 0xFF53_4D42;
+        const SMB2_MAGIC_NUMBER: u64 = 0xFE53_4D42;
+        const NFS_SUPER_MAGIC: u64 = 0x6969;
+        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+        const V9FS_MAGIC: u64 = 0x0102_1997;
+
+        let mut probe = Some(path);
+        while let Some(cur) = probe {
+            if let Ok(c_path) = CString::new(cur.as_os_str().as_bytes()) {
+                let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+                    let f_type = stat.f_type as u64;
+                    return matches!(
+                        f_type,
+                        SMB_SUPER_MAGIC
+                            | CIFS_MAGIC_NUMBER
+                            | SMB2_MAGIC_NUMBER
+                            | NFS_SUPER_MAGIC
+                            | FUSE_SUPER_MAGIC
+                            | V9FS_MAGIC
+                    );
+                }
+            }
+            probe = cur.parent();
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        const DRIVE_REMOTE: u32 = 4;
+        unsafe extern "system" {
+            fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        }
+
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _) => {
+                    return true;
+                }
+                std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                    let root_str = format!("{}:\\", drive as char);
+                    let wide: Vec<u16> = std::ffi::OsStr::new(&root_str)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+                    return drive_type == DRIVE_REMOTE;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// 将工作区根目录规范化为消除 `.` / `..` 的绝对路径，保留末段名称供 UI 展示。
@@ -54,23 +190,62 @@ pub fn normalize_workspace_root(root: PathBuf) -> PathBuf {
 }
 
 impl WorkspaceTree {
-    pub fn set_root(&mut self, root: PathBuf) {
+    /// 仅设置工作区根目录并重置内存状态，不触发同步磁盘扫描（供异步加载路径使用）。
+    pub fn set_root_pending(&mut self, root: PathBuf) {
         let root = normalize_workspace_root(root);
         self.expanded_dirs.clear();
         self.missing_expanded_since.clear();
+        self.visible_nodes.clear();
         self.expanded_dirs.insert(root.clone());
         self.root = Some(root);
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.set_root_pending(root);
         self.refresh();
     }
 
-    pub fn toggle_dir(&mut self, dir: &Path) {
+    /// 乐观切换目录展开状态（纯内存操作，零磁盘 I/O）：
+    /// - 折叠时直接从 `visible_nodes` 中摘除子节点，返回 `false`（无需扫盘）；
+    /// - 展开时记录到 `expanded_dirs` 并标记 `expanded = true`，返回 `true`（需要后台扫盘）。
+    pub fn toggle_dir_optimistic(&mut self, dir: &Path) -> bool {
         if self.expanded_dirs.contains(dir) {
             self.expanded_dirs.remove(dir);
             self.missing_expanded_since.remove(dir);
+            if let Some(pos) = self
+                .visible_nodes
+                .iter()
+                .position(|n| n.is_dir && n.path == dir)
+            {
+                let base_depth = self.visible_nodes[pos].depth;
+                self.visible_nodes[pos].expanded = false;
+                let mut remove_end = pos + 1;
+                while remove_end < self.visible_nodes.len()
+                    && self.visible_nodes[remove_end].depth > base_depth
+                {
+                    remove_end += 1;
+                }
+                if remove_end > pos + 1 {
+                    self.visible_nodes.drain((pos + 1)..remove_end);
+                }
+            }
+            false
         } else {
             self.expanded_dirs.insert(dir.to_path_buf());
             self.missing_expanded_since.remove(dir);
+            if let Some(node) = self
+                .visible_nodes
+                .iter_mut()
+                .find(|n| n.is_dir && n.path == dir)
+            {
+                node.expanded = true;
+            }
+            true
         }
+    }
+
+    pub fn toggle_dir(&mut self, dir: &Path) {
+        let _ = self.toggle_dir_optimistic(dir);
         self.refresh();
     }
 
@@ -83,6 +258,25 @@ impl WorkspaceTree {
         self.refresh_with_grace(Instant::now(), EXPANDED_MISSING_GRACE)
     }
 
+    /// 应用后台线程产出的可见目录树快照；仅当可见节点列表发生变化时返回 `true`。
+    pub fn apply_scan_snapshot(&mut self, snapshot: WorkspaceScanSnapshot) -> bool {
+        if self.root.as_ref() != Some(&snapshot.root) {
+            return false;
+        }
+        for dir in &snapshot.expired_expanded_dirs {
+            self.expanded_dirs.remove(dir);
+        }
+        self.missing_expanded_since = snapshot.next_missing_expanded_since;
+        self.missing_expanded_since
+            .retain(|dir, _| self.expanded_dirs.contains(dir));
+
+        if snapshot.visible_nodes == self.visible_nodes {
+            return false;
+        }
+        self.visible_nodes = snapshot.visible_nodes;
+        true
+    }
+
     /// 带缺失宽限期的目录树增量比对刷新：持续消失超过 `missing_grace` 的展开目录会被清理。
     pub fn refresh_with_grace(&mut self, now: Instant, missing_grace: Duration) -> bool {
         let Some(root) = self.root.clone() else {
@@ -92,44 +286,21 @@ impl WorkspaceTree {
             return had_nodes;
         };
 
-        let mut expired = Vec::new();
-        for dir in &self.expanded_dirs {
-            if dir == &root {
-                continue;
-            }
-            if dir.is_dir() {
-                self.missing_expanded_since.remove(dir);
-            } else {
-                let first_seen = *self
-                    .missing_expanded_since
-                    .entry(dir.clone())
-                    .or_insert(now);
-                if now.saturating_duration_since(first_seen) >= missing_grace {
-                    expired.push(dir.clone());
-                }
-            }
-        }
-        for dir in expired {
-            self.expanded_dirs.remove(&dir);
-            self.missing_expanded_since.remove(&dir);
-        }
-        self.missing_expanded_since
-            .retain(|dir, _| self.expanded_dirs.contains(dir));
-
-        let mut next_nodes = Vec::new();
-        collect_dir_nodes(&root, 0, &self.expanded_dirs, &mut next_nodes);
-        if next_nodes == self.visible_nodes {
-            return false;
-        }
-        self.visible_nodes = next_nodes;
-        true
+        let snapshot = scan_visible_tree(
+            &root,
+            &self.expanded_dirs,
+            &self.missing_expanded_since,
+            now,
+            missing_grace,
+            false,
+        );
+        self.apply_scan_snapshot(snapshot)
     }
 
-    /// 返回当前实际可见并处于展开状态的目录列表（根目录 + 可达展开子目录），
-    /// 供监听器的软链接追加监听及降级模式使用。
+    /// 返回当前实际可见并处于展开状态的目录列表（根目录 + 可达展开子目录），纯内存无 I/O。
     pub fn visible_watch_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        if let Some(root) = self.root.as_ref().filter(|p| p.is_dir()) {
+        if let Some(root) = self.root.as_ref() {
             dirs.push(root.clone());
         }
         for node in &self.visible_nodes {
@@ -139,33 +310,158 @@ impl WorkspaceTree {
         }
         dirs
     }
+
+    /// 纯内存判断路径是否为当前树中已知的目录（含根目录）。
+    pub fn is_known_dir(&self, path: &Path) -> bool {
+        if self.root.as_deref() == Some(path) {
+            return true;
+        }
+        self.visible_nodes
+            .iter()
+            .any(|node| node.is_dir && node.path == path)
+    }
+
+    /// 纯内存判断路径是否仍存在于当前可见目录树中（含根目录）。
+    pub fn contains_visible_path(&self, path: &Path) -> bool {
+        if self.root.as_deref() == Some(path) {
+            return true;
+        }
+        self.visible_nodes.iter().any(|node| node.path == path)
+    }
+
+    /// 纯内存返回当前已加载可见节点中的 Markdown 文件列表（供 Quick Open 瞬时首屏）。
+    pub fn cached_markdown_files(&self) -> Vec<PathBuf> {
+        self.visible_nodes
+            .iter()
+            .filter(|node| !node.is_dir)
+            .map(|node| node.path.clone())
+            .collect()
+    }
+}
+
+/// 后台可安全调用的纯可见目录树扫描函数：
+/// - 仅扫描 `root` 及其可达的已展开目录，未展开目录绝不 `read_dir`；
+/// - 优先使用 `DirEntry::file_type()`，避免在 Samba 等网络盘上产生 N+1 `stat` RPC；
+/// - 非 Windows 或远程盘跳过 `entry.metadata()` 云盘离线检查。
+pub fn scan_visible_tree(
+    root: &Path,
+    expanded_dirs: &HashSet<PathBuf>,
+    prev_missing: &HashMap<PathBuf, Instant>,
+    now: Instant,
+    missing_grace: Duration,
+    is_remote: bool,
+) -> WorkspaceScanSnapshot {
+    let started = Instant::now();
+    let mut visible_nodes = Vec::new();
+    let mut scanned_dirs = HashSet::new();
+    let mut seen_subdirs = HashSet::new();
+
+    collect_dir_nodes(
+        root,
+        0,
+        expanded_dirs,
+        is_remote,
+        &mut visible_nodes,
+        &mut scanned_dirs,
+        &mut seen_subdirs,
+    );
+
+    let mut expired_expanded_dirs = Vec::new();
+    let mut next_missing_expanded_since = HashMap::new();
+
+    for dir in expanded_dirs {
+        if dir == root {
+            continue;
+        }
+        if seen_subdirs.contains(dir) {
+            continue;
+        }
+        // 仅当从 `root` 到该目录的所有祖先都处于展开态且其中有祖先刚被扫盘验证时，
+        // 才说明该目录是在展开状态下从磁盘消失（而非被用户折叠隐藏），避免误删也避免多余 stat。
+        let reachable_via_expanded = has_expanded_chain_to_root(dir, root, expanded_dirs);
+        let parent_was_scanned = dir
+            .parent()
+            .is_some_and(|parent| scanned_dirs.contains(parent));
+        if parent_was_scanned || (reachable_via_expanded && !scanned_dirs.is_empty()) {
+            let first_seen = prev_missing.get(dir).copied().unwrap_or(now);
+            if now.saturating_duration_since(first_seen) >= missing_grace {
+                expired_expanded_dirs.push(dir.clone());
+            } else {
+                next_missing_expanded_since.insert(dir.clone(), first_seen);
+            }
+        } else if let Some(&prev) = prev_missing.get(dir) {
+            next_missing_expanded_since.insert(dir.clone(), prev);
+        }
+    }
+
+    WorkspaceScanSnapshot {
+        root: root.to_path_buf(),
+        visible_nodes,
+        expired_expanded_dirs,
+        next_missing_expanded_since,
+        elapsed: started.elapsed(),
+    }
+}
+
+fn has_expanded_chain_to_root(dir: &Path, root: &Path, expanded_dirs: &HashSet<PathBuf>) -> bool {
+    let mut cur = dir.parent();
+    while let Some(parent) = cur {
+        if parent == root {
+            return true;
+        }
+        if !expanded_dirs.contains(parent) {
+            return false;
+        }
+        cur = parent.parent();
+    }
+    false
 }
 
 fn collect_dir_nodes(
     dir: &Path,
     depth: usize,
     expanded_dirs: &HashSet<PathBuf>,
+    is_remote: bool,
     out: &mut Vec<FileTreeNode>,
+    scanned_dirs: &mut HashSet<PathBuf>,
+    seen_subdirs: &mut HashSet<PathBuf>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    scanned_dirs.insert(dir.to_path_buf());
+
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy().to_string();
         if should_ignore_entry(&name) {
             continue;
         }
-        if path.is_dir() {
+        let path = entry.path();
+
+        // 优先使用 readdir 自带的 d_type，避免对每个文件发一次网络 stat；仅软链接才探测目标。
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_file() => false,
+            Ok(ft) if ft.is_symlink() => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+            _ => path.is_dir(),
+        };
+
+        if is_dir {
+            seen_subdirs.insert(path.clone());
             dirs.push((name, path));
         } else if is_markdown_file(&path) {
-            let cloud_offline = entry
-                .metadata()
-                .map(|m| metadata_is_cloud_offline(&m))
-                .unwrap_or(false);
+            let cloud_offline = if cfg!(windows) && !is_remote {
+                entry
+                    .metadata()
+                    .map(|m| metadata_is_cloud_offline(&m))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             files.push((name, path, cloud_offline));
         }
     }
@@ -184,7 +480,15 @@ fn collect_dir_nodes(
             is_cloud_offline: false,
         });
         if expanded {
-            collect_dir_nodes(&path, depth + 1, expanded_dirs, out);
+            collect_dir_nodes(
+                &path,
+                depth + 1,
+                expanded_dirs,
+                is_remote,
+                out,
+                scanned_dirs,
+                seen_subdirs,
+            );
         }
     }
 
@@ -249,17 +553,37 @@ pub fn should_ignore_entry(name: &str) -> bool {
 pub fn search_markdown_files(root: &Path, query: &str, max_results: usize) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let needle = query.trim().to_ascii_lowercase();
-    walk_search(root, &needle, max_results, &mut results);
+    walk_search(root, &needle, max_results, usize::MAX, 0, &mut results);
     results
 }
 
-fn walk_search(dir: &Path, needle: &str, max_results: usize, out: &mut Vec<PathBuf>) {
-    if out.len() >= max_results {
+/// 在后台线程中按最大数量与最大目录深度收集工作区 Markdown 文件（供 Quick Open 内存索引）。
+/// 使用 `DirEntry::file_type()` 避免对网络盘产生 N+1 `stat` 开销。
+pub fn collect_markdown_files_bounded(
+    root: &Path,
+    max_results: usize,
+    max_depth: usize,
+) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    walk_search(root, "", max_results, max_depth, 0, &mut results);
+    results
+}
+
+fn walk_search(
+    dir: &Path,
+    needle: &str,
+    max_results: usize,
+    max_depth: usize,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if out.len() >= max_results || depth > max_depth {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         if out.len() >= max_results {
             break;
@@ -269,13 +593,27 @@ fn walk_search(dir: &Path, needle: &str, max_results: usize, out: &mut Vec<PathB
         if should_ignore_entry(&name) {
             continue;
         }
-        if path.is_dir() {
-            walk_search(&path, needle, max_results, out);
-        } else if is_markdown_file(&path) {
-            if needle.is_empty() || name.to_ascii_lowercase().contains(needle) {
-                out.push(path);
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_file() => false,
+            Ok(ft) if ft.is_symlink() => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+            _ => path.is_dir(),
+        };
+        if is_dir {
+            if depth < max_depth {
+                subdirs.push(path);
             }
+        } else if is_markdown_file(&path)
+            && (needle.is_empty() || name.to_ascii_lowercase().contains(needle))
+        {
+            out.push(path);
         }
+    }
+    for sub in subdirs {
+        if out.len() >= max_results {
+            break;
+        }
+        walk_search(&sub, needle, max_results, max_depth, depth + 1, out);
     }
 }
 
@@ -420,8 +758,9 @@ pub fn delete_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 纯路径层面校验拖拽移动是否合法（不执行磁盘 syscall，避免在渲染/悬停热路径阻塞）。
 pub fn can_move_entry(from: &Path, is_dir: bool, target_dir: &Path) -> bool {
-    if !target_dir.is_dir() {
+    if target_dir.as_os_str().is_empty() {
         return false;
     }
     if from.parent() == Some(target_dir) {

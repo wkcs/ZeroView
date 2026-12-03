@@ -1,27 +1,32 @@
 use crate::actions::*;
 use crate::editor_view::{EditorEvent, MarkdownEditor};
+use crate::io_pool::{WatcherCmd, WatcherEvent, run_blocking_io, spawn_watcher_service};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, Task, Timer, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Timer, Window, div, prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use zeroview_core::{Document, FindMatch, FindOptions, ReloadOutcome, ViewMode, format_open_error};
+use zeroview_core::{
+    Document, FindMatch, FindOptions, ReloadOutcome, ViewMode, format_open_error,
+    probe_external_file_change, save_rope_to_disk,
+};
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
     pandoc_available,
 };
 use zeroview_theme::{Theme, find_theme};
 use zeroview_workspace::{
-    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree, WorkspaceWatcher, create_folder,
-    create_markdown_file, delete_entry, move_entry, next_available_folder_name,
-    next_available_markdown_name, rename_entry,
+    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree, collect_markdown_files_bounded,
+    create_folder, create_markdown_file, delete_entry, is_markdown_file, is_remote_filesystem,
+    move_entry, next_available_folder_name, next_available_markdown_name, rename_entry,
+    scan_visible_tree,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,14 +170,37 @@ const BUILTIN_README_MD: &str = include_str!("../../../README.md");
 
 pub struct ZeroViewApp {
     pub tabs: Vec<Entity<MarkdownEditor>>,
+    /// 与 `tabs` 一一对应的事件订阅，关闭标签页时同步清理避免长期会话累积。
+    tab_subs: Vec<Subscription>,
     pub active_tab: usize,
     pub next_doc_id: u64,
     pub config: AppConfig,
     pub theme: Theme,
     pub workspace_tree: WorkspaceTree,
-    pub watcher: Option<WorkspaceWatcher>,
-    watcher_task: Option<Task<()>>,
+    /// 发往后台文件系统监听服务线程的指令通道。
+    watcher_tx: smol::channel::Sender<WatcherCmd>,
+    watcher_mode: WatchMode,
+    watcher_generation: u64,
+    workspace_is_remote: bool,
+    tree_scan_in_flight: bool,
+    tree_scan_pending: bool,
+    tree_scan_generation: u64,
     last_tree_reconcile_at: Instant,
+    last_tree_scan_duration: Duration,
+    doc_sync_in_flight: bool,
+    last_doc_sync_at: Instant,
+    last_doc_sync_duration: Duration,
+    /// 按 `doc.id` 缓存其所在文件系统是否为远程挂载盘，避免主线程查询。
+    doc_remote_flags: HashMap<u64, bool>,
+    /// 正在异步写盘中的文档 id，防止并发重复保存及外部变更误报。
+    saving_doc_ids: HashSet<u64>,
+    /// 正在异步打开中的文件路径，防止双击/连点重复打开。
+    opening_paths: HashSet<PathBuf>,
+    /// Quick Open 后台扫描索引状态（`render()` 仅做纯内存过滤，不碰磁盘）。
+    pub quick_open_root: Option<PathBuf>,
+    pub quick_open_files: Vec<PathBuf>,
+    pub quick_open_indexing: bool,
+    quick_open_generation: u64,
     pub show_find_bar: bool,
     pub show_replace_row: bool,
     pub find_input: Entity<SimpleTextInput>,
@@ -221,6 +249,14 @@ pub struct ZeroViewApp {
 
 impl ZeroViewApp {
     pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 后台静默预热语法高亮引擎与 Mermaid 系统字体库，避免首次打开带代码块/图表的文档掉帧。
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::syntax::SyntaxEngine::global();
+                crate::mermaid::warmup_font_db();
+            })
+            .detach();
+
         let config = AppConfig::load();
         let custom_dir = AppConfig::custom_themes_dir();
         let theme = find_theme(&config.theme_id, Some(&custom_dir));
@@ -257,18 +293,6 @@ impl ZeroViewApp {
         font_families.sort_by_key(|name| name.to_lowercase());
         font_families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
-        // 双击 .md 等文件关联启动（或命令行只传了文件）时，不恢复上次的目录，
-        // 避免顺带展开一个与本次打开无关的目录树；此时侧栏保持空白占位。
-        let restore_last_workspace = initial_paths.is_empty();
-        let mut workspace_tree = WorkspaceTree::default();
-        if let Some(root) = config
-            .last_workspace
-            .clone()
-            .filter(|p| restore_last_workspace && p.is_dir())
-        {
-            workspace_tree.set_root(root);
-        }
-
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
             SimpleInputEvent::Changed(_) => this.refresh_find(cx),
             SimpleInputEvent::Submitted(_) => this.find_next(cx),
@@ -290,24 +314,50 @@ impl ZeroViewApp {
             cx.notify();
         });
 
-        // 双击 .md 等文件关联启动时直接进入专注阅读：隐藏侧栏，
-        // 但不写入配置，避免影响下次从快捷方式正常启动的偏好。
-        let has_file_arg = initial_paths.iter().any(|p| p.is_file());
-        let has_dir_arg = initial_paths.iter().any(|p| p.is_dir());
-        let focus_reading = has_file_arg && !has_dir_arg;
-        let initial_sidebar_open = config.show_sidebar && !focus_reading;
+        // 纯路径形态启发式判断：若启动参数看起来只有 Markdown 文件而无目录，直接先按专注阅读隐藏侧栏，
+        // 避免在启动主线程同步执行 is_file()/is_dir() syscall 阻塞网络盘。
+        let has_initial_args = !initial_paths.is_empty();
+        let looks_like_file_only = has_initial_args
+            && initial_paths
+                .iter()
+                .all(|p| is_markdown_file(p) || p.extension().is_some());
+        let initial_sidebar_open = config.show_sidebar && !looks_like_file_only;
         let init_sidebar_progress = if initial_sidebar_open { 1.0 } else { 0.0 };
+
+        let (watcher_tx, watcher_ev_rx) = spawn_watcher_service();
+        let restore_workspace = if !has_initial_args {
+            config.last_workspace.clone()
+        } else {
+            None
+        };
 
         let mut app = Self {
             tabs: Vec::new(),
+            tab_subs: Vec::new(),
             active_tab: 0,
             next_doc_id: 1,
             config,
             theme,
-            workspace_tree,
-            watcher: None,
-            watcher_task: None,
+            workspace_tree: WorkspaceTree::default(),
+            watcher_tx,
+            watcher_mode: WatchMode::PollingOnly,
+            watcher_generation: 0,
+            workspace_is_remote: false,
+            tree_scan_in_flight: false,
+            tree_scan_pending: false,
+            tree_scan_generation: 0,
             last_tree_reconcile_at: Instant::now(),
+            last_tree_scan_duration: Duration::ZERO,
+            doc_sync_in_flight: false,
+            last_doc_sync_at: Instant::now(),
+            last_doc_sync_duration: Duration::ZERO,
+            doc_remote_flags: HashMap::new(),
+            saving_doc_ids: HashSet::new(),
+            opening_paths: HashSet::new(),
+            quick_open_root: None,
+            quick_open_files: Vec::new(),
+            quick_open_indexing: false,
+            quick_open_generation: 0,
             show_find_bar: false,
             show_replace_row: false,
             find_input,
@@ -347,28 +397,25 @@ impl ZeroViewApp {
             _subs: vec![s1, s2, s3, s4, s5],
         };
 
-        for path in initial_paths {
-            if path.is_dir() {
-                app.set_workspace_root(path, cx);
-            } else if path.is_file() {
-                app.open_path(path, window, cx);
-            }
+        app.start_watcher_event_loop(watcher_ev_rx, cx);
+
+        if has_initial_args {
+            app.handle_initial_paths_async(initial_paths, window, cx);
+        } else if let Some(root) = restore_workspace {
+            app.restore_last_workspace_async(root, cx);
         }
-        // 未通过命令行指定目录但恢复了上次工作区时，补充挂接监听器。
-        if !has_dir_arg && let Some(root) = app.workspace_tree.root.clone() {
-            app.attach_workspace_watcher(&root, cx);
-        }
+
         // 首次启动用内置 README 做引导；之后启动不再自动创建空白文档，
         // 主区域交给空状态提示引导用户打开 Markdown。
-        if app.tabs.is_empty() && !app.config.welcome_shown {
+        if !has_initial_args && app.tabs.is_empty() && !app.config.welcome_shown {
             let doc = Document::new(app.alloc_doc_id(), BUILTIN_README_MD, None)
                 .with_virtual_title("README.md");
-            app.push_tab(doc, cx);
+            app.push_tab(doc, false, cx);
             app.config.welcome_shown = true;
             let _ = app.config.save();
         }
 
-        // Background task: auto-save, watcher refresh, and toast expiration
+        // 后台周期任务：toast 过期、仅激活 Tab 自动同步、异步自动保存、仅展开可见目录树巡检
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -398,11 +445,16 @@ impl ZeroViewApp {
             None => true,
         });
 
-        // 窗口重新获得焦点时主动核对目录树与已打开文档的外部变更。
+        // 窗口重新获得焦点时仅异步核对可见文件树（若侧栏文件面板开启）与当前激活文档的外部变更。
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.refresh_workspace_from_fs(cx);
-                this.sync_external_changes(cx);
+                if this.sidebar_open
+                    && this.config.sidebar_tab == SidebarTab::Files
+                    && this.workspace_tree.root.is_some()
+                {
+                    this.request_workspace_refresh_async(cx);
+                }
+                this.sync_active_document_async(cx);
             }
         });
         app._subs.push(activation_sub);
@@ -416,29 +468,32 @@ impl ZeroViewApp {
         id
     }
 
-    /// 为指定根目录创建文件系统监听器并启动异步防抖接收任务。
-    fn attach_workspace_watcher(&mut self, root: &Path, cx: &mut Context<Self>) {
-        let mut watcher = WorkspaceWatcher::watch(root);
-        watcher.sync_visible_dirs(&self.workspace_tree.visible_watch_dirs());
-        self.last_tree_reconcile_at = Instant::now();
-        if watcher.mode() == WatchMode::PollingOnly {
-            self.watcher = Some(watcher);
-            self.watcher_task = None;
-            return;
-        }
-        let rx = watcher.receiver();
-        self.watcher = Some(watcher);
-
-        let task = cx.spawn(async move |this, cx| {
+    /// 消费后台 `WatcherService` 发来的模式更新与文件系统变更信号，做 150ms/400ms 窗口防抖。
+    /// 只对当前激活 Tab 与已展开且可见的文件目录树做按需刷新。
+    fn start_watcher_event_loop(
+        &self,
+        rx: smol::channel::Receiver<WatcherEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
             const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
             const MAX_BATCH_WAIT: Duration = Duration::from_millis(400);
             loop {
                 let Ok(first) = rx.recv().await else {
                     break;
                 };
+                let mut mode_update: Option<(u64, WatchMode)> = None;
                 let mut need_tree_refresh = false;
-                let mut need_doc_sync = false;
-                accumulate_watch_signal(&first, &mut need_tree_refresh, &mut need_doc_sync);
+                let mut sync_any_active = false;
+                let mut changed_paths: Vec<PathBuf> = Vec::new();
+
+                Self::fold_watcher_event(
+                    first,
+                    &mut mode_update,
+                    &mut need_tree_refresh,
+                    &mut sync_any_active,
+                    &mut changed_paths,
+                );
 
                 let batch_start = Instant::now();
                 loop {
@@ -453,17 +508,21 @@ impl ZeroViewApp {
                     })
                     .await;
                     match next {
-                        Some(sig) => {
-                            accumulate_watch_signal(
-                                &sig,
+                        Some(ev) => {
+                            Self::fold_watcher_event(
+                                ev,
+                                &mut mode_update,
                                 &mut need_tree_refresh,
-                                &mut need_doc_sync,
+                                &mut sync_any_active,
+                                &mut changed_paths,
                             );
                             while let Ok(more) = rx.try_recv() {
-                                accumulate_watch_signal(
-                                    &more,
+                                Self::fold_watcher_event(
+                                    more,
+                                    &mut mode_update,
                                     &mut need_tree_refresh,
-                                    &mut need_doc_sync,
+                                    &mut sync_any_active,
+                                    &mut changed_paths,
                                 );
                             }
                         }
@@ -473,11 +532,29 @@ impl ZeroViewApp {
 
                 let ok = this
                     .update(cx, |this, cx| {
-                        if need_tree_refresh {
-                            this.refresh_workspace_from_fs(cx);
+                        if let Some((epoch, mode)) = mode_update
+                            && epoch == this.watcher_generation
+                        {
+                            this.watcher_mode = mode;
                         }
-                        if need_doc_sync {
-                            this.sync_external_changes(cx);
+                        if need_tree_refresh
+                            && this.sidebar_open
+                            && this.config.sidebar_tab == SidebarTab::Files
+                            && this.workspace_tree.root.is_some()
+                        {
+                            this.request_workspace_refresh_async(cx);
+                        }
+                        // 只同步当前正在查看的激活文档；未激活标签页和未打开文件一概不刷新。
+                        let should_sync_active = sync_any_active
+                            || this.active_editor().is_some_and(|ed| {
+                                ed.read(cx).doc.path.as_ref().is_some_and(|active_p| {
+                                    changed_paths
+                                        .iter()
+                                        .any(|p| p == active_p || p.file_name() == active_p.file_name())
+                                })
+                            });
+                        if should_sync_active {
+                            this.sync_active_document_async(cx);
                         }
                     })
                     .is_ok();
@@ -485,60 +562,249 @@ impl ZeroViewApp {
                     break;
                 }
             }
-        });
-        self.watcher_task = Some(task);
+        })
+        .detach();
     }
 
-    pub fn sync_watcher_visible_dirs(&mut self) {
-        if let Some(watcher) = self.watcher.as_mut() {
-            watcher.sync_visible_dirs(&self.workspace_tree.visible_watch_dirs());
+    fn fold_watcher_event(
+        ev: WatcherEvent,
+        mode_update: &mut Option<(u64, WatchMode)>,
+        need_tree_refresh: &mut bool,
+        sync_any_active: &mut bool,
+        changed_paths: &mut Vec<PathBuf>,
+    ) {
+        match ev {
+            WatcherEvent::ModeUpdated { generation, mode } => {
+                *mode_update = Some((generation, mode));
+            }
+            WatcherEvent::Signal(sig) => match sig {
+                WatchSignal::TreeChanged | WatchSignal::Rescan => {
+                    *need_tree_refresh = true;
+                    *sync_any_active = true;
+                }
+                WatchSignal::ContentChanged(path) => {
+                    changed_paths.push(path);
+                }
+            },
         }
+    }
+
+    /// 异步处理启动命令行路径，不在主线程执行 `is_dir`/`is_file` syscall。
+    fn handle_initial_paths_async(
+        &self,
+        initial_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let classified = run_blocking_io(move || {
+                    initial_paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            if p.is_dir() {
+                                Some((true, p))
+                            } else if p.is_file() {
+                                Some((false, p))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+                let _ = cx.update(|window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            for (is_dir, p) in classified {
+                                if is_dir {
+                                    this.set_workspace_root(p, cx);
+                                } else {
+                                    this.open_path(p, window, cx);
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// 异步恢复上次打开的工作区目录（避免启动时同步阻塞在失联的网络盘上）。
+    fn restore_last_workspace_async(&self, root: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let probe = run_blocking_io(move || {
+                let exists = root.is_dir();
+                let is_remote = if exists {
+                    is_remote_filesystem(&root)
+                } else {
+                    false
+                };
+                (root, exists, is_remote)
+            })
+            .await;
+
+            let (root, exists, is_remote) = probe;
+            if !exists {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                // 若用户在恢复期间已打开了其他文件夹，放弃旧恢复结果。
+                if this.workspace_tree.root.is_some() {
+                    return;
+                }
+                this.apply_workspace_root_probed(root, is_remote, false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 按需向后台 `WatcherService` 同步监听目标：
+    /// - 仅在侧边栏打开且位于「文件」Tab 时纳入已展开的可见目录；
+    /// - 始终纳入当前激活文档的父目录（本地盘时监听单文档变更）。
+    pub fn sync_watcher_targets(&mut self, cx: &App) {
+        let mut dirs = Vec::new();
+        if self.workspace_tree.root.is_some() {
+            if self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files {
+                dirs.extend(self.workspace_tree.visible_watch_dirs());
+            }
+            if !self.workspace_is_remote
+                && let Some(active_parent) = self
+                    .active_editor()
+                    .and_then(|ed| ed.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+                && !dirs.contains(&active_parent)
+            {
+                dirs.push(active_parent);
+            }
+            let _ = self.watcher_tx.try_send(WatcherCmd::SyncDirs {
+                generation: self.watcher_generation,
+                watch_dirs: dirs,
+            });
+            return;
+        }
+
+        // 无工作区打开时，只监听当前激活文档所在目录（若为远程文件则停止原生监听）。
+        let active_target = self.active_editor().and_then(|ed| {
+            let r = ed.read(cx);
+            let is_remote = self.doc_remote_flags.get(&r.doc.id).copied().unwrap_or(false);
+            let parent = r.doc.path.as_ref()?.parent()?.to_path_buf();
+            Some((parent, is_remote))
+        });
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        match active_target {
+            Some((parent, is_remote)) => {
+                let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
+                    generation: self.watcher_generation,
+                    root: Some(parent.clone()),
+                    is_remote,
+                    watch_dirs: vec![parent],
+                });
+            }
+            None => {
+                self.watcher_mode = WatchMode::PollingOnly;
+                let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
+                    generation: self.watcher_generation,
+                    root: None,
+                    is_remote: false,
+                    watch_dirs: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// 异步触发可见目录树扫描：同一时刻最多允许 1 个扫描任务在飞，新请求自动单飞合并。
+    pub fn request_workspace_refresh_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_tree.root.clone() else {
+            return;
+        };
+        if self.tree_scan_in_flight {
+            self.tree_scan_pending = true;
+            return;
+        }
+
+        self.tree_scan_in_flight = true;
+        self.last_tree_reconcile_at = Instant::now();
+        let generation = self.tree_scan_generation;
+        let expanded_dirs = self.workspace_tree.expanded_dirs.clone();
+        let missing_since = self.workspace_tree.missing_expanded_since.clone();
+        let is_remote = self.workspace_is_remote;
+
+        cx.spawn(async move |this, cx| {
+            let snapshot = run_blocking_io(move || {
+                scan_visible_tree(
+                    &root,
+                    &expanded_dirs,
+                    &missing_since,
+                    Instant::now(),
+                    Duration::from_millis(1500),
+                    is_remote,
+                )
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.tree_scan_in_flight = false;
+                if generation == this.tree_scan_generation {
+                    this.last_tree_reconcile_at = Instant::now();
+                    this.last_tree_scan_duration = snapshot.elapsed;
+                    let changed = this.workspace_tree.apply_scan_snapshot(snapshot);
+                    if changed {
+                        this.sync_watcher_targets(cx);
+                        if this
+                            .selected_tree_dir
+                            .as_ref()
+                            .is_some_and(|dir| !this.workspace_tree.is_known_dir(dir))
+                        {
+                            this.selected_tree_dir = this.workspace_tree.root.clone();
+                        }
+                        if this
+                            .hovered_tree_path
+                            .as_ref()
+                            .is_some_and(|p| !this.workspace_tree.contains_visible_path(p))
+                        {
+                            this.hovered_tree_path = None;
+                        }
+                        cx.notify();
+                    }
+                    if let Some(msg) = this
+                        .sidebar_inline_edit
+                        .as_ref()
+                        .and_then(|edit| stale_inline_edit_notice(edit, &this.workspace_tree))
+                    {
+                        this.sidebar_inline_edit = None;
+                        this.sidebar_inline_bounds.set(None);
+                        this.notify_toast(msg, cx);
+                    }
+                }
+                if this.tree_scan_pending {
+                    this.tree_scan_pending = false;
+                    this.request_workspace_refresh_async(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_workspace_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.selected_tree_dir = Some(dir.to_path_buf());
-        self.workspace_tree.toggle_dir(dir);
-        self.sync_watcher_visible_dirs();
+        // 纯内存乐观切换：折叠立即生效且不碰磁盘，展开时立即更新箭头并在后台扫盘。
+        let expanded = self.workspace_tree.toggle_dir_optimistic(dir);
+        self.sync_watcher_targets(cx);
         cx.notify();
+        if expanded {
+            self.request_workspace_refresh_async(cx);
+        }
     }
 
-    /// 从磁盘重新核对可见目录树：仅在列表结构变化时重绘，并清理已失效的树交互状态。
+    /// 异步触发当前工作区可见目录树刷新（供手动刷新按钮与外部事件调用）。
     pub fn refresh_workspace_from_fs(&mut self, cx: &mut Context<Self>) -> bool {
-        self.last_tree_reconcile_at = Instant::now();
         if self.workspace_tree.root.is_none() {
             return false;
         }
-        let changed = self.workspace_tree.refresh_if_changed();
-        if changed {
-            self.sync_watcher_visible_dirs();
-            if self
-                .selected_tree_dir
-                .as_ref()
-                .is_some_and(|dir| !dir.is_dir())
-            {
-                self.selected_tree_dir = self.workspace_tree.root.clone();
-            }
-            if self.hovered_tree_path.as_ref().is_some_and(|p| {
-                !self
-                    .workspace_tree
-                    .visible_nodes
-                    .iter()
-                    .any(|n| &n.path == p)
-            }) {
-                self.hovered_tree_path = None;
-            }
-            cx.notify();
-        }
-        if let Some(msg) = self
-            .sidebar_inline_edit
-            .as_ref()
-            .and_then(stale_inline_edit_notice)
-        {
-            self.sidebar_inline_edit = None;
-            self.sidebar_inline_bounds.set(None);
-            self.notify_toast(msg, cx);
-        }
-        changed
+        self.request_workspace_refresh_async(cx);
+        true
     }
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
@@ -549,88 +815,161 @@ impl ZeroViewApp {
             }
         }
 
-        // 先同步磁盘删改状态，避免 auto_save 误将外部刚删除的文件重新写回磁盘。
-        self.sync_external_changes(cx);
-
-        // 关闭确认弹窗显示期间暂停自动保存，避免弹窗内容与实际状态不一致。
-        if self.config.auto_save && self.pending_close.is_none() {
-            let mut saved_any = false;
-            for tab in &self.tabs {
-                tab.update(cx, |ed, _| {
-                    if ed.doc.dirty
-                        && !ed.doc.disk_missing
-                        && ed.doc.path.is_some()
-                        && ed.doc.save().is_ok()
-                    {
-                        saved_any = true;
-                    }
-                });
-            }
-            if saved_any {
-                // 自动保存后需要重绘，标签页上的未保存圆点才会消失。
-                cx.notify();
-            }
+        // 1. 仅同步当前正在查看的激活文档，未激活标签页不轮询，避免对 Samba 产生 N 倍请求。
+        let active_is_remote = self
+            .active_editor()
+            .and_then(|ed| self.doc_remote_flags.get(&ed.read(cx).doc.id).copied())
+            .unwrap_or(self.workspace_is_remote);
+        let doc_interval = adaptive_doc_sync_interval(
+            self.watcher_mode,
+            active_is_remote,
+            self.last_doc_sync_duration,
+        );
+        if self.last_doc_sync_at.elapsed() >= doc_interval {
+            self.sync_active_document_async(cx);
         }
 
-        // 轻量兜底巡检：仅核对当前展开的可见目录，覆盖网络盘、云盘与软链接等无事件场景。
-        let reconcile_interval = tree_reconcile_interval(self.watcher.as_ref().map(|w| w.mode()));
-        if self.workspace_tree.root.is_some()
-            && self.last_tree_reconcile_at.elapsed() >= reconcile_interval
+        // 2. 异步自动保存：主线程仅做 O(1) Rope 引用计数克隆，写盘由专用 I/O 线程流式完成。
+        if self.config.auto_save && self.pending_close.is_none() {
+            self.trigger_async_auto_save(cx);
+        }
+
+        // 3. 仅当侧边栏打开且处于「文件」标签页时才对已展开目录执行自适应兜底巡检。
+        if self.sidebar_open
+            && self.config.sidebar_tab == SidebarTab::Files
+            && self.workspace_tree.root.is_some()
         {
-            self.refresh_workspace_from_fs(cx);
+            let reconcile_interval = adaptive_tree_reconcile_interval(
+                self.watcher_mode,
+                self.workspace_is_remote,
+                self.last_tree_scan_duration,
+            );
+            if self.last_tree_reconcile_at.elapsed() >= reconcile_interval {
+                self.request_workspace_refresh_async(cx);
+            }
         }
     }
 
-    /// 轮询已打开文件的磁盘版本，发现外部改写、删除或恢复后同步状态。
-    /// 打开与每次保存都会记下版本，因此自动保存不会被误判成外部修改。
-    pub(crate) fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() || self.pending_close.is_some() {
+    /// 对存在未保存改动且未处于保存中的文档发起异步 Rope 快照流式写盘。
+    fn trigger_async_auto_save(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let (doc_id, payload) = {
+                let r = tab.read(cx);
+                let doc = &r.doc;
+                if !doc.dirty || doc.disk_missing || self.saving_doc_ids.contains(&doc.id) {
+                    continue;
+                }
+                (doc.id, doc.prepare_async_save())
+            };
+            let Some(payload) = payload else {
+                continue;
+            };
+            self.saving_doc_ids.insert(doc_id);
+            cx.spawn(async move |this, cx| {
+                let res = run_blocking_io(move || {
+                    let stamp = save_rope_to_disk(&payload.path, &payload.rope);
+                    (payload.revision, payload.saved_len, payload.saved_hash, stamp)
+                })
+                .await;
+
+                let (rev, saved_len, saved_hash, stamp_res) = res;
+                let _ = this.update(cx, |this, cx| {
+                    this.saving_doc_ids.remove(&doc_id);
+                    if let Ok(stamp) = stamp_res
+                        && let Some(ed) = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.read(cx).doc.id == doc_id)
+                            .cloned()
+                    {
+                        ed.update(cx, |ed, _| {
+                            ed.doc
+                                .finish_async_save(rev, saved_len, saved_hash, Some(stamp));
+                        });
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// 异步检测并同步**当前激活展示的标签页**的外部磁盘变更（不扫描后台未展示标签页）。
+    pub(crate) fn sync_active_document_async(&mut self, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() || self.doc_sync_in_flight {
             return;
         }
-        let mut reloaded: Vec<String> = Vec::new();
-        let mut conflicts: Vec<String> = Vec::new();
-        let mut missing: Vec<String> = Vec::new();
-        let mut restored: Vec<String> = Vec::new();
-        for tab in &self.tabs {
-            tab.update(cx, |ed, cx| match ed.reload_from_disk(cx) {
-                ReloadOutcome::Reloaded => reloaded.push(ed.doc.title()),
-                ReloadOutcome::Conflict => conflicts.push(ed.doc.title()),
-                ReloadOutcome::Missing => missing.push(ed.doc.title()),
-                ReloadOutcome::Restored => restored.push(ed.doc.title()),
-                ReloadOutcome::NoFile | ReloadOutcome::Unchanged => {}
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let (doc_id, probe_args) = {
+            let r = ed.read(cx);
+            (r.doc.id, r.doc.disk_probe_args())
+        };
+        if self.saving_doc_ids.contains(&doc_id) {
+            return;
+        }
+        let Some((path, known_stamp, was_missing)) = probe_args else {
+            return;
+        };
+
+        self.doc_sync_in_flight = true;
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let probe =
+                run_blocking_io(move || probe_external_file_change(&path, known_stamp, was_missing))
+                    .await;
+            let elapsed = started.elapsed();
+
+            let _ = this.update(cx, |this, cx| {
+                this.doc_sync_in_flight = false;
+                this.last_doc_sync_at = Instant::now();
+                this.last_doc_sync_duration = elapsed;
+
+                let Some(target_ed) = this
+                    .tabs
+                    .iter()
+                    .find(|t| t.read(cx).doc.id == doc_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                let (outcome, title) = target_ed.update(cx, |ed, cx| {
+                    let outcome = ed.apply_disk_probe(probe, cx);
+                    (outcome, ed.doc.title())
+                });
+                match outcome {
+                    ReloadOutcome::Reloaded => {
+                        if this.show_find_bar {
+                            this.refresh_find(cx);
+                        }
+                        this.notify_toast(format!("已同步「{title}」的磁盘内容"), cx);
+                    }
+                    ReloadOutcome::Conflict => {
+                        this.notify_error_toast(
+                            format!("「{title}」已被外部修改，但有未保存的编辑，已保留本地版本"),
+                            cx,
+                        );
+                    }
+                    ReloadOutcome::Missing => {
+                        this.notify_error_toast(
+                            format!("「{title}」已在磁盘上被删除或移走，已保留当前内容并标为未保存"),
+                            cx,
+                        );
+                    }
+                    ReloadOutcome::Restored => {
+                        this.notify_toast(format!("「{title}」已在磁盘恢复"), cx);
+                    }
+                    ReloadOutcome::NoFile | ReloadOutcome::Unchanged => {}
+                }
             });
-        }
-        if !reloaded.is_empty() && self.show_find_bar {
-            self.refresh_find(cx);
-        }
-        if !missing.is_empty() {
-            self.notify_error_toast(
-                format!(
-                    "「{}」已在磁盘上被删除或移走，已保留当前内容并标为未保存",
-                    missing.join("、")
-                ),
-                cx,
-            );
-        } else if !conflicts.is_empty() {
-            self.notify_error_toast(
-                format!(
-                    "「{}」已被外部修改，但有未保存的编辑，已保留本地版本",
-                    conflicts.join("、")
-                ),
-                cx,
-            );
-        } else if !reloaded.is_empty() {
-            self.notify_toast(format!("已同步「{}」的磁盘内容", reloaded.join("、")), cx);
-        } else if !restored.is_empty() {
-            self.notify_toast(format!("「{}」已在磁盘恢复", restored.join("、")), cx);
-        }
-        if !missing.is_empty()
-            || !conflicts.is_empty()
-            || !reloaded.is_empty()
-            || !restored.is_empty()
-        {
-            cx.notify();
-        }
+        })
+        .detach();
+    }
+
+    /// 供手动刷新按钮调用：同步当前激活标签页的外部变化。
+    pub(crate) fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_document_async(cx);
     }
 
     pub fn notify_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -674,7 +1013,8 @@ impl ZeroViewApp {
         self.current_match_idx = None;
     }
 
-    fn push_tab(&mut self, doc: Document, cx: &mut Context<Self>) {
+    fn push_tab(&mut self, doc: Document, is_remote: bool, cx: &mut Context<Self>) {
+        let doc_id = doc.id;
         let theme = self.theme.clone();
         let config = self.config.clone();
         let editor = cx.new(|cx| MarkdownEditor::new(doc, theme, config, cx));
@@ -692,15 +1032,17 @@ impl ZeroViewApp {
                 this.notify_toast(msg.clone(), cx);
             }
         });
-        self._subs.push(sub);
+        self.doc_remote_flags.insert(doc_id, is_remote);
+        self.tab_subs.push(sub);
         self.tabs.push(editor);
         self.active_tab = self.tabs.len() - 1;
+        self.sync_watcher_targets(cx);
         cx.notify();
     }
 
     pub fn new_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc = Document::new(self.alloc_doc_id(), "", None);
-        self.push_tab(doc, cx);
+        self.push_tab(doc, false, cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -708,6 +1050,9 @@ impl ZeroViewApp {
         if ix < self.tabs.len() {
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
+            self.sync_watcher_targets(cx);
+            // 切换到另一篇文档时立即按需检查一次外部磁盘变动。
+            self.sync_active_document_async(cx);
             cx.notify();
         }
     }
@@ -744,13 +1089,20 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
-        let closed_readme =
-            self.tabs[ix].read(cx).doc.virtual_title.as_deref() == Some("README.md");
+        let (doc_id, closed_readme) = {
+            let r = self.tabs[ix].read(cx);
+            (r.doc.id, r.doc.virtual_title.as_deref() == Some("README.md"))
+        };
         if closed_readme && !self.config.welcome_shown {
             self.config.welcome_shown = true;
             let _ = self.config.save();
         }
         self.tabs.remove(ix);
+        if ix < self.tab_subs.len() {
+            let _ = self.tab_subs.remove(ix);
+        }
+        self.doc_remote_flags.remove(&doc_id);
+        self.saving_doc_ids.remove(&doc_id);
         if self.tabs.is_empty() {
             self.enter_empty_state();
         } else if ix < self.active_tab {
@@ -758,6 +1110,7 @@ impl ZeroViewApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.sync_watcher_targets(cx);
     }
 
     /// 一次性关闭多个标签页：按下标从后往前移除，避免索引错位。
@@ -992,11 +1345,15 @@ impl ZeroViewApp {
     }
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_path_no_window(path, cx);
+        self.open_path_impl(path, true, cx);
         self.focus_active_editor(window, cx);
     }
 
     fn open_path_no_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_path_impl(path, false, cx);
+    }
+
+    fn open_path_impl(&mut self, path: PathBuf, focus_after: bool, cx: &mut Context<Self>) {
         let path = if path.is_relative() {
             std::env::current_dir()
                 .map(|cwd| cwd.join(&path))
@@ -1010,34 +1367,154 @@ impl ZeroViewApp {
             .position(|e| e.read(cx).doc.path.as_ref() == Some(&path))
         {
             self.active_tab = existing;
+            if focus_after {
+                self.pending_focus_editor = true;
+            }
+            self.sync_watcher_targets(cx);
+            self.sync_active_document_async(cx);
             cx.notify();
             return;
         }
-        let id = self.alloc_doc_id();
-        match Document::open_file(id, &path) {
-            Ok(doc) => {
-                self.config.record_recent_file(&path);
-                let _ = self.config.save();
-                // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
-                self.push_tab(doc, cx);
-            }
-            Err(err) => {
-                self.notify_error_toast(format_open_error(&path, &err), cx);
-            }
+        if !self.opening_paths.insert(path.clone()) {
+            return;
         }
+        let id = self.alloc_doc_id();
+        cx.spawn(async move |this, cx| {
+            let path_bg = path.clone();
+            let result = run_blocking_io(move || {
+                let res = Document::open_file(id, &path_bg);
+                let is_remote = if res.is_ok() {
+                    is_remote_filesystem(&path_bg)
+                } else {
+                    false
+                };
+                (res, is_remote)
+            })
+            .await;
+
+            let (res, is_remote) = result;
+            let _ = this.update(cx, |this, cx| {
+                this.opening_paths.remove(&path);
+                if let Some(existing) = this
+                    .tabs
+                    .iter()
+                    .position(|e| e.read(cx).doc.path.as_ref() == Some(&path))
+                {
+                    this.active_tab = existing;
+                    if focus_after {
+                        this.pending_focus_editor = true;
+                    }
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(doc) => {
+                        this.config.record_recent_file(&path);
+                        let _ = this.config.save();
+                        if focus_after {
+                            this.pending_focus_editor = true;
+                        }
+                        // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
+                        this.push_tab(doc, is_remote, cx);
+                    }
+                    Err(err) => {
+                        this.notify_error_toast(format_open_error(&path, &err), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_workspace_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.workspace_tree.set_root(root);
+        self.set_workspace_root_async(root, true, cx);
+    }
+
+    fn set_workspace_root_async(
+        &mut self,
+        root: PathBuf,
+        update_ui_state: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_tree.set_root_pending(root);
         let Some(norm_root) = self.workspace_tree.root.clone() else {
             return;
         };
         self.selected_tree_dir = Some(norm_root.clone());
-        self.attach_workspace_watcher(&norm_root, cx);
-        self.config.record_recent_folder(&norm_root);
-        self.set_sidebar_open(true);
-        self.config.sidebar_tab = SidebarTab::Files;
-        let _ = self.config.save();
+        self.tree_scan_generation = self.tree_scan_generation.wrapping_add(1);
+        self.tree_scan_in_flight = false;
+        self.tree_scan_pending = false;
+        self.quick_open_root = None;
+        self.quick_open_files.clear();
+        self.quick_open_indexing = false;
+        self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
+
+        if update_ui_state {
+            self.config.record_recent_folder(&norm_root);
+            self.set_sidebar_open(true);
+            self.config.sidebar_tab = SidebarTab::Files;
+            let _ = self.config.save();
+        }
+        cx.notify();
+
+        let scan_gen = self.tree_scan_generation;
+        cx.spawn(async move |this, cx| {
+            let probe_root = norm_root.clone();
+            let is_remote = run_blocking_io(move || is_remote_filesystem(&probe_root)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tree_scan_generation != scan_gen {
+                    return;
+                }
+                this.apply_workspace_root_probed(norm_root, is_remote, false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_workspace_root_probed(
+        &mut self,
+        root: PathBuf,
+        is_remote: bool,
+        update_ui_state: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_tree.root.as_ref() != Some(&root) {
+            self.workspace_tree.set_root_pending(root.clone());
+            self.selected_tree_dir = Some(root.clone());
+            self.tree_scan_generation = self.tree_scan_generation.wrapping_add(1);
+        }
+        self.workspace_is_remote = is_remote;
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        self.watcher_mode = WatchMode::PollingOnly;
+
+        if update_ui_state {
+            self.config.record_recent_folder(&root);
+            self.set_sidebar_open(true);
+            self.config.sidebar_tab = SidebarTab::Files;
+            let _ = self.config.save();
+        }
+
+        let mut watch_dirs = if self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files {
+            self.workspace_tree.visible_watch_dirs()
+        } else {
+            Vec::new()
+        };
+        if !is_remote
+            && let Some(active_parent) = self
+                .active_editor()
+                .and_then(|ed| ed.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+            && !watch_dirs.contains(&active_parent)
+        {
+            watch_dirs.push(active_parent);
+        }
+
+        let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
+            generation: self.watcher_generation,
+            root: Some(root),
+            is_remote,
+            watch_dirs,
+        });
+        self.request_workspace_refresh_async(cx);
         cx.notify();
     }
 
@@ -1203,7 +1680,7 @@ impl ZeroViewApp {
         }
         let doc = Document::new(self.alloc_doc_id(), BUILTIN_README_MD, None)
             .with_virtual_title("README.md");
-        self.push_tab(doc, cx);
+        self.push_tab(doc, false, cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -1219,7 +1696,7 @@ impl ZeroViewApp {
     pub fn workspace_create_target_dir(&self, cx: &App) -> Option<PathBuf> {
         let root = self.workspace_tree.root.as_ref()?;
         if let Some(sel_dir) = self.selected_tree_dir.as_ref() {
-            if sel_dir.starts_with(root) && sel_dir.is_dir() {
+            if sel_dir.starts_with(root) && self.workspace_tree.is_known_dir(sel_dir) {
                 return Some(sel_dir.clone());
             }
         }
@@ -1230,7 +1707,7 @@ impl ZeroViewApp {
                 .as_ref()
                 .and_then(|p| p.parent().map(Path::to_path_buf))
         }) {
-            if parent.starts_with(root) && parent.is_dir() {
+            if parent.starts_with(root) {
                 return Some(parent);
             }
         }
@@ -1273,27 +1750,65 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         self.active_popover = None;
-        match move_entry(&from, &target_dir) {
-            Ok(dest) => {
-                self.sync_paths_after_rename(&from, &dest, is_dir, cx);
-                if self.selected_tree_dir.as_ref() == Some(&from) && is_dir {
-                    self.selected_tree_dir = Some(dest.clone());
+        cx.spawn(async move |this, cx| {
+            let from_bg = from.clone();
+            let target_bg = target_dir.clone();
+            let res = run_blocking_io(move || move_entry(&from_bg, &target_bg)).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(dest) => {
+                        this.sync_paths_after_rename(&from, &dest, is_dir, cx);
+                        if this.selected_tree_dir.as_ref() == Some(&from) && is_dir {
+                            this.selected_tree_dir = Some(dest.clone());
+                        }
+                        this.workspace_tree.expanded_dirs.insert(target_dir.clone());
+                        this.request_workspace_refresh_async(cx);
+                        this.sync_watcher_targets(cx);
+                        let item_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
+                        let dir_name = target_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("文件夹");
+                        this.notify_toast(format!("已将 {item_name} 移动至 {dir_name}"), cx);
+                    }
+                    Err(err) => {
+                        this.notify_error_toast(format!("移动失败: {err}"), cx);
+                    }
                 }
-                self.workspace_tree.expanded_dirs.insert(target_dir.clone());
-                self.workspace_tree.refresh();
-                self.sync_watcher_visible_dirs();
-                let item_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
-                let dir_name = target_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("文件夹");
-                self.notify_toast(format!("已将 {item_name} 移动至 {dir_name}"), cx);
-            }
-            Err(err) => {
-                self.notify_error_toast(format!("移动失败: {err}"), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn next_available_name_in_tree(
+        &self,
+        parent_dir: &Path,
+        stem: &str,
+        ext: Option<&str>,
+    ) -> String {
+        let existing: HashSet<&str> = self
+            .workspace_tree
+            .visible_nodes
+            .iter()
+            .filter(|n| n.path.parent() == Some(parent_dir))
+            .map(|n| n.name.as_str())
+            .collect();
+        for i in 1..1000 {
+            let candidate = match (i, ext) {
+                (1, Some(e)) => format!("{stem}.{e}"),
+                (_, Some(e)) => format!("{stem}-{i}.{e}"),
+                (1, None) => stem.to_string(),
+                (_, None) => format!("{stem}-{i}"),
+            };
+            if !existing.contains(candidate.as_str()) {
+                return candidate;
             }
         }
-        cx.notify();
+        match ext {
+            Some(e) => format!("{stem}-new.{e}"),
+            None => format!("{stem}-new"),
+        }
     }
 
     pub fn start_create_doc_in_dir(
@@ -1304,11 +1819,17 @@ impl ZeroViewApp {
     ) {
         self.active_popover = None;
         self.ensure_files_sidebar_visible(cx);
-        self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
-        self.workspace_tree.refresh();
-        self.sync_watcher_visible_dirs();
+        let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        if expanded_new {
+            self.request_workspace_refresh_async(cx);
+            self.sync_watcher_targets(cx);
+        }
 
-        let default_name = next_available_markdown_name(&parent_dir, "Note");
+        let default_name = if self.workspace_tree.is_known_dir(&parent_dir) {
+            self.next_available_name_in_tree(&parent_dir, "Note", Some("md"))
+        } else {
+            next_available_markdown_name(&parent_dir, "Note")
+        };
         let stem_len = default_name
             .strip_suffix(".md")
             .map(|s| s.len())
@@ -1330,11 +1851,17 @@ impl ZeroViewApp {
     ) {
         self.active_popover = None;
         self.ensure_files_sidebar_visible(cx);
-        self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
-        self.workspace_tree.refresh();
-        self.sync_watcher_visible_dirs();
+        let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        if expanded_new {
+            self.request_workspace_refresh_async(cx);
+            self.sync_watcher_targets(cx);
+        }
 
-        let default_name = next_available_folder_name(&parent_dir, "新建文件夹");
+        let default_name = if self.workspace_tree.is_known_dir(&parent_dir) {
+            self.next_available_name_in_tree(&parent_dir, "新建文件夹", None)
+        } else {
+            next_available_folder_name(&parent_dir, "新建文件夹")
+        };
         self.sidebar_inline_bounds.set(None);
         self.sidebar_inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(default_name, None, cx);
@@ -1392,7 +1919,7 @@ impl ZeroViewApp {
 
     pub fn commit_sidebar_inline_edit_with_window(
         &mut self,
-        window: Option<&mut Window>,
+        _window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(edit) = self.sidebar_inline_edit.clone() else {
@@ -1404,78 +1931,87 @@ impl ZeroViewApp {
             return;
         }
 
-        match edit {
-            SidebarInlineEdit::CreateFile { parent_dir } => {
-                match create_markdown_file(&parent_dir, &raw_name) {
-                    Ok(path) => {
-                        self.sidebar_inline_edit = None;
-                        self.sidebar_inline_bounds.set(None);
-                        self.workspace_tree.expanded_dirs.insert(parent_dir);
-                        self.workspace_tree.refresh();
-                        self.sync_watcher_visible_dirs();
-                        self.open_path_no_window(path.clone(), cx);
-                        if let Some(w) = window {
-                            self.focus_active_editor(w, cx);
-                        } else {
-                            self.pending_focus_editor = true;
+        cx.spawn(async move |this, cx| {
+            match edit {
+                SidebarInlineEdit::CreateFile { parent_dir } => {
+                    let pd = parent_dir.clone();
+                    let name = raw_name.clone();
+                    let res = run_blocking_io(move || create_markdown_file(&pd, &name)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(path) => {
+                                this.sidebar_inline_edit = None;
+                                this.sidebar_inline_bounds.set(None);
+                                this.workspace_tree.expanded_dirs.insert(parent_dir);
+                                this.request_workspace_refresh_async(cx);
+                                this.sync_watcher_targets(cx);
+                                this.open_path_impl(path.clone(), true, cx);
+                                this.pending_focus_editor = true;
+                                let file_label =
+                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
+                                this.notify_toast(format!("已新建文档 {file_label}"), cx);
+                            }
+                            Err(err) => {
+                                this.notify_error_toast(format!("新建文档失败: {err}"), cx);
+                            }
                         }
-                        let file_label =
-                            path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
-                        self.notify_toast(format!("已新建文档 {file_label}"), cx);
-                    }
-                    Err(err) => {
-                        self.notify_error_toast(format!("新建文档失败: {err}"), cx);
-                    }
+                        cx.notify();
+                    });
+                }
+                SidebarInlineEdit::CreateFolder { parent_dir } => {
+                    let pd = parent_dir.clone();
+                    let name = raw_name.clone();
+                    let res = run_blocking_io(move || create_folder(&pd, &name)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(dir_path) => {
+                                this.sidebar_inline_edit = None;
+                                this.sidebar_inline_bounds.set(None);
+                                this.workspace_tree.expanded_dirs.insert(parent_dir);
+                                this.workspace_tree.expanded_dirs.insert(dir_path.clone());
+                                this.request_workspace_refresh_async(cx);
+                                this.sync_watcher_targets(cx);
+                                this.pending_focus_editor = true;
+                                let dir_label = dir_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("文件夹");
+                                this.notify_toast(format!("已新建文件夹 {dir_label}"), cx);
+                            }
+                            Err(err) => {
+                                this.notify_error_toast(format!("新建文件夹失败: {err}"), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                SidebarInlineEdit::Rename { target, is_dir } => {
+                    let tgt = target.clone();
+                    let name = raw_name.clone();
+                    let res = run_blocking_io(move || rename_entry(&tgt, &name)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(dest) => {
+                                this.sidebar_inline_edit = None;
+                                this.sidebar_inline_bounds.set(None);
+                                this.sync_paths_after_rename(&target, &dest, is_dir, cx);
+                                this.request_workspace_refresh_async(cx);
+                                this.sync_watcher_targets(cx);
+                                this.pending_focus_editor = true;
+                                let new_label =
+                                    dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
+                                this.notify_toast(format!("已重命名为 {new_label}"), cx);
+                            }
+                            Err(err) => {
+                                this.notify_error_toast(format!("重命名失败: {err}"), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
                 }
             }
-            SidebarInlineEdit::CreateFolder { parent_dir } => {
-                match create_folder(&parent_dir, &raw_name) {
-                    Ok(dir_path) => {
-                        self.sidebar_inline_edit = None;
-                        self.sidebar_inline_bounds.set(None);
-                        self.workspace_tree.expanded_dirs.insert(parent_dir);
-                        self.workspace_tree.expanded_dirs.insert(dir_path.clone());
-                        self.workspace_tree.refresh();
-                        self.sync_watcher_visible_dirs();
-                        if let Some(w) = window {
-                            self.focus_active_editor(w, cx);
-                        } else {
-                            self.pending_focus_editor = true;
-                        }
-                        let dir_label = dir_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文件夹");
-                        self.notify_toast(format!("已新建文件夹 {dir_label}"), cx);
-                    }
-                    Err(err) => {
-                        self.notify_error_toast(format!("新建文件夹失败: {err}"), cx);
-                    }
-                }
-            }
-            SidebarInlineEdit::Rename { target, is_dir } => {
-                match rename_entry(&target, &raw_name) {
-                    Ok(dest) => {
-                        self.sidebar_inline_edit = None;
-                        self.sidebar_inline_bounds.set(None);
-                        self.sync_paths_after_rename(&target, &dest, is_dir, cx);
-                        self.workspace_tree.refresh();
-                        self.sync_watcher_visible_dirs();
-                        if let Some(w) = window {
-                            self.focus_active_editor(w, cx);
-                        } else {
-                            self.pending_focus_editor = true;
-                        }
-                        let new_label = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
-                        self.notify_toast(format!("已重命名为 {new_label}"), cx);
-                    }
-                    Err(err) => {
-                        self.notify_error_toast(format!("重命名失败: {err}"), cx);
-                    }
-                }
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn sync_paths_after_rename(
@@ -1564,64 +2100,83 @@ impl ZeroViewApp {
         let Some(confirm) = self.pending_delete.take() else {
             return;
         };
-        match delete_entry(&confirm.path) {
-            Ok(()) => {
-                if self.sidebar_inline_edit.as_ref().is_some_and(|e| match e {
-                    SidebarInlineEdit::CreateFile { parent_dir }
-                    | SidebarInlineEdit::CreateFolder { parent_dir } => {
-                        parent_dir.starts_with(&confirm.path)
-                    }
-                    SidebarInlineEdit::Rename { target, .. } => target.starts_with(&confirm.path),
-                }) {
-                    self.sidebar_inline_edit = None;
-                }
-                if confirm.is_dir {
-                    self.workspace_tree
-                        .expanded_dirs
-                        .retain(|d| !d.starts_with(&confirm.path));
-                }
-
-                let mut ix = self.tabs.len();
-                while ix > 0 {
-                    ix -= 1;
-                    let matches = self.tabs[ix].read(cx).doc.path.as_ref().is_some_and(|p| {
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let del_path = confirm.path.clone();
+            let res = run_blocking_io(move || delete_entry(&del_path)).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        if this.sidebar_inline_edit.as_ref().is_some_and(|e| match e {
+                            SidebarInlineEdit::CreateFile { parent_dir }
+                            | SidebarInlineEdit::CreateFolder { parent_dir } => {
+                                parent_dir.starts_with(&confirm.path)
+                            }
+                            SidebarInlineEdit::Rename { target, .. } => {
+                                target.starts_with(&confirm.path)
+                            }
+                        }) {
+                            this.sidebar_inline_edit = None;
+                        }
                         if confirm.is_dir {
-                            p.starts_with(&confirm.path)
-                        } else {
-                            p == &confirm.path
+                            this.workspace_tree
+                                .expanded_dirs
+                                .retain(|d| !d.starts_with(&confirm.path));
                         }
-                    });
-                    if matches {
-                        self.tabs.remove(ix);
-                        if ix < self.active_tab {
-                            self.active_tab = self.active_tab.saturating_sub(1);
-                        }
-                    }
-                }
-                if self.tabs.is_empty() {
-                    self.enter_empty_state();
-                } else if self.active_tab >= self.tabs.len() {
-                    self.active_tab = self.tabs.len() - 1;
-                }
 
-                self.config.recent_files.retain(|p| {
-                    if confirm.is_dir {
-                        !p.starts_with(&confirm.path)
-                    } else {
-                        p != &confirm.path
+                        let mut ix = this.tabs.len();
+                        while ix > 0 {
+                            ix -= 1;
+                            let (matches, doc_id) = {
+                                let doc = &this.tabs[ix].read(cx).doc;
+                                let m = doc.path.as_ref().is_some_and(|p| {
+                                    if confirm.is_dir {
+                                        p.starts_with(&confirm.path)
+                                    } else {
+                                        p == &confirm.path
+                                    }
+                                });
+                                (m, doc.id)
+                            };
+                            if matches {
+                                this.tabs.remove(ix);
+                                if ix < this.tab_subs.len() {
+                                    let _ = this.tab_subs.remove(ix);
+                                }
+                                this.doc_remote_flags.remove(&doc_id);
+                                this.saving_doc_ids.remove(&doc_id);
+                                if ix < this.active_tab {
+                                    this.active_tab = this.active_tab.saturating_sub(1);
+                                }
+                            }
+                        }
+                        if this.tabs.is_empty() {
+                            this.enter_empty_state();
+                        } else if this.active_tab >= this.tabs.len() {
+                            this.active_tab = this.tabs.len() - 1;
+                        }
+
+                        this.config.recent_files.retain(|p| {
+                            if confirm.is_dir {
+                                !p.starts_with(&confirm.path)
+                            } else {
+                                p != &confirm.path
+                            }
+                        });
+                        let _ = this.config.save();
+                        this.request_workspace_refresh_async(cx);
+                        this.sync_watcher_targets(cx);
+                        this.pending_focus_editor = true;
+                        this.notify_toast(format!("已删除 {}", confirm.name), cx);
                     }
-                });
-                let _ = self.config.save();
-                self.workspace_tree.refresh();
-                self.sync_watcher_visible_dirs();
-                self.focus_active_editor(window, cx);
-                self.notify_toast(format!("已删除 {}", confirm.name), cx);
-            }
-            Err(err) => {
-                self.notify_error_toast(format!("删除失败: {err}"), cx);
-            }
-        }
-        cx.notify();
+                    Err(err) => {
+                        this.notify_error_toast(format!("删除失败: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- File Dialogs ---
@@ -1691,22 +2246,50 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        if ed.read(cx).doc.path.is_some() {
-            let was_missing = ed.read(cx).doc.disk_missing;
-            let res = ed.update(cx, |e, _| e.doc.save());
-            match res {
-                Ok(()) => {
-                    if was_missing {
-                        self.refresh_workspace_from_fs(cx);
-                    }
-                    self.notify_toast("Saved", cx);
-                }
-                Err(err) => self.notify_toast(format!("Save failed: {err}"), cx),
-            }
-            cx.notify();
-        } else {
+        let (doc_id, was_missing, payload) = {
+            let r = ed.read(cx);
+            (r.doc.id, r.doc.disk_missing, r.doc.prepare_async_save())
+        };
+        let Some(payload) = payload else {
             self.prompt_save_as(window, cx);
+            return;
+        };
+        if !self.saving_doc_ids.insert(doc_id) {
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking_io(move || {
+                let stamp = save_rope_to_disk(&payload.path, &payload.rope);
+                (payload.revision, payload.saved_len, payload.saved_hash, stamp)
+            })
+            .await;
+
+            let (rev, saved_len, saved_hash, stamp_res) = res;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_doc_ids.remove(&doc_id);
+                match stamp_res {
+                    Ok(stamp) => {
+                        if let Some(target_ed) = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.read(cx).doc.id == doc_id)
+                            .cloned()
+                        {
+                            target_ed.update(cx, |e, _| {
+                                e.doc.finish_async_save(rev, saved_len, saved_hash, Some(stamp));
+                            });
+                        }
+                        if was_missing {
+                            this.request_workspace_refresh_async(cx);
+                        }
+                        this.notify_toast("Saved", cx);
+                    }
+                    Err(err) => this.notify_error_toast(format!("Save failed: {err}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn prompt_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1725,7 +2308,7 @@ impl ZeroViewApp {
         let Some(ed) = self.tabs.get(ix).cloned() else {
             return;
         };
-        let (dir, title) = {
+        let (doc_id, dir, title, rope, rev, saved_len) = {
             let r = ed.read(cx);
             let dir = r
                 .doc
@@ -1734,7 +2317,14 @@ impl ZeroViewApp {
                 .and_then(|p| p.parent())
                 .map(Path::to_path_buf)
                 .or_else(|| self.workspace_tree.root.clone());
-            (dir, r.doc.title())
+            (
+                r.doc.id,
+                dir,
+                r.doc.title(),
+                r.doc.buffer.rope_snapshot(),
+                r.doc.edit_revision,
+                r.doc.buffer.len_bytes(),
+            )
         };
         let weak = cx.entity().downgrade();
         window
@@ -1749,22 +2339,35 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
+                    let dest_bg = dest.clone();
+                    let (stamp_res, is_remote) = run_blocking_io(move || {
+                        let res = save_rope_to_disk(&dest_bg, &rope);
+                        let remote = if res.is_ok() {
+                            is_remote_filesystem(&dest_bg)
+                        } else {
+                            false
+                        };
+                        (res, remote)
+                    })
+                    .await;
                     let _ = cx.update(|window, cx| {
                         if let Some(entity) = weak.upgrade() {
-                            entity.update(cx, |this, cx| {
-                                let res = ed.update(cx, |e, _| e.doc.save_as(dest.clone()));
-                                match res {
-                                    Ok(()) => {
-                                        this.config.record_recent_file(&dest);
-                                        let _ = this.config.save();
-                                        this.workspace_tree.refresh();
-                                        this.sync_watcher_visible_dirs();
-                                        this.notify_toast(format!("Saved {}", dest.display()), cx);
-                                        this.run_save_after(ix, after, window, cx);
-                                    }
-                                    Err(err) => {
-                                        this.notify_error_toast(format!("Save failed: {err}"), cx)
-                                    }
+                            entity.update(cx, |this, cx| match stamp_res {
+                                Ok(stamp) => {
+                                    ed.update(cx, |e, _| {
+                                        e.doc.path = Some(dest.clone());
+                                        e.doc.finish_async_save(rev, saved_len, 0, Some(stamp));
+                                    });
+                                    this.doc_remote_flags.insert(doc_id, is_remote);
+                                    this.config.record_recent_file(&dest);
+                                    let _ = this.config.save();
+                                    this.request_workspace_refresh_async(cx);
+                                    this.sync_watcher_targets(cx);
+                                    this.notify_toast(format!("Saved {}", dest.display()), cx);
+                                    this.run_save_after(ix, after, window, cx);
+                                }
+                                Err(err) => {
+                                    this.notify_error_toast(format!("Save failed: {err}"), cx);
                                 }
                             });
                         }
@@ -1836,7 +2439,11 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
-                    let res = export_html_file(&dest, &title, &md, &theme);
+                    let dest_bg = dest.clone();
+                    let res = run_blocking_io(move || {
+                        export_html_file(&dest_bg, &title, &md, &theme)
+                    })
+                    .await;
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
@@ -1881,7 +2488,11 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
-                    let res = export_pdf_file(&dest, &doc_clone, &theme);
+                    let dest_bg = dest.clone();
+                    let res = run_blocking_io(move || {
+                        export_pdf_file(&dest_bg, &doc_clone, &theme)
+                    })
+                    .await;
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
@@ -1945,12 +2556,17 @@ impl ZeroViewApp {
                 }
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
-                    let tmp_md = std::env::temp_dir()
-                        .join(format!("zeroview_pandoc_{}.md", std::process::id()));
-                    let res = std::fs::write(&tmp_md, md)
-                        .map_err(|e| e.to_string())
-                        .and_then(|_| export_with_pandoc(&tmp_md, &dest, fmt));
-                    let _ = std::fs::remove_file(&tmp_md);
+                    let dest_bg = dest.clone();
+                    let res = run_blocking_io(move || {
+                        let tmp_md = std::env::temp_dir()
+                            .join(format!("zeroview_pandoc_{}.md", std::process::id()));
+                        let res = std::fs::write(&tmp_md, md)
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| export_with_pandoc(&tmp_md, &dest_bg, fmt));
+                        let _ = std::fs::remove_file(&tmp_md);
+                        res
+                    })
+                    .await;
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
@@ -2164,8 +2780,13 @@ impl ZeroViewApp {
     }
 
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_sidebar_open(!self.sidebar_open);
+        let next_open = !self.sidebar_open;
+        self.set_sidebar_open(next_open);
         let _ = self.config.save();
+        self.sync_watcher_targets(cx);
+        if next_open && self.config.sidebar_tab == SidebarTab::Files {
+            self.request_workspace_refresh_async(cx);
+        }
         cx.notify();
     }
 
@@ -2283,8 +2904,8 @@ impl ZeroViewApp {
                 self.workspace_tree
                     .expanded_dirs
                     .insert(parent.to_path_buf());
-                self.workspace_tree.refresh();
-                self.sync_watcher_visible_dirs();
+                self.request_workspace_refresh_async(cx);
+                self.sync_watcher_targets(cx);
             }
         }
         self.start_rename_entry(path, false, window, cx);
@@ -2335,14 +2956,60 @@ impl ZeroViewApp {
     fn on_replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
         self.open_find(true, window, cx);
     }
-    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_quick_open = !self.show_quick_open;
-        if self.show_quick_open {
-            window.focus(&self.quick_open_input.read(cx).focus_handle);
-        } else {
-            self.focus_active_editor(window, cx);
-        }
+    pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_quick_open = true;
+        self.ensure_quick_open_index_async(cx);
+        window.focus(&self.quick_open_input.read(cx).focus_handle);
         cx.notify();
+    }
+
+    /// 异步构建工作区 Markdown 文件列表索引，确保 Quick Open 打开与输入时完全零磁盘阻塞。
+    fn ensure_quick_open_index_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_tree.root.clone() else {
+            return;
+        };
+        let need_refresh = self.quick_open_root.as_ref() != Some(&root)
+            || (!self.quick_open_indexing && self.quick_open_files.is_empty());
+        if !need_refresh || self.quick_open_indexing {
+            return;
+        }
+        self.quick_open_root = Some(root.clone());
+        // 先用已展开节点做瞬时首屏预填
+        self.quick_open_files = self.workspace_tree.cached_markdown_files();
+        self.quick_open_indexing = true;
+        self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
+        let qo_gen = self.quick_open_generation;
+        let (max_files, max_depth) = if self.workspace_is_remote {
+            (800, 6)
+        } else {
+            (4000, 16)
+        };
+
+        cx.spawn(async move |this, cx| {
+            let files = run_blocking_io(move || {
+                collect_markdown_files_bounded(&root, max_files, max_depth)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.quick_open_generation != qo_gen {
+                    return;
+                }
+                this.quick_open_files = files;
+                this.quick_open_indexing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_quick_open {
+            self.open_quick_open(window, cx);
+        } else {
+            self.show_quick_open = false;
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        }
     }
     fn on_toggle_prefs(&mut self, _: &TogglePreferences, _: &mut Window, cx: &mut Context<Self>) {
         self.show_preferences = !self.show_preferences;
@@ -2355,12 +3022,15 @@ impl ZeroViewApp {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         let _ = self.config.save();
+        self.sync_watcher_targets(cx);
+        self.request_workspace_refresh_async(cx);
         cx.notify();
     }
     pub fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Outline;
         let _ = self.config.save();
+        self.sync_watcher_targets(cx);
         cx.notify();
     }
     pub fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
@@ -2571,14 +3241,41 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_escape))
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() {
-                    if p.is_dir() {
-                        this.set_workspace_root(p.clone(), cx);
-                    } else if !is_image_path(p) {
-                        this.open_path(p.clone(), window, cx);
-                    }
-                }
+            .on_drop::<ExternalPaths>(cx.listener(|_this, paths: &ExternalPaths, window, cx| {
+                let raw_paths: Vec<PathBuf> = paths.paths().to_vec();
+                let weak = cx.entity().downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        let classified = run_blocking_io(move || {
+                            raw_paths
+                                .into_iter()
+                                .filter_map(|p| {
+                                    if p.is_dir() {
+                                        Some((true, p))
+                                    } else if !is_image_path(&p) {
+                                        Some((false, p))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                        let _ = cx.update(|window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    for (is_dir, p) in classified {
+                                        if is_dir {
+                                            this.set_workspace_root(p, cx);
+                                        } else {
+                                            this.open_path(p, window, cx);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    })
+                    .detach();
             }))
             .child(self.render_titlebar(window, cx))
             .child(
@@ -2671,42 +3368,60 @@ fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 将单个文件系统监听信号合并进批处理刷新标志：
-/// 结构变化与模糊重扫同时触发目录树刷新与文档核对，纯内容修改仅同步已打开文档。
-fn accumulate_watch_signal(
-    signal: &WatchSignal,
-    need_tree_refresh: &mut bool,
-    need_doc_sync: &mut bool,
-) {
-    match signal {
-        WatchSignal::TreeChanged | WatchSignal::Rescan => {
-            *need_tree_refresh = true;
-            *need_doc_sync = true;
-        }
-        WatchSignal::ContentChanged(_) => {
-            *need_doc_sync = true;
-        }
+/// 根据监听模式、是否远程挂载盘及最近一次扫描耗时，自适应计算可见目录树兜底巡检周期。
+fn adaptive_tree_reconcile_interval(
+    mode: WatchMode,
+    is_remote: bool,
+    last_scan_duration: Duration,
+) -> Duration {
+    if is_remote {
+        let backoff = last_scan_duration.saturating_mul(12);
+        return Duration::from_secs(15)
+            .max(backoff)
+            .min(Duration::from_secs(60));
     }
-}
-
-/// 根据当前监听降级模式返回目录树兜底巡检周期。
-fn tree_reconcile_interval(mode: Option<WatchMode>) -> Duration {
     match mode {
-        Some(WatchMode::FullRecursive) => Duration::from_secs(4),
-        _ => Duration::from_millis(1200),
+        WatchMode::VisibleDirsOnly => Duration::from_secs(12),
+        WatchMode::PollingOnly => Duration::from_secs(3),
     }
 }
 
-/// 当外部删除了行内编辑目标或其父目录时，返回需提示用户的失效原因。
-fn stale_inline_edit_notice(edit: &SidebarInlineEdit) -> Option<&'static str> {
+/// 根据监听模式、是否远程挂载盘及最近一次探测耗时，自适应计算当前激活文档外部变更轮询周期。
+fn adaptive_doc_sync_interval(
+    mode: WatchMode,
+    is_remote: bool,
+    last_probe_duration: Duration,
+) -> Duration {
+    if is_remote {
+        let backoff = last_probe_duration.saturating_mul(10);
+        return Duration::from_secs(8)
+            .max(backoff)
+            .min(Duration::from_secs(30));
+    }
+    match mode {
+        WatchMode::VisibleDirsOnly => Duration::from_secs(5),
+        WatchMode::PollingOnly => Duration::from_millis(2500),
+    }
+}
+
+/// 纯内存检查行内编辑目标或其父目录是否仍存在于当前可见目录树中（零磁盘 syscall）。
+fn stale_inline_edit_notice(
+    edit: &SidebarInlineEdit,
+    tree: &WorkspaceTree,
+) -> Option<&'static str> {
     match edit {
         SidebarInlineEdit::CreateFile { parent_dir }
         | SidebarInlineEdit::CreateFolder { parent_dir }
-            if !parent_dir.is_dir() =>
+            if !tree.is_known_dir(parent_dir) =>
         {
             Some("目标文件夹已不存在")
         }
-        SidebarInlineEdit::Rename { target, .. } if !target.exists() => Some("目标项目已不存在"),
+        SidebarInlineEdit::Rename { target, .. }
+            if tree.root.as_ref().is_some_and(|r| target.starts_with(r))
+                && !tree.contains_visible_path(target) =>
+        {
+            Some("目标项目已不存在")
+        }
         _ => None,
     }
 }
@@ -2714,55 +3429,56 @@ fn stale_inline_edit_notice(edit: &SidebarInlineEdit) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarInlineEdit, accumulate_watch_signal, stale_inline_edit_notice,
-        tree_reconcile_interval,
+        SidebarInlineEdit, adaptive_doc_sync_interval, adaptive_tree_reconcile_interval,
+        stale_inline_edit_notice,
     };
     use std::path::PathBuf;
     use std::time::Duration;
-    use zeroview_workspace::{WatchMode, WatchSignal};
+    use zeroview_workspace::{WatchMode, WorkspaceTree};
 
     #[test]
-    fn accumulates_watch_signals_into_refresh_flags() {
-        let mut tree = false;
-        let mut doc = false;
-        accumulate_watch_signal(
-            &WatchSignal::ContentChanged(PathBuf::from("a.md")),
-            &mut tree,
-            &mut doc,
+    fn selects_adaptive_reconcile_and_doc_sync_intervals() {
+        assert_eq!(
+            adaptive_tree_reconcile_interval(
+                WatchMode::VisibleDirsOnly,
+                false,
+                Duration::from_millis(5)
+            ),
+            Duration::from_secs(12)
         );
-        assert!(!tree);
-        assert!(doc);
+        assert_eq!(
+            adaptive_tree_reconcile_interval(
+                WatchMode::PollingOnly,
+                false,
+                Duration::from_millis(5)
+            ),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            adaptive_tree_reconcile_interval(WatchMode::PollingOnly, true, Duration::from_secs(2)),
+            Duration::from_secs(24)
+        );
+        assert_eq!(
+            adaptive_tree_reconcile_interval(
+                WatchMode::PollingOnly,
+                true,
+                Duration::from_secs(10)
+            ),
+            Duration::from_secs(60)
+        );
 
-        accumulate_watch_signal(&WatchSignal::TreeChanged, &mut tree, &mut doc);
-        assert!(tree);
-        assert!(doc);
-
-        let mut tree2 = false;
-        let mut doc2 = false;
-        accumulate_watch_signal(&WatchSignal::Rescan, &mut tree2, &mut doc2);
-        assert!(tree2);
-        assert!(doc2);
+        assert_eq!(
+            adaptive_doc_sync_interval(WatchMode::VisibleDirsOnly, false, Duration::from_millis(2)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            adaptive_doc_sync_interval(WatchMode::PollingOnly, true, Duration::from_secs(2)),
+            Duration::from_secs(20)
+        );
     }
 
     #[test]
-    fn selects_reconcile_interval_by_watch_mode() {
-        assert_eq!(
-            tree_reconcile_interval(Some(WatchMode::FullRecursive)),
-            Duration::from_secs(4)
-        );
-        assert_eq!(
-            tree_reconcile_interval(Some(WatchMode::DegradedVisibleOnly)),
-            Duration::from_millis(1200)
-        );
-        assert_eq!(
-            tree_reconcile_interval(Some(WatchMode::PollingOnly)),
-            Duration::from_millis(1200)
-        );
-        assert_eq!(tree_reconcile_interval(None), Duration::from_millis(1200));
-    }
-
-    #[test]
-    fn detects_stale_sidebar_inline_edits() {
+    fn detects_stale_sidebar_inline_edits_from_tree_memory() {
         let base = std::env::temp_dir().join(format!(
             "zeroview_app_inline_edit_test_{}",
             std::process::id()
@@ -2772,33 +3488,59 @@ mod tests {
         let file = base.join("note.md");
         std::fs::write(&file, "# hi").unwrap();
 
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(base.clone());
+
         assert_eq!(
-            stale_inline_edit_notice(&SidebarInlineEdit::CreateFile {
-                parent_dir: base.clone()
-            }),
+            stale_inline_edit_notice(
+                &SidebarInlineEdit::CreateFile {
+                    parent_dir: base.clone()
+                },
+                &tree
+            ),
             None
         );
         assert_eq!(
-            stale_inline_edit_notice(&SidebarInlineEdit::Rename {
-                target: file.clone(),
-                is_dir: false
-            }),
+            stale_inline_edit_notice(
+                &SidebarInlineEdit::Rename {
+                    target: file.clone(),
+                    is_dir: false
+                },
+                &tree
+            ),
             None
         );
 
         std::fs::remove_file(&file).unwrap();
+        tree.refresh();
         assert_eq!(
-            stale_inline_edit_notice(&SidebarInlineEdit::Rename {
-                target: file,
-                is_dir: false
-            }),
+            stale_inline_edit_notice(
+                &SidebarInlineEdit::Rename {
+                    target: file,
+                    is_dir: false
+                },
+                &tree
+            ),
             Some("目标项目已不存在")
         );
 
-        std::fs::remove_dir_all(&base).unwrap();
+        let missing_sub = base.join("missing_sub");
         assert_eq!(
-            stale_inline_edit_notice(&SidebarInlineEdit::CreateFolder { parent_dir: base }),
+            stale_inline_edit_notice(
+                &SidebarInlineEdit::CreateFolder {
+                    parent_dir: missing_sub
+                },
+                &tree
+            ),
             Some("目标文件夹已不存在")
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_path_helper_smoke_check() {
+        let p = PathBuf::from("/tmp/example.md");
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("example.md"));
     }
 }

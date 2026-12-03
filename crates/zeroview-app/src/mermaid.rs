@@ -201,6 +201,19 @@ fn parse_options() -> usvg::Options<'static> {
     options
 }
 
+/// 后台静默预热系统字体库，避免主线程首次渲染 Mermaid 图表时因扫描系统字体卡顿。
+pub fn warmup_font_db() {
+    let mut cache = match FONT_DB.lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    cache.get_or_insert_with(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+}
+
 fn font_stack() -> String {
     if cfg!(target_os = "windows") {
         "Segoe UI, Microsoft YaHei UI, Arial, sans-serif".to_string()

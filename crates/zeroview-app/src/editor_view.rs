@@ -1,7 +1,9 @@
 use crate::actions::*;
 use crate::html_render::{HtmlRenderer, LinkClickHandler, render_inline_markup_text};
 use crate::icons::{UiIcon, ui_icon};
-use crate::image_fast::{fast_local_img, local_image_size};
+use crate::image_fast::{
+    LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
+};
 use crate::math_render::{MathElement, math_serif_font};
 use crate::syntax::SyntaxEngine;
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
@@ -27,8 +29,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockKind, CoalesceKind, Document, FindMatch, HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock,
-    ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode, parse_html_nodes,
+    BlockKind, CoalesceKind, DiskProbeResult, Document, FindMatch, HtmlAlign, HtmlNode,
+    InlineStyle, MarkdownBlock, ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode,
+    parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
@@ -490,6 +493,49 @@ fn platform_mono_fallbacks() -> &'static [&'static str] {
     FAMILIES
 }
 
+fn resolve_body_font(theme: &Theme, config: &AppConfig) -> Font {
+    // 用户在偏好设置里选了字族时直接用它，主题的 sans_font 只作为默认值。
+    if let Some(family) = config.body_font.as_deref().filter(|f| !f.is_empty()) {
+        return user_font(family, platform_body_fallbacks());
+    }
+    #[cfg(target_os = "windows")]
+    let family = theme.sans_font.clone();
+    #[cfg(target_os = "macos")]
+    let family = if theme.sans_font == "Microsoft YaHei UI" {
+        "PingFang SC".to_string()
+    } else {
+        theme.sans_font.clone()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let family = if theme.sans_font == "Microsoft YaHei UI" {
+        "Noto Sans CJK SC".to_string()
+    } else {
+        theme.sans_font.clone()
+    };
+    gpui::font(family)
+}
+
+fn resolve_mono_font(theme: &Theme, config: &AppConfig) -> Font {
+    if let Some(family) = config.code_font.as_deref().filter(|f| !f.is_empty()) {
+        return user_font(family, platform_mono_fallbacks());
+    }
+    #[cfg(target_os = "windows")]
+    let family = theme.mono_font.clone();
+    #[cfg(target_os = "macos")]
+    let family = if theme.mono_font == "Consolas" {
+        "Menlo".to_string()
+    } else {
+        theme.mono_font.clone()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let family = if theme.mono_font == "Consolas" {
+        "monospace".to_string()
+    } else {
+        theme.mono_font.clone()
+    };
+    gpui::font(family)
+}
+
 fn block_sig(block: &MarkdownBlock) -> BlockSig {
     let kind = match &block.kind {
         BlockKind::Frontmatter { .. } => 0,
@@ -773,6 +819,10 @@ pub struct MarkdownEditor {
     vlayout: Rc<RefCell<VirtualScrollModel>>,
     /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
     vscroll_cover: Rc<Cell<(f32, f32)>>,
+    /// 缓存当前主题与配置解析出的正文字体、斜体正文字体与等宽字体，避免每行加锁解析。
+    cached_body_font: Font,
+    cached_italic_body_font: Font,
+    cached_mono_font: Font,
     _sub: Subscription,
 }
 
@@ -792,6 +842,10 @@ impl MarkdownEditor {
                 this.advance_table_cell_row(cx);
             }
         });
+        let cached_body_font = resolve_body_font(&theme, &config);
+        let cached_italic_body_font =
+            crate::fonts::italic_font(&cx.text_system(), &cached_body_font);
+        let cached_mono_font = resolve_mono_font(&theme, &config);
         Self {
             doc,
             focus_handle: cx.focus_handle(),
@@ -834,6 +888,9 @@ impl MarkdownEditor {
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
             vlayout: Rc::new(RefCell::new(VirtualScrollModel::default())),
             vscroll_cover: Rc::new(Cell::new((0.0, 0.0))),
+            cached_body_font,
+            cached_italic_body_font,
+            cached_mono_font,
             _sub: sub,
         }
     }
@@ -859,14 +916,20 @@ impl MarkdownEditor {
     pub fn apply_theme(&mut self, theme: Theme, config: AppConfig, cx: &mut Context<Self>) {
         self.theme = theme.clone();
         self.config = config;
+        self.cached_body_font = resolve_body_font(&self.theme, &self.config);
+        self.cached_italic_body_font =
+            crate::fonts::italic_font(&cx.text_system(), &self.cached_body_font);
+        self.cached_mono_font = resolve_mono_font(&self.theme, &self.config);
         self.table_cell_input
             .update(cx, |i, _| i.apply_theme(&theme));
     }
 
-    /// 磁盘文件被外部修改或删改后同步内容与磁盘状态；内容重载时一并复位临时编辑态。
-    /// 同步由外层监听与巡检驱动，这里不 emit 事件，避免在宿主自身更新中重入回调。
-    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) -> ReloadOutcome {
-        let outcome = self.doc.reload_if_changed();
+    /// 根据重载结果复位临时编辑态并请求重绘。
+    fn handle_reload_outcome(
+        &mut self,
+        outcome: ReloadOutcome,
+        cx: &mut Context<Self>,
+    ) -> ReloadOutcome {
         match outcome {
             ReloadOutcome::Reloaded => {
                 self.active_table_cell = None;
@@ -881,6 +944,24 @@ impl MarkdownEditor {
             ReloadOutcome::NoFile | ReloadOutcome::Unchanged | ReloadOutcome::Conflict => {}
         }
         outcome
+    }
+
+    /// 磁盘文件被外部修改或删改后同步内容与磁盘状态；内容重载时一并复位临时编辑态。
+    /// 同步由外层监听与巡检驱动，这里不 emit 事件，避免在宿主自身更新中重入回调。
+    #[allow(dead_code)]
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) -> ReloadOutcome {
+        let outcome = self.doc.reload_if_changed();
+        self.handle_reload_outcome(outcome, cx)
+    }
+
+    /// 应用后台 I/O 线程探测到的磁盘变更结果（零主线程 I/O）。
+    pub fn apply_disk_probe(
+        &mut self,
+        probe: DiskProbeResult,
+        cx: &mut Context<Self>,
+    ) -> ReloadOutcome {
+        let outcome = self.doc.apply_disk_probe(probe);
+        self.handle_reload_outcome(outcome, cx)
     }
 
     fn commit_active_table_cell(&mut self, new_text: &str, cx: &mut Context<Self>) {
@@ -1401,46 +1482,20 @@ impl MarkdownEditor {
     }
 
     fn body_font(&self) -> Font {
-        // 用户在偏好设置里选了字族时直接用它，主题的 sans_font 只作为默认值。
-        if let Some(family) = self.config.body_font.as_deref().filter(|f| !f.is_empty()) {
-            return user_font(family, platform_body_fallbacks());
-        }
-        #[cfg(target_os = "windows")]
-        let family = self.theme.sans_font.clone();
-        #[cfg(target_os = "macos")]
-        let family = if self.theme.sans_font == "Microsoft YaHei UI" {
-            "PingFang SC".to_string()
-        } else {
-            self.theme.sans_font.clone()
-        };
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let family = if self.theme.sans_font == "Microsoft YaHei UI" {
-            "Noto Sans CJK SC".to_string()
-        } else {
-            self.theme.sans_font.clone()
-        };
-        gpui::font(family)
+        self.cached_body_font.clone()
     }
 
     fn mono_font(&self) -> Font {
-        if let Some(family) = self.config.code_font.as_deref().filter(|f| !f.is_empty()) {
-            return user_font(family, platform_mono_fallbacks());
+        self.cached_mono_font.clone()
+    }
+
+    fn italic_for_font(&self, font: &Font, cx: &Context<Self>) -> Font {
+        if font.family == self.cached_body_font.family && font.weight == self.cached_body_font.weight
+        {
+            self.cached_italic_body_font.clone()
+        } else {
+            crate::fonts::italic_font(&cx.text_system(), font)
         }
-        #[cfg(target_os = "windows")]
-        let family = self.theme.mono_font.clone();
-        #[cfg(target_os = "macos")]
-        let family = if self.theme.mono_font == "Consolas" {
-            "Menlo".to_string()
-        } else {
-            self.theme.mono_font.clone()
-        };
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let family = if self.theme.mono_font == "Consolas" {
-            "monospace".to_string()
-        } else {
-            self.theme.mono_font.clone()
-        };
-        gpui::font(family)
     }
 
     fn sync_active_table_source_lines(&mut self) {
@@ -2255,15 +2310,26 @@ impl MarkdownEditor {
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == line_index;
-        let find_highlights = self
-            .find_matches
-            .iter()
-            .filter_map(|m| {
+        let find_highlights = if self.find_matches.is_empty() {
+            Vec::new()
+        } else {
+            let start_ix = self
+                .find_matches
+                .partition_point(|m| m.range.end <= line_range.start);
+            let mut hits = Vec::new();
+            for m in &self.find_matches[start_ix..] {
+                if m.range.start >= line_range.end {
+                    break;
+                }
                 let s = m.range.start.max(line_range.start);
                 let e = m.range.end.min(line_range.end);
-                (s < e).then_some(s..e)
-            })
-            .collect();
+                if s < e {
+                    hits.push(s..e);
+                }
+            }
+            hits
+        };
+        let italic_font = self.italic_for_font(&font, cx);
 
         LiveLineElement {
             editor: cx.entity(),
@@ -2275,7 +2341,7 @@ impl MarkdownEditor {
             is_caret_line,
             font_size: px(font_size),
             line_height: px(font_size * self.config.line_height),
-            italic_font: crate::fonts::italic_font(&cx.text_system(), &font),
+            italic_font,
             font,
             mono_font: self.mono_font(),
             base_color,
@@ -2300,6 +2366,7 @@ impl MarkdownEditor {
         block_ix: usize,
         block: &MarkdownBlock,
         active_block_ix: Option<usize>,
+        pending_probes: &mut Vec<crate::image_fast::ImageProbeKey>,
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
@@ -2697,7 +2764,7 @@ impl MarkdownEditor {
                     &self.theme.colors.syntax_theme,
                 );
 
-                let code_to_copy = self.doc.buffer.slice_string(code_range.clone());
+                let copy_range = code_range.clone();
                 let lang_label = lang
                     .as_deref()
                     .filter(|s| !s.is_empty())
@@ -2771,12 +2838,10 @@ impl MarkdownEditor {
                                     // 图表渲染控制放在默认按钮左侧，用竖线隔开。
                                     .when(mermaid.is_some(), |d| {
                                         let diagram = mermaid.clone();
-                                        // 预览窗口与后台重栅格化都要源码。
-                                        let source =
-                                            self.doc.buffer.slice_string(code_range.clone());
-                                        let source_reset = source.clone();
-                                        let source_zoom_out = source.clone();
-                                        let source_zoom_in = source.clone();
+                                        let range_pop = code_range.clone();
+                                        let range_reset = code_range.clone();
+                                        let range_zoom_out = code_range.clone();
+                                        let range_zoom_in = code_range.clone();
                                         let max_width = mermaid_max_w;
                                         let committed = self
                                             .mermaid_views
@@ -2791,11 +2856,13 @@ impl MarkdownEditor {
                                                 let Some(diagram) = diagram.as_ref() else {
                                                     return;
                                                 };
+                                                let source =
+                                                    this.doc.buffer.slice_string(range_pop.clone());
                                                 let colors = crate::mermaid_window::PreviewColors {
                                                     bg: this.theme.colors.editor_bg.gpui(),
                                                 };
                                                 if crate::mermaid_window::open(
-                                                    source.clone(),
+                                                    source,
                                                     diagram.clone(),
                                                     this.theme.is_dark,
                                                     max_width,
@@ -2816,12 +2883,12 @@ impl MarkdownEditor {
                                             UiIcon::Reset,
                                             cx,
                                             move |this, _, cx| {
+                                                let source = this
+                                                    .doc
+                                                    .buffer
+                                                    .slice_string(range_reset.clone());
                                                 this.queue_mermaid_zoom(
-                                                    block_ix,
-                                                    1.0,
-                                                    cx,
-                                                    source_reset.clone(),
-                                                    max_width,
+                                                    block_ix, 1.0, cx, source, max_width,
                                                 );
                                                 let view =
                                                     this.mermaid_views.entry(block_ix).or_default();
@@ -2840,11 +2907,15 @@ impl MarkdownEditor {
                                                     .get(&block_ix)
                                                     .map(|v| v.zoom)
                                                     .unwrap_or(1.0);
+                                                let source = this
+                                                    .doc
+                                                    .buffer
+                                                    .slice_string(range_zoom_out.clone());
                                                 this.queue_mermaid_zoom(
                                                     block_ix,
                                                     current / 1.25,
                                                     cx,
-                                                    source_zoom_out.clone(),
+                                                    source,
                                                     max_width,
                                                 );
                                             },
@@ -2859,11 +2930,15 @@ impl MarkdownEditor {
                                                     .get(&block_ix)
                                                     .map(|v| v.zoom)
                                                     .unwrap_or(1.0);
+                                                let source = this
+                                                    .doc
+                                                    .buffer
+                                                    .slice_string(range_zoom_in.clone());
                                                 this.queue_mermaid_zoom(
                                                     block_ix,
                                                     current * 1.25,
                                                     cx,
-                                                    source_zoom_in.clone(),
+                                                    source,
                                                     max_width,
                                                 );
                                             },
@@ -2891,9 +2966,11 @@ impl MarkdownEditor {
                                         ("copy-code", block_ix),
                                         UiIcon::Copy,
                                         cx,
-                                        move |_this, _, cx| {
+                                        move |this, _, cx| {
+                                            let code_to_copy =
+                                                this.doc.buffer.slice_string(copy_range.clone());
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code_to_copy.clone(),
+                                                code_to_copy,
                                             ));
                                             cx.emit(EditorEvent::Notify("已复制代码".into()));
                                         },
@@ -3241,14 +3318,6 @@ impl MarkdownEditor {
                         .filter(|c| c.block_ix == block_ix && !c.is_header)
                         .map(|c| c.row_ix);
 
-                    let m_add_row = model.clone();
-                    let m_del_row = model.clone();
-                    let m_add_col = model.clone();
-                    let m_del_col = model.clone();
-                    let m_align_l = model.clone();
-                    let m_align_c = model.clone();
-                    let m_align_r = model.clone();
-                    let m_fmt = model.clone();
                     let table_start = block.range.start;
                     let table_lines = block.line_range.clone();
                     let total_lines = self.doc.buffer.len_lines();
@@ -3295,12 +3364,12 @@ impl MarkdownEditor {
                                                 "+ 行",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_add_row.clone();
-                                                    let insert_at = active_row
-                                                        .map(|r| r + 1)
-                                                        .unwrap_or(m.rows.len());
-                                                    m.insert_row(insert_at);
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        let insert_at = active_row
+                                                            .map(|r| r + 1)
+                                                            .unwrap_or(m.rows.len());
+                                                        m.insert_row(insert_at);
+                                                    });
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -3309,12 +3378,12 @@ impl MarkdownEditor {
                                                 "- 行",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_del_row.clone();
-                                                    let del_ix = active_row.unwrap_or_else(|| {
-                                                        m.rows.len().saturating_sub(1)
+                                                    this.edit_table_model(bx, |m| {
+                                                        let del_ix = active_row.unwrap_or_else(|| {
+                                                            m.rows.len().saturating_sub(1)
+                                                        });
+                                                        m.remove_row(del_ix);
                                                     });
-                                                    m.remove_row(del_ix);
-                                                    this.doc.update_table_block(bx, &m);
                                                     this.active_table_cell = None;
                                                 },
                                             ))
@@ -3324,11 +3393,11 @@ impl MarkdownEditor {
                                                 "+ 列",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_add_col.clone();
-                                                    m.insert_col(
-                                                        (active_col + 1).min(m.col_count()),
-                                                    );
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        m.insert_col(
+                                                            (active_col + 1).min(m.col_count()),
+                                                        );
+                                                    });
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -3337,9 +3406,9 @@ impl MarkdownEditor {
                                                 "- 列",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_del_col.clone();
-                                                    m.remove_col(active_col);
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        m.remove_col(active_col);
+                                                    });
                                                     this.active_table_cell = None;
                                                 },
                                             ))
@@ -3349,9 +3418,12 @@ impl MarkdownEditor {
                                                 "左",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_align_l.clone();
-                                                    m.set_alignment(active_col, TableAlign::Left);
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        m.set_alignment(
+                                                            active_col,
+                                                            TableAlign::Left,
+                                                        );
+                                                    });
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -3360,9 +3432,12 @@ impl MarkdownEditor {
                                                 "中",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_align_c.clone();
-                                                    m.set_alignment(active_col, TableAlign::Center);
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        m.set_alignment(
+                                                            active_col,
+                                                            TableAlign::Center,
+                                                        );
+                                                    });
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -3371,9 +3446,12 @@ impl MarkdownEditor {
                                                 "右",
                                                 cx,
                                                 move |this, bx| {
-                                                    let mut m = m_align_r.clone();
-                                                    m.set_alignment(active_col, TableAlign::Right);
-                                                    this.doc.update_table_block(bx, &m);
+                                                    this.edit_table_model(bx, |m| {
+                                                        m.set_alignment(
+                                                            active_col,
+                                                            TableAlign::Right,
+                                                        );
+                                                    });
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -3382,7 +3460,7 @@ impl MarkdownEditor {
                                                 "对齐整理",
                                                 cx,
                                                 move |this, bx| {
-                                                    this.doc.update_table_block(bx, &m_fmt);
+                                                    this.edit_table_model(bx, |_| {});
                                                 },
                                             )),
                                     )
@@ -3613,10 +3691,13 @@ impl MarkdownEditor {
 
             BlockKind::ImageBlock { alt, url, .. } => {
                 let line_idx = block.line_range.start;
-                let resolved = resolve_image_path(self.doc.path.as_deref(), url);
-                let exists_local = resolved.as_ref().is_some_and(|p| p.is_file());
+                let local_state =
+                    resolve_cached_local_image(self.doc.path.as_deref(), url, pending_probes);
 
-                if is_active || self.active_source_block == Some(block_ix) || !exists_local {
+                if is_active
+                    || self.active_source_block == Some(block_ix)
+                    || matches!(local_state, LocalImageState::Missing)
+                {
                     let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
                     col = col.child(self.make_raw_line(
                         line_idx,
@@ -3627,8 +3708,12 @@ impl MarkdownEditor {
                         None,
                         cx,
                     ));
-                    if let Some(local_path) = resolved.filter(|p| p.is_file()) {
-                        let (img_w, img_h) = fitted_image_box(&local_path, base_sz * 26.0, 220.0);
+                    if let LocalImageState::Ready {
+                        path: local_path,
+                        size,
+                    } = local_state
+                    {
+                        let (img_w, img_h) = fitted_image_box(size, base_sz * 26.0, 220.0);
                         let mut img_el = fast_local_img(local_path).rounded_md();
                         if let Some(w) = img_w {
                             img_el = img_el.w(px(w));
@@ -3645,50 +3730,87 @@ impl MarkdownEditor {
                         );
                     }
                     col.into_any_element()
-                } else if let Some(local_path) = resolved {
-                    let jump_offset = block.range.start;
-                    let caption = alt.clone();
-                    // 图片按真实可用宽度适配，窗口收窄时不会溢出。
-                    let content_w = self.effective_content_width(
-                        self.config.content_max_width.clamp(560.0, 1400.0),
-                    );
-                    let max_w = content_w - 4.0;
-                    let (img_w, img_h) = fitted_image_box(&local_path, max_w, 460.0);
-                    let mut img_el = fast_local_img(local_path).rounded(px(6.0));
-                    if let Some(w) = img_w {
-                        img_el = img_el.w(px(w));
-                    }
-                    if let Some(h) = img_h {
-                        img_el = img_el.h(px(h));
-                    }
-                    div()
-                        .id(("img-block", block_ix))
-                        .w_full()
-                        .min_w_0()
-                        .my_3()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.doc.set_cursor(jump_offset, false);
-                            cx.notify();
-                        }))
-                        .child(img_el)
-                        .when(!caption.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(self.theme.colors.text_muted.gpui())
-                                    .child(caption),
-                            )
-                        })
-                        .into_any_element()
                 } else {
-                    div().into_any_element()
+                    match local_state {
+                        LocalImageState::Ready {
+                            path: local_path,
+                            size,
+                        } => {
+                            let jump_offset = block.range.start;
+                            let caption = alt.clone();
+                            // 图片按真实可用宽度适配，窗口收窄时不会溢出。
+                            let content_w = self.effective_content_width(
+                                self.config.content_max_width.clamp(560.0, 1400.0),
+                            );
+                            let max_w = content_w - 4.0;
+                            let (img_w, img_h) = fitted_image_box(size, max_w, 460.0);
+                            let mut img_el = fast_local_img(local_path).rounded(px(6.0));
+                            if let Some(w) = img_w {
+                                img_el = img_el.w(px(w));
+                            }
+                            if let Some(h) = img_h {
+                                img_el = img_el.h(px(h));
+                            }
+                            div()
+                                .id(("img-block", block_ix))
+                                .w_full()
+                                .min_w_0()
+                                .my_3()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    this.doc.set_cursor(jump_offset, false);
+                                    cx.notify();
+                                }))
+                                .child(img_el)
+                                .when(!caption.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.theme.colors.text_muted.gpui())
+                                            .child(caption),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                        LocalImageState::Loading => {
+                            let jump_offset = block.range.start;
+                            let caption = if alt.is_empty() {
+                                format!("加载图片中: {url}")
+                            } else {
+                                format!("加载图片中: {alt}")
+                            };
+                            div()
+                                .id(("img-block-loading", block_ix))
+                                .w_full()
+                                .min_w_0()
+                                .my_3()
+                                .py_4()
+                                .px_3()
+                                .rounded(px(6.0))
+                                .bg(self.theme.colors.code_bg.gpui())
+                                .border_1()
+                                .border_color(self.theme.colors.border_subtle.gpui())
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(self.theme.colors.text_muted.gpui())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    this.doc.set_cursor(jump_offset, false);
+                                    cx.notify();
+                                }))
+                                .child(caption)
+                                .into_any_element()
+                        }
+                        LocalImageState::Missing => div().into_any_element(),
+                    }
                 }
             }
         };
@@ -3704,6 +3826,16 @@ impl MarkdownEditor {
         } else {
             el
         }
+    }
+
+    fn edit_table_model(&mut self, block_ix: usize, mutate: impl FnOnce(&mut TableModel)) {
+        let Some(BlockKind::Table { mut model, .. }) =
+            self.doc.blocks.get(block_ix).map(|b| b.kind.clone())
+        else {
+            return;
+        };
+        mutate(&mut model);
+        self.doc.update_table_block(block_ix, &model);
     }
 
     fn table_btn(
@@ -4221,7 +4353,7 @@ impl MarkdownEditor {
         let text_primary = self.theme.colors.text_primary.gpui();
         let body_font = self.body_font();
         let mono_font = self.mono_font();
-        let italic_body_font = crate::fonts::italic_font(&cx.text_system(), &body_font);
+        let italic_body_font = self.cached_italic_body_font.clone();
         // 只有按住跳转修饰键时，单元格内的链接才可点击（否则保持普通文本）。
         let on_link = self.link_click_handler(cx);
         let cols = model.col_count().max(1);
@@ -4365,7 +4497,7 @@ impl MarkdownEditor {
                     ("tbl-hdr", (block_ix << 10) ^ col_ix),
                     h,
                     hdr_font.clone(),
-                    crate::fonts::italic_font(&cx.text_system(), &hdr_font),
+                    self.italic_for_font(&hdr_font, cx),
                     mono_font.clone(),
                     base_sz * 0.92,
                     1.45,
@@ -5245,10 +5377,14 @@ fn apply_pending_mode_anchor(
     (desired_y - cur_y).abs() > 0.5
 }
 
-/// 按图片原始宽高比适配到 `max_w` × `max_h` 的容器，返回显式宽高。
+/// 按图片原始宽高比适配到 `max_w` × `max_h` 的容器，返回显式宽高（纯计算，无磁盘 I/O）。
 /// 只给上限时 GPUI 会按自然尺寸占位高度，缩放后出现大片留白。
-fn fitted_image_box(path: &std::path::Path, max_w: f32, max_h: f32) -> (Option<f32>, Option<f32>) {
-    let Some((iw, ih)) = local_image_size(path) else {
+fn fitted_image_box(
+    intrinsic: Option<(u32, u32)>,
+    max_w: f32,
+    max_h: f32,
+) -> (Option<f32>, Option<f32>) {
+    let Some((iw, ih)) = intrinsic else {
         return (None, None);
     };
     if iw == 0 || ih == 0 {
@@ -5390,6 +5526,7 @@ impl Render for MarkdownEditor {
 
         let mut block_to_child = vec![usize::MAX; self.doc.blocks.len()];
         let mut table_card_child_ix: Option<usize> = None;
+        let mut pending_probes = Vec::new();
         for ix in win_first..win_last {
             let Some(block) = self.doc.blocks.get(ix) else {
                 break;
@@ -5412,9 +5549,11 @@ impl Render for MarkdownEditor {
                 }
             }
             block_to_child[ix] = scroll_children.len();
-            let block_el = self.render_block(ix, block, active_block, window, cx);
+            let block_el =
+                self.render_block(ix, block, active_block, &mut pending_probes, window, cx);
             scroll_children.push(wrap_scroll_block(estimate_w, block_el));
         }
+        spawn_image_probes(pending_probes, cx);
         {
             // 未上屏块的高度占位 + 底部留白
             let tail = bottom_spacer_h + f32::from(bottom_pad);

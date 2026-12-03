@@ -115,6 +115,8 @@ impl ZeroViewApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Files;
                         let _ = this.config.save();
+                        this.sync_watcher_targets(cx);
+                        this.request_workspace_refresh_async(cx);
                         cx.notify();
                     })),
             )
@@ -144,6 +146,7 @@ impl ZeroViewApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Outline;
                         let _ = this.config.save();
+                        this.sync_watcher_targets(cx);
                         cx.notify();
                     })),
             )

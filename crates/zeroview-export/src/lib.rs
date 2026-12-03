@@ -5,7 +5,7 @@ pub mod pdf;
 
 pub use assets::{
     import_image_file, is_image_file, is_image_file as is_image_path, resolve_assets_dir,
-    resolve_image_path, save_rgba_png,
+    resolve_image_path, resolve_image_path_candidates, save_rgba_png,
 };
 pub use html::{export_html_file, export_html_string};
 pub use pandoc::{PandocFormat, export_with_pandoc, pandoc_available};

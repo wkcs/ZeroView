@@ -1,5 +1,7 @@
 use crate::icons::{UiIcon, ui_icon};
-use crate::image_fast::{fast_local_img, local_image_size};
+use crate::image_fast::{
+    ImageProbeKey, LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
+};
 use crate::math_render::math_serif_font;
 use crate::syntax::SyntaxEngine;
 use crate::theme_ext::RgbaExt;
@@ -13,7 +15,6 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use zeroview_core::{HtmlAlign, HtmlNode, ProjectedLine, Selection, parse_html_nodes};
-use zeroview_export::resolve_image_path;
 use zeroview_theme::Theme;
 
 /// 链接点击回调：由编辑器注入，统一处理锚点/相对路径/外链跳转。
@@ -189,6 +190,7 @@ pub struct HtmlRenderer<'a> {
     on_toggle_details: std::rc::Rc<dyn Fn(u64, &mut App) + 'static>,
     /// 仅在按住跳转修饰键时由编辑器注入，未注入时链接不可点击。
     on_link: Option<LinkClickHandler>,
+    pending_probes: Vec<ImageProbeKey>,
 }
 
 impl<'a> HtmlRenderer<'a> {
@@ -265,8 +267,10 @@ impl<'a> HtmlRenderer<'a> {
             toggled_details,
             on_toggle_details: toggle_rc,
             on_link,
+            pending_probes: Vec::new(),
         };
         let rendered = renderer.render_children(nodes, HtmlAlign::Default);
+        spawn_image_probes(renderer.pending_probes, cx);
         if rendered.is_empty() {
             // Comment-only or script/style-only HTML block renders cleanly collapsed
             div().h(px(2.0)).w_full().into_any_element()
@@ -758,16 +762,20 @@ impl<'a> HtmlRenderer<'a> {
         for b in badges {
             let el_id = self.next_id();
             let href = b.href.clone();
-            let resolved_local =
-                resolve_image_path(self.doc_path, &b.img_url).filter(|p| p.is_file());
+            let local_state =
+                resolve_cached_local_image(self.doc_path, &b.img_url, &mut self.pending_probes);
 
-            if let Some(local_path) = resolved_local {
+            if let LocalImageState::Ready {
+                path: local_path,
+                size,
+            } = local_state
+            {
                 let doc_dir = self
                     .doc_path
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf);
                 let badge_h = 20.0f32;
-                let badge_w = local_image_size(&local_path)
+                let badge_w = size
                     .and_then(|(w, h)| (h > 0).then(|| badge_h * w as f32 / h as f32))
                     .filter(|w| *w > 1.0);
                 let mut badge_img = fast_local_img(local_path).h(px(badge_h)).rounded(px(3.0));
@@ -1192,7 +1200,7 @@ impl<'a> HtmlRenderer<'a> {
         }
     }
 
-    fn render_html_img(&self, node: &HtmlNode, align: HtmlAlign) -> Option<AnyElement> {
+    fn render_html_img(&mut self, node: &HtmlNode, align: HtmlAlign) -> Option<AnyElement> {
         let src = node.attr("src")?.trim();
         let alt = node.attr("alt").unwrap_or("").trim().to_string();
         let req_w = node
@@ -1208,59 +1216,81 @@ impl<'a> HtmlRenderer<'a> {
             other => other,
         };
 
-        let resolved = resolve_image_path(self.doc_path, src);
-        let content = if let Some(local) = resolved.filter(|p| p.is_file()) {
-            self.render_local_image(&local, req_w, req_h)
-        } else if src.starts_with("http://") || src.starts_with("https://") {
-            let (label, msg, dot) =
-                parse_shields_badge(src, if alt.is_empty() { "image" } else { &alt });
-            let dot_rgba = dot.unwrap_or(0x4A90D9);
-            div()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(self.theme.colors.border_subtle.gpui())
-                .bg(self.theme.colors.code_bg.gpui())
-                .px_2p5()
-                .py_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(gpui::rgb(dot_rgba)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(self.theme.colors.text_secondary.gpui())
-                        .child(if let Some(m) = msg {
-                            format!("{label}: {m}")
-                        } else {
-                            label
-                        }),
-                )
-                .into_any_element()
-        } else {
-            let label = if alt.is_empty() {
-                format!("[图片: {src}]")
-            } else {
-                format!("[图片: {alt} ({src})]")
-            };
-            div()
-                .px_3()
-                .py_1p5()
-                .rounded(px(4.0))
-                .bg(self.theme.colors.code_bg.gpui())
-                .border_1()
-                .border_color(self.theme.colors.border_subtle.gpui())
-                .text_xs()
-                .text_color(self.theme.colors.text_muted.gpui())
-                .child(label)
-                .into_any_element()
+        let local_state = resolve_cached_local_image(self.doc_path, src, &mut self.pending_probes);
+        let content = match local_state {
+            LocalImageState::Ready { path, size } => {
+                self.render_local_image(&path, size, req_w, req_h)
+            }
+            LocalImageState::Loading => {
+                let label = if alt.is_empty() {
+                    format!("加载图片中: {src}")
+                } else {
+                    format!("加载图片中: {alt}")
+                };
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(4.0))
+                    .bg(self.theme.colors.code_bg.gpui())
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child(label)
+                    .into_any_element()
+            }
+            LocalImageState::Missing if src.starts_with("http://") || src.starts_with("https://") => {
+                let (label, msg, dot) =
+                    parse_shields_badge(src, if alt.is_empty() { "image" } else { &alt });
+                let dot_rgba = dot.unwrap_or(0x4A90D9);
+                div()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .bg(self.theme.colors.code_bg.gpui())
+                    .px_2p5()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(4.0))
+                            .bg(gpui::rgb(dot_rgba)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(self.theme.colors.text_secondary.gpui())
+                            .child(if let Some(m) = msg {
+                                format!("{label}: {m}")
+                            } else {
+                                label
+                            }),
+                    )
+                    .into_any_element()
+            }
+            LocalImageState::Missing => {
+                let label = if alt.is_empty() {
+                    format!("[图片: {src}]")
+                } else {
+                    format!("[图片: {alt} ({src})]")
+                };
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(4.0))
+                    .bg(self.theme.colors.code_bg.gpui())
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child(label)
+                    .into_any_element()
+            }
         };
 
         Some(
@@ -1282,10 +1312,10 @@ impl<'a> HtmlRenderer<'a> {
     fn render_local_image(
         &self,
         path: &Path,
+        intrinsic: Option<(u32, u32)>,
         req_w: Option<DimHint>,
         req_h: Option<DimHint>,
     ) -> AnyElement {
-        let intrinsic = local_image_size(path);
         let max_w = self.content_w.max(160.0);
         let width = match req_w {
             Some(DimHint::Px(v)) => v,

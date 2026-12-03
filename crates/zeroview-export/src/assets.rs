@@ -87,33 +87,34 @@ pub fn import_image_file(
     Ok((dest, markdown))
 }
 
-pub fn resolve_image_path(doc_path: Option<&Path>, raw_url: &str) -> Option<PathBuf> {
+/// 纯路径计算本地图片候选路径（不做任何磁盘 `exists()` / `is_file()` syscall，供渲染热路径与异步探测使用）。
+pub fn resolve_image_path_candidates(doc_path: Option<&Path>, raw_url: &str) -> Vec<PathBuf> {
     let trimmed = raw_url.trim().trim_matches(|c| c == '<' || c == '>');
     if trimmed.is_empty()
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("data:")
     {
-        return None;
+        return Vec::new();
     }
 
     let candidate = PathBuf::from(trimmed);
-    if candidate.is_absolute() && candidate.exists() {
-        return Some(candidate);
+    if candidate.is_absolute() {
+        return vec![candidate];
     }
 
+    let mut out = Vec::with_capacity(2);
     if let Some(parent) = doc_path.and_then(|p| p.parent()) {
-        let joined = parent.join(&candidate);
-        if joined.exists() {
-            return Some(joined);
-        }
+        out.push(parent.join(&candidate));
     }
+    out.push(candidate);
+    out
+}
 
-    if candidate.exists() {
-        Some(candidate)
-    } else {
-        None
-    }
+pub fn resolve_image_path(doc_path: Option<&Path>, raw_url: &str) -> Option<PathBuf> {
+    resolve_image_path_candidates(doc_path, raw_url)
+        .into_iter()
+        .find(|candidate| candidate.exists())
 }
 
 fn markdown_image_ref(doc_path: Option<&Path>, dest: &Path, alt: &str) -> String {

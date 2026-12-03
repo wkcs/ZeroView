@@ -15,7 +15,7 @@ use gpui::WindowControlArea;
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
 use zeroview_theme::all_themes;
-use zeroview_workspace::{AppConfig, SidebarTab, search_markdown_files};
+use zeroview_workspace::{AppConfig, SidebarTab};
 
 impl ZeroViewApp {
     pub fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -993,25 +993,31 @@ impl ZeroViewApp {
             })
             .when(self.show_quick_open, |d| {
                 let query = self.quick_open_input.read(cx).text().to_string();
-                let mut candidates = if let Some(root) = &self.workspace_tree.root {
-                    search_markdown_files(root, &query, 15)
+                let needle = query.trim().to_ascii_lowercase();
+                let source_list: &[std::path::PathBuf] = if self.workspace_tree.root.is_some() {
+                    &self.quick_open_files
                 } else {
-                    self.config
-                        .recent_files
-                        .iter()
-                        .filter(|p| {
-                            query.is_empty()
-                                || p.to_string_lossy()
-                                    .to_ascii_lowercase()
-                                    .contains(&query.to_ascii_lowercase())
-                        })
-                        .take(15)
-                        .cloned()
-                        .collect()
+                    &self.config.recent_files
                 };
-                if candidates.is_empty() && query.is_empty() {
+                let mut candidates: Vec<std::path::PathBuf> = source_list
+                    .iter()
+                    .filter(|p| {
+                        if needle.is_empty() {
+                            return true;
+                        }
+                        let name_match = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&needle));
+                        name_match || p.to_string_lossy().to_ascii_lowercase().contains(&needle)
+                    })
+                    .take(15)
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() && needle.is_empty() {
                     candidates = self.config.recent_files.iter().take(10).cloned().collect();
                 }
+                let indexing_hint = self.quick_open_indexing && candidates.is_empty();
 
                 d.child(
                     div()
@@ -1068,6 +1074,16 @@ impl ZeroViewApp {
                                                 .child(self.quick_open_input.clone()),
                                         ),
                                 )
+                                .when(indexing_hint, |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .py_2()
+                                            .text_xs()
+                                            .text_color(c.text_muted.gpui())
+                                            .child("正在后台索引工作区文件..."),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("qo-list-scroll")
@@ -1768,9 +1784,7 @@ impl ZeroViewApp {
                     false,
                     cx,
                     |this, w, cx| {
-                        this.show_quick_open = true;
-                        w.focus(&this.quick_open_input.read(cx).focus_handle);
-                        cx.notify();
+                        this.open_quick_open(w, cx);
                     },
                 )),
             TopMenuKind::Paragraph => self

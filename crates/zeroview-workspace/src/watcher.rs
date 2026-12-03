@@ -1,4 +1,4 @@
-use crate::file_tree::{normalize_workspace_root, should_ignore_entry};
+use crate::file_tree::{is_remote_filesystem, normalize_workspace_root, should_ignore_entry};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use smol::channel::{self, Receiver, Sender};
@@ -7,55 +7,74 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 监听器的工作模式：优先完整递归，受限时自动降级，杜绝静默失灵。
+/// 监听器的工作模式：仅按需监听可见已展开目录，或在网络盘/受限环境下纯轮询兜底。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchMode {
-    /// 根目录递归监听，并为展开的外部软链接子目录附加非递归监听。
-    FullRecursive,
-    /// 递归监听受限（如 inotify 上限或局部无权限），降级为只监听当前展开目录。
-    DegradedVisibleOnly,
-    /// 原生监听不可用，完全交由上层定时巡检兜底。
+    /// 仅对当前展开且可见的目录（及当前激活文档所在目录）注册非递归 OS 监听，绝不递归扫描整棵目录树。
+    VisibleDirsOnly,
+    /// 远程挂载盘（Samba/NFS/UNC）或原生监听不可用时禁用 OS 监听，交由上层自适应异步巡检兜底。
     PollingOnly,
 }
 
 /// 归类后的文件系统变更信号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchSignal {
-    /// 文件或目录增删、改名或属性变更，需要核对目录树。
+    /// 文件或目录增删、改名，需要核对可见目录树。
     TreeChanged,
-    /// 仅文件正文内容变更，用于低延迟同步已打开文档。
+    /// 仅文件正文内容变更，用于低延迟同步当前激活文档。
     ContentChanged(PathBuf),
-    /// 底层发生事件溢出或模糊通知，需要全量核对。
+    /// 底层发生事件溢出或模糊通知，需要重检。
     Rescan,
 }
 
-/// 工作区文件系统监听器：封装原生 `notify` 事件流、路径过滤与动态补充监听。
+/// 工作区文件系统监听器：封装原生 `notify` 非递归监听、路径过滤与按需目录同步。
 pub struct WorkspaceWatcher {
     root: PathBuf,
     canonical_root: PathBuf,
     mode: WatchMode,
     watcher: Option<RecommendedWatcher>,
-    watched_extra_dirs: HashSet<PathBuf>,
+    watched_dirs: HashSet<PathBuf>,
+    last_requested_dirs: Vec<PathBuf>,
     extra_roots: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
     /// 异步/同步双用事件接收端，供事件防抖任务与巡检读取。
     pub events: Receiver<WatchSignal>,
 }
 
 impl WorkspaceWatcher {
-    /// 为指定工作区目录创建监听器；按完整递归、仅可见目录降级、纯轮询兜底三级顺序初始化。
+    /// 为指定工作区目录创建按需非递归监听器；自动探测远程文件系统并降级为纯轮询。
     pub fn watch(dir: &Path) -> Self {
+        let is_remote = is_remote_filesystem(dir);
+        Self::watch_with_remote_flag(dir, is_remote)
+    }
+
+    /// 为指定工作区目录创建监听器（由调用方显式传入是否远程盘，避免重复系统探测）。
+    pub fn watch_with_remote_flag(dir: &Path, is_remote: bool) -> Self {
         let root = normalize_workspace_root(dir.to_path_buf());
-        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let (tx, rx) = channel::unbounded();
         let extra_roots: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
 
+        if is_remote {
+            return Self {
+                root: root.clone(),
+                canonical_root: root,
+                mode: WatchMode::PollingOnly,
+                watcher: None,
+                watched_dirs: HashSet::new(),
+                last_requested_dirs: Vec::new(),
+                extra_roots,
+                events: rx,
+            };
+        }
+
+        let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         if !root.is_dir() {
             return Self {
                 root,
                 canonical_root,
                 mode: WatchMode::PollingOnly,
                 watcher: None,
-                watched_extra_dirs: HashSet::new(),
+                watched_dirs: HashSet::new(),
+                last_requested_dirs: Vec::new(),
                 extra_roots,
                 events: rx,
             };
@@ -65,7 +84,7 @@ impl WorkspaceWatcher {
             root.clone(),
             canonical_root.clone(),
             extra_roots.clone(),
-            tx.clone(),
+            tx,
         ) {
             Ok(w) => w,
             Err(_) => {
@@ -74,35 +93,20 @@ impl WorkspaceWatcher {
                     canonical_root,
                     mode: WatchMode::PollingOnly,
                     watcher: None,
-                    watched_extra_dirs: HashSet::new(),
+                    watched_dirs: HashSet::new(),
+                    last_requested_dirs: Vec::new(),
                     extra_roots,
                     events: rx,
                 };
             }
         };
 
-        let mut watched_extra_dirs = HashSet::new();
-        let (mode, watcher) = if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
-            (WatchMode::FullRecursive, Some(watcher))
+        let mut watched_dirs = HashSet::new();
+        let (mode, watcher) = if watcher.watch(&root, RecursiveMode::NonRecursive).is_ok() {
+            watched_dirs.insert(root.clone());
+            (WatchMode::VisibleDirsOnly, Some(watcher))
         } else {
-            // `notify`（尤其是 Linux `inotify`）在 `RecursiveMode::Recursive` 中途因 watch 上限或子目录权限报错失败时，
-            // 不会回滚此前已成功注册的部分子目录监听；因此必须先 `drop(watcher)` 关闭旧实例并释放残留 OS 句柄，
-            // 再新建干净的 `RecommendedWatcher` 执行根目录非递归降级监听。
-            drop(watcher);
-            if let Ok(mut fallback_watcher) = create_recommended_watcher(
-                root.clone(),
-                canonical_root.clone(),
-                extra_roots.clone(),
-                tx,
-            ) && fallback_watcher
-                .watch(&root, RecursiveMode::NonRecursive)
-                .is_ok()
-            {
-                watched_extra_dirs.insert(root.clone());
-                (WatchMode::DegradedVisibleOnly, Some(fallback_watcher))
-            } else {
-                (WatchMode::PollingOnly, None)
-            }
+            (WatchMode::PollingOnly, None)
         };
 
         Self {
@@ -110,13 +114,20 @@ impl WorkspaceWatcher {
             canonical_root,
             mode,
             watcher,
-            watched_extra_dirs,
+            watched_dirs,
+            last_requested_dirs: Vec::new(),
             extra_roots,
             events: rx,
         }
     }
 
-    /// 返回当前实际生效的监听降级模式。
+    /// 在未打开工作区文件夹时，仅为单个本地激活文档所在目录创建非递归监听器；
+    /// 若文档位于远程盘则自动降级为 `PollingOnly`。
+    pub fn watch_standalone_doc_dir(dir: &Path) -> Self {
+        Self::watch(dir)
+    }
+
+    /// 返回当前实际生效的监听模式。
     pub fn mode(&self) -> WatchMode {
         self.mode
     }
@@ -126,11 +137,13 @@ impl WorkspaceWatcher {
         self.events.clone()
     }
 
-    /// 同步当前界面中真正展开的可见目录：
-    /// - `FullRecursive` 下补充监听指向工作区外部的软链接目录；
-    /// - `DegradedVisibleOnly` 下为每个可见展开目录维护非递归监听。
-    pub fn sync_visible_dirs(&mut self, visible_dirs: &[PathBuf]) {
+    /// 按需同步当前需要监听的目录集合（已展开可见目录 + 当前激活文档目录）：
+    /// 仅注册 `RecursiveMode::NonRecursive`，对未展开目录保持零监听、零系统句柄占用。
+    pub fn sync_watched_dirs(&mut self, dirs: &[PathBuf]) {
         if self.mode == WatchMode::PollingOnly {
+            return;
+        }
+        if self.last_requested_dirs == dirs {
             return;
         }
         let Some(watcher) = self.watcher.as_mut() else {
@@ -138,35 +151,36 @@ impl WorkspaceWatcher {
         };
 
         let (desired, next_extra_roots) =
-            plan_visible_watches(self.mode, &self.root, &self.canonical_root, visible_dirs);
+            plan_visible_watches(self.mode, &self.root, &self.canonical_root, dirs);
 
-        // 即使锁曾中毒也恢复内部状态，避免后续目录同步停止更新附加根目录映射。
         {
             let mut guard = self.extra_roots.lock().unwrap_or_else(|e| e.into_inner());
             *guard = next_extra_roots;
         }
 
-        let to_remove: Vec<PathBuf> = self
-            .watched_extra_dirs
-            .difference(&desired)
-            .cloned()
-            .collect();
+        let to_remove: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
         for path in to_remove {
             let _ = watcher.unwatch(&path);
-            self.watched_extra_dirs.remove(&path);
+            self.watched_dirs.remove(&path);
         }
 
         for path in desired {
-            if !self.watched_extra_dirs.contains(&path)
+            if !self.watched_dirs.contains(&path)
                 && watcher.watch(&path, RecursiveMode::NonRecursive).is_ok()
             {
-                self.watched_extra_dirs.insert(path);
+                self.watched_dirs.insert(path);
             }
         }
+        self.last_requested_dirs = dirs.to_vec();
+    }
+
+    /// 兼容旧接口：同步可见展开目录列表。
+    pub fn sync_visible_dirs(&mut self, visible_dirs: &[PathBuf]) {
+        self.sync_watched_dirs(visible_dirs);
     }
 }
 
-/// 根据监听模式与当前可见目录列表，规划需要额外维护的监听目录集合及路径映射。
+/// 根据监听模式与当前可见/激活目录列表，规划需要非递归监听的目录集合及路径映射。
 /// 返回 `(desired_watch_dirs, next_extra_roots)`，纯函数以便单元测试。
 pub fn plan_visible_watches(
     mode: WatchMode,
@@ -179,19 +193,8 @@ pub fn plan_visible_watches(
 
     match mode {
         WatchMode::PollingOnly => {}
-        WatchMode::FullRecursive => {
-            for dir in visible_dirs {
-                if let Ok(canon) = fs::canonicalize(dir)
-                    && canon.is_dir()
-                    && !canon.starts_with(canonical_root)
-                {
-                    desired.insert(canon.clone());
-                    next_extra_roots.push((dir.clone(), canon));
-                }
-            }
-        }
-        WatchMode::DegradedVisibleOnly => {
-            // 降级模式下始终保留对工作区根目录本身的非递归监听（只要其仍在磁盘存在）。
+        WatchMode::VisibleDirsOnly => {
+            // 非递归模式下只保留明确传入的可见展开目录（以及仍存在的根目录）。
             if root.is_dir() {
                 desired.insert(root.to_path_buf());
             }
@@ -199,7 +202,7 @@ pub fn plan_visible_watches(
                 if dir.is_dir() {
                     desired.insert(dir.clone());
                     if let Ok(canon) = fs::canonicalize(dir)
-                        && canon != *dir
+                        && (canon != *dir || !canon.starts_with(canonical_root))
                     {
                         next_extra_roots.push((dir.clone(), canon));
                     }
@@ -233,6 +236,7 @@ fn create_recommended_watcher(
 }
 
 /// 将 `notify::Event` 分类并过滤忽略路径。纯函数以便单元测试。
+/// 忽略纯元数据刷新（`ModifyKind::Metadata`），防止网络盘或索引服务触发无意义的目录树全量刷新。
 pub fn classify_notify_event(
     event: &Event,
     root: &Path,
@@ -247,7 +251,6 @@ pub fn classify_notify_event(
         EventKind::Create(_)
         | EventKind::Remove(_)
         | EventKind::Modify(ModifyKind::Name(_))
-        | EventKind::Modify(ModifyKind::Metadata(_))
         | EventKind::Modify(ModifyKind::Other) => {
             if event.paths.is_empty()
                 || event
@@ -267,7 +270,7 @@ pub fn classify_notify_event(
             .cloned()
             .map(WatchSignal::ContentChanged)
             .collect(),
-        EventKind::Access(_) => Vec::new(),
+        EventKind::Modify(ModifyKind::Metadata(_)) | EventKind::Access(_) => Vec::new(),
     }
 }
 

@@ -6,10 +6,12 @@ pub use config::{AppConfig, SidebarTab};
 #[cfg(windows)]
 pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
-    FileTreeNode, WorkspaceTree, can_move_entry, create_folder, create_markdown_file, delete_entry,
-    is_cloud_placeholder, is_markdown_file, move_entry, next_available_folder_name,
-    next_available_markdown_name, normalize_workspace_root, rename_entry, search_markdown_files,
-    should_ignore_entry, validate_entry_name,
+    FileTreeNode, WorkspaceScanSnapshot, WorkspaceTree, can_move_entry,
+    collect_markdown_files_bounded, create_folder, create_markdown_file, delete_entry,
+    is_cloud_placeholder, is_markdown_file, is_remote_filesystem, is_unc_path_str, move_entry,
+    next_available_folder_name, next_available_markdown_name, normalize_workspace_root,
+    rename_entry, scan_visible_tree, search_markdown_files, should_ignore_entry,
+    validate_entry_name,
 };
 pub use watcher::{WatchMode, WatchSignal, WorkspaceWatcher};
 
@@ -273,7 +275,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut watcher = WorkspaceWatcher::watch(&dir);
-        assert_eq!(watcher.mode(), WatchMode::FullRecursive);
+        assert_eq!(watcher.mode(), WatchMode::VisibleDirsOnly);
         let rx = watcher.receiver();
 
         std::fs::write(dir.join("added.md"), "# added").unwrap();
@@ -315,20 +317,20 @@ mod tests {
             vec![WatchSignal::Rescan]
         );
 
-        // 空路径的 Create / Metadata / ModifyKind::Other 应触发 TreeChanged。
+        // 空路径的 Create / ModifyKind::Other 应触发 TreeChanged；Metadata 应被过滤以免网络盘刷新风暴。
         let empty_create = Event::new(EventKind::Create(CreateKind::File));
         assert_eq!(
             watcher::classify_notify_event(&empty_create, &root, &canonical_root, &extra),
             vec![WatchSignal::TreeChanged]
         );
 
-        let meta_ok = Event::new(EventKind::Modify(ModifyKind::Metadata(
+        let meta_ignored = Event::new(EventKind::Modify(ModifyKind::Metadata(
             MetadataKind::WriteTime,
         )))
         .add_path(canonical_root.join("doc.md"));
-        assert_eq!(
-            watcher::classify_notify_event(&meta_ok, &root, &canonical_root, &extra),
-            vec![WatchSignal::TreeChanged]
+        assert!(
+            watcher::classify_notify_event(&meta_ignored, &root, &canonical_root, &extra)
+                .is_empty()
         );
 
         let modify_other_ignored = Event::new(EventKind::Modify(ModifyKind::Other))
@@ -406,7 +408,7 @@ mod tests {
         std::os::unix::fs::symlink(&external, &link_path).unwrap();
 
         let mut watcher = WorkspaceWatcher::watch(&root);
-        assert_eq!(watcher.mode(), WatchMode::FullRecursive);
+        assert_eq!(watcher.mode(), WatchMode::VisibleDirsOnly);
         watcher.sync_visible_dirs(&[root.clone(), link_path.clone()]);
         let rx = watcher.receiver();
         while rx.try_recv().is_ok() {}
@@ -465,57 +467,29 @@ mod tests {
         assert!(polling_dirs.is_empty());
         assert!(polling_extra.is_empty());
 
-        // DegradedVisibleOnly：即便 visible_dirs 不含 root 也始终保留 root；过滤非目录；记录软链接映射。
-        let mut degraded_input = vec![sub.clone(), regular_file.clone(), missing_dir.clone()];
+        // VisibleDirsOnly：仅保留有效目录（root + 显式传入的可见目录），过滤非目录；记录软链接映射。
+        let mut visible_input = vec![sub.clone(), regular_file.clone(), missing_dir.clone()];
         #[cfg(unix)]
-        degraded_input.push(link_dir.clone());
+        visible_input.push(link_dir.clone());
 
-        let (degraded_dirs, degraded_extra) =
-            watcher::plan_visible_watches(WatchMode::DegradedVisibleOnly, &root, &root, &degraded_input);
-        assert!(degraded_dirs.contains(&root));
-        assert!(degraded_dirs.contains(&sub));
-        assert!(!degraded_dirs.contains(&regular_file));
-        assert!(!degraded_dirs.contains(&missing_dir));
+        let (visible_dirs, visible_extra) =
+            watcher::plan_visible_watches(WatchMode::VisibleDirsOnly, &root, &root, &visible_input);
+        assert!(visible_dirs.contains(&root));
+        assert!(visible_dirs.contains(&sub));
+        assert!(!visible_dirs.contains(&regular_file));
+        assert!(!visible_dirs.contains(&missing_dir));
         #[cfg(unix)]
         {
-            assert!(degraded_dirs.contains(&link_dir));
-            assert_eq!(degraded_extra, vec![(link_dir.clone(), external.clone())]);
+            assert!(visible_dirs.contains(&link_dir));
+            assert_eq!(visible_extra, vec![(link_dir.clone(), external.clone())]);
         }
         #[cfg(not(unix))]
-        assert!(degraded_extra.is_empty());
+        assert!(visible_extra.is_empty());
 
-        // 若 root 已不存在，DegradedVisibleOnly 不再保留失效的 root。
-        let (ghost_dirs, _) = watcher::plan_visible_watches(
-            WatchMode::DegradedVisibleOnly,
-            &missing_dir,
-            &missing_dir,
-            &[],
-        );
+        // 若 root 已不存在，VisibleDirsOnly 不再保留失效的 root。
+        let (ghost_dirs, _) =
+            watcher::plan_visible_watches(WatchMode::VisibleDirsOnly, &missing_dir, &missing_dir, &[]);
         assert!(ghost_dirs.is_empty());
-
-        // FullRecursive：仅纳入工作区外部有效目录的 canonical 路径并记录映射，内部目录与非目录不重复加入。
-        let mut full_input = vec![
-            root.clone(),
-            sub.clone(),
-            regular_file.clone(),
-            missing_dir.clone(),
-        ];
-        #[cfg(unix)]
-        full_input.push(link_dir.clone());
-
-        let (full_dirs, full_extra) =
-            watcher::plan_visible_watches(WatchMode::FullRecursive, &root, &root, &full_input);
-        #[cfg(unix)]
-        {
-            assert_eq!(full_dirs.len(), 1);
-            assert!(full_dirs.contains(&external));
-            assert_eq!(full_extra, vec![(link_dir, external)]);
-        }
-        #[cfg(not(unix))]
-        {
-            assert!(full_dirs.is_empty());
-            assert!(full_extra.is_empty());
-        }
 
         // Flag::Rescan 无论 EventKind 与路径是否被忽略，都应直接触发 WatchSignal::Rescan。
         let flag_rescan = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
@@ -534,5 +508,84 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watcher_ignores_unexpanded_subdirectories_until_synced() {
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_non_recursive_watch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("unexpanded");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut watcher = WorkspaceWatcher::watch(&base);
+        assert_eq!(watcher.mode(), WatchMode::VisibleDirsOnly);
+        let rx = watcher.receiver();
+        while rx.try_recv().is_ok() {}
+
+        // 未展开子目录内创建文件不应收到事件。
+        std::fs::write(sub.join("hidden.md"), "# hidden").unwrap();
+        let early = smol::block_on(async {
+            smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_millis(250)).await;
+                None
+            })
+            .await
+        });
+        assert!(early.is_none());
+
+        // 展开并同步后，再修改该子目录应收到事件。
+        watcher.sync_watched_dirs(&[base.clone(), sub.clone()]);
+        while rx.try_recv().is_ok() {}
+        std::fs::write(sub.join("visible.md"), "# visible").unwrap();
+        let later = smol::block_on(async {
+            smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(3)).await;
+                None
+            })
+            .await
+        });
+        assert!(later.is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_visible_tree_skips_collapsed_subdirs_and_optimistic_toggle_works() {
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_scan_visible_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(base.join("top.md"), "# top").unwrap();
+        std::fs::write(sub.join("inner.md"), "# inner").unwrap();
+
+        let mut tree = WorkspaceTree::default();
+        tree.set_root(base.clone());
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "folder"));
+        assert!(!tree.visible_nodes.iter().any(|n| n.name == "inner.md"));
+
+        assert!(tree.toggle_dir_optimistic(&sub));
+        tree.refresh();
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "inner.md"));
+
+        // 乐观折叠应立即在内存中移除子节点而不扫盘。
+        assert!(!tree.toggle_dir_optimistic(&sub));
+        assert!(!tree.visible_nodes.iter().any(|n| n.name == "inner.md"));
+        assert!(tree.visible_nodes.iter().any(|n| n.name == "folder" && !n.expanded));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_unc_paths_and_local_temp_dir_correctly() {
+        assert!(is_unc_path_str(r"\\nas\notes"));
+        assert!(is_unc_path_str(r"\\?\UNC\nas\notes"));
+        assert!(!is_unc_path_str(r"\\?\C:\notes"));
+        assert!(!is_remote_filesystem(&std::env::temp_dir()));
     }
 }
