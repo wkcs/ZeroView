@@ -1293,7 +1293,7 @@ impl ZeroViewApp {
         cx.notify();
     }
 
-    /// “保存并关闭 / 保存并退出”。
+    /// “保存并关闭 / 保存并退出”（全部通过后台 I/O 池异步落盘，绝不卡死主线程）。
     pub fn confirm_close_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_close.clone() else {
             return;
@@ -1302,11 +1302,25 @@ impl ZeroViewApp {
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => {
                 let ed = self.tabs[ix].clone();
-                if ed.read(cx).doc.path.is_some() {
-                    match ed.update(cx, |e, _| e.doc.save()) {
-                        Ok(()) => self.close_tab_now(ix, window, cx),
-                        Err(err) => self.notify_error_toast(format!("保存失败：{err}"), cx),
+                if let Some(payload) = ed.read(cx).doc.prepare_async_save() {
+                    let doc_id = ed.read(cx).doc.id;
+                    if !self.saving_doc_ids.insert(doc_id) {
+                        return;
                     }
+                    self.run_async_save_batch(
+                        vec![(doc_id, payload)],
+                        window,
+                        cx,
+                        move |this, window, cx| {
+                            if let Some(cur_ix) = this
+                                .tabs
+                                .iter()
+                                .position(|t| t.read(cx).doc.id == doc_id)
+                            {
+                                this.close_tab_now(cur_ix, window, cx);
+                            }
+                        },
+                    );
                 } else {
                     // 未命名的文档先另存为，保存成功后再关闭。
                     self.save_tab_as_then(ix, SaveAfter::CloseTab, window, cx);
@@ -1331,54 +1345,141 @@ impl ZeroViewApp {
         }
     }
 
-    /// 批量关闭前保存所有脏文档；未命名的文档逐个弹出另存为。
+    /// 通用批量异步写盘管道：将多个文档的 `AsyncSavePayload` 交给后台 I/O 池流式落盘，
+    /// 全部成功后在主线程提交保存基线并执行后续回调。
+    fn run_async_save_batch(
+        &mut self,
+        jobs: Vec<(u64, zeroview_core::AsyncSavePayload)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_all_saved: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let wh = window.window_handle();
+        let job_ids: Vec<u64> = jobs.iter().map(|(id, _)| *id).collect();
+        cx.spawn(async move |this, cx| {
+            let results = run_blocking_io(move || {
+                let mut done = Vec::with_capacity(jobs.len());
+                for (doc_id, payload) in jobs {
+                    match save_rope_to_disk(&payload.path, &payload.rope) {
+                        Ok(stamp) => done.push((
+                            doc_id,
+                            payload.revision,
+                            payload.saved_len,
+                            payload.saved_hash,
+                            stamp,
+                        )),
+                        Err(err) => return Err((done, err)),
+                    }
+                }
+                Ok(done)
+            })
+            .await;
+            let _ = cx.update_window(wh, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    for id in &job_ids {
+                        this.saving_doc_ids.remove(id);
+                    }
+                    let (saved, err_opt) = match results {
+                        Ok(done) => (done, None),
+                        Err((done, err)) => (done, Some(err)),
+                    };
+                    for (doc_id, rev, saved_len, saved_hash, stamp) in saved {
+                        if let Some(tab) = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.read(cx).doc.id == doc_id)
+                            .cloned()
+                        {
+                            tab.update(cx, |e, _| {
+                                e.doc.finish_async_save(rev, saved_len, saved_hash, Some(stamp));
+                            });
+                        }
+                    }
+                    if let Some(err) = err_opt {
+                        this.notify_error_toast(format!("保存失败：{err}"), cx);
+                        return;
+                    }
+                    on_all_saved(this, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 批量关闭前异步保存所有已命名脏文档；未命名的文档逐个弹出另存为。
     fn save_dirty_then_close_tabs(
         &mut self,
         targets: Vec<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dirty: Vec<usize> = targets
+        let target_doc_ids: Vec<u64> = targets
             .iter()
-            .copied()
-            .filter(|&ix| ix < self.tabs.len() && self.tabs[ix].read(cx).doc.dirty)
+            .filter_map(|&ix| self.tabs.get(ix).map(|t| t.read(cx).doc.id))
             .collect();
-        for &ix in &dirty {
-            let ed = self.tabs[ix].clone();
-            if ed.read(cx).doc.path.is_some() {
-                if let Err(err) = ed.update(cx, |e, _| e.doc.save()) {
-                    self.notify_error_toast(format!("保存失败：{err}"), cx);
-                    return;
-                }
+        let mut jobs = Vec::new();
+        for &ix in &targets {
+            let Some(ed) = self.tabs.get(ix) else {
+                continue;
+            };
+            let doc = &ed.read(cx).doc;
+            if doc.dirty
+                && let Some(payload) = doc.prepare_async_save()
+                && self.saving_doc_ids.insert(doc.id)
+            {
+                jobs.push((doc.id, payload));
             }
         }
-        let unnamed = dirty
-            .into_iter()
-            .find(|&ix| self.tabs[ix].read(cx).doc.path.is_none());
-        match unnamed {
-            Some(ix) => self.save_tab_as_then(ix, SaveAfter::CloseTabs(targets), window, cx),
-            None => self.close_tabs_now(&targets, window, cx),
+        let finish = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let cur_targets: Vec<usize> = this
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, t)| target_doc_ids.contains(&t.read(cx).doc.id).then_some(ix))
+                .collect();
+            let unnamed = cur_targets.iter().copied().find(|&ix| {
+                let doc = &this.tabs[ix].read(cx).doc;
+                doc.dirty && doc.path.is_none()
+            });
+            match unnamed {
+                Some(ix) => {
+                    this.save_tab_as_then(ix, SaveAfter::CloseTabs(cur_targets), window, cx)
+                }
+                None => this.close_tabs_now(&cur_targets, window, cx),
+            }
+        };
+        if jobs.is_empty() {
+            finish(self, window, cx);
+        } else {
+            self.run_async_save_batch(jobs, window, cx, finish);
         }
     }
 
-    /// 退出前保存所有脏文档；未命名的文档逐个弹出另存为。
+    /// 退出前异步保存所有已命名脏文档；未命名的文档逐个弹出另存为。
     fn save_dirty_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut jobs = Vec::new();
         for ix in self.dirty_tab_indices(cx) {
-            let ed = self.tabs[ix].clone();
-            if ed.read(cx).doc.path.is_some() {
-                if let Err(err) = ed.update(cx, |e, _| e.doc.save()) {
-                    self.notify_error_toast(format!("保存失败：{err}"), cx);
-                    return;
-                }
+            let doc = &self.tabs[ix].read(cx).doc;
+            if let Some(payload) = doc.prepare_async_save()
+                && self.saving_doc_ids.insert(doc.id)
+            {
+                jobs.push((doc.id, payload));
             }
         }
-        let unnamed = self
-            .dirty_tab_indices(cx)
-            .into_iter()
-            .find(|ix| self.tabs[*ix].read(cx).doc.path.is_none());
-        match unnamed {
-            Some(ix) => self.save_tab_as_then(ix, SaveAfter::Quit, window, cx),
-            None => cx.quit(),
+        let finish = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let unnamed = this
+                .dirty_tab_indices(cx)
+                .into_iter()
+                .find(|ix| this.tabs[*ix].read(cx).doc.path.is_none());
+            match unnamed {
+                Some(ix) => this.save_tab_as_then(ix, SaveAfter::Quit, window, cx),
+                None => cx.quit(),
+            }
+        };
+        if jobs.is_empty() {
+            finish(self, window, cx);
+        } else {
+            self.run_async_save_batch(jobs, window, cx, finish);
         }
     }
 
