@@ -4,8 +4,48 @@ use gpui::{
     Style, TextRun, Window, fill, point, px, size,
 };
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use zeroview_core::{AccentKind, MathNode, MathTextStyle, parse_latex_math};
+
+const MATH_AST_CACHE_LIMIT: usize = 512;
+
+struct MathAstCache {
+    map: HashMap<String, Arc<MathNode>>,
+    order: VecDeque<String>,
+}
+
+static MATH_AST_CACHE: LazyLock<Mutex<MathAstCache>> = LazyLock::new(|| {
+    Mutex::new(MathAstCache {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+
+/// 带 FIFO 淘汰的 LaTeX 数学 AST 缓存，避免同页滚动或重绘时每帧重复解析公式。
+fn cached_math_ast(expr: &str) -> Arc<MathNode> {
+    if let Ok(guard) = MATH_AST_CACHE.lock()
+        && let Some(hit) = guard.map.get(expr)
+    {
+        return Arc::clone(hit);
+    }
+    let parsed = Arc::new(parse_latex_math(expr));
+    if let Ok(mut guard) = MATH_AST_CACHE.lock() {
+        if !guard.map.contains_key(expr) {
+            while guard.map.len() >= MATH_AST_CACHE_LIMIT {
+                let Some(old) = guard.order.pop_front() else {
+                    guard.map.clear();
+                    break;
+                };
+                guard.map.remove(&old);
+            }
+            guard.order.push_back(expr.to_string());
+        }
+        guard.map.insert(expr.to_string(), Arc::clone(&parsed));
+    }
+    parsed
+}
 
 /// Native GPUI baseline-aligned math formula element.
 /// Lays out LaTeX AST boxes (fractions, radicals, sub/superscripts, big operators,
@@ -27,23 +67,31 @@ impl IntoElement for MathElement {
 }
 
 pub fn math_serif_font() -> Font {
-    #[cfg(target_os = "windows")]
-    let family = "Cambria";
-    #[cfg(target_os = "macos")]
-    let family = "Times New Roman";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = "Liberation Serif";
-    gpui::font(family)
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        let family = "Cambria";
+        #[cfg(target_os = "macos")]
+        let family = "Times New Roman";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let family = "Liberation Serif";
+        gpui::font(family)
+    })
+    .clone()
 }
 
 pub fn math_symbol_font() -> Font {
-    #[cfg(target_os = "windows")]
-    let family = "Cambria Math";
-    #[cfg(target_os = "macos")]
-    let family = "STIXGeneral";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = "DejaVu Serif";
-    gpui::font(family)
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        let family = "Cambria Math";
+        #[cfg(target_os = "macos")]
+        let family = "STIXGeneral";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let family = "DejaVu Serif";
+        gpui::font(family)
+    })
+    .clone()
 }
 
 struct LayoutFonts {
@@ -125,7 +173,7 @@ impl Element for MathElement {
         window: &mut Window,
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let ast = parse_latex_math(self.expr.trim());
+        let ast = cached_math_ast(self.expr.trim());
         let fonts = LayoutFonts {
             serif: math_serif_font(),
             symbol: math_symbol_font(),
@@ -137,6 +185,7 @@ impl Element for MathElement {
         let display = self.display_mode;
         let laid_out = Rc::new(RefCell::new(None));
         let laid_out_clone = laid_out.clone();
+        let ast_for_measure = Arc::clone(&ast);
 
         let layout_id = window.request_measured_layout(
             Style::default(),
@@ -151,7 +200,7 @@ impl Element for MathElement {
 
                 let mut guard = laid_out_clone.borrow_mut();
                 if guard.is_none() {
-                    let b = layout_node(&ast, font_sz, display, &fonts, window);
+                    let b = layout_node(&ast_for_measure, font_sz, display, &fonts, window);
                     *guard = Some(b);
                 }
                 let b = guard.as_ref().unwrap();
@@ -173,7 +222,7 @@ impl Element for MathElement {
         _: &mut App,
     ) -> Self::PrepaintState {
         if layout_state.laid_out.borrow().is_none() {
-            let ast = parse_latex_math(self.expr.trim());
+            let ast = cached_math_ast(self.expr.trim());
             let fonts = LayoutFonts {
                 serif: math_serif_font(),
                 symbol: math_symbol_font(),

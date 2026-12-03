@@ -1,10 +1,11 @@
-use crate::buffer::TextBuffer;
+use crate::buffer::{TextBuffer, trimmed_line_byte_len};
 use crate::html::{
     detect_html_block_end_from_line, find_closing_tag_ci, find_tag_close, parse_tag_attrs,
     peek_html_tag_name,
 };
 use crate::table_edit::{TableAlign, TableModel};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,87 @@ pub fn parse_blocks(buffer: &TextBuffer) -> Vec<MarkdownBlock> {
     parse_blocks_range(buffer, 0, buffer.len_lines()).0
 }
 
+/// 顺序行读取游标：复用 `ropey::iter::Lines` 摊还 O(1) 步进，并在单 chunk 行上零拷贝借用 `&str`，
+/// 避免大文档块解析时每行重复做 O(log N) Rope 寻址和堆分配 `String`。
+struct RopeLineCursor<'a> {
+    buffer: &'a TextBuffer,
+    lines: ropey::iter::Lines<'a>,
+    next_line_idx: usize,
+    next_byte_offset: usize,
+    total_lines: usize,
+}
+
+impl<'a> RopeLineCursor<'a> {
+    fn new(buffer: &'a TextBuffer, start_line: usize) -> Self {
+        let total_lines = buffer.len_lines();
+        let clamped = start_line.min(total_lines);
+        let next_byte_offset = if clamped < total_lines {
+            buffer.line_to_byte(clamped)
+        } else {
+            buffer.len_bytes()
+        };
+        Self {
+            buffer,
+            lines: buffer.rope().lines_at(clamped),
+            next_line_idx: clamped,
+            next_byte_offset,
+            total_lines,
+        }
+    }
+
+    fn seek(&mut self, line_idx: usize) {
+        if line_idx == self.next_line_idx {
+            return;
+        }
+        let clamped = line_idx.min(self.total_lines);
+        if clamped > self.next_line_idx && clamped - self.next_line_idx <= 8 {
+            while self.next_line_idx < clamped {
+                if let Some(slice) = self.lines.next() {
+                    self.next_byte_offset += slice.len_bytes();
+                }
+                self.next_line_idx += 1;
+            }
+            return;
+        }
+        self.lines = self.buffer.rope().lines_at(clamped);
+        self.next_line_idx = clamped;
+        self.next_byte_offset = if clamped < self.total_lines {
+            self.buffer.line_to_byte(clamped)
+        } else {
+            self.buffer.len_bytes()
+        };
+    }
+
+    /// 读取第 `line_idx` 行的 `(可编辑字节区间, 整行结束字节偏移, 去掉换行符的行文本)`。
+    fn read_line(&mut self, line_idx: usize) -> (Range<usize>, usize, Cow<'a, str>) {
+        self.seek(line_idx);
+        let Some(slice) = self.lines.next() else {
+            let end = self.buffer.len_bytes();
+            return (end..end, end, Cow::Borrowed(""));
+        };
+        let start = self.next_byte_offset;
+        let full_len = slice.len_bytes();
+        self.next_byte_offset += full_len;
+        self.next_line_idx += 1;
+
+        let trimmed_len = trimmed_line_byte_len(slice);
+        let text = if let Some(s) = slice.as_str() {
+            Cow::Borrowed(&s[..trimmed_len])
+        } else {
+            let mut owned = String::with_capacity(trimmed_len);
+            for chunk in slice.chunks() {
+                let rem = trimmed_len.saturating_sub(owned.len());
+                if rem == 0 {
+                    break;
+                }
+                owned.push_str(&chunk[..chunk.len().min(rem)]);
+            }
+            Cow::Owned(owned)
+        };
+        (start..(start + trimmed_len), start + full_len, text)
+    }
+}
+
 /// Parses `[start_line, end_limit)` into blocks.
 ///
 /// `hit_limit` reports that a multi-line construct (fence / math / html / table) ran into
@@ -119,47 +201,54 @@ pub fn parse_blocks_range(
     let total_lines = buffer.len_lines();
     let limit = end_limit.clamp(start_line, total_lines);
     let mut hit_limit = false;
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(limit.saturating_sub(start_line).min(1024));
     let mut line_idx = start_line;
     let mut next_id = 0usize;
+    let mut cursor = RopeLineCursor::new(buffer, start_line);
 
     // Optional YAML frontmatter at very top of file (`---` on line 0)
-    if start_line == 0 && total_lines >= 2 && buffer.line_text(0).trim() == "---" {
-        let mut end_line = None;
-        for i in 1..limit {
-            let t = buffer.line_text(i);
-            let trimmed = t.trim();
-            if trimmed == "---" || trimmed == "..." {
-                end_line = Some(i);
-                break;
+    if start_line == 0 && total_lines >= 2 {
+        let (first_range, first_full_end, first_text) = cursor.read_line(0);
+        if first_text.trim() == "---" {
+            let mut end_line = None;
+            let mut close_range = 0..0;
+            for i in 1..limit {
+                let (r, _, t) = cursor.read_line(i);
+                let trimmed = t.trim();
+                if trimmed == "---" || trimmed == "..." {
+                    end_line = Some(i);
+                    close_range = r;
+                    break;
+                }
             }
-        }
-        if let Some(close_idx) = end_line {
-            if close_idx + 1 > limit {
+            if let Some(close_idx) = end_line {
+                if close_idx + 1 > limit {
+                    return (blocks, true);
+                }
+                let start_byte = first_range.start;
+                let end_byte = close_range.end;
+                let content_start = first_full_end;
+                let content_end = close_range.start;
+                blocks.push(MarkdownBlock {
+                    id: next_id,
+                    line_range: 0..(close_idx + 1),
+                    range: start_byte..end_byte,
+                    kind: BlockKind::Frontmatter {
+                        content_range: content_start..content_end.max(content_start),
+                    },
+                });
+                next_id += 1;
+                line_idx = close_idx + 1;
+            } else if limit < total_lines {
+                // 顶部 frontmatter 的结束行可能在增量区间之外，交给全量解析
                 return (blocks, true);
             }
-            let start_byte = buffer.line_byte_range(0).start;
-            let end_byte = buffer.line_byte_range(close_idx).end;
-            let content_start = buffer.line_full_byte_range(0).end;
-            let content_end = buffer.line_byte_range(close_idx).start;
-            blocks.push(MarkdownBlock {
-                id: next_id,
-                line_range: 0..(close_idx + 1),
-                range: start_byte..end_byte,
-                kind: BlockKind::Frontmatter {
-                    content_range: content_start..content_end.max(content_start),
-                },
-            });
-            next_id += 1;
-            line_idx = close_idx + 1;
-        } else if limit < total_lines {
-            // 顶部 frontmatter 的结束行可能在增量区间之外，交给全量解析
-            return (blocks, true);
         }
     }
 
     while line_idx < limit {
-        let (line_range, line_text) = buffer.line_info(line_idx);
+        let (line_range, line_full_end, line_text_cow) = cursor.read_line(line_idx);
+        let line_text = line_text_cow.as_ref();
         let trimmed = line_text.trim();
 
         if trimmed.is_empty() {
@@ -174,19 +263,25 @@ pub fn parse_blocks_range(
             continue;
         }
 
+        let first_byte = trimmed.as_bytes()[0];
+
         // Fenced Code Block (``` or ~~~)
-        if let Some((fence_char, fence_len, info_offset, lang)) = parse_fence_open(&line_text) {
+        if matches!(first_byte, b'`' | b'~')
+            && let Some((fence_char, fence_len, info_offset, lang)) = parse_fence_open(line_text)
+        {
             let start_line = line_idx;
             let fence_start_range = line_range.clone();
             let info_range = (line_range.start + info_offset)..line_range.end;
-            let code_start = buffer.line_full_byte_range(line_idx).end;
+            let code_start = line_full_end;
 
             let mut close_line = None;
+            let mut close_range = 0..0;
             let mut scan = line_idx + 1;
             while scan < limit {
-                let candidate = buffer.line_text(scan);
-                if is_fence_close(&candidate, fence_char, fence_len) {
+                let (r, _, candidate) = cursor.read_line(scan);
+                if is_fence_close(candidate.as_ref(), fence_char, fence_len) {
                     close_line = Some(scan);
+                    close_range = r;
                     break;
                 }
                 scan += 1;
@@ -196,19 +291,18 @@ pub fn parse_blocks_range(
             }
 
             if let Some(end_line) = close_line {
-                let fence_end_range = buffer.line_byte_range(end_line);
-                let code_end = fence_end_range.start;
+                let code_end = close_range.start;
                 blocks.push(MarkdownBlock {
                     id: next_id,
                     line_range: start_line..(end_line + 1),
-                    range: line_range.start..fence_end_range.end,
+                    range: line_range.start..close_range.end,
                     kind: BlockKind::CodeBlock {
                         lang,
                         fence_char,
                         fence_start_range,
                         info_range,
                         code_range: code_start..code_end.max(code_start),
-                        fence_end_range: Some(fence_end_range),
+                        fence_end_range: Some(close_range),
                         closed: true,
                     },
                 });
@@ -237,7 +331,7 @@ pub fn parse_blocks_range(
         }
 
         // Display Math Block ($$ ... $$)
-        if trimmed.starts_with("$$") {
+        if first_byte == b'$' && trimmed.starts_with("$$") {
             let start_line = line_idx;
             let open_range = line_range.clone();
             // Single-line `$$ expr $$`
@@ -262,12 +356,15 @@ pub fn parse_blocks_range(
                 continue;
             }
 
-            let content_start = buffer.line_full_byte_range(line_idx).end;
+            let content_start = line_full_end;
             let mut close_line = None;
+            let mut close_range = 0..0;
             let mut scan = line_idx + 1;
             while scan < limit {
-                if buffer.line_text(scan).trim() == "$$" {
+                let (r, _, candidate) = cursor.read_line(scan);
+                if candidate.trim() == "$$" {
                     close_line = Some(scan);
+                    close_range = r;
                     break;
                 }
                 scan += 1;
@@ -276,7 +373,6 @@ pub fn parse_blocks_range(
                 hit_limit = true;
             }
             if let Some(end_line) = close_line {
-                let close_range = buffer.line_byte_range(end_line);
                 let content_end = close_range.start;
                 blocks.push(MarkdownBlock {
                     id: next_id,
@@ -311,7 +407,9 @@ pub fn parse_blocks_range(
         }
 
         // HTML Block (`<div>`, `<table>`, `<details>`, `<p>`, `<h1>`, `<img>`, `<!-- ... -->`, etc.)
-        if let Some(end_line) = detect_html_block_end_from_line(buffer, line_idx, &line_text) {
+        if first_byte == b'<'
+            && let Some(end_line) = detect_html_block_end_from_line(buffer, line_idx, line_text)
+        {
             if end_line > limit {
                 // HTML 块超越了增量区间，交给调用方回退到全量解析
                 return (blocks, true);
@@ -330,40 +428,50 @@ pub fn parse_blocks_range(
         }
 
         // GFM Table (header line + separator line + optional body rows)
-        if line_idx + 1 < limit {
-            let next_text = buffer.line_text(line_idx + 1);
-            let mut table_lines = vec![line_text.clone(), next_text];
-            let mut scan = line_idx + 2;
-            while scan < limit {
-                let row = buffer.line_text(scan);
-                if row.trim().is_empty() || !row.contains('|') {
-                    break;
+        // 先确认当前行含 `|` 且下一行同时含 `|` 与 `-`，非表格行零多余读行与零 Vec/String 分配。
+        if line_idx + 1 < limit && trimmed.contains('|') {
+            let (next_range, _, next_text_cow) = cursor.read_line(line_idx + 1);
+            let next_str = next_text_cow.as_ref();
+            if next_str.contains('|') && next_str.contains('-') {
+                let mut table_lines: Vec<Cow<'_, str>> = Vec::with_capacity(6);
+                table_lines.push(line_text_cow.clone());
+                table_lines.push(next_text_cow);
+                let mut last_end_byte = next_range.end;
+                let mut scan = line_idx + 2;
+                while scan < limit {
+                    let (row_range, _, row_cow) = cursor.read_line(scan);
+                    let row_str = row_cow.as_ref();
+                    if row_str.trim().is_empty() || !row_str.contains('|') {
+                        break;
+                    }
+                    last_end_byte = row_range.end;
+                    table_lines.push(row_cow);
+                    scan += 1;
                 }
-                table_lines.push(row);
-                scan += 1;
-            }
-            let reached_limit = scan >= limit && limit < total_lines;
-            let refs: Vec<&str> = table_lines.iter().map(|s| s.as_str()).collect();
-            if let Some(model) = TableModel::parse_lines(&refs) {
-                // 表格可能还有更多行落在增量区间之外
-                hit_limit |= reached_limit;
-                let end_line = line_idx + table_lines.len();
-                let end_byte = buffer.line_byte_range(end_line - 1).end;
-                let alignments = model.alignments.clone();
-                blocks.push(MarkdownBlock {
-                    id: next_id,
-                    line_range: line_idx..end_line,
-                    range: line_range.start..end_byte,
-                    kind: BlockKind::Table { model, alignments },
-                });
-                next_id += 1;
-                line_idx = end_line;
-                continue;
+                let reached_limit = scan >= limit && limit < total_lines;
+                let refs: Vec<&str> = table_lines.iter().map(Cow::as_ref).collect();
+                if let Some(model) = TableModel::parse_lines(&refs) {
+                    // 表格可能还有更多行落在增量区间之外
+                    hit_limit |= reached_limit;
+                    let end_line = line_idx + table_lines.len();
+                    let alignments = model.alignments.clone();
+                    blocks.push(MarkdownBlock {
+                        id: next_id,
+                        line_range: line_idx..end_line,
+                        range: line_range.start..last_end_byte,
+                        kind: BlockKind::Table { model, alignments },
+                    });
+                    next_id += 1;
+                    line_idx = end_line;
+                    continue;
+                }
             }
         }
 
         // ATX Heading (`# ` .. `###### `)
-        if let Some((level, marker_len)) = parse_atx_heading(&line_text) {
+        if first_byte == b'#'
+            && let Some((level, marker_len)) = parse_atx_heading(line_text)
+        {
             let marker_range = line_range.start..(line_range.start + marker_len);
             let content_range = (line_range.start + marker_len)..line_range.end;
             let text = line_text[marker_len..]
@@ -387,7 +495,7 @@ pub fn parse_blocks_range(
         }
 
         // Thematic Break (`---`, `***`, `___`)
-        if is_thematic_break(trimmed) {
+        if matches!(first_byte, b'-' | b'*' | b'_') && is_thematic_break(trimmed) {
             blocks.push(MarkdownBlock {
                 id: next_id,
                 line_range: line_idx..(line_idx + 1),
@@ -400,7 +508,9 @@ pub fn parse_blocks_range(
         }
 
         // Blockquote (`> `)
-        if let Some((depth, marker_len)) = parse_blockquote_prefix(&line_text) {
+        if first_byte == b'>'
+            && let Some((depth, marker_len)) = parse_blockquote_prefix(line_text)
+        {
             let marker_range = line_range.start..(line_range.start + marker_len);
             let content_range = (line_range.start + marker_len)..line_range.end;
             blocks.push(MarkdownBlock {
@@ -419,7 +529,9 @@ pub fn parse_blocks_range(
         }
 
         // List Item (Bullet / Ordered / Task List)
-        if let Some(parsed) = parse_list_prefix(&line_text) {
+        if matches!(first_byte, b'-' | b'*' | b'+' | b'0'..=b'9')
+            && let Some(parsed) = parse_list_prefix(line_text)
+        {
             let marker_range =
                 (line_range.start + parsed.marker_start)..(line_range.start + parsed.marker_end);
             let checkbox_range = parsed
@@ -446,7 +558,9 @@ pub fn parse_blocks_range(
         }
 
         // Standalone Image Block `![alt](url)`
-        if let Some(img) = parse_standalone_image(&line_text, line_range.start) {
+        if first_byte == b'!'
+            && let Some(img) = parse_standalone_image(line_text, line_range.start)
+        {
             blocks.push(MarkdownBlock {
                 id: next_id,
                 line_range: line_idx..(line_idx + 1),
@@ -725,31 +839,61 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
     parse_inline_spans_nested(text, base_offset, 0)
 }
 
+/// 快速预检整段文本是否包含任何行内 Markdown/HTML 语法起始字节。
+#[inline]
+fn has_inline_syntax_byte(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'='
+        )
+    })
+}
+
+/// 根据 UTF-8 首字节直接推导字节长度，避免热循环逐字符解码 `char`。
+#[inline]
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
 /// 容器样式（粗体/斜体/删除线…）内部仍可能有链接、行内代码等：递归解析内部内容，
 /// 投影时按区间嵌套叠加样式。否则 `**[链接](url)**` 会把 Markdown 原文当字面量渲染。
 fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Vec<InlineSpan> {
-    let mut spans = Vec::new();
     let bytes = text.as_bytes();
+    if bytes.is_empty() || !has_inline_syntax_byte(bytes) {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
     let mut i = 0usize;
 
-    while i < text.len() {
-        let ch = text[i..].chars().next().unwrap();
-        let ch_len = ch.len_utf8();
+    while i < bytes.len() {
+        let b = bytes[i];
+        // 非语法起始字节快速步进（无需解码完整 UTF-8 字符）
+        if !matches!(
+            b,
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'='
+        ) {
+            i += utf8_char_len(b);
+            continue;
+        }
 
         // Escaped character: skip `\` and following character
-        if ch == '\\' && i + 1 < text.len() {
-            let next_len = text[i + 1..]
-                .chars()
-                .next()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            i += 1 + next_len;
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + utf8_char_len(bytes[i + 1]);
             continue;
         }
 
         // Inline code: `` `...` ``
-        if ch == '`' {
-            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+        if b == b'`' {
+            let tick_count = bytes[i..].iter().take_while(|&&c| c == b'`').count();
             let content_start = i + tick_count;
             if let Some(close_rel) = find_closing_ticks(&text[content_start..], tick_count) {
                 let content_end = content_start + close_rel;
@@ -770,7 +914,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Image `![alt](url)`
-        if bytes[i..].starts_with(b"![") {
+        if b == b'!' && bytes.get(i + 1) == Some(&b'[') {
             if let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, true) {
                 spans.push(span);
                 i = next_i;
@@ -779,7 +923,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Link `[text](url)`
-        if ch == '[' {
+        if b == b'[' {
             if let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false) {
                 spans.push(span);
                 i = next_i;
@@ -788,7 +932,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Inline HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<del>`, `<code>`, `<kbd>`, `<mark>`, `<a>`, `<br>`, `<!-- -->`)
-        if ch == '<' {
+        if b == b'<' {
             if let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset) {
                 spans.extend(html_spans);
                 i = next_i;
@@ -797,11 +941,11 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Inline Math `$...$` (single `$`, non-empty, no space adjacent to delimiters)
-        if ch == '$' && !bytes[i..].starts_with(b"$$") {
+        if b == b'$' && bytes.get(i + 1) != Some(&b'$') {
             let content_start = i + 1;
-            if content_start < text.len()
-                && !text[content_start..].starts_with(' ')
-                && !text[content_start..].starts_with('$')
+            if content_start < bytes.len()
+                && bytes[content_start] != b' '
+                && bytes[content_start] != b'$'
             {
                 if let Some(close_rel) = find_closing_inline_math(&text[content_start..]) {
                     let content_end = content_start + close_rel;
@@ -821,11 +965,11 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // BoldItalic `***...***` or `___...___`
-        if bytes[i..].starts_with(b"***") || bytes[i..].starts_with(b"___") {
+        if (b == b'*' && bytes[i..].starts_with(b"***"))
+            || (b == b'_' && bytes[i..].starts_with(b"___"))
+        {
             let delim = &text[i..i + 3];
-            if let Some(span_end) =
-                find_closing_delim(text, i + 3, delim, delim.as_bytes()[0] == b'_')
-            {
+            if let Some(span_end) = find_closing_delim(text, i + 3, delim, b == b'_') {
                 let content_start = i + 3;
                 let content_end = span_end - 3;
                 spans.push(InlineSpan {
@@ -850,11 +994,11 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Bold `**...**` or `__...__`
-        if bytes[i..].starts_with(b"**") || bytes[i..].starts_with(b"__") {
+        if (b == b'*' && bytes[i..].starts_with(b"**"))
+            || (b == b'_' && bytes[i..].starts_with(b"__"))
+        {
             let delim = &text[i..i + 2];
-            if let Some(span_end) =
-                find_closing_delim(text, i + 2, delim, delim.as_bytes()[0] == b'_')
-            {
+            if let Some(span_end) = find_closing_delim(text, i + 2, delim, b == b'_') {
                 let content_start = i + 2;
                 let content_end = span_end - 2;
                 spans.push(InlineSpan {
@@ -879,7 +1023,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Strikethrough `~~...~~`
-        if bytes[i..].starts_with(b"~~") {
+        if b == b'~' && bytes[i..].starts_with(b"~~") {
             if let Some(span_end) = find_closing_delim(text, i + 2, "~~", false) {
                 let content_start = i + 2;
                 let content_end = span_end - 2;
@@ -905,7 +1049,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Highlight `==...==`
-        if bytes[i..].starts_with(b"==") {
+        if b == b'=' && bytes[i..].starts_with(b"==") {
             if let Some(span_end) = find_closing_delim(text, i + 2, "==", false) {
                 let content_start = i + 2;
                 let content_end = span_end - 2;
@@ -931,16 +1075,16 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Italic `*...*` or `_..._`
-        if ch == '*' || ch == '_' {
-            let underscore_ok = if ch == '_' {
+        if b == b'*' || b == b'_' {
+            let underscore_ok = if b == b'_' {
                 let prev_char = text[..i].chars().next_back();
                 prev_char.is_none_or(|c| !c.is_alphanumeric())
             } else {
                 true
             };
             if underscore_ok {
-                let delim = if ch == '*' { "*" } else { "_" };
-                if let Some(span_end) = find_closing_delim(text, i + 1, delim, ch == '_') {
+                let delim = if b == b'*' { "*" } else { "_" };
+                if let Some(span_end) = find_closing_delim(text, i + 1, delim, b == b'_') {
                     let content_start = i + 1;
                     let content_end = span_end - 1;
                     spans.push(InlineSpan {
@@ -965,7 +1109,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
             }
         }
 
-        i += ch_len;
+        i += 1;
     }
 
     spans

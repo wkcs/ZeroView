@@ -123,11 +123,20 @@ impl TextBuffer {
         if line_idx >= self.len_lines() {
             return String::new();
         }
-        let mut s = self.rope.line(line_idx).to_string();
-        while s.ends_with(['\r', '\n']) {
-            s.pop();
+        let slice = self.rope.line(line_idx);
+        let len = trimmed_line_byte_len(slice);
+        if let Some(s) = slice.as_str() {
+            return s[..len].to_string();
         }
-        s
+        let mut text = String::with_capacity(len);
+        for chunk in slice.chunks() {
+            let rem = len.saturating_sub(text.len());
+            if rem == 0 {
+                break;
+            }
+            text.push_str(&chunk[..chunk.len().min(rem)]);
+        }
+        text
     }
 
     /// Length of a line's editable content, excluding its trailing newline.
@@ -135,17 +144,7 @@ impl TextBuffer {
         if line_idx >= self.len_lines() {
             return 0;
         }
-        let line = self.rope.line(line_idx);
-        let mut len = line.len_bytes();
-        if len > 0 && line.byte(len - 1) == b'\n' {
-            len -= 1;
-            if len > 0 && line.byte(len - 1) == b'\r' {
-                len -= 1;
-            }
-        } else if len > 0 && line.byte(len - 1) == b'\r' {
-            len -= 1;
-        }
-        len
+        trimmed_line_byte_len(self.rope.line(line_idx))
     }
 
     /// One-pass line accessor: returns the line's editable byte range and its text.
@@ -157,17 +156,20 @@ impl TextBuffer {
         }
         let start = self.rope.line_to_byte(line_idx);
         let slice = self.rope.line(line_idx);
-        let mut len = slice.len_bytes();
-        if len > 0 && slice.byte(len - 1) == b'\n' {
-            len -= 1;
-            if len > 0 && slice.byte(len - 1) == b'\r' {
-                len -= 1;
+        let len = trimmed_line_byte_len(slice);
+        let text = if let Some(s) = slice.as_str() {
+            s[..len].to_string()
+        } else {
+            let mut buf = String::with_capacity(len);
+            for chunk in slice.chunks() {
+                let rem = len.saturating_sub(buf.len());
+                if rem == 0 {
+                    break;
+                }
+                buf.push_str(&chunk[..chunk.len().min(rem)]);
             }
-        } else if len > 0 && slice.byte(len - 1) == b'\r' {
-            len -= 1;
-        }
-        let mut text: String = slice.into();
-        text.truncate(len);
+            buf
+        };
         (start..(start + len), text)
     }
 
@@ -408,6 +410,20 @@ impl TextBuffer {
         after_selection
     }
 
+    /// 预览下一次 `undo` 将修改的当前缓冲字节区间，供文档层执行增量重解析。
+    pub fn peek_undo_range(&self) -> Option<Range<usize>> {
+        let op = self.undo_stack.last()?;
+        let end = (op.range.start + op.new_text.len()).min(self.len_bytes());
+        Some(op.range.start.min(end)..end)
+    }
+
+    /// 预览下一次 `redo` 将修改的当前缓冲字节区间，供文档层执行增量重解析。
+    pub fn peek_redo_range(&self) -> Option<Range<usize>> {
+        let op = self.redo_stack.last()?;
+        let end = (op.range.start + op.old_text.len()).min(self.len_bytes());
+        Some(op.range.start.min(end)..end)
+    }
+
     pub fn undo(&mut self) -> Option<Selection> {
         let op = self.undo_stack.pop()?;
         let new_end = op.range.start + op.new_text.len();
@@ -444,4 +460,30 @@ impl TextBuffer {
             self.rope.insert(c_start, new_text);
         }
     }
+}
+
+#[inline]
+pub(crate) fn trimmed_line_byte_len(slice: ropey::RopeSlice<'_>) -> usize {
+    let mut len = slice.len_bytes();
+    if let Some(s) = slice.as_str() {
+        let bytes = s.as_bytes();
+        if len > 0 && bytes[len - 1] == b'\n' {
+            len -= 1;
+            if len > 0 && bytes[len - 1] == b'\r' {
+                len -= 1;
+            }
+        } else if len > 0 && bytes[len - 1] == b'\r' {
+            len -= 1;
+        }
+        return len;
+    }
+    if len > 0 && slice.byte(len - 1) == b'\n' {
+        len -= 1;
+        if len > 0 && slice.byte(len - 1) == b'\r' {
+            len -= 1;
+        }
+    } else if len > 0 && slice.byte(len - 1) == b'\r' {
+        len -= 1;
+    }
+    len
 }

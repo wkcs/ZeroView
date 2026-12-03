@@ -24,7 +24,7 @@ use gpui::{
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -32,9 +32,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockKind, CoalesceKind, DiskProbeResult, Document, FindMatch, HtmlAlign, HtmlNode,
-    InlineStyle, MarkdownBlock, ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode,
-    VirtualHeightIndex, parse_html_nodes,
+    BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, Document, FindMatch, HtmlAlign,
+    HtmlNode, InlineStyle, MarkdownBlock, ProjectedLine, ReloadOutcome, TableAlign, TableModel,
+    ViewMode, VirtualHeightIndex, parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
@@ -642,9 +642,47 @@ struct VirtualKey {
     source_mode: bool,
 }
 
+/// 定容 FIFO 缓存：达到上限时仅按插入顺序淘汰最旧条目，
+/// 彻底消除 `HashMap::clear()` 整表清空造成的视口内全行重新排版掉帧。
+struct FifoMap<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    limit: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> FifoMap<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= self.limit {
+                let Some(old) = self.order.pop_front() else {
+                    self.map.clear();
+                    break;
+                };
+                self.map.remove(&old);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+    }
+}
+
 /// 大文档的纵向虚拟化模型：只渲染视口附近的块，未上屏的块用估算高度占位。
 /// 底层借助 `VirtualHeightIndex`（树状数组）将单点高度修正和视口查找控制在 O(log N)，
-/// 并按 `(VirtualKey, doc_revision)` 在普通重绘帧中 O(1) 跳过全块扫描。
+/// 并按 `(VirtualKey, doc_revision, last_block_edit)` 在滚动帧 O(1) 跳过扫描、
+/// 在普通单块编辑帧 O(log N) 局部更新估算高度。
 #[derive(Default)]
 struct VirtualScrollModel {
     key: Option<VirtualKey>,
@@ -659,6 +697,7 @@ impl VirtualScrollModel {
         &mut self,
         key: VirtualKey,
         doc_revision: u64,
+        last_block_edit: Option<BlockEditDelta>,
         blocks: &[MarkdownBlock],
         ctx: HeightEstimateCtx,
         top_pad: f32,
@@ -668,6 +707,29 @@ impl VirtualScrollModel {
             && self.sigs.len() == blocks.len()
         {
             self.index.set_top_pad(top_pad);
+            return;
+        }
+
+        // 高频编辑快路径：单次增量编辑且块数量未增减时，仅 O(log N) 修正受影响的局部 1~3 个块
+        if self.key == Some(key)
+            && self.sigs.len() == blocks.len()
+            && self.doc_revision.wrapping_add(1) == doc_revision
+            && let Some(delta) = last_block_edit
+            && delta.revision == doc_revision
+            && delta.old_len == delta.new_len
+            && delta.start_block + delta.new_len <= blocks.len()
+        {
+            for i in delta.start_block..(delta.start_block + delta.new_len) {
+                let sig = block_sig(&blocks[i]);
+                if self.sigs[i] != sig {
+                    self.sigs[i] = sig;
+                    self.measured[i] = false;
+                    let est = estimate_block_height(&blocks[i], ctx);
+                    self.index.set_height(i, est);
+                }
+            }
+            self.index.set_top_pad(top_pad);
+            self.doc_revision = doc_revision;
             return;
         }
 
@@ -774,6 +836,11 @@ impl WindowBlockMap {
         let rel = block_ix.checked_sub(self.start)?;
         self.slots.get(rel).copied().filter(|&v| v != usize::MAX)
     }
+
+    #[inline]
+    fn block_range(&self) -> Range<usize> {
+        self.start..(self.start + self.slots.len())
+    }
 }
 
 /// 渲染一帧期间收集到的后台异步任务，在帧尾统一去重派发。
@@ -848,8 +915,8 @@ pub struct MarkdownEditor {
     last_block_to_child: Rc<RefCell<WindowBlockMap>>,
     scrollbar_drag: Option<ScrollbarDrag>,
     rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
-    html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
-    live_shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
+    html_ast_cache: RefCell<FifoMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
+    live_shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
     vlayout: Rc<RefCell<VirtualScrollModel>>,
     /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
     vscroll_cover: Rc<Cell<(f32, f32)>>,
@@ -920,8 +987,8 @@ impl MarkdownEditor {
             last_block_to_child: Rc::new(RefCell::new(WindowBlockMap::default())),
             scrollbar_drag: None,
             rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
-            html_ast_cache: RefCell::new(HashMap::new()),
-            live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
+            html_ast_cache: RefCell::new(FifoMap::new(1024)),
+            live_shape_cache: Rc::new(RefCell::new(FifoMap::new(16384))),
             vlayout: Rc::new(RefCell::new(VirtualScrollModel::default())),
             vscroll_cover: Rc::new(Cell::new((0.0, 0.0))),
             stats_in_flight_rev: None,
@@ -943,9 +1010,6 @@ impl MarkdownEditor {
         }
         let nodes = Rc::new(parse_html_nodes(raw));
         let mut cache = self.html_ast_cache.borrow_mut();
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
         cache.insert(key, (raw.to_string(), Rc::clone(&nodes)));
         nodes
     }
@@ -1239,6 +1303,7 @@ impl MarkdownEditor {
         self.vlayout.borrow_mut().ensure(
             key,
             self.doc.edit_revision,
+            self.doc.last_block_edit,
             &self.doc.blocks,
             ctx,
             top_pad,
@@ -1373,7 +1438,11 @@ impl MarkdownEditor {
         }
 
         let records = self.line_records.borrow();
-        for (block_ix, block) in self.doc.blocks.iter().enumerate() {
+        let window_range = self.last_block_to_child.borrow().block_range();
+        for block_ix in window_range {
+            let Some(block) = self.doc.blocks.get(block_ix) else {
+                break;
+            };
             let Some(item_b) = self.bounds_for_block(block_ix) else {
                 continue;
             };
@@ -5876,7 +5945,7 @@ impl Render for MarkdownEditor {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct LiveShapeKey {
     text_hash: u64,
     text_len: usize,
@@ -5970,7 +6039,7 @@ struct LiveLineElement {
     find_highlights: Vec<Range<usize>>,
     placeholder: Option<SharedString>,
     records: Rc<RefCell<Vec<LineLayoutRecord>>>,
-    shape_cache: Rc<RefCell<HashMap<LiveShapeKey, CachedShapedLine>>>,
+    shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
 }
 
 struct LiveLineLayoutState {
@@ -6263,11 +6332,7 @@ impl Element for LiveLineElement {
                 let out_sz = size(wrap_width.unwrap_or_else(|| max_w.max(px(1.0))), final_h);
                 {
                     let mut cache = shape_cache.borrow_mut();
-                    // 虚拟滚动下每帧只需为视口内的行做 shaping，命中率很高；
-                    // 上限调大后基本不会因为跨屏滚动被整体清空。
-                    if cache.len() >= 16384 {
-                        cache.clear();
-                    }
+                    // 虚拟滚动下每帧只需为视口内的行做 shaping，FIFO 淘汰保证视口热行不被误清。
                     cache.insert(
                         cache_key,
                         CachedShapedLine {

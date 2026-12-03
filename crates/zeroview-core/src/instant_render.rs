@@ -175,6 +175,34 @@ impl ProjectedLine {
             }
         }
 
+        // 高频纯文本快路径：无行内语法、无隐藏前缀且无语法标记时，直接单段单 run 返回。
+        if spans.is_empty() && hidden_ranges.is_empty() && marker_ranges.is_empty() {
+            if line_text.is_empty() {
+                return Self {
+                    buffer_range,
+                    display_text: String::new(),
+                    runs: Vec::new(),
+                    segments: Vec::new(),
+                    markers_revealed: any_revealed,
+                };
+            }
+            let len = line_text.len();
+            return Self {
+                buffer_range: buffer_range.clone(),
+                display_text: line_text.to_string(),
+                runs: vec![StyledRun {
+                    display_range: 0..len,
+                    buffer_range: buffer_range.clone(),
+                    style: InlineStyle::default(),
+                }],
+                segments: vec![OffsetSegment {
+                    display_range: 0..len,
+                    buffer_range,
+                }],
+                markers_revealed: any_revealed,
+            };
+        }
+
         hidden_ranges = merge_ranges(hidden_ranges);
 
         // Build visible buffer intervals from `line_start_byte..line_end_byte` minus `hidden_ranges`

@@ -110,7 +110,7 @@ impl ZeroViewApp {
                     .child("文件")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Files;
-                        let _ = this.config.save();
+                        this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
                         this.request_workspace_refresh_async(cx);
                         cx.notify();
@@ -141,7 +141,7 @@ impl ZeroViewApp {
                     .child("大纲")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.config.sidebar_tab = SidebarTab::Outline;
-                        let _ = this.config.save();
+                        this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
                         cx.notify();
                     })),

@@ -18,7 +18,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::{
     Document, FindMatch, FindOptions, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES, ViewMode,
-    find_matches_rope, format_open_error, probe_external_file_change, save_rope_to_disk,
+    find_matches_rope, format_open_error, probe_external_file_change, replace_all_in_rope,
+    save_rope_to_disk,
 };
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
@@ -213,6 +214,8 @@ pub struct ZeroViewApp {
     pub current_match_idx: Option<usize>,
     /// 异步全文搜索代际号，每次输入变更或清空时递增以丢弃过期后台结果。
     find_generation: u64,
+    /// 防抖异步配置落盘代际号，合并连续配置变更并在专用 I/O 池写盘。
+    config_save_generation: u64,
     pub show_quick_open: bool,
     pub quick_open_input: Entity<SimpleTextInput>,
     pub sidebar_inline_edit: Option<SidebarInlineEdit>,
@@ -374,6 +377,7 @@ impl ZeroViewApp {
             find_matches: Vec::new(),
             current_match_idx: None,
             find_generation: 0,
+            config_save_generation: 0,
             show_quick_open: false,
             quick_open_input,
             sidebar_inline_edit: None,
@@ -423,7 +427,7 @@ impl ZeroViewApp {
                 .with_virtual_title("README.md");
             app.push_tab(doc, false, cx);
             app.config.welcome_shown = true;
-            let _ = app.config.save();
+            app.schedule_config_save(cx);
         }
 
         // 后台周期任务：toast 过期、仅激活 Tab 自动同步、异步自动保存、仅展开可见目录树巡检
@@ -1095,6 +1099,29 @@ impl ZeroViewApp {
         cx.notify();
     }
 
+    /// 防抖异步持久化应用配置：合并 200ms 内的连续修改并交由后台 I/O 池写盘，主线程零磁盘阻塞。
+    pub fn schedule_config_save(&mut self, cx: &mut Context<Self>) {
+        self.config_save_generation = self.config_save_generation.wrapping_add(1);
+        let save_gen = self.config_save_generation;
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(200)).await;
+            let cfg = this
+                .read_with(cx, |this, _| {
+                    (this.config_save_generation == save_gen).then(|| this.config.clone())
+                })
+                .ok()
+                .flatten();
+            let Some(cfg) = cfg else {
+                return;
+            };
+            run_blocking_io(move || {
+                let _ = cfg.save();
+            })
+            .await;
+        })
+        .detach();
+    }
+
     /// 移除指定标签页并修正活动标签索引（不负责焦点与重绘）。
     fn remove_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
@@ -1106,7 +1133,7 @@ impl ZeroViewApp {
         };
         if closed_readme && !self.config.welcome_shown {
             self.config.welcome_shown = true;
-            let _ = self.config.save();
+            self.schedule_config_save(cx);
         }
         self.tabs.remove(ix);
         if ix < self.tab_subs.len() {
@@ -1421,7 +1448,7 @@ impl ZeroViewApp {
                 match res {
                     Ok(doc) => {
                         this.config.record_recent_file(&path);
-                        let _ = this.config.save();
+                        this.schedule_config_save(cx);
                         if focus_after {
                             this.pending_focus_editor = true;
                         }
@@ -1464,7 +1491,7 @@ impl ZeroViewApp {
             self.config.record_recent_folder(&norm_root);
             self.set_sidebar_open(true);
             self.config.sidebar_tab = SidebarTab::Files;
-            let _ = self.config.save();
+            self.schedule_config_save(cx);
         }
         cx.notify();
 
@@ -1502,7 +1529,7 @@ impl ZeroViewApp {
             self.config.record_recent_folder(&root);
             self.set_sidebar_open(true);
             self.config.sidebar_tab = SidebarTab::Files;
-            let _ = self.config.save();
+            self.schedule_config_save(cx);
         }
 
         let mut watch_dirs = if self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files {
@@ -1534,7 +1561,6 @@ impl ZeroViewApp {
         let theme = find_theme(id, Some(&custom_dir));
         self.theme = theme.clone();
         self.config.theme_id = theme.id.clone();
-        let _ = self.config.save();
         self.sync_config_to_tabs(cx);
     }
 
@@ -1595,7 +1621,7 @@ impl ZeroViewApp {
     }
 
     pub fn sync_config_to_tabs(&mut self, cx: &mut Context<Self>) {
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
         let theme = self.theme.clone();
         let cfg = self.config.clone();
         for tab in &self.tabs {
@@ -1660,9 +1686,16 @@ impl ZeroViewApp {
     }
 
     pub fn reveal_in_file_manager(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Err(err) = reveal_path_in_file_manager(path) {
-            self.notify_error_toast(format!("打开所在文件夹失败: {err}"), cx);
-        }
+        let path_owned = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking_io(move || reveal_path_in_file_manager(&path_owned)).await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |this, cx| {
+                    this.notify_error_toast(format!("打开所在文件夹失败: {err}"), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn dispatch_editor_action<A: Action>(
@@ -1700,7 +1733,7 @@ impl ZeroViewApp {
             self.set_sidebar_open(true);
         }
         self.config.sidebar_tab = SidebarTab::Files;
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
         cx.notify();
     }
 
@@ -2073,7 +2106,7 @@ impl ZeroViewApp {
                 }
             }
         }
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
     }
 
     pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
@@ -2174,7 +2207,7 @@ impl ZeroViewApp {
                                 p != &confirm.path
                             }
                         });
-                        let _ = this.config.save();
+                        this.schedule_config_save(cx);
                         this.request_workspace_refresh_async(cx);
                         this.sync_watcher_targets(cx);
                         this.pending_focus_editor = true;
@@ -2371,7 +2404,7 @@ impl ZeroViewApp {
                                     });
                                     this.doc_remote_flags.insert(doc_id, is_remote);
                                     this.config.record_recent_file(&dest);
-                                    let _ = this.config.save();
+                                    this.schedule_config_save(cx);
                                     this.request_workspace_refresh_async(cx);
                                     this.sync_watcher_targets(cx);
                                     this.notify_toast(format!("Saved {}", dest.display()), cx);
@@ -2770,13 +2803,58 @@ impl ZeroViewApp {
         };
         let rep = self.replace_input.read(cx).text().to_string();
         let opts = self.find_options.clone();
-        let count = ed.update(cx, |e, cx| {
-            let c = e.doc.replace_all_matches(&opts, &rep);
-            cx.notify();
-            c
-        });
-        self.notify_toast(format!("Replaced {count} matches"), cx);
-        self.refresh_find(cx);
+        if opts.query.is_empty() {
+            return;
+        }
+        let (doc_id, doc_rev, doc_bytes) = {
+            let doc = &ed.read(cx).doc;
+            (doc.id, doc.edit_revision, doc.buffer.len_bytes())
+        };
+        if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
+            let count = ed.update(cx, |e, cx| {
+                let c = e.doc.replace_all_matches(&opts, &rep);
+                cx.notify();
+                c
+            });
+            self.notify_toast(format!("Replaced {count} matches"), cx);
+            self.refresh_find(cx);
+            return;
+        }
+
+        // 大文档（>= 128KB）：在专用 CPU 计算池单遍 O(N) 构造替换文本，避免主线程冻结。
+        let rope = ed.read(cx).doc.buffer.rope_snapshot();
+        cx.spawn(async move |this, cx| {
+            let result =
+                run_compute(move || replace_all_in_rope(&rope, &opts, &rep)).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Some((count, replaced))) => {
+                    let Some(active) = this.active_editor() else {
+                        return;
+                    };
+                    let applied = active.update(cx, |e, cx| {
+                        if e.doc.id != doc_id {
+                            return false;
+                        }
+                        let ok = e.doc.apply_replaced_full_text(doc_rev, &replaced);
+                        if ok {
+                            cx.notify();
+                        }
+                        ok
+                    });
+                    if applied {
+                        this.notify_toast(format!("Replaced {count} matches"), cx);
+                        this.refresh_find(cx);
+                    }
+                }
+                Ok(None) => {
+                    this.notify_toast("Replaced 0 matches", cx);
+                }
+                Err(err) => {
+                    this.notify_error_toast(format!("替换失败: {err}"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Top-level Action Handlers ---
@@ -2809,7 +2887,7 @@ impl ZeroViewApp {
     fn on_app_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_resizing_sidebar {
             self.is_resizing_sidebar = false;
-            let _ = self.config.save();
+            self.schedule_config_save(cx);
             cx.notify();
         }
         if let Some(ed) = self.active_editor() {
@@ -2865,7 +2943,7 @@ impl ZeroViewApp {
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         let next_open = !self.sidebar_open;
         self.set_sidebar_open(next_open);
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
         if next_open && self.config.sidebar_tab == SidebarTab::Files {
             self.request_workspace_refresh_async(cx);
@@ -3104,7 +3182,7 @@ impl ZeroViewApp {
     pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
         self.request_workspace_refresh_async(cx);
         cx.notify();
@@ -3112,7 +3190,7 @@ impl ZeroViewApp {
     pub fn on_show_outline(&mut self, _: &ShowOutlineTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Outline;
-        let _ = self.config.save();
+        self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
         cx.notify();
     }
@@ -3250,7 +3328,7 @@ impl Render for ZeroViewApp {
                             if ev.click_count >= 2 {
                                 this.config.sidebar_width = 256.0;
                                 this.is_resizing_sidebar = false;
-                                let _ = this.config.save();
+                                this.schedule_config_save(cx);
                                 cx.notify();
                             } else {
                                 this.is_resizing_sidebar = true;

@@ -1,9 +1,12 @@
 use crate::buffer::{CoalesceKind, Selection, TextBuffer};
 use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range};
-use crate::outline::{OutlineItem, active_outline_index, extract_outline};
-use crate::search::{FindMatch, FindOptions, find_matches, next_match_index, prev_match_index};
+use crate::outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
+use crate::search::{
+    FindMatch, FindOptions, find_matches, next_match_index, prev_match_index, replace_all_in_text,
+};
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
+use std::borrow::Cow;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
@@ -183,7 +186,11 @@ pub fn probe_external_file_change(
         return DiskProbeResult::Unchanged;
     };
     let decoded = decode_markdown_bytes(&bytes);
-    let normalized_text = decoded.replace("\r\n", "\n");
+    let normalized_text = if decoded.contains('\r') {
+        decoded.replace("\r\n", "\n")
+    } else {
+        decoded
+    };
     DiskProbeResult::Changed {
         stamp,
         normalized_text,
@@ -244,6 +251,15 @@ pub enum ReloadOutcome {
     Restored,
 }
 
+/// 记录最近一次增量重解析影响的块区间，供虚拟滚动布局 O(log N) 局部修正估算高度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEditDelta {
+    pub revision: u64,
+    pub start_block: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: u64,
@@ -255,6 +271,8 @@ pub struct Document {
     pub dirty: bool,
     /// 每次正文变更/保存基线更新递增，用于校验异步写盘期间是否发生新编辑。
     pub edit_revision: u64,
+    /// 最近一次增量解析对应的受影响块范围；全量重解析时置为 `None`。
+    pub last_block_edit: Option<BlockEditDelta>,
     /// 磁盘文件已被外部删除或移走（仅在本地保留内存版本）。
     pub disk_missing: bool,
     /// 本地正文相对上次保存点是否存在未保存修改。
@@ -293,6 +311,7 @@ impl Document {
             selection_reversed: false,
             dirty: false,
             edit_revision: 0,
+            last_block_edit: None,
             disk_missing: false,
             local_dirty: false,
             saved_len,
@@ -315,9 +334,13 @@ impl Document {
     pub fn open_file(id: u64, path: &Path) -> std::io::Result<Self> {
         let bytes = fs::read(path)?;
         let decoded = decode_markdown_bytes(&bytes);
-        // Normalize CRLF -> LF internally so Rope offsets and line parsing stay consistent across OSes
-        let normalized = decoded.replace("\r\n", "\n");
-        let mut doc = Self::new(id, &normalized, Some(path.to_path_buf()));
+        // 仅在包含 `\r` 时归一化 CRLF -> LF，LF 文档零整串拷贝
+        let normalized = if decoded.contains('\r') {
+            Cow::Owned(decoded.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(decoded.as_str())
+        };
+        let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
         doc.disk_stamp = disk_stamp(path);
         Ok(doc)
     }
@@ -512,6 +535,7 @@ impl Document {
     pub fn reparse(&mut self) {
         self.blocks = parse_blocks(&self.buffer);
         self.outline = extract_outline(&self.blocks);
+        self.last_block_edit = None;
         self.stats_stale = true;
         self.refresh_stats_if_due(false);
     }
@@ -565,7 +589,7 @@ impl Document {
         })
     }
 
-    /// 只重解析受影响的块，其余块整体平移。凡是可能超出区间的情形都回退到全量解析。
+    /// 只重解析受影响的块，其余块原地平移且增量维护大纲。凡是可能超出区间的情形都回退到全量解析。
     fn reparse_incremental(&mut self, region: ReparseRegion, old_lines: usize, old_bytes: usize) {
         let line_delta = self.buffer.len_lines() as isize - old_lines as isize;
         let byte_delta = self.buffer.len_bytes() as isize - old_bytes as isize;
@@ -581,18 +605,60 @@ impl Document {
             return;
         }
 
-        let mut tail = self.blocks.split_off(region.last_block + 1);
-        self.blocks.truncate(region.first_block);
-        self.blocks.append(&mut fresh);
-        for block in tail.iter_mut() {
-            block.line_range = shift_range(&block.line_range, line_delta);
-            shift_block_offsets(block, byte_delta);
+        let old_span = region.last_block + 1 - region.first_block;
+        let fresh_len = fresh.len();
+        let block_delta = fresh_len as isize - old_span as isize;
+        for (rel_ix, block) in fresh.iter_mut().enumerate() {
+            block.id = region.first_block + rel_ix;
         }
-        self.blocks.append(&mut tail);
-        for (ix, block) in self.blocks.iter_mut().enumerate() {
-            block.id = ix;
+
+        // 先增量更新大纲（只解析局部新块，彻底避免每次打字重解析整篇文档的所有 HTML 块）
+        update_outline_incremental(
+            &mut self.outline,
+            region.first_block,
+            region.last_block,
+            &fresh,
+            block_delta,
+            line_delta,
+            byte_delta,
+        );
+
+        let tail_start = region.first_block + fresh_len;
+        if fresh_len == old_span {
+            // 高频快路径：块数量未变时原地覆写，零 Vec 分配、零内存大块搬移
+            for (rel_ix, block) in fresh.into_iter().enumerate() {
+                self.blocks[region.first_block + rel_ix] = block;
+            }
+            if line_delta != 0 || byte_delta != 0 {
+                for block in &mut self.blocks[tail_start..] {
+                    if line_delta != 0 {
+                        block.line_range = shift_range(&block.line_range, line_delta);
+                    }
+                    if byte_delta != 0 {
+                        shift_block_offsets(block, byte_delta);
+                    }
+                }
+            }
+        } else {
+            // 块数量变化时原地 splice 一次，并同步修正后半段块偏移与块 id
+            self.blocks.splice(region.first_block..=region.last_block, fresh);
+            for (rel_ix, block) in self.blocks[tail_start..].iter_mut().enumerate() {
+                block.id = tail_start + rel_ix;
+                if line_delta != 0 {
+                    block.line_range = shift_range(&block.line_range, line_delta);
+                }
+                if byte_delta != 0 {
+                    shift_block_offsets(block, byte_delta);
+                }
+            }
         }
-        self.outline = extract_outline(&self.blocks);
+
+        self.last_block_edit = Some(BlockEditDelta {
+            revision: self.edit_revision,
+            start_block: region.first_block,
+            old_len: old_span,
+            new_len: fresh_len,
+        });
         self.stats_stale = true;
         self.refresh_stats_if_due(false);
     }
@@ -650,13 +716,17 @@ impl Document {
     }
 
     pub fn replace_range(&mut self, range: Range<usize>, new_text: &str, coalesce: CoalesceKind) {
-        let normalized = new_text.replace("\r\n", "\n");
+        let normalized = if new_text.contains('\r') {
+            Cow::Owned(new_text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(new_text)
+        };
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let region = self.reparse_region_for(&range);
-        let after = self
-            .buffer
-            .apply_edit(range, &normalized, self.selection.clone(), coalesce);
+        let after =
+            self.buffer
+                .apply_edit(range, normalized.as_ref(), self.selection.clone(), coalesce);
         self.selection = after;
         self.selection_reversed = false;
         self.mark_modified();
@@ -725,11 +795,20 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
+        let old_lines = self.buffer.len_lines();
+        let old_bytes = self.buffer.len_bytes();
+        let region = self
+            .buffer
+            .peek_undo_range()
+            .and_then(|r| self.reparse_region_for(&r));
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
             self.mark_modified();
-            self.reparse();
+            match region {
+                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                None => self.reparse(),
+            }
             true
         } else {
             false
@@ -737,11 +816,20 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        let old_lines = self.buffer.len_lines();
+        let old_bytes = self.buffer.len_bytes();
+        let region = self
+            .buffer
+            .peek_redo_range()
+            .and_then(|r| self.reparse_region_for(&r));
         if let Some(sel) = self.buffer.redo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
             self.mark_modified();
-            self.reparse();
+            match region {
+                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                None => self.reparse(),
+            }
             true
         } else {
             false
@@ -785,12 +873,7 @@ impl Document {
         let line_text = self.buffer.line_text(line_idx);
 
         // Only apply smart continuation when pressing Enter at or after list/quote prefix
-        if let Some(block) = self
-            .blocks
-            .iter()
-            .find(|b| line_idx >= b.line_range.start && line_idx < b.line_range.end)
-            .cloned()
-        {
+        if let Some(block) = self.active_block_index().and_then(|ix| self.blocks.get(ix)).cloned() {
             match block.kind {
                 BlockKind::ListItem {
                     ordered,
@@ -1069,13 +1152,21 @@ impl Document {
         if count == 0 {
             return 0;
         }
-        let mut text = self.buffer.text();
-        for m in matches.iter().rev() {
-            text.replace_range(m.range.clone(), replacement);
+        let text = self.buffer.text();
+        let replaced = replace_all_in_text(&text, &matches, replacement);
+        let full = 0..self.buffer.len_bytes();
+        self.replace_range(full, &replaced, CoalesceKind::None);
+        count
+    }
+
+    /// 写回后台计算线程生成的全量替换文本；仅在文档修订号未变化时应用，保留完整撤销能力。
+    pub fn apply_replaced_full_text(&mut self, expected_revision: u64, new_text: &str) -> bool {
+        if self.edit_revision != expected_revision {
+            return false;
         }
         let full = 0..self.buffer.len_bytes();
-        self.replace_range(full, &text, CoalesceKind::None);
-        count
+        self.replace_range(full, new_text, CoalesceKind::None);
+        true
     }
 }
 

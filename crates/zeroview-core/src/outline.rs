@@ -12,8 +12,14 @@ pub struct OutlineItem {
 }
 
 pub fn extract_outline(blocks: &[MarkdownBlock]) -> Vec<OutlineItem> {
+    extract_outline_slice(blocks, 0)
+}
+
+/// 仅对局部块切片提取大纲项，`base_block_index` 为切片首块在全局 `blocks` 中的下标。
+pub fn extract_outline_slice(blocks: &[MarkdownBlock], base_block_index: usize) -> Vec<OutlineItem> {
     let mut out = Vec::new();
-    for (idx, block) in blocks.iter().enumerate() {
+    for (rel_idx, block) in blocks.iter().enumerate() {
+        let idx = base_block_index + rel_idx;
         match &block.kind {
             BlockKind::Heading { level, text, .. } => {
                 out.push(OutlineItem {
@@ -29,6 +35,10 @@ pub fn extract_outline(blocks: &[MarkdownBlock]) -> Vec<OutlineItem> {
                 });
             }
             BlockKind::HtmlBlock { raw } => {
+                // 快速预检：不包含 `<h` / `<H` 的 HTML 块绝无标题，直接跳过完整 HTML 解析。
+                if !may_contain_html_heading(raw) {
+                    continue;
+                }
                 let nodes = parse_html_nodes(raw);
                 let mut found: Vec<(u8, String)> = Vec::new();
                 collect_html_headings(&nodes, &mut found);
@@ -51,6 +61,51 @@ pub fn extract_outline(blocks: &[MarkdownBlock]) -> Vec<OutlineItem> {
         }
     }
     out
+}
+
+/// 增量更新大纲：只解析本次受影响的新块切片，对后续大纲项原地平移块号/行号/字节偏移，
+/// 彻底避免每次打字重解析整篇文档里的全部 HTML 块。
+pub fn update_outline_incremental(
+    outline: &mut Vec<OutlineItem>,
+    first_block: usize,
+    last_block: usize,
+    fresh_blocks: &[MarkdownBlock],
+    block_delta: isize,
+    line_delta: isize,
+    byte_delta: isize,
+) {
+    let start = outline.partition_point(|item| item.block_index < first_block);
+    let end = outline.partition_point(|item| item.block_index <= last_block);
+
+    if block_delta != 0 || line_delta != 0 || byte_delta != 0 {
+        for item in &mut outline[end..] {
+            item.block_index = (item.block_index as isize + block_delta).max(0) as usize;
+            item.line = (item.line as isize + line_delta).max(0) as usize;
+            item.byte_offset = (item.byte_offset as isize + byte_delta).max(0) as usize;
+        }
+    }
+
+    let fresh_items = extract_outline_slice(fresh_blocks, first_block);
+    if start == end && fresh_items.is_empty() {
+        return;
+    }
+    outline.splice(start..end, fresh_items);
+}
+
+#[inline]
+fn may_contain_html_heading(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'h')
+            && matches!(bytes[i + 2], b'1'..=b'6')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn collect_html_headings(nodes: &[HtmlNode], out: &mut Vec<(u8, String)>) {

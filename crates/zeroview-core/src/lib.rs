@@ -12,7 +12,7 @@ pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
 pub use document::{
-    AsyncSavePayload, DiskProbeResult, DiskStamp, Document, ReloadOutcome,
+    AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, ReloadOutcome,
     STATS_ASYNC_THRESHOLD_BYTES, ViewMode, format_open_error, is_cloud_provider_error,
     probe_external_file_change, save_rope_to_disk,
 };
@@ -23,8 +23,11 @@ pub use markdown::{
     BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
-pub use outline::{OutlineItem, active_outline_index, extract_outline};
-pub use search::{FindMatch, FindOptions, find_matches, find_matches_rope};
+pub use outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
+pub use search::{
+    FindMatch, FindOptions, find_matches, find_matches_rope, replace_all_in_rope,
+    replace_all_in_text,
+};
 pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
 pub use table_edit::{TableAlign, TableModel};
 
@@ -686,5 +689,54 @@ mod tests {
         assert!(doc.apply_async_stats(rev2, stats2));
         assert!(!doc.stats_are_stale());
         assert_eq!(doc.stats, stats2);
+    }
+
+    #[test]
+    fn incremental_outline_and_undo_redo_match_full_reparse() {
+        let sample = "# Title 1\n\nParagraph A\n\n<div>\n<h2>HTML H2</h2>\n</div>\n\n## Title 2\n\nTail\n";
+        let mut doc = Document::new(1, sample, None);
+
+        // 在普通段落中编辑（含换行增块、删除减块、修改标题）
+        let p_pos = doc.buffer.text().find("Paragraph A").unwrap();
+        doc.set_cursor(p_pos, false);
+        doc.insert_text("Prefix ");
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+        assert!(doc.last_block_edit.is_some());
+
+        doc.insert_text("\n### Inserted H3\n");
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+
+        // 撤销与重做应走增量重解析且大纲与全量提取完全一致
+        assert!(doc.undo());
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+        assert!(doc.undo());
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+        assert!(doc.redo());
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+        assert!(doc.redo());
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+    }
+
+    #[test]
+    fn linear_replace_all_handles_many_matches_and_preserves_undo() {
+        let mut doc = Document::new(1, &"foo bar foo baz\n".repeat(200), None);
+        let opts = FindOptions {
+            query: "foo".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: false,
+        };
+        let (count, replaced) = replace_all_in_rope(&doc.buffer.rope_snapshot(), &opts, "quux")
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 400);
+        assert!(replaced.starts_with("quux bar quux baz\n"));
+
+        let rev = doc.edit_revision;
+        assert!(!doc.apply_replaced_full_text(rev + 1, &replaced));
+        assert!(doc.apply_replaced_full_text(rev, &replaced));
+        assert!(!doc.buffer.text().contains("foo"));
+        assert!(doc.undo());
+        assert!(doc.buffer.text().starts_with("foo bar foo baz\n"));
     }
 }
