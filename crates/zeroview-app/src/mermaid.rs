@@ -5,17 +5,17 @@
 //! `mermaid-rs-renderer` 生成 SVG，再用与 GPUI 同版本的 `resvg`/`usvg` 栅格化，
 //! 结果按（源码、主题、可用宽度）缓存，滚动时不会重复渲染。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use gpui::RenderImage;
+use gpui::{Context, RenderImage};
 use mermaid_rs_renderer::{LayoutConfig, RenderOptions, Theme as MermaidTheme};
 use smallvec::SmallVec;
 
 /// 默认栅格化倍率：按 2x 渲染再按 1x 显示，HiDPI 下保持清晰。
 pub const RASTER_SCALE: f32 = 2.0;
-/// 缓存上限：图表通常不多，超出后整体清空即可。
+/// 缓存上限：超出时按插入顺序 FIFO 淘汰最旧条目，避免整表清空引起当前视口抖动。
 const MAX_CACHE_ENTRIES: usize = 192;
 /// 单张位图的边长与总像素上限，防止放大到极限时耗尽显存。
 const MAX_BITMAP_EDGE: f32 = 8192.0;
@@ -46,12 +46,149 @@ struct SvgKey {
     dark: bool,
 }
 
-static CACHE: LazyLock<Mutex<HashMap<CacheKey, Option<Arc<MermaidImage>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static SVG_CACHE: LazyLock<Mutex<HashMap<SvgKey, Option<Arc<str>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct FifoCache<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    limit: usize,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> FifoCache<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            limit,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= self.limit {
+                let Some(old) = self.order.pop_front() else {
+                    self.map.clear();
+                    break;
+                };
+                self.map.remove(&old);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+    }
+}
+
+/// 非阻塞 Mermaid 缓存查询结果。
+pub enum MermaidCacheState {
+    Hit(Arc<MermaidImage>),
+    Failed,
+    Pending(MermaidRenderJob),
+}
+
+/// 后台 Mermaid 图表渲染任务描述。
+#[derive(Clone)]
+pub struct MermaidRenderJob {
+    key: CacheKey,
+    source: String,
+    dark: bool,
+    max_width: f32,
+    density: f32,
+}
+
+static CACHE: LazyLock<Mutex<FifoCache<CacheKey, Option<Arc<MermaidImage>>>>> =
+    LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
+static SVG_CACHE: LazyLock<Mutex<FifoCache<SvgKey, Option<Arc<str>>>>> =
+    LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
+static IN_FLIGHT: LazyLock<Mutex<HashSet<CacheKey>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 static FONT_DB: LazyLock<Mutex<Option<Arc<usvg::fontdb::Database>>>> =
     LazyLock::new(|| Mutex::new(None));
+
+fn build_cache_key(source: &str, dark: bool, max_width: f32, density: f32) -> (CacheKey, f32, f32) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    let width = max_width.clamp(160.0, 4000.0);
+    let density_q = (density.clamp(1.0, 8.0) * 2.0).round().max(2.0) as u32;
+    let key = CacheKey {
+        source_hash: hasher.finish(),
+        source_len: source.len(),
+        dark,
+        width_q: (width * 4.0).round() as u32,
+        // 密度按 0.5 档量化，滚轮连续缩放时不会撞出大量缓存。
+        density_q,
+    };
+    (key, width, density_q as f32 / 2.0)
+}
+
+/// UI 渲染路径专用非阻塞查询：仅查内存缓存，未命中则构造后台任务，绝不阻塞主线程。
+pub fn lookup_cached_mermaid(
+    source: &str,
+    dark: bool,
+    max_width: f32,
+    density: f32,
+) -> MermaidCacheState {
+    let source = source.trim_end();
+    if source.trim().is_empty() {
+        return MermaidCacheState::Failed;
+    }
+    let (key, width, quant_density) = build_cache_key(source, dark, max_width, density);
+    if let Ok(cache) = CACHE.lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return match hit {
+            Some(img) => MermaidCacheState::Hit(img),
+            None => MermaidCacheState::Failed,
+        };
+    }
+    MermaidCacheState::Pending(MermaidRenderJob {
+        key,
+        source: source.to_string(),
+        dark,
+        max_width: width,
+        density: quant_density,
+    })
+}
+
+/// 批量去重并后台派发 Mermaid 图表布局与栅格化任务，完成后唤醒视图重绘。
+pub fn spawn_mermaid_renders<V: 'static>(jobs: Vec<MermaidRenderJob>, cx: &Context<V>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let mut queued = Vec::new();
+    {
+        let Ok(mut in_flight) = IN_FLIGHT.lock() else {
+            return;
+        };
+        for job in jobs {
+            if let Ok(cache) = CACHE.lock()
+                && cache.get(&job.key).is_some()
+            {
+                continue;
+            }
+            if in_flight.insert(job.key) {
+                queued.push(job);
+            }
+        }
+    }
+    if queued.is_empty() {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        crate::io_pool::run_compute(move || {
+            for job in queued {
+                let _ = render_mermaid(&job.source, job.dark, job.max_width, job.density);
+                if let Ok(mut in_flight) = IN_FLIGHT.lock() {
+                    in_flight.remove(&job.key);
+                }
+            }
+        })
+        .await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
 
 /// 渲染 Mermaid 源码；失败（语法错误等）返回 None，调用方退回显示代码块。
 ///
@@ -67,28 +204,15 @@ pub fn render_mermaid(
     if source.trim().is_empty() {
         return None;
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
-    let width = max_width.clamp(160.0, 4000.0);
-    let key = CacheKey {
-        source_hash: hasher.finish(),
-        source_len: source.len(),
-        dark,
-        width_q: (width * 4.0).round() as u32,
-        // 密度按 0.5 档量化，滚轮连续缩放时不会撞出大量缓存。
-        density_q: (density.clamp(1.0, 8.0) * 2.0).round().max(2.0) as u32,
-    };
+    let (key, width, quant_density) = build_cache_key(source, dark, max_width, density);
     if let Ok(cache) = CACHE.lock()
         && let Some(hit) = cache.get(&key)
     {
-        return hit.clone();
+        return hit;
     }
 
-    let rendered = rasterize(source, dark, width, key.density_q as f32 / 2.0).map(Arc::new);
+    let rendered = rasterize(source, dark, width, quant_density).map(Arc::new);
     if let Ok(mut cache) = CACHE.lock() {
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            cache.clear();
-        }
         cache.insert(key, rendered.clone());
     }
     rendered
@@ -106,13 +230,10 @@ fn cached_svg(source: &str, dark: bool) -> Option<Arc<str>> {
     if let Ok(cache) = SVG_CACHE.lock()
         && let Some(hit) = cache.get(&key)
     {
-        return hit.clone();
+        return hit;
     }
     let rendered = render_svg(source, dark).map(Arc::from);
     if let Ok(mut cache) = SVG_CACHE.lock() {
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            cache.clear();
-        }
         cache.insert(key, rendered.clone());
     }
     rendered
@@ -279,5 +400,32 @@ mod tests {
             dense.image.as_bytes(0).unwrap().len() > base.image.as_bytes(0).unwrap().len(),
             "higher density should produce more pixels"
         );
+    }
+
+    #[test]
+    fn lookup_cached_mermaid_transitions_from_pending_to_hit_or_failed() {
+        use super::{MermaidCacheState, lookup_cached_mermaid};
+
+        let fresh_valid = "flowchart TD\n    X[非阻塞缓存测试] --> Y[命中]";
+        assert!(matches!(
+            lookup_cached_mermaid(fresh_valid, false, 540.0, RASTER_SCALE),
+            MermaidCacheState::Pending(_)
+        ));
+        assert!(render_mermaid(fresh_valid, false, 540.0, RASTER_SCALE).is_some());
+        assert!(matches!(
+            lookup_cached_mermaid(fresh_valid, false, 540.0, RASTER_SCALE),
+            MermaidCacheState::Hit(_)
+        ));
+
+        let fresh_invalid = "非法的 mermaid 语法用于验证失败缓存";
+        assert!(matches!(
+            lookup_cached_mermaid(fresh_invalid, false, 540.0, RASTER_SCALE),
+            MermaidCacheState::Pending(_)
+        ));
+        assert!(render_mermaid(fresh_invalid, false, 540.0, RASTER_SCALE).is_none());
+        assert!(matches!(
+            lookup_cached_mermaid(fresh_invalid, false, 540.0, RASTER_SCALE),
+            MermaidCacheState::Failed
+        ));
     }
 }

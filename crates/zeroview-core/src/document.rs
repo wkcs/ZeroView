@@ -14,6 +14,10 @@ use std::time::{Duration, Instant, SystemTime};
 /// 每次按键都跑会让输入明显掉帧，因此改为节流刷新。
 const STATS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
+/// 触发后台异步字数统计和全文检索的文档字节阈值（128KB）。
+/// 小于该阈值时在主线程同步完成（< 0.5ms）；达到该阈值后切到后台计算线程。
+pub const STATS_ASYNC_THRESHOLD_BYTES: usize = 128 * 1024;
+
 /// 回退检测的文档体积上限：同长度替换（覆盖输入、表格改字）每次编辑都会
 /// 触发哈希比对，超大文档上不值得为了圆点精确到每一笔而拖慢输入，
 /// 超过这个体积直接按“有改动”处理。
@@ -599,6 +603,10 @@ impl Document {
         if !self.stats_stale {
             return;
         }
+        if !force && self.buffer.len_bytes() >= STATS_ASYNC_THRESHOLD_BYTES {
+            // 超出阈值的编辑态统计交由后台线程异步计算，避免阻塞 UI 渲染/输入帧。
+            return;
+        }
         let now = Instant::now();
         let due = self
             .stats_at
@@ -609,6 +617,31 @@ impl Document {
         self.stats = compute_stats_buffer(&self.buffer);
         self.stats_stale = false;
         self.stats_at = Some(now);
+    }
+
+    /// 是否需要改为后台异步计算字数统计（超过阈值且当前统计已过期）。
+    pub fn should_compute_stats_async(&self) -> bool {
+        self.stats_stale && self.buffer.len_bytes() >= STATS_ASYNC_THRESHOLD_BYTES
+    }
+
+    /// 为后台字数统计构造 `(edit_revision, Rope)` 零拷贝快照。
+    pub fn prepare_async_stats(&self) -> Option<(u64, ropey::Rope)> {
+        if self.stats_stale {
+            Some((self.edit_revision, self.buffer.rope_snapshot()))
+        } else {
+            None
+        }
+    }
+
+    /// 写回后台异步字数统计结果；若期间文档已有更新的编辑版本，则忽略旧结果。
+    pub fn apply_async_stats(&mut self, revision: u64, stats: DocumentStats) -> bool {
+        if revision != self.edit_revision {
+            return false;
+        }
+        self.stats = stats;
+        self.stats_stale = false;
+        self.stats_at = Some(Instant::now());
+        true
     }
 
     /// `true` while `stats` is older than the buffer contents (waiting for the throttle window).

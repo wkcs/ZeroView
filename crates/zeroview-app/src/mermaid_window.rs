@@ -61,12 +61,10 @@ impl MermaidPreview {
             let Some((source, dark, max_width, target)) = job else {
                 return;
             };
-            let rendered = cx
-                .background_executor()
-                .spawn(
-                    async move { render_mermaid(&source, dark, max_width, RASTER_SCALE * target) },
-                )
-                .await;
+            let rendered = crate::io_pool::run_compute(move || {
+                render_mermaid(&source, dark, max_width, RASTER_SCALE * target)
+            })
+            .await;
             let Some(image) = rendered else {
                 return;
             };

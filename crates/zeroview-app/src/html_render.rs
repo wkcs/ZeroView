@@ -3,7 +3,10 @@ use crate::image_fast::{
     ImageProbeKey, LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
 };
 use crate::math_render::math_serif_font;
-use crate::syntax::SyntaxEngine;
+use crate::mermaid::{
+    MermaidCacheState, MermaidRenderJob, lookup_cached_mermaid, spawn_mermaid_renders,
+};
+use crate::syntax::{HighlightJob, SyntaxEngine, spawn_highlight_jobs};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     AnyElement, App, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
@@ -191,6 +194,8 @@ pub struct HtmlRenderer<'a> {
     /// 仅在按住跳转修饰键时由编辑器注入，未注入时链接不可点击。
     on_link: Option<LinkClickHandler>,
     pending_probes: Vec<ImageProbeKey>,
+    pending_highlights: Vec<HighlightJob>,
+    pending_mermaid: Vec<MermaidRenderJob>,
 }
 
 impl<'a> HtmlRenderer<'a> {
@@ -268,9 +273,13 @@ impl<'a> HtmlRenderer<'a> {
             on_toggle_details: toggle_rc,
             on_link,
             pending_probes: Vec::new(),
+            pending_highlights: Vec::new(),
+            pending_mermaid: Vec::new(),
         };
         let rendered = renderer.render_children(nodes, HtmlAlign::Default);
         spawn_image_probes(renderer.pending_probes, cx);
+        spawn_highlight_jobs(renderer.pending_highlights, cx);
+        spawn_mermaid_renders(renderer.pending_mermaid, cx);
         if rendered.is_empty() {
             // Comment-only or script/style-only HTML block renders cleanly collapsed
             div().h(px(2.0)).w_full().into_any_element()
@@ -535,43 +544,72 @@ impl<'a> HtmlRenderer<'a> {
     }
 
     fn render_code_card(&mut self, lang: Option<&str>, code_lines: &[String]) -> AnyElement {
-        // ```mermaid 围栏直接渲染成图表
+        // ```mermaid 围栏直接渲染成图表（只读取缓存，未命中则交给后台线程计算）
         if lang.is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid")) {
             let source = code_lines.join("\n");
             let max_w = (self.content_w - 48.0).max(160.0);
-            if let Some(diagram) = crate::mermaid::render_mermaid(
+            match lookup_cached_mermaid(
                 &source,
                 self.theme.is_dark,
                 max_w,
                 crate::mermaid::RASTER_SCALE,
             ) {
-                return div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .my_2()
-                    .py_3()
-                    .rounded(px(6.0))
-                    .bg(self.theme.colors.code_bg.gpui())
-                    .border_1()
-                    .border_color(self.theme.colors.border_subtle.gpui())
-                    .overflow_hidden()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        gpui::img(diagram.image.clone())
-                            .w(px(diagram.width))
-                            .h(px(diagram.height)),
-                    )
-                    .into_any_element();
+                MermaidCacheState::Hit(diagram) => {
+                    return div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .my_2()
+                        .py_3()
+                        .rounded(px(6.0))
+                        .bg(self.theme.colors.code_bg.gpui())
+                        .border_1()
+                        .border_color(self.theme.colors.border_subtle.gpui())
+                        .overflow_hidden()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            gpui::img(diagram.image.clone())
+                                .w(px(diagram.width))
+                                .h(px(diagram.height)),
+                        )
+                        .into_any_element();
+                }
+                MermaidCacheState::Pending(job) => {
+                    self.pending_mermaid.push(job);
+                    return div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .my_2()
+                        .py_4()
+                        .rounded(px(6.0))
+                        .bg(self.theme.colors.code_bg.gpui())
+                        .border_1()
+                        .border_color(self.theme.colors.border_subtle.gpui())
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .text_xs()
+                        .text_color(self.theme.colors.text_muted.gpui())
+                        .child("正在渲染 Mermaid 图表...")
+                        .into_any_element();
+                }
+                MermaidCacheState::Failed => {}
             }
         }
         let code_refs: Vec<&str> = code_lines.iter().map(|s| s.as_str()).collect();
-        let highlights = SyntaxEngine::global().highlight_block_lines(
+        let highlights = match SyntaxEngine::global().lookup_or_highlight_fast(
             lang,
             &code_refs,
             &self.theme.colors.syntax_theme,
-        );
+        ) {
+            Ok(hl) => Some(hl),
+            Err(job) => {
+                self.pending_highlights.push(job);
+                None
+            }
+        };
         let text_primary = self.theme.colors.text_primary.gpui();
         let mono = self.mono_font.clone();
         let font_sz = self.base_sz * 0.88;
@@ -584,7 +622,7 @@ impl<'a> HtmlRenderer<'a> {
             .map(|(idx, line)| {
                 let text = if line.is_empty() { " " } else { line.as_str() };
                 let mut runs = Vec::new();
-                if let Some(hl) = highlights.get(idx) {
+                if let Some(hl) = highlights.as_ref().and_then(|h| h.get(idx)) {
                     let mut cursor = 0usize;
                     for (r, col) in hl {
                         let s = r.start.min(text.len());

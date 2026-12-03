@@ -96,16 +96,10 @@ fn locate_heading_tag(raw: &str, level: u8, from: usize) -> (usize, usize) {
     (from.min(bytes.len()), 0)
 }
 
+/// 按 `byte_offset` 升序二分定位光标所在标题索引（O(log N)）。
 pub fn active_outline_index(outline: &[OutlineItem], cursor_byte: usize) -> Option<usize> {
-    let mut active = None;
-    for (idx, item) in outline.iter().enumerate() {
-        if item.byte_offset <= cursor_byte {
-            active = Some(idx);
-        } else {
-            break;
-        }
-    }
-    active
+    let pos = outline.partition_point(|item| item.byte_offset <= cursor_byte);
+    pos.checked_sub(1)
 }
 
 #[cfg(test)]

@@ -30,14 +30,52 @@ fn io_sender() -> &'static Sender<BlockingJob> {
 pub fn run_blocking_io<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> + Send + 'static {
+    dispatch_to_pool(io_sender(), f)
+}
+
+/// 全局专用 CPU 计算线程池（根据核数自适应 2~6 线程），与阻塞 I/O 池彻底隔离，
+/// 用于语法高亮、Mermaid SVG 栅格化、超大文档正则检索与字数统计等 CPU 密集型任务，
+/// 避免与网络盘阻塞或 UI 主线程争抢调度资源。
+fn compute_sender() -> &'static Sender<BlockingJob> {
+    static COMPUTE_POOL: OnceLock<Sender<BlockingJob>> = OnceLock::new();
+    COMPUTE_POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
+        let (tx, rx) = channel::unbounded::<BlockingJob>();
+        for ix in 0..workers {
+            let worker_rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("zv-cpu-{ix}"))
+                .spawn(move || {
+                    while let Ok(job) = worker_rx.recv_blocking() {
+                        job();
+                    }
+                });
+        }
+        tx
+    })
+}
+
+/// 在专用 CPU 计算线程池中异步执行计算密集任务，并将结果通过单次通道返回。
+pub fn run_compute<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> + Send + 'static {
+    dispatch_to_pool(compute_sender(), f)
+}
+
+fn dispatch_to_pool<T: Send + 'static>(
+    tx: &Sender<BlockingJob>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> + Send + 'static {
     let (res_tx, res_rx) = channel::bounded::<T>(1);
-    let tx = io_sender();
     let sent = tx.try_send(Box::new(move || {
         let val = f();
         let _ = res_tx.try_send(val);
     }));
     if let Err(err) = sent {
-        // 极端兜底：直接当前任务释放前通过独立线程执行，避免丢失结果。
+        // 极端兜底：通过独立线程执行，避免丢失任务结果。
         let job = err.into_inner();
         std::thread::spawn(job);
     }
@@ -45,7 +83,7 @@ pub fn run_blocking_io<T: Send + 'static>(
         res_rx
             .recv()
             .await
-            .expect("blocking io worker dropped before returning result")
+            .expect("worker pool dropped before returning result")
     }
 }
 

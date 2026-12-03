@@ -1,4 +1,5 @@
 use crate::buffer::TextBuffer;
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,9 +66,9 @@ pub fn compute_stats(text: &str) -> DocumentStats {
     }
 }
 
-/// Same counters as [`compute_stats`], but scans the Rope in place so counting a
-/// multi-megabyte document does not require materializing a String copy.
-pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
+/// 直接基于不可变 `Rope` 快照统计字数/行数/段落数，既可用于主线程 [`compute_stats_buffer`]，
+/// 也可安全传给后台计算线程执行而不构造整串副本。
+pub fn compute_stats_rope(rope: &Rope) -> DocumentStats {
     let mut words = 0usize;
     let mut chars_with_spaces = 0usize;
     let mut chars_no_spaces = 0usize;
@@ -76,7 +77,7 @@ pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
     let mut prev_line_blank = true;
     let mut paragraphs = 0usize;
 
-    for chunk in buffer.rope().chunks() {
+    for chunk in rope.chunks() {
         for ch in chunk.chars() {
             if ch == '\n' {
                 finish_line(&mut words, &mut in_ascii_word);
@@ -117,12 +118,12 @@ pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
         paragraphs += 1;
     }
 
-    let lines = if buffer.is_empty() {
+    let len_chars = rope.len_chars();
+    let lines = if len_chars == 0 {
         0
     } else {
-        let count = buffer.len_lines();
-        let ends_with_newline = buffer.rope().len_chars() > 0
-            && buffer.rope().char(buffer.rope().len_chars() - 1) == '\n';
+        let count = rope.len_lines();
+        let ends_with_newline = rope.char(len_chars - 1) == '\n';
         if ends_with_newline {
             count.saturating_sub(1).max(1)
         } else {
@@ -139,6 +140,12 @@ pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
         paragraphs,
         reading_minutes,
     }
+}
+
+/// Same counters as [`compute_stats`], but scans the Rope in place so counting a
+/// multi-megabyte document does not require materializing a String copy.
+pub fn compute_stats_buffer(buffer: &TextBuffer) -> DocumentStats {
+    compute_stats_rope(buffer.rope())
 }
 
 #[inline]

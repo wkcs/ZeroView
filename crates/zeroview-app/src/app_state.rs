@@ -1,12 +1,15 @@
 use crate::actions::*;
 use crate::editor_view::{EditorEvent, MarkdownEditor};
-use crate::io_pool::{WatcherCmd, WatcherEvent, run_blocking_io, spawn_watcher_service};
+use crate::io_pool::{
+    WatcherCmd, WatcherEvent, run_blocking_io, run_compute, spawn_watcher_service,
+};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, Timer, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Subscription, Timer, UniformListScrollHandle, Window, div,
+    prelude::*, px,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -14,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::{
-    Document, FindMatch, FindOptions, ReloadOutcome, ViewMode, format_open_error,
-    probe_external_file_change, save_rope_to_disk,
+    Document, FindMatch, FindOptions, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES, ViewMode,
+    find_matches_rope, format_open_error, probe_external_file_change, save_rope_to_disk,
 };
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
@@ -208,6 +211,8 @@ pub struct ZeroViewApp {
     pub find_options: FindOptions,
     pub find_matches: Vec<FindMatch>,
     pub current_match_idx: Option<usize>,
+    /// 异步全文搜索代际号，每次输入变更或清空时递增以丢弃过期后台结果。
+    find_generation: u64,
     pub show_quick_open: bool,
     pub quick_open_input: Entity<SimpleTextInput>,
     pub sidebar_inline_edit: Option<SidebarInlineEdit>,
@@ -244,6 +249,9 @@ pub struct ZeroViewApp {
     pub tab_scroll: ScrollHandle,
     /// 上一次已滚动到可视区域的标签索引，避免滚动抢夺用户的手动滚动。
     pub tab_scroll_revealed: Cell<Option<usize>>,
+    /// 侧边栏文件树与大纲的虚拟列表滚动句柄。
+    pub sidebar_files_scroll: UniformListScrollHandle,
+    pub sidebar_outline_scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -365,6 +373,7 @@ impl ZeroViewApp {
             find_options: FindOptions::default(),
             find_matches: Vec::new(),
             current_match_idx: None,
+            find_generation: 0,
             show_quick_open: false,
             quick_open_input,
             sidebar_inline_edit: None,
@@ -394,6 +403,8 @@ impl ZeroViewApp {
             focus_handle: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             tab_scroll_revealed: Cell::new(None),
+            sidebar_files_scroll: UniformListScrollHandle::new(),
+            sidebar_outline_scroll: UniformListScrollHandle::new(),
             _subs: vec![s1, s2, s3, s4, s5],
         };
 
@@ -2597,6 +2608,7 @@ impl ZeroViewApp {
     }
 
     pub fn clear_find_highlights(&mut self, cx: &mut Context<Self>) {
+        self.find_generation = self.find_generation.wrapping_add(1);
         self.find_matches.clear();
         self.current_match_idx = None;
         if let Some(ed) = self.active_editor() {
@@ -2615,21 +2627,92 @@ impl ZeroViewApp {
         };
         let query = self.find_input.read(cx).text().to_string();
         self.find_options.query = query;
-        let opts = self.find_options.clone();
-        let matches = ed.read(cx).doc.find_all(&opts).unwrap_or_default();
-        self.find_matches = matches.clone();
-        let idx = ed.update(cx, |e, cx| {
-            let idx = e.doc.jump_next_match(&matches);
-            e.find_matches = matches;
-            e.active_find_idx = idx;
-            if idx.is_some() {
-                e.scroll_to_cursor();
-            }
+        self.find_generation = self.find_generation.wrapping_add(1);
+        let find_gen = self.find_generation;
+
+        if self.find_options.query.is_empty() {
+            self.find_matches.clear();
+            self.current_match_idx = None;
+            ed.update(cx, |e, cx| {
+                e.find_matches.clear();
+                e.active_find_idx = None;
+                cx.notify();
+            });
             cx.notify();
-            idx
-        });
-        self.current_match_idx = idx;
-        cx.notify();
+            return;
+        }
+
+        let opts = self.find_options.clone();
+        let (doc_id, doc_rev, doc_bytes) = {
+            let doc = &ed.read(cx).doc;
+            (doc.id, doc.edit_revision, doc.buffer.len_bytes())
+        };
+
+        if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
+            let matches = ed.read(cx).doc.find_all(&opts).unwrap_or_default();
+            self.find_matches = matches.clone();
+            let idx = ed.update(cx, |e, cx| {
+                let idx = e.doc.jump_next_match(&matches);
+                e.find_matches = matches;
+                e.active_find_idx = idx;
+                if idx.is_some() {
+                    e.scroll_to_cursor();
+                }
+                cx.notify();
+                idx
+            });
+            self.current_match_idx = idx;
+            cx.notify();
+            return;
+        }
+
+        // 大文档（>= 128KB）：主线程仅取 O(1) Rope 快照并交由专用 CPU 计算池异步搜索。
+        let rope = ed.read(cx).doc.buffer.rope_snapshot();
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(60)).await;
+            let still_current = this
+                .read_with(cx, |this, cx| {
+                    this.find_generation == find_gen
+                        && this.active_editor().is_some_and(|active| {
+                            let doc = &active.read(cx).doc;
+                            doc.id == doc_id && doc.edit_revision == doc_rev
+                        })
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let matches = run_compute(move || find_matches_rope(&rope, &opts).unwrap_or_default()).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.find_generation != find_gen {
+                    return;
+                }
+                let Some(active) = this.active_editor() else {
+                    return;
+                };
+                let matches_doc = {
+                    let doc = &active.read(cx).doc;
+                    doc.id == doc_id && doc.edit_revision == doc_rev
+                };
+                if !matches_doc {
+                    return;
+                }
+                this.find_matches = matches.clone();
+                let idx = active.update(cx, |e, cx| {
+                    let idx = e.doc.jump_next_match(&matches);
+                    e.find_matches = matches;
+                    e.active_find_idx = idx;
+                    if idx.is_some() {
+                        e.scroll_to_cursor();
+                    }
+                    cx.notify();
+                    idx
+                });
+                this.current_match_idx = idx;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn find_next(&mut self, cx: &mut Context<Self>) {

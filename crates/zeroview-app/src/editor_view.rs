@@ -2,10 +2,13 @@ use crate::actions::*;
 use crate::html_render::{HtmlRenderer, LinkClickHandler, render_inline_markup_text};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
-    LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
+    ImageProbeKey, LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
 };
 use crate::math_render::{MathElement, math_serif_font};
-use crate::syntax::SyntaxEngine;
+use crate::mermaid::{
+    MermaidCacheState, MermaidRenderJob, lookup_cached_mermaid, spawn_mermaid_renders,
+};
+use crate::syntax::{HighlightJob, SyntaxEngine, spawn_highlight_jobs};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
@@ -31,7 +34,7 @@ use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockKind, CoalesceKind, DiskProbeResult, Document, FindMatch, HtmlAlign, HtmlNode,
     InlineStyle, MarkdownBlock, ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode,
-    parse_html_nodes,
+    VirtualHeightIndex, parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
@@ -640,25 +643,34 @@ struct VirtualKey {
 }
 
 /// 大文档的纵向虚拟化模型：只渲染视口附近的块，未上屏的块用估算高度占位。
+/// 底层借助 `VirtualHeightIndex`（树状数组）将单点高度修正和视口查找控制在 O(log N)，
+/// 并按 `(VirtualKey, doc_revision)` 在普通重绘帧中 O(1) 跳过全块扫描。
 #[derive(Default)]
 struct VirtualScrollModel {
     key: Option<VirtualKey>,
-    heights: Vec<f32>,
+    doc_revision: u64,
     measured: Vec<bool>,
     sigs: Vec<BlockSig>,
-    /// 前缀和：`tops[i]` 为第 i 块的内容顶部坐标（含顶部留白），末项为总内容高度。
-    tops: Vec<f32>,
-    top_pad: f32,
+    index: VirtualHeightIndex,
 }
 
 impl VirtualScrollModel {
     fn ensure(
         &mut self,
         key: VirtualKey,
+        doc_revision: u64,
         blocks: &[MarkdownBlock],
         ctx: HeightEstimateCtx,
         top_pad: f32,
     ) {
+        if self.key == Some(key)
+            && self.doc_revision == doc_revision
+            && self.sigs.len() == blocks.len()
+        {
+            self.index.set_top_pad(top_pad);
+            return;
+        }
+
         let same_shape = self.key == Some(key) && self.sigs.len() == blocks.len();
         let needs_rebuild = !same_shape
             || blocks
@@ -669,85 +681,107 @@ impl VirtualScrollModel {
         if needs_rebuild {
             let carry = self.key == Some(key) && self.sigs.len() == blocks.len();
             let prev_sigs = std::mem::take(&mut self.sigs);
-            let prev_heights = std::mem::take(&mut self.heights);
             let prev_measured = std::mem::take(&mut self.measured);
-            self.heights = Vec::with_capacity(blocks.len());
+            let mut heights = Vec::with_capacity(blocks.len());
             self.measured = Vec::with_capacity(blocks.len());
             self.sigs = Vec::with_capacity(blocks.len());
             for (i, block) in blocks.iter().enumerate() {
                 let sig = block_sig(block);
                 let keep = carry && prev_sigs.get(i) == Some(&sig);
-                self.heights.push(if keep {
-                    prev_heights[i]
+                heights.push(if keep {
+                    self.index.height_of(i)
                 } else {
                     estimate_block_height(block, ctx)
                 });
                 self.measured.push(keep && prev_measured[i]);
                 self.sigs.push(sig);
             }
+            self.index.rebuild(heights, top_pad);
             self.key = Some(key);
+        } else {
+            self.index.set_top_pad(top_pad);
         }
-        self.top_pad = top_pad;
-        self.recompute_tops();
+        self.doc_revision = doc_revision;
     }
 
-    fn recompute_tops(&mut self) {
-        if self.tops.len() != self.heights.len() + 1 {
-            self.tops = vec![0.0; self.heights.len() + 1];
-        }
-        let mut acc = self.top_pad;
-        self.tops[0] = acc;
-        for (i, h) in self.heights.iter().enumerate() {
-            acc += h.max(1.0);
-            self.tops[i + 1] = acc;
-        }
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
     }
 
+    #[inline]
     fn content_height(&self) -> f32 {
-        self.tops.last().copied().unwrap_or(0.0)
+        self.index.content_height()
     }
 
+    #[inline]
     fn top_of(&self, block_ix: usize) -> f32 {
-        self.tops
-            .get(block_ix)
-            .copied()
-            .unwrap_or_else(|| self.content_height())
+        self.index.top_of(block_ix)
     }
 
+    #[inline]
     fn height_of(&self, block_ix: usize) -> f32 {
-        self.heights.get(block_ix).copied().unwrap_or(40.0)
+        self.index.height_of(block_ix)
     }
 
-    /// 返回与 `[win_top, win_bottom]` 相交的块区间。
+    /// 返回与 `[win_top, win_bottom]` 相交的块区间（O(log N)）。
+    #[inline]
     fn block_window(&self, win_top: f32, win_bottom: f32) -> (usize, usize) {
-        if self.heights.is_empty() {
-            return (0, 0);
-        }
-        let first = self
-            .tops
-            .partition_point(|&t| t <= win_top)
-            .saturating_sub(1)
-            .min(self.heights.len() - 1);
-        let last = self
-            .tops
-            .partition_point(|&t| t < win_bottom)
-            .clamp(first + 1, self.heights.len());
-        (first, last)
+        self.index.block_window(win_top, win_bottom)
     }
 
-    /// 用实际布局高度修正估算值，返回是否发生变化。
+    /// 用实际布局高度 O(log N) 单点修正估算值，返回是否发生变化。
     fn observe_height(&mut self, block_ix: usize, height: f32) -> bool {
-        if block_ix >= self.heights.len() {
+        if block_ix >= self.index.len() {
             return false;
         }
         let height = height.max(1.0);
-        if self.measured[block_ix] && (self.heights[block_ix] - height).abs() <= 0.5 {
+        if self.measured[block_ix] && (self.index.height_of(block_ix) - height).abs() <= 0.5 {
             return false;
         }
-        self.heights[block_ix] = height;
+        self.index.set_height(block_ix, height);
         self.measured[block_ix] = true;
         true
     }
+}
+
+/// 仅覆盖当前渲染窗口 `[start, start + slots.len())` 的块索引到子元素下标映射，
+/// 避免超大文档每帧为数万个块分配/清零整张映射表。
+#[derive(Default)]
+struct WindowBlockMap {
+    start: usize,
+    slots: Vec<usize>,
+}
+
+impl WindowBlockMap {
+    fn reset(&mut self, start: usize, len: usize) {
+        self.start = start;
+        self.slots.clear();
+        self.slots.resize(len, usize::MAX);
+    }
+
+    #[inline]
+    fn set(&mut self, block_ix: usize, child_ix: usize) {
+        if let Some(rel) = block_ix.checked_sub(self.start)
+            && let Some(slot) = self.slots.get_mut(rel)
+        {
+            *slot = child_ix;
+        }
+    }
+
+    #[inline]
+    fn get(&self, block_ix: usize) -> Option<usize> {
+        let rel = block_ix.checked_sub(self.start)?;
+        self.slots.get(rel).copied().filter(|&v| v != usize::MAX)
+    }
+}
+
+/// 渲染一帧期间收集到的后台异步任务，在帧尾统一去重派发。
+#[derive(Default)]
+struct RenderPendingJobs {
+    probes: Vec<ImageProbeKey>,
+    highlights: Vec<HighlightJob>,
+    mermaid: Vec<MermaidRenderJob>,
 }
 
 /// 链接跳转修饰键：macOS 只用 Cmd（platform），其他平台只用 Ctrl。
@@ -811,7 +845,7 @@ pub struct MarkdownEditor {
     pub outline_collapsed: HashSet<usize>,
     pending_scroll: Option<PendingScroll>,
     pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
-    last_block_to_child: Rc<RefCell<Vec<usize>>>,
+    last_block_to_child: Rc<RefCell<WindowBlockMap>>,
     scrollbar_drag: Option<ScrollbarDrag>,
     rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
     html_ast_cache: RefCell<HashMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
@@ -819,6 +853,8 @@ pub struct MarkdownEditor {
     vlayout: Rc<RefCell<VirtualScrollModel>>,
     /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
     vscroll_cover: Rc<Cell<(f32, f32)>>,
+    /// 正在后台计算字数统计的文档编辑版本号，避免同一修订被重复派发。
+    stats_in_flight_rev: Option<u64>,
     /// 缓存当前主题与配置解析出的正文字体、斜体正文字体与等宽字体，避免每行加锁解析。
     cached_body_font: Font,
     cached_italic_body_font: Font,
@@ -881,13 +917,14 @@ impl MarkdownEditor {
             outline_collapsed: HashSet::new(),
             pending_scroll: None,
             pending_mode_anchor: Rc::new(Cell::new(None)),
-            last_block_to_child: Rc::new(RefCell::new(Vec::new())),
+            last_block_to_child: Rc::new(RefCell::new(WindowBlockMap::default())),
             scrollbar_drag: None,
             rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
             html_ast_cache: RefCell::new(HashMap::new()),
             live_shape_cache: Rc::new(RefCell::new(HashMap::new())),
             vlayout: Rc::new(RefCell::new(VirtualScrollModel::default())),
             vscroll_cover: Rc::new(Cell::new((0.0, 0.0))),
+            stats_in_flight_rev: None,
             cached_body_font,
             cached_italic_body_font,
             cached_mono_font,
@@ -1177,10 +1214,7 @@ impl MarkdownEditor {
     }
 
     fn bounds_for_block(&self, block_ix: usize) -> Option<Bounds<Pixels>> {
-        let child_ix = *self.last_block_to_child.borrow().get(block_ix)?;
-        if child_ix == usize::MAX {
-            return None;
-        }
+        let child_ix = self.last_block_to_child.borrow().get(block_ix)?;
         self.scroll_handle.bounds_for_item(child_ix)
     }
 
@@ -1193,7 +1227,7 @@ impl MarkdownEditor {
         }
     }
 
-    /// 重建/同步虚拟滚动高度模型（仅在版面参数或块结构变化时才重估）。
+    /// 重建/同步虚拟滚动高度模型（仅在版面参数或文档修订变化时才检查）。
     fn sync_virtual_layout(&self, content_w: f32, base_sz: f32, top_pad: f32) {
         let ctx = self.height_estimate_ctx(content_w, base_sz);
         let key = VirtualKey {
@@ -1202,21 +1236,28 @@ impl MarkdownEditor {
             width_q: (content_w * 4.0).round() as u32,
             source_mode: ctx.source_mode,
         };
-        self.vlayout
-            .borrow_mut()
-            .ensure(key, &self.doc.blocks, ctx, top_pad);
+        self.vlayout.borrow_mut().ensure(
+            key,
+            self.doc.edit_revision,
+            &self.doc.blocks,
+            ctx,
+            top_pad,
+        );
     }
 
-    /// 块的内容顶部坐标（未上屏时回退到高度模型的估算值）。
+    /// 块的内容顶部坐标（未上屏时回退到高度模型的 O(log N) 查询）。
     fn block_content_top(&self, block_ix: usize) -> Option<f32> {
-        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix).copied() {
-            if child_ix != usize::MAX {
-                if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
-                    return Some(f32::from(item_b.top()));
-                }
-            }
+        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix)
+            && let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix)
+        {
+            return Some(f32::from(item_b.top()));
         }
-        self.vlayout.borrow().tops.get(block_ix).copied()
+        let vlayout = self.vlayout.borrow();
+        if block_ix < vlayout.len() {
+            Some(vlayout.top_of(block_ix))
+        } else {
+            None
+        }
     }
 
     /// 正文实际可用宽度：窗口比「阅读栏宽」窄时按视口收窄（减去滚动区左右内边距）。
@@ -1232,12 +1273,10 @@ impl MarkdownEditor {
     }
 
     fn block_height(&self, block_ix: usize) -> f32 {
-        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix).copied() {
-            if child_ix != usize::MAX {
-                if let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix) {
-                    return f32::from(item_b.size.height);
-                }
-            }
+        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix)
+            && let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix)
+        {
+            return f32::from(item_b.size.height);
         }
         self.vlayout.borrow().height_of(block_ix)
     }
@@ -2366,7 +2405,7 @@ impl MarkdownEditor {
         block_ix: usize,
         block: &MarkdownBlock,
         active_block_ix: Option<usize>,
-        pending_probes: &mut Vec<crate::image_fast::ImageProbeKey>,
+        pending: &mut RenderPendingJobs,
         window: &Window,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
@@ -2754,28 +2793,12 @@ impl MarkdownEditor {
                     end_line
                 };
 
-                let code_lines: Vec<String> = (inner_start..inner_end)
-                    .map(|li| self.doc.buffer.line_text(li))
-                    .collect();
-                let code_refs: Vec<&str> = code_lines.iter().map(|s| s.as_str()).collect();
-                let highlights = SyntaxEngine::global().highlight_block_lines(
-                    lang.as_deref(),
-                    &code_refs,
-                    &self.theme.colors.syntax_theme,
-                );
-
-                let copy_range = code_range.clone();
-                let lang_label = lang
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("code")
-                    .to_string();
                 let doc_cursor_line = self.doc.cursor_line();
                 let show_fences = self.active_source_block == Some(block_ix)
                     || doc_cursor_line == start_line
                     || (*closed && end_line > inner_start && doc_cursor_line == end_line - 1);
 
-                // ```mermaid 围栏：非源码状态下直接渲染成图表，点击图表回到源码编辑
+                // ```mermaid 围栏：非源码状态下只从缓存读取图表，未命中时派发到后台计算池。
                 let is_mermaid = lang
                     .as_deref()
                     .is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid"));
@@ -2784,6 +2807,7 @@ impl MarkdownEditor {
                     .effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0))
                     - 48.0)
                     .max(160.0);
+                let mut mermaid_pending = false;
                 let mermaid = if is_mermaid && !show_fences {
                     let source = self.doc.buffer.slice_string(code_range.clone());
                     // 位图密度跟着「已提交」的缩放走：滚轮期间只拉伸不重栅格化，停下后才追一次。
@@ -2792,15 +2816,51 @@ impl MarkdownEditor {
                         .get(&block_ix)
                         .map(|v| v.committed_zoom.clamp(0.3, 4.0))
                         .unwrap_or(1.0);
-                    crate::mermaid::render_mermaid(
+                    match lookup_cached_mermaid(
                         &source,
                         self.theme.is_dark,
                         mermaid_max_w,
                         crate::mermaid::RASTER_SCALE * committed,
-                    )
+                    ) {
+                        MermaidCacheState::Hit(diagram) => Some(diagram),
+                        MermaidCacheState::Pending(job) => {
+                            pending.mermaid.push(job);
+                            mermaid_pending = true;
+                            None
+                        }
+                        MermaidCacheState::Failed => None,
+                    }
                 } else {
                     None
                 };
+
+                // 图表已命中或正在后台渲染图表时，不必再浪费算力高亮其底层 mermaid 源码
+                let highlights = if mermaid.is_none() && !mermaid_pending {
+                    let code_lines: Vec<String> = (inner_start..inner_end)
+                        .map(|li| self.doc.buffer.line_text(li))
+                        .collect();
+                    let code_refs: Vec<&str> = code_lines.iter().map(|s| s.as_str()).collect();
+                    match SyntaxEngine::global().lookup_or_highlight_fast(
+                        lang.as_deref(),
+                        &code_refs,
+                        &self.theme.colors.syntax_theme,
+                    ) {
+                        Ok(hl) => Some(hl),
+                        Err(job) => {
+                            pending.highlights.push(job);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let copy_range = code_range.clone();
+                let lang_label = lang
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("code")
+                    .to_string();
 
                 let mut card = div()
                     .w_full()
@@ -3140,6 +3200,18 @@ impl MarkdownEditor {
 
                 if mermaid.is_some() {
                     // 图表已渲染：不再铺逐行源码（语言/围栏与复制按钮保留在卡片头）
+                } else if mermaid_pending {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .py_5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(self.theme.colors.text_muted.gpui())
+                            .child("正在渲染 Mermaid 图表..."),
+                    );
                 } else if show_fences {
                     body = body.child(self.make_raw_line(
                         start_line,
@@ -3152,7 +3224,7 @@ impl MarkdownEditor {
                     ));
                 }
 
-                if mermaid.is_none() {
+                if mermaid.is_none() && !mermaid_pending {
                     if inner_start >= inner_end && !show_fences {
                         let placeholder = Some(SharedString::from(" "));
                         body = body.child(self.make_raw_line(
@@ -3166,7 +3238,7 @@ impl MarkdownEditor {
                         ));
                     } else {
                         for (offset, li) in (inner_start..inner_end).enumerate() {
-                            let hl = highlights.get(offset).cloned();
+                            let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
                             body = body.child(self.make_raw_line(
                                 li,
                                 mono_font.clone(),
@@ -3692,7 +3764,7 @@ impl MarkdownEditor {
             BlockKind::ImageBlock { alt, url, .. } => {
                 let line_idx = block.line_range.start;
                 let local_state =
-                    resolve_cached_local_image(self.doc.path.as_deref(), url, pending_probes);
+                    resolve_cached_local_image(self.doc.path.as_deref(), url, &mut pending.probes);
 
                 if is_active
                     || self.active_source_block == Some(block_ix)
@@ -4305,18 +4377,16 @@ impl MarkdownEditor {
             if !still_wanted {
                 return;
             }
-            // 后台栅格化：这里只预热 mermaid 的静态缓存，不碰 UI 状态。
-            let rendered = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::mermaid::render_mermaid(
-                        &source,
-                        dark,
-                        max_width,
-                        crate::mermaid::RASTER_SCALE * zoom,
-                    )
-                })
-                .await;
+            // 后台栅格化：切换到专用 CPU 计算池预热 mermaid 缓存，不占用 UI 调度器。
+            let rendered = crate::io_pool::run_compute(move || {
+                crate::mermaid::render_mermaid(
+                    &source,
+                    dark,
+                    max_width,
+                    crate::mermaid::RASTER_SCALE * zoom,
+                )
+            })
+            .await;
             if rendered.is_none() {
                 return;
             }
@@ -5176,7 +5246,7 @@ struct WindowCoverage {
 /// 靠这两个松弛量在下一帧拉宽预取区或直接贴回内容。
 fn window_coverage(
     sb: &ScrollHandle,
-    block_to_child: &[usize],
+    block_to_child: &WindowBlockMap,
     window: (usize, usize),
 ) -> WindowCoverage {
     let vp = sb.bounds();
@@ -5191,10 +5261,10 @@ fn window_coverage(
     let mut max_bot = f32::MIN;
     let mut prev_child = usize::MAX;
     for block_ix in window.0..window.1 {
-        let Some(&child_ix) = block_to_child.get(block_ix) else {
-            break;
+        let Some(child_ix) = block_to_child.get(block_ix) else {
+            continue;
         };
-        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+        if child_ix >= child_count || child_ix == prev_child {
             continue;
         }
         prev_child = child_ix;
@@ -5220,7 +5290,7 @@ fn window_coverage(
 /// 已上屏内容整体落在视口之外（整屏空白）时，把最近的块贴回视口顶部。
 fn snap_viewport_to_blocks(
     sb: &ScrollHandle,
-    block_to_child: &[usize],
+    block_to_child: &WindowBlockMap,
     window: (usize, usize),
 ) -> bool {
     let vp = sb.bounds();
@@ -5235,10 +5305,10 @@ fn snap_viewport_to_blocks(
     let mut prev_child = usize::MAX;
     let mut last_top: Option<f32> = None;
     for block_ix in window.0..window.1 {
-        let Some(&child_ix) = block_to_child.get(block_ix) else {
-            break;
+        let Some(child_ix) = block_to_child.get(block_ix) else {
+            continue;
         };
-        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+        if child_ix >= child_count || child_ix == prev_child {
             continue;
         }
         prev_child = child_ix;
@@ -5269,7 +5339,7 @@ fn snap_viewport_to_blocks(
 /// 注意：`ScrollHandle::bounds_for_item` 返回的是**内容坐标**（未叠加滚动偏移）。
 fn measure_blocks(
     sb: &ScrollHandle,
-    block_to_child: &[usize],
+    block_to_child: &WindowBlockMap,
     model: &Rc<RefCell<VirtualScrollModel>>,
     window: (usize, usize),
 ) -> bool {
@@ -5284,10 +5354,10 @@ fn measure_blocks(
     let mut changed = false;
     let mut prev_child = usize::MAX;
     for block_ix in window.0..window.1 {
-        let Some(&child_ix) = block_to_child.get(block_ix) else {
-            break;
+        let Some(child_ix) = block_to_child.get(block_ix) else {
+            continue;
         };
-        if child_ix == usize::MAX || child_ix >= child_count || child_ix == prev_child {
+        if child_ix >= child_count || child_ix == prev_child {
             continue;
         }
         prev_child = child_ix;
@@ -5302,9 +5372,6 @@ fn measure_blocks(
             changed = true;
         }
     }
-    if changed {
-        model.recompute_tops();
-    }
     changed
 }
 
@@ -5314,7 +5381,7 @@ fn apply_pending_mode_anchor(
     anchor: ModeSwitchAnchor,
     sb: &ScrollHandle,
     line_records: &[LineLayoutRecord],
-    block_to_child: &[usize],
+    block_to_child: &WindowBlockMap,
 ) -> bool {
     let vp = sb.bounds();
     let vp_top = f32::from(vp.top());
@@ -5323,10 +5390,7 @@ fn apply_pending_mode_anchor(
     let cur_y = f32::from(cur_off.y);
 
     let block_unscrolled_y = |block_ix: usize, frac: f32| -> Option<f32> {
-        let child_ix = *block_to_child.get(block_ix)?;
-        if child_ix == usize::MAX {
-            return None;
-        }
+        let child_ix = block_to_child.get(block_ix)?;
         let item_b = sb.bounds_for_item(child_ix)?;
         Some(f32::from(item_b.top()) + frac * f32::from(item_b.size.height))
     };
@@ -5436,16 +5500,55 @@ impl Render for MarkdownEditor {
         };
         self.line_records.borrow_mut().clear();
 
-        // 字数统计按节流刷新：大文档全量统计要 10ms 左右，不能每次按键都跑。
-        // 若仍在节流窗口内，安排下一帧重试，保证停止输入后状态栏很快追上。
+        // 字数统计按文档体积分层策略刷新：
+        // - 小文档（<128KB）直接节流同步计算；
+        // - 大文档（>=128KB）拷贝 O(1) Rope 快照到后台计算池异步统计，零输入卡顿。
         if self.doc.stats_are_stale() {
-            self.doc.refresh_stats_if_due(false);
-            if self.doc.stats_are_stale() {
-                cx.on_next_frame(window, |this, _window, cx| {
-                    if this.doc.stats_are_stale() {
-                        cx.notify();
-                    }
-                });
+            if self.doc.should_compute_stats_async() {
+                if let Some((rev, rope)) = self.doc.prepare_async_stats()
+                    && self.stats_in_flight_rev != Some(rev)
+                {
+                    self.stats_in_flight_rev = Some(rev);
+                    cx.spawn(async move |this, cx| {
+                        Timer::after(Duration::from_millis(120)).await;
+                        let still_latest = this
+                            .read_with(cx, |this, _| this.doc.edit_revision == rev)
+                            .unwrap_or(false);
+                        if !still_latest {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.stats_in_flight_rev == Some(rev) {
+                                    this.stats_in_flight_rev = None;
+                                }
+                                if this.doc.stats_are_stale() {
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                        let stats =
+                            crate::io_pool::run_compute(move || zeroview_core::compute_stats_rope(&rope))
+                                .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.stats_in_flight_rev == Some(rev) {
+                                this.stats_in_flight_rev = None;
+                            }
+                            let applied = this.doc.apply_async_stats(rev, stats);
+                            if applied || this.doc.stats_are_stale() {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            } else {
+                self.doc.refresh_stats_if_due(false);
+                if self.doc.stats_are_stale() {
+                    cx.on_next_frame(window, |this, _window, cx| {
+                        if this.doc.stats_are_stale() {
+                            cx.notify();
+                        }
+                    });
+                }
             }
         }
 
@@ -5524,9 +5627,12 @@ impl Render for MarkdownEditor {
             );
         }
 
-        let mut block_to_child = vec![usize::MAX; self.doc.blocks.len()];
+        {
+            let mut btc = self.last_block_to_child.borrow_mut();
+            btc.reset(win_first, win_last.saturating_sub(win_first));
+        }
         let mut table_card_child_ix: Option<usize> = None;
-        let mut pending_probes = Vec::new();
+        let mut pending = RenderPendingJobs::default();
         for ix in win_first..win_last {
             let Some(block) = self.doc.blocks.get(ix) else {
                 break;
@@ -5544,16 +5650,19 @@ impl Render for MarkdownEditor {
                         scroll_children.push(wrap_scroll_block(estimate_w, card));
                         c_ix
                     });
-                    block_to_child[ix] = child_ix;
+                    self.last_block_to_child.borrow_mut().set(ix, child_ix);
                     continue;
                 }
             }
-            block_to_child[ix] = scroll_children.len();
-            let block_el =
-                self.render_block(ix, block, active_block, &mut pending_probes, window, cx);
+            self.last_block_to_child
+                .borrow_mut()
+                .set(ix, scroll_children.len());
+            let block_el = self.render_block(ix, block, active_block, &mut pending, window, cx);
             scroll_children.push(wrap_scroll_block(estimate_w, block_el));
         }
-        spawn_image_probes(pending_probes, cx);
+        spawn_image_probes(pending.probes, cx);
+        spawn_highlight_jobs(pending.highlights, cx);
+        spawn_mermaid_renders(pending.mermaid, cx);
         {
             // 未上屏块的高度占位 + 底部留白
             let tail = bottom_spacer_h + f32::from(bottom_pad);
@@ -5565,18 +5674,17 @@ impl Render for MarkdownEditor {
                     .into_any_element(),
             );
         }
-        *self.last_block_to_child.borrow_mut() = block_to_child;
 
         if let Some(pending) = self.pending_scroll.take() {
             match pending {
                 PendingScroll::TopOfBlock(block_ix) => {
                     // 用本帧的真实布局几何贴顶（scroll_to_top_of_item 在 prepaint 阶段生效），
                     // 上一帧的 bounds/高度估算会让跳转落点偏移。
-                    match self.last_block_to_child.borrow().get(block_ix).copied() {
-                        Some(child_ix) if child_ix != usize::MAX => {
+                    match self.last_block_to_child.borrow().get(block_ix) {
+                        Some(child_ix) => {
                             self.scroll_handle.scroll_to_top_of_item(child_ix);
                         }
-                        _ => self.scroll_block_to_top(block_ix),
+                        None => self.scroll_block_to_top(block_ix),
                     }
                 }
                 PendingScroll::EnsureBlockVisible(block_ix) => {

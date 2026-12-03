@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod document;
 pub mod html;
 pub mod instant_render;
+pub mod layout_index;
 pub mod markdown;
 pub mod math;
 pub mod outline;
@@ -11,18 +12,20 @@ pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
 pub use document::{
-    AsyncSavePayload, DiskProbeResult, DiskStamp, Document, ReloadOutcome, ViewMode,
-    format_open_error, is_cloud_provider_error, probe_external_file_change, save_rope_to_disk,
+    AsyncSavePayload, DiskProbeResult, DiskStamp, Document, ReloadOutcome,
+    STATS_ASYNC_THRESHOLD_BYTES, ViewMode, format_open_error, is_cloud_provider_error,
+    probe_external_file_change, save_rope_to_disk,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
+pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
     BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{OutlineItem, active_outline_index, extract_outline};
-pub use search::{FindMatch, FindOptions, find_matches};
-pub use stats::{DocumentStats, compute_stats};
+pub use search::{FindMatch, FindOptions, find_matches, find_matches_rope};
+pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
 pub use table_edit::{TableAlign, TableModel};
 
 #[cfg(test)]
@@ -579,5 +582,109 @@ mod tests {
         assert!(doc.disk_missing);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn binary_search_match_and_outline_navigation_match_boundaries() {
+        let matches = vec![
+            FindMatch { range: 10..14 },
+            FindMatch { range: 25..29 },
+            FindMatch { range: 50..54 },
+        ];
+        assert_eq!(search::next_match_index(&matches, 0), Some(0));
+        assert_eq!(search::next_match_index(&matches, 10), Some(0));
+        assert_eq!(search::next_match_index(&matches, 11), Some(1));
+        assert_eq!(search::next_match_index(&matches, 51), Some(0));
+
+        assert_eq!(search::prev_match_index(&matches, 0), Some(2));
+        assert_eq!(search::prev_match_index(&matches, 10), Some(2));
+        assert_eq!(search::prev_match_index(&matches, 11), Some(0));
+        assert_eq!(search::prev_match_index(&matches, 51), Some(2));
+
+        let items = vec![
+            OutlineItem {
+                block_index: 0,
+                level: 1,
+                title: "A".into(),
+                byte_offset: 10,
+                line: 1,
+            },
+            OutlineItem {
+                block_index: 2,
+                level: 2,
+                title: "B".into(),
+                byte_offset: 40,
+                line: 3,
+            },
+        ];
+        assert_eq!(active_outline_index(&items, 5), None);
+        assert_eq!(active_outline_index(&items, 10), Some(0));
+        assert_eq!(active_outline_index(&items, 39), Some(0));
+        assert_eq!(active_outline_index(&items, 40), Some(1));
+        assert_eq!(active_outline_index(&items, 200), Some(1));
+    }
+
+    #[test]
+    fn find_matches_rope_supports_literal_case_whole_word_and_regex() {
+        let rope = ropey::Rope::from_str("Alpha alpha alpha1 _alpha ALPHA\n");
+        let literal = find_matches_rope(
+            &rope,
+            &FindOptions {
+                query: "alpha".into(),
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(literal.len(), 3);
+
+        let whole_ci = find_matches_rope(
+            &rope,
+            &FindOptions {
+                query: "alpha".into(),
+                case_sensitive: false,
+                whole_word: true,
+                use_regex: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(whole_ci.len(), 3);
+
+        let regex = find_matches_rope(
+            &rope,
+            &FindOptions {
+                query: r"alpha\d+".into(),
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(regex.len(), 1);
+    }
+
+    #[test]
+    fn async_stats_ignores_stale_revision_and_applies_current() {
+        let big = "word ".repeat((STATS_ASYNC_THRESHOLD_BYTES / 5) + 16);
+        let mut doc = Document::new(1, &big, None);
+        assert!(!doc.should_compute_stats_async());
+
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text(" tail");
+        assert!(doc.should_compute_stats_async());
+        let (rev1, rope1) = doc.prepare_async_stats().expect("should prepare rev1");
+        let stats1 = compute_stats_rope(&rope1);
+
+        // 后台统计期间发生第二次编辑：旧版本号必须被拒绝
+        doc.insert_text(" more");
+        assert!(!doc.apply_async_stats(rev1, stats1));
+        assert!(doc.stats_are_stale());
+
+        let (rev2, rope2) = doc.prepare_async_stats().expect("should prepare rev2");
+        let stats2 = compute_stats_rope(&rope2);
+        assert!(doc.apply_async_stats(rev2, stats2));
+        assert!(!doc.stats_are_stale());
+        assert_eq!(doc.stats, stats2);
     }
 }

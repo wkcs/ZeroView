@@ -1,6 +1,6 @@
-use gpui::{Hsla, rgba};
+use gpui::{Context, Hsla, rgba};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,7 +8,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct SyntaxCacheKey {
     lang: Option<String>,
     theme: String,
@@ -22,6 +22,19 @@ struct SyntaxCacheEntry {
     highlights: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
 }
 
+/// 超过该行数或字节数的代码块首次未命中缓存时转交后台计算池，避免滚动或首帧掉帧。
+pub const ASYNC_HIGHLIGHT_MIN_LINES: usize = 12;
+pub const ASYNC_HIGHLIGHT_MIN_BYTES: usize = 512;
+
+/// 后台异步语法高亮任务描述，同时附带缓存键以支持单飞去重。
+#[derive(Debug, Clone)]
+pub struct HighlightJob {
+    key: SyntaxCacheKey,
+    lang: Option<String>,
+    theme: String,
+    lines: Vec<String>,
+}
+
 /// 高亮缓存上限。大文档里代码块可达上千个，超出时按插入顺序淘汰最旧的条目，
 /// 而不是整体清空——整体清空会让当前视口内所有代码块在同一帧里重新高亮。
 const HIGHLIGHT_CACHE_LIMIT: usize = 768;
@@ -31,6 +44,7 @@ pub struct SyntaxEngine {
     theme_set: ThemeSet,
     cache: Mutex<HashMap<SyntaxCacheKey, SyntaxCacheEntry>>,
     order: Mutex<VecDeque<SyntaxCacheKey>>,
+    in_flight: Mutex<HashSet<SyntaxCacheKey>>,
 }
 
 impl SyntaxEngine {
@@ -41,41 +55,48 @@ impl SyntaxEngine {
             theme_set: ThemeSet::load_defaults(),
             cache: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
+            in_flight: Mutex::new(HashSet::new()),
         })
     }
 
-    /// Highlights a block of code lines (without trailing `\n`) into `(byte_range, Hsla)` pairs,
-    /// caching repeated unchanged blocks across frames.
-    pub fn highlight_block_lines(
-        &self,
+    fn build_key(
         lang: Option<&str>,
         lines: &[&str],
         syntect_theme_name: &str,
-    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
+    ) -> SyntaxCacheKey {
         let mut hasher = DefaultHasher::new();
         let mut total_bytes = 0usize;
         for &line in lines {
             line.hash(&mut hasher);
             total_bytes += line.len();
         }
-        let key = SyntaxCacheKey {
+        SyntaxCacheKey {
             lang: lang.map(str::to_string),
             theme: syntect_theme_name.to_string(),
             code_hash: hasher.finish(),
             total_bytes,
             line_count: lines.len(),
-        };
-
-        if let Ok(guard) = self.cache.lock() {
-            if let Some(entry) = guard.get(&key) {
-                if entry.lines.len() == lines.len()
-                    && entry.lines.iter().zip(lines.iter()).all(|(a, b)| a == b)
-                {
-                    return Arc::clone(&entry.highlights);
-                }
-            }
         }
+    }
 
+    fn lookup_cached(&self, key: &SyntaxCacheKey, lines: &[&str]) -> Option<Arc<Vec<Vec<(Range<usize>, Hsla)>>>> {
+        let guard = self.cache.lock().ok()?;
+        let entry = guard.get(key)?;
+        if entry.lines.len() == lines.len()
+            && entry.lines.iter().zip(lines.iter()).all(|(a, b)| a == b)
+        {
+            Some(Arc::clone(&entry.highlights))
+        } else {
+            None
+        }
+    }
+
+    fn compute_highlights(
+        &self,
+        lang: Option<&str>,
+        lines: &[&str],
+        syntect_theme_name: &str,
+    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
         let syntax = lang
             .and_then(|l| self.syntax_set.find_syntax_by_token(l))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
@@ -115,9 +136,13 @@ impl SyntaxEngine {
             out.push(spans);
         }
 
-        let arc = Arc::new(out);
+        Arc::new(out)
+    }
+
+    fn store_cached(&self, key: SyntaxCacheKey, owned_lines: Vec<String>, arc: Arc<Vec<Vec<(Range<usize>, Hsla)>>>) {
         if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= HIGHLIGHT_CACHE_LIMIT {
+            let existed = guard.contains_key(&key);
+            if !existed {
                 if let Ok(mut order) = self.order.lock() {
                     while guard.len() >= HIGHLIGHT_CACHE_LIMIT {
                         match order.pop_front() {
@@ -131,18 +156,150 @@ impl SyntaxEngine {
                         }
                     }
                     order.push_back(key.clone());
+                } else if guard.len() >= HIGHLIGHT_CACHE_LIMIT {
+                    guard.clear();
                 }
-            } else if let Ok(mut order) = self.order.lock() {
-                order.push_back(key.clone());
             }
             guard.insert(
                 key,
                 SyntaxCacheEntry {
-                    lines: lines.iter().map(|s| (*s).to_string()).collect(),
-                    highlights: Arc::clone(&arc),
+                    lines: owned_lines,
+                    highlights: arc,
                 },
             );
         }
+    }
+
+    /// 渲染路径专用快速查询：
+    /// - 命中缓存直接返回；
+    /// - 短小代码块直接同步完成（零首帧闪烁）；
+    /// - 较大的代码块返回 `Err(HighlightJob)`，由渲染末尾统一批量派发给后台计算池。
+    pub fn lookup_or_highlight_fast(
+        &self,
+        lang: Option<&str>,
+        lines: &[&str],
+        syntect_theme_name: &str,
+    ) -> Result<Arc<Vec<Vec<(Range<usize>, Hsla)>>>, HighlightJob> {
+        let key = Self::build_key(lang, lines, syntect_theme_name);
+        if let Some(hit) = self.lookup_cached(&key, lines) {
+            return Ok(hit);
+        }
+        if lines.len() < ASYNC_HIGHLIGHT_MIN_LINES && key.total_bytes < ASYNC_HIGHLIGHT_MIN_BYTES {
+            let arc = self.compute_highlights(lang, lines, syntect_theme_name);
+            let owned = lines.iter().map(|s| (*s).to_string()).collect();
+            self.store_cached(key, owned, Arc::clone(&arc));
+            return Ok(arc);
+        }
+        Err(HighlightJob {
+            key,
+            lang: lang.map(str::to_string),
+            theme: syntect_theme_name.to_string(),
+            lines: lines.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    /// 尝试登记异步高亮任务；若相同内容已在缓存或已在后台计算中，则返回 `false`。
+    pub fn try_begin_job(&self, job: &HighlightJob) -> bool {
+        let line_refs: Vec<&str> = job.lines.iter().map(String::as_str).collect();
+        if self.lookup_cached(&job.key, &line_refs).is_some() {
+            return false;
+        }
+        let Ok(mut in_flight) = self.in_flight.lock() else {
+            return false;
+        };
+        in_flight.insert(job.key.clone())
+    }
+
+    /// 在后台计算线程中同步执行高亮任务并写入全局缓存。
+    pub fn execute_job_blocking(&self, job: HighlightJob) {
+        let line_refs: Vec<&str> = job.lines.iter().map(String::as_str).collect();
+        if self.lookup_cached(&job.key, &line_refs).is_none() {
+            let arc = self.compute_highlights(job.lang.as_deref(), &line_refs, &job.theme);
+            self.store_cached(job.key.clone(), job.lines, arc);
+        }
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.remove(&job.key);
+        }
+    }
+
+    /// 同步计算或查缓存返回一组代码行的高亮结果，供导出/后台调用使用。
+    #[allow(dead_code)]
+    pub fn highlight_block_lines(
+        &self,
+        lang: Option<&str>,
+        lines: &[&str],
+        syntect_theme_name: &str,
+    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
+        let key = Self::build_key(lang, lines, syntect_theme_name);
+        if let Some(hit) = self.lookup_cached(&key, lines) {
+            return hit;
+        }
+        let arc = self.compute_highlights(lang, lines, syntect_theme_name);
+        let owned = lines.iter().map(|s| (*s).to_string()).collect();
+        self.store_cached(key, owned, Arc::clone(&arc));
         arc
+    }
+}
+
+/// 批量去重并异步派发渲染帧收集到的未缓存大代码块高亮任务，完成后自动唤醒视图重绘。
+pub fn spawn_highlight_jobs<V: 'static>(jobs: Vec<HighlightJob>, cx: &Context<V>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let engine = SyntaxEngine::global();
+    let mut unique_jobs = Vec::new();
+    for job in jobs {
+        if engine.try_begin_job(&job) {
+            unique_jobs.push(job);
+        }
+    }
+    if unique_jobs.is_empty() {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        crate::io_pool::run_compute(move || {
+            let engine = SyntaxEngine::global();
+            for job in unique_jobs {
+                engine.execute_job_blocking(job);
+            }
+        })
+        .await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ASYNC_HIGHLIGHT_MIN_LINES, SyntaxEngine};
+
+    #[test]
+    fn small_block_highlights_synchronously_and_large_block_defers_until_executed() {
+        let engine = SyntaxEngine::global();
+        // 短代码块应直接同步返回高亮结果
+        let small = ["fn main() {", "    println!(\"hi\");", "}"];
+        assert!(
+            engine
+                .lookup_or_highlight_fast(Some("rust"), &small, "InspiredGitHub")
+                .is_ok()
+        );
+
+        // 超过阈值的大代码块首次应返回后台任务，执行后再查询必命中缓存
+        let large_owned: Vec<String> = (0..(ASYNC_HIGHLIGHT_MIN_LINES + 4))
+            .map(|i| format!("let value_{i}: usize = {i} * 2 + 1; // unique_async_test_line"))
+            .collect();
+        let large_refs: Vec<&str> = large_owned.iter().map(String::as_str).collect();
+        let job = match engine.lookup_or_highlight_fast(Some("rust"), &large_refs, "InspiredGitHub")
+        {
+            Ok(_) => panic!("未缓存的大代码块首次查询应返回异步任务"),
+            Err(job) => job,
+        };
+        assert!(engine.try_begin_job(&job));
+        assert!(!engine.try_begin_job(&job), "同内容重复登记应被单飞去重");
+        engine.execute_job_blocking(job);
+        let hit = engine
+            .lookup_or_highlight_fast(Some("rust"), &large_refs, "InspiredGitHub")
+            .expect("后台执行后应命中全局高亮缓存");
+        assert_eq!(hit.len(), large_refs.len());
     }
 }

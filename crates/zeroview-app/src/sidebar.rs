@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::actions::ToggleSidebar;
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
@@ -7,9 +5,20 @@ use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Window, div, prelude::*, px,
+    MouseDownEvent, Window, div, prelude::*, px, uniform_list,
 };
 use zeroview_workspace::{SidebarTab, can_move_entry};
+
+/// 侧边栏文件树虚拟列表的轻量行描述，避免对未上屏节点构造 GPUI 元素或克隆路径。
+#[derive(Clone, Copy)]
+enum SidebarFileRow {
+    InlineEdit {
+        depth: usize,
+        is_dir: bool,
+        id: &'static str,
+    },
+    Node(usize),
+}
 
 struct DragEntryPreview {
     name: String,
@@ -53,19 +62,6 @@ impl ZeroViewApp {
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
         let width = self.sidebar_width_clamped(window);
-
-        let (active_path, outline_items, active_outline_idx, outline_collapsed) =
-            if let Some(ed_handle) = self.active_editor() {
-                let ed = ed_handle.read(cx);
-                (
-                    ed.doc.path.clone(),
-                    ed.doc.outline.clone(),
-                    ed.doc.active_outline(),
-                    ed.outline_collapsed.clone(),
-                )
-            } else {
-                (None, Vec::new(), None, HashSet::new())
-            };
 
         let files_active = self.config.sidebar_tab == SidebarTab::Files;
         let files_fg = if files_active {
@@ -259,7 +255,6 @@ impl ZeroViewApp {
                         )
                         .into_any_element()
                 } else {
-                    let nodes = self.workspace_tree.visible_nodes.clone();
                     let root_path = self.workspace_tree.root.clone();
                     let folder_name = root_path
                         .as_ref()
@@ -268,324 +263,405 @@ impl ZeroViewApp {
                         .unwrap_or("Workspace")
                         .to_string();
 
-                    let mut list_items: Vec<AnyElement> = Vec::with_capacity(nodes.len() + 2);
+                    // 只构造轻量行描述符；真正的 GPUI 元素由 uniform_list 仅针对可视区按需生成。
+                    let nodes_len = self.workspace_tree.visible_nodes.len();
+                    let mut rows: Vec<SidebarFileRow> = Vec::with_capacity(nodes_len + 2);
                     if let Some(is_dir) = external_rename_is_dir {
-                        list_items.push(
-                            self.render_sidebar_inline_row(0, is_dir, "sb-inline-external", cx)
-                                .into_any_element(),
-                        );
+                        rows.push(SidebarFileRow::InlineEdit {
+                            depth: 0,
+                            is_dir,
+                            id: "sb-inline-external",
+                        });
                     }
                     if let (Some(root), Some(inline)) =
                         (root_path.as_ref(), self.sidebar_inline_edit.as_ref())
                     {
                         match inline {
                             SidebarInlineEdit::CreateFile { parent_dir } if parent_dir == root => {
-                                list_items.push(
-                                    self.render_sidebar_inline_row(0, false, "sb-inline-root", cx)
-                                        .into_any_element(),
-                                );
+                                rows.push(SidebarFileRow::InlineEdit {
+                                    depth: 0,
+                                    is_dir: false,
+                                    id: "sb-inline-root",
+                                });
                             }
                             SidebarInlineEdit::CreateFolder { parent_dir }
                                 if parent_dir == root =>
                             {
-                                list_items.push(
-                                    self.render_sidebar_inline_row(0, true, "sb-inline-root", cx)
-                                        .into_any_element(),
-                                );
+                                rows.push(SidebarFileRow::InlineEdit {
+                                    depth: 0,
+                                    is_dir: true,
+                                    id: "sb-inline-root",
+                                });
                             }
                             _ => {}
                         }
                     }
 
-                    let drag_bg = c.popup_bg.gpui();
-                    let drag_border = c.accent.gpui();
-                    let drag_fg = c.text_primary.gpui();
-                    let drag_accent = c.accent.gpui();
-                    let accent_soft = c.accent_soft.gpui();
-
-                    for (ix, node) in nodes.into_iter().enumerate() {
+                    for (ix, node) in self.workspace_tree.visible_nodes.iter().enumerate() {
                         let is_renaming = matches!(
                             &self.sidebar_inline_edit,
                             Some(SidebarInlineEdit::Rename { target, .. }) if target == &node.path
                         );
                         if is_renaming {
-                            list_items.push(
-                                self.render_sidebar_inline_row(
-                                    node.depth,
-                                    node.is_dir,
-                                    "sb-inline-rename",
-                                    cx,
-                                )
-                                .into_any_element(),
-                            );
+                            rows.push(SidebarFileRow::InlineEdit {
+                                depth: node.depth,
+                                is_dir: node.is_dir,
+                                id: "sb-inline-rename",
+                            });
                             continue;
                         }
-
-                        let is_dir = node.is_dir;
-                        let selected = active_path.as_ref() == Some(&node.path);
-                        let is_selected_dir =
-                            is_dir && self.selected_tree_dir.as_ref() == Some(&node.path);
-                        let is_hovered = self.hovered_tree_path.as_ref() == Some(&node.path);
-                        let indent = px((node.depth as f32) * 14.0 + 10.0);
-                        let path_click = node.path.clone();
-                        let path_hover = node.path.clone();
-                        let path_ctx = node.path.clone();
-                        let path_drag = node.path.clone();
-                        let name_drag = node.name.clone();
-                        let path_drop_check = node.path.clone();
-                        let path_drop_exec = node.path.clone();
-                        let cloud_offline = node.is_cloud_offline;
-                        let icon_col = if selected || is_selected_dir {
-                            c.accent.gpui()
-                        } else {
-                            c.text_muted.gpui()
-                        };
-
-                        let mut row = div()
-                            .id(("sb-node", ix))
-                            .w_full()
-                            .pl(indent)
-                            .pr_1p5()
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(if selected {
-                                c.border_subtle.gpui()
-                            } else if is_selected_dir {
-                                c.accent_soft.gpui().opacity(0.45)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .when(selected || is_selected_dir, |d| {
-                                d.font_weight(FontWeight::MEDIUM)
-                            })
-                            .text_color(if selected || is_selected_dir {
-                                c.text_primary.gpui()
-                            } else if cloud_offline {
-                                c.text_muted.gpui()
-                            } else {
-                                c.text_secondary.gpui()
-                            })
-                            .hover(|s| s.bg(c.border_subtle.gpui()))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    if this.hovered_tree_path.as_ref() != Some(&path_hover) {
-                                        this.hovered_tree_path = Some(path_hover.clone());
-                                        cx.notify();
-                                    }
-                                } else if this.hovered_tree_path.as_ref() == Some(&path_hover) {
-                                    this.hovered_tree_path = None;
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_tree_context_menu(
-                                        path_ctx.clone(),
-                                        is_dir,
-                                        false,
-                                        ev.position,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .on_drag(
-                                SidebarDragEntry {
-                                    path: path_drag,
-                                    name: name_drag,
-                                    is_dir,
-                                },
-                                move |drag, _, _, cx| {
-                                    let name = drag.name.clone();
-                                    let is_dir = drag.is_dir;
-                                    cx.new(|_| DragEntryPreview {
-                                        name,
-                                        is_dir,
-                                        bg: drag_bg,
-                                        border: drag_border,
-                                        fg: drag_fg,
-                                        accent: drag_accent,
-                                    })
-                                },
-                            )
-                            .when(is_dir, |d| {
-                                d.can_drop(move |val, _, _| {
-                                    val.downcast_ref::<SidebarDragEntry>().is_some_and(|e| {
-                                        can_move_entry(&e.path, e.is_dir, &path_drop_check)
-                                    })
-                                })
-                                .drag_over::<SidebarDragEntry>(move |s, _, _, _| {
-                                    s.bg(accent_soft).border_1().border_color(drag_border)
-                                })
-                                .on_drop::<SidebarDragEntry>(cx.listener(
-                                    move |this, drag: &SidebarDragEntry, _, cx| {
-                                        cx.stop_propagation();
-                                        this.move_workspace_entry(
-                                            drag.path.clone(),
-                                            drag.is_dir,
-                                            path_drop_exec.clone(),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                            })
-                            .when(!is_dir, |d| {
-                                // 文件行不是有效的投放目标：吞掉拖放事件，
-                                // 避免冒泡到列表容器被当成“移动到根目录”。
-                                d.can_drop(|val, _, _| {
-                                    val.downcast_ref::<SidebarDragEntry>().is_some()
-                                })
-                                .on_drop::<SidebarDragEntry>(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                            })
-                            .when(is_dir, |d| {
-                                d.child(ui_icon(
-                                    if node.expanded {
-                                        UiIcon::ChevronDown
-                                    } else {
-                                        UiIcon::ChevronRight
-                                    },
-                                    11.0,
-                                    c.text_muted.gpui(),
-                                ))
-                                .child(ui_icon(
-                                    if node.expanded {
-                                        UiIcon::FolderOpen
-                                    } else {
-                                        UiIcon::Folder
-                                    },
-                                    13.0,
-                                    icon_col,
-                                ))
-                            })
-                            .when(!is_dir, |d| {
-                                d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
-                                    UiIcon::FileText,
-                                    13.0,
-                                    icon_col,
-                                ))
-                            })
-                            .child(div().flex_1().min_w_0().truncate().child(node.name))
-                            .when(cloud_offline && !is_dir && !is_hovered, |d| {
-                                d.child(ui_icon(UiIcon::Cloud, 12.5, c.text_muted.gpui()))
-                            });
-
-                        if is_hovered {
-                            let path_new = node.path.clone();
-                            let path_rename = node.path.clone();
-                            let path_del = node.path.clone();
-                            let actions = div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.0))
-                                .flex_shrink_0()
-                                .when(is_dir, |d| {
-                                    d.child(self.tree_row_action_btn(
-                                        ("sb-act-new", ix),
-                                        "在此文件夹内新建文档",
-                                        UiIcon::FilePlus,
-                                        false,
-                                        cx,
-                                        move |this, window, cx| {
-                                            this.start_create_doc_in_dir(
-                                                path_new.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                })
-                                .child(self.tree_row_action_btn(
-                                    ("sb-act-ren", ix),
-                                    if is_dir {
-                                        "重命名文件夹"
-                                    } else {
-                                        "重命名文档"
-                                    },
-                                    UiIcon::Edit,
-                                    false,
-                                    cx,
-                                    move |this, window, cx| {
-                                        this.start_rename_entry(
-                                            path_rename.clone(),
-                                            is_dir,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(self.tree_row_action_btn(
-                                    ("sb-act-del", ix),
-                                    if is_dir {
-                                        "删除文件夹..."
-                                    } else {
-                                        "删除文档..."
-                                    },
-                                    UiIcon::Trash,
-                                    true,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.request_delete_entry(path_del.clone(), is_dir, cx);
-                                    },
-                                ));
-                            row = row.child(actions);
-                        }
-
-                        row = row.on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            if is_dir {
-                                this.toggle_workspace_dir(&path_click, cx);
-                            } else {
-                                if let Some(parent) = path_click.parent() {
-                                    this.selected_tree_dir = Some(parent.to_path_buf());
-                                }
-                                this.open_path(path_click.clone(), window, cx);
-                            }
-                        }));
-
-                        list_items.push(row.into_any_element());
-
-                        if is_dir {
+                        rows.push(SidebarFileRow::Node(ix));
+                        if node.is_dir {
                             match &self.sidebar_inline_edit {
                                 Some(SidebarInlineEdit::CreateFile { parent_dir })
                                     if parent_dir == &node.path =>
                                 {
-                                    list_items.push(
-                                        self.render_sidebar_inline_row(
-                                            node.depth + 1,
-                                            false,
-                                            "sb-inline-sub",
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                    );
+                                    rows.push(SidebarFileRow::InlineEdit {
+                                        depth: node.depth + 1,
+                                        is_dir: false,
+                                        id: "sb-inline-sub",
+                                    });
                                 }
                                 Some(SidebarInlineEdit::CreateFolder { parent_dir })
                                     if parent_dir == &node.path =>
                                 {
-                                    list_items.push(
-                                        self.render_sidebar_inline_row(
-                                            node.depth + 1,
-                                            true,
-                                            "sb-inline-sub",
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                    );
+                                    rows.push(SidebarFileRow::InlineEdit {
+                                        depth: node.depth + 1,
+                                        is_dir: true,
+                                        id: "sb-inline-sub",
+                                    });
                                 }
                                 _ => {}
                             }
                         }
                     }
+
+                    let row_count = rows.len();
+                    let active_path = self
+                        .active_editor()
+                        .and_then(|ed| ed.read(cx).doc.path.clone());
+                    let file_list = uniform_list(
+                        "sb-files-list",
+                        row_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let c = &this.theme.colors;
+                            let drag_bg = c.popup_bg.gpui();
+                            let drag_border = c.accent.gpui();
+                            let drag_fg = c.text_primary.gpui();
+                            let drag_accent = c.accent.gpui();
+                            let accent_soft = c.accent_soft.gpui();
+                            let row_h = ui_scale::metric(26.0);
+                            let mut items: Vec<AnyElement> =
+                                Vec::with_capacity(range.end.saturating_sub(range.start));
+
+                            for row_ix in range {
+                                let Some(row_kind) = rows.get(row_ix).copied() else {
+                                    continue;
+                                };
+                                match row_kind {
+                                    SidebarFileRow::InlineEdit { depth, is_dir, id } => {
+                                        items.push(
+                                            div()
+                                                .w_full()
+                                                .h(row_h)
+                                                .px_1()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    this.render_sidebar_inline_row(
+                                                        depth, is_dir, id, cx,
+                                                    ),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    SidebarFileRow::Node(ix) => {
+                                        let Some(node) = this.workspace_tree.visible_nodes.get(ix)
+                                        else {
+                                            continue;
+                                        };
+                                        let is_dir = node.is_dir;
+                                        let selected = active_path.as_ref() == Some(&node.path);
+                                        let is_selected_dir = is_dir
+                                            && this.selected_tree_dir.as_ref() == Some(&node.path);
+                                        let is_hovered =
+                                            this.hovered_tree_path.as_ref() == Some(&node.path);
+                                        let indent = px((node.depth as f32) * 14.0 + 10.0);
+                                        let path_click = node.path.clone();
+                                        let path_hover = node.path.clone();
+                                        let path_ctx = node.path.clone();
+                                        let path_drag = node.path.clone();
+                                        let name_drag = node.name.clone();
+                                        let path_drop_check = node.path.clone();
+                                        let path_drop_exec = node.path.clone();
+                                        let cloud_offline = node.is_cloud_offline;
+                                        let icon_col = if selected || is_selected_dir {
+                                            c.accent.gpui()
+                                        } else {
+                                            c.text_muted.gpui()
+                                        };
+
+                                        let mut row = div()
+                                            .id(("sb-node", ix))
+                                            .w_full()
+                                            .h_full()
+                                            .pl(indent)
+                                            .pr_1p5()
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .bg(if selected {
+                                                c.border_subtle.gpui()
+                                            } else if is_selected_dir {
+                                                c.accent_soft.gpui().opacity(0.45)
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(selected || is_selected_dir, |d| {
+                                                d.font_weight(FontWeight::MEDIUM)
+                                            })
+                                            .text_color(if selected || is_selected_dir {
+                                                c.text_primary.gpui()
+                                            } else if cloud_offline {
+                                                c.text_muted.gpui()
+                                            } else {
+                                                c.text_secondary.gpui()
+                                            })
+                                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    if *hovered {
+                                                        if this.hovered_tree_path.as_ref()
+                                                            != Some(&path_hover)
+                                                        {
+                                                            this.hovered_tree_path =
+                                                                Some(path_hover.clone());
+                                                            cx.notify();
+                                                        }
+                                                    } else if this.hovered_tree_path.as_ref()
+                                                        == Some(&path_hover)
+                                                    {
+                                                        this.hovered_tree_path = None;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_tree_context_menu(
+                                                            path_ctx.clone(),
+                                                            is_dir,
+                                                            false,
+                                                            ev.position,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .on_drag(
+                                                SidebarDragEntry {
+                                                    path: path_drag,
+                                                    name: name_drag,
+                                                    is_dir,
+                                                },
+                                                move |drag, _, _, cx| {
+                                                    let name = drag.name.clone();
+                                                    let is_dir = drag.is_dir;
+                                                    cx.new(|_| DragEntryPreview {
+                                                        name,
+                                                        is_dir,
+                                                        bg: drag_bg,
+                                                        border: drag_border,
+                                                        fg: drag_fg,
+                                                        accent: drag_accent,
+                                                    })
+                                                },
+                                            )
+                                            .when(is_dir, |d| {
+                                                d.can_drop(move |val, _, _| {
+                                                    val.downcast_ref::<SidebarDragEntry>()
+                                                        .is_some_and(|e| {
+                                                            can_move_entry(
+                                                                &e.path,
+                                                                e.is_dir,
+                                                                &path_drop_check,
+                                                            )
+                                                        })
+                                                })
+                                                .drag_over::<SidebarDragEntry>(move |s, _, _, _| {
+                                                    s.bg(accent_soft)
+                                                        .border_1()
+                                                        .border_color(drag_border)
+                                                })
+                                                .on_drop::<SidebarDragEntry>(cx.listener(
+                                                    move |this, drag: &SidebarDragEntry, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.move_workspace_entry(
+                                                            drag.path.clone(),
+                                                            drag.is_dir,
+                                                            path_drop_exec.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                            })
+                                            .when(!is_dir, |d| {
+                                                // 文件行不是有效的投放目标：吞掉拖放事件，
+                                                // 避免冒泡到列表容器被当成“移动到根目录”。
+                                                d.can_drop(|val, _, _| {
+                                                    val.downcast_ref::<SidebarDragEntry>().is_some()
+                                                })
+                                                .on_drop::<SidebarDragEntry>(|_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                            })
+                                            .when(is_dir, |d| {
+                                                d.child(ui_icon(
+                                                    if node.expanded {
+                                                        UiIcon::ChevronDown
+                                                    } else {
+                                                        UiIcon::ChevronRight
+                                                    },
+                                                    11.0,
+                                                    c.text_muted.gpui(),
+                                                ))
+                                                .child(ui_icon(
+                                                    if node.expanded {
+                                                        UiIcon::FolderOpen
+                                                    } else {
+                                                        UiIcon::Folder
+                                                    },
+                                                    13.0,
+                                                    icon_col,
+                                                ))
+                                            })
+                                            .when(!is_dir, |d| {
+                                                d.child(div().w(px(11.0)).flex_shrink_0()).child(
+                                                    ui_icon(UiIcon::FileText, 13.0, icon_col),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(node.name.clone()),
+                                            )
+                                            .when(cloud_offline && !is_dir && !is_hovered, |d| {
+                                                d.child(ui_icon(
+                                                    UiIcon::Cloud,
+                                                    12.5,
+                                                    c.text_muted.gpui(),
+                                                ))
+                                            });
+
+                                        if is_hovered {
+                                            let path_new = node.path.clone();
+                                            let path_rename = node.path.clone();
+                                            let path_del = node.path.clone();
+                                            let actions = div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .flex_shrink_0()
+                                                .when(is_dir, |d| {
+                                                    d.child(this.tree_row_action_btn(
+                                                        ("sb-act-new", ix),
+                                                        "在此文件夹内新建文档",
+                                                        UiIcon::FilePlus,
+                                                        false,
+                                                        cx,
+                                                        move |this, window, cx| {
+                                                            this.start_create_doc_in_dir(
+                                                                path_new.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                })
+                                                .child(this.tree_row_action_btn(
+                                                    ("sb-act-ren", ix),
+                                                    if is_dir {
+                                                        "重命名文件夹"
+                                                    } else {
+                                                        "重命名文档"
+                                                    },
+                                                    UiIcon::Edit,
+                                                    false,
+                                                    cx,
+                                                    move |this, window, cx| {
+                                                        this.start_rename_entry(
+                                                            path_rename.clone(),
+                                                            is_dir,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(this.tree_row_action_btn(
+                                                    ("sb-act-del", ix),
+                                                    if is_dir {
+                                                        "删除文件夹..."
+                                                    } else {
+                                                        "删除文档..."
+                                                    },
+                                                    UiIcon::Trash,
+                                                    true,
+                                                    cx,
+                                                    move |this, _, cx| {
+                                                        this.request_delete_entry(
+                                                            path_del.clone(),
+                                                            is_dir,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ));
+                                            row = row.child(actions);
+                                        }
+
+                                        row = row.on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if is_dir {
+                                                    this.toggle_workspace_dir(&path_click, cx);
+                                                } else {
+                                                    if let Some(parent) = path_click.parent() {
+                                                        this.selected_tree_dir =
+                                                            Some(parent.to_path_buf());
+                                                    }
+                                                    this.open_path(path_click.clone(), window, cx);
+                                                }
+                                            },
+                                        ));
+
+                                        items.push(
+                                            div()
+                                                .w_full()
+                                                .h(row_h)
+                                                .px_1()
+                                                .py(px(0.5))
+                                                .child(row)
+                                                .into_any_element(),
+                                        );
+                                    }
+                                }
+                            }
+                            items
+                        }),
+                    )
+                    .flex_1()
+                    .h_full()
+                    .py_1p5()
+                    .track_scroll(self.sidebar_files_scroll.clone());
 
                     let root_ctx = root_path.clone();
                     let root_scroll_click = root_path.clone();
@@ -609,12 +685,9 @@ impl ZeroViewApp {
                             div()
                                 .id("sb-files-scroll")
                                 .flex_1()
-                                .overflow_y_scroll()
-                                .py_1p5()
-                                .px_1()
+                                .min_h_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected_tree_dir = root_scroll_click.clone();
                                     cx.notify();
@@ -654,7 +727,7 @@ impl ZeroViewApp {
                                         }
                                     }),
                                 )
-                                .children(list_items),
+                                .child(file_list),
                         )
                         .child({
                             let footer_icon_btn = |id: &'static str,
@@ -829,7 +902,32 @@ impl ZeroViewApp {
                 }
             }
             SidebarTab::Outline => {
-                if outline_items.is_empty() {
+                // 仅在“大纲”页签激活时读取大纲与折叠集合，并只构建轻量行索引供 uniform_list 按需渲染。
+                let (rows, active_outline_idx) = if let Some(ed_handle) = self.active_editor() {
+                    let ed = ed_handle.read(cx);
+                    let outline = &ed.doc.outline;
+                    let mut rows: Vec<(usize, bool, bool)> = Vec::with_capacity(outline.len());
+                    let mut stack: Vec<(u8, bool)> = Vec::with_capacity(8);
+                    for (ix, item) in outline.iter().enumerate() {
+                        while stack.last().is_some_and(|(lvl, _)| *lvl >= item.level) {
+                            stack.pop();
+                        }
+                        let hidden = stack.iter().any(|(_, collapsed)| *collapsed);
+                        let is_collapsed = ed.outline_collapsed.contains(&item.byte_offset);
+                        if !hidden {
+                            let show_toggle = outline
+                                .get(ix + 1)
+                                .is_some_and(|next| next.level > item.level);
+                            rows.push((ix, is_collapsed, show_toggle));
+                        }
+                        stack.push((item.level, is_collapsed));
+                    }
+                    (rows, ed.doc.active_outline())
+                } else {
+                    (Vec::new(), None)
+                };
+
+                if rows.is_empty() {
                     div()
                         .flex_1()
                         .p_5()
@@ -838,123 +936,158 @@ impl ZeroViewApp {
                         .child("当前文档暂无标题")
                         .into_any_element()
                 } else {
-                    // 层级关系：紧跟其后且级别更深 -> 有子标题
-                    let has_child: Vec<bool> = (0..outline_items.len())
-                        .map(|ix| {
-                            outline_items
-                                .get(ix + 1)
-                                .is_some_and(|next| next.level > outline_items[ix].level)
-                        })
-                        .collect();
-                    // 被折叠祖先覆盖的标题不渲染，同时记录每行自身的折叠状态
-                    let mut rows: Vec<(usize, bool)> = Vec::with_capacity(outline_items.len());
-                    let mut stack: Vec<(u8, bool)> = Vec::with_capacity(8);
-                    for (ix, item) in outline_items.iter().enumerate() {
-                        while stack.last().is_some_and(|(lvl, _)| *lvl >= item.level) {
-                            stack.pop();
-                        }
-                        let hidden = stack.iter().any(|(_, collapsed)| *collapsed);
-                        let is_collapsed = outline_collapsed.contains(&item.byte_offset);
-                        if !hidden {
-                            rows.push((ix, is_collapsed));
-                        }
-                        stack.push((item.level, is_collapsed));
-                    }
+                    let row_count = rows.len();
+                    uniform_list(
+                        "sb-outline-scroll",
+                        row_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let Some(ed_handle) = this.active_editor() else {
+                                return Vec::new();
+                            };
+                            let c = &this.theme.colors;
+                            let row_h = ui_scale::metric(25.0);
+                            let accent = c.accent.gpui();
+                            let text_primary = c.text_primary.gpui();
+                            let text_secondary = c.text_secondary.gpui();
+                            let text_muted = c.text_muted.gpui();
+                            let border_subtle = c.border_subtle.gpui();
 
-                    div()
-                        .id("sb-outline-scroll")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .py_2()
-                        .px_1p5()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .children(rows.into_iter().map(move |(ix, is_collapsed)| {
-                            let item = outline_items[ix].clone();
-                            let show_toggle = has_child[ix];
-                            let active = active_outline_idx == Some(ix);
-                            let indent = px((item.level.saturating_sub(1) as f32) * 12.0 + 6.0);
-                            let byte_offset = item.byte_offset;
-                            div()
-                                .id(("sb-outline-item", ix))
-                                .w_full()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .pl(indent)
-                                .pr_2()
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(if active || item.level == 1 {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .when(active, |d| d.border_l_2().border_color(c.accent.gpui()))
-                                .text_color(if active {
-                                    c.accent.gpui()
-                                } else {
-                                    c.text_secondary.gpui()
-                                })
-                                .hover(|s| {
-                                    s.bg(c.border_subtle.gpui())
-                                        .text_color(c.text_primary.gpui())
-                                })
-                                .child(
+                            // 先只克隆可视窗口内（约 20~40 条）标题字段，避免整份大纲克隆。
+                            let visible_slice: Vec<(usize, bool, bool, u8, usize, String)> = {
+                                let ed = ed_handle.read(cx);
+                                range
+                                    .filter_map(|row_ix| {
+                                        let &(ix, is_collapsed, show_toggle) = rows.get(row_ix)?;
+                                        let item = ed.doc.outline.get(ix)?;
+                                        Some((
+                                            ix,
+                                            is_collapsed,
+                                            show_toggle,
+                                            item.level,
+                                            item.byte_offset,
+                                            item.title.clone(),
+                                        ))
+                                    })
+                                    .collect()
+                            };
+
+                            visible_slice
+                                .into_iter()
+                                .map(|(ix, is_collapsed, show_toggle, level, byte_offset, title)| {
+                                    let active = active_outline_idx == Some(ix);
+                                    let indent =
+                                        px((level.saturating_sub(1) as f32) * 12.0 + 6.0);
                                     div()
-                                        .id(("sb-outline-toggle", ix))
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(3.0))
-                                        .when(show_toggle, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(c.border_subtle.gpui()))
-                                        })
-                                        .child(if show_toggle {
-                                            ui_icon(
-                                                if is_collapsed {
-                                                    UiIcon::ChevronRight
+                                        .w_full()
+                                        .h(row_h)
+                                        .px_1p5()
+                                        .py(px(0.5))
+                                        .child(
+                                            div()
+                                                .id(("sb-outline-item", ix))
+                                                .w_full()
+                                                .h_full()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .pl(indent)
+                                                .pr_2()
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(if active || level == 1 {
+                                                    FontWeight::MEDIUM
                                                 } else {
-                                                    UiIcon::ChevronDown
-                                                },
-                                                11.0,
-                                                c.text_muted.gpui(),
-                                            )
-                                            .into_any_element()
-                                        } else {
-                                            div().into_any_element()
-                                        })
-                                        .when(show_toggle, |d| {
-                                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(ed) = this.active_editor() {
-                                                    ed.update(cx, |e, cx| {
-                                                        e.toggle_outline_collapsed(byte_offset);
-                                                        cx.notify();
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            }))
-                                        }),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(item.title))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(ed) = this.active_editor() {
-                                        ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
-                                        this.focus_active_editor(window, cx);
-                                        cx.notify();
-                                    }
-                                }))
-                        }))
-                        .into_any_element()
+                                                    FontWeight::NORMAL
+                                                })
+                                                .when(active, |d| {
+                                                    d.border_l_2().border_color(accent)
+                                                })
+                                                .text_color(if active {
+                                                    accent
+                                                } else {
+                                                    text_secondary
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(border_subtle).text_color(text_primary)
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(("sb-outline-toggle", ix))
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(3.0))
+                                                        .when(show_toggle, |d| {
+                                                            d.cursor_pointer().hover(move |s| {
+                                                                s.bg(border_subtle)
+                                                            })
+                                                        })
+                                                        .child(if show_toggle {
+                                                            ui_icon(
+                                                                if is_collapsed {
+                                                                    UiIcon::ChevronRight
+                                                                } else {
+                                                                    UiIcon::ChevronDown
+                                                                },
+                                                                11.0,
+                                                                text_muted,
+                                                            )
+                                                            .into_any_element()
+                                                        } else {
+                                                            div().into_any_element()
+                                                        })
+                                                        .when(show_toggle, |d| {
+                                                            d.on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if let Some(ed) =
+                                                                        this.active_editor()
+                                                                    {
+                                                                        ed.update(cx, |e, cx| {
+                                                                            e.toggle_outline_collapsed(
+                                                                                byte_offset,
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(ed) = this.active_editor() {
+                                                            ed.update(cx, |e, cx| {
+                                                                e.jump_to_byte(byte_offset, cx)
+                                                            });
+                                                            this.focus_active_editor(window, cx);
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .h_full()
+                    .py_2()
+                    .track_scroll(self.sidebar_outline_scroll.clone())
+                    .into_any_element()
                 }
             }
         };
