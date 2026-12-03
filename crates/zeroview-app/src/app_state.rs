@@ -25,7 +25,7 @@ use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
     pandoc_available,
 };
-use zeroview_theme::{Theme, find_theme};
+use zeroview_theme::{Theme, all_themes, builtin_themes};
 use zeroview_workspace::{
     AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree, collect_markdown_files_bounded,
     create_folder, create_markdown_file, delete_entry, is_markdown_file, is_remote_filesystem,
@@ -232,8 +232,10 @@ pub struct ZeroViewApp {
     pub font_picker: Option<FontPickTarget>,
     /// 字体选择器的搜索过滤输入。
     pub font_filter_input: Entity<SimpleTextInput>,
-    /// 系统已安装字族，按字典序排序去重，供字体选择器过滤。
+    /// 系统已安装字族，按字典序排序去重，供字体选择器过滤（启动后后台异步填充，零首帧阻塞）。
     pub font_families: Vec<String>,
+    /// 已缓存的内置+自定义主题列表（启动先用内置主题零 I/O 渲染，后台异步加载自定义主题目录）。
+    pub available_themes: Vec<Theme>,
     pub active_popover: Option<ActivePopover>,
     pub top_menu_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub toast: Option<ToastNotice>,
@@ -260,17 +262,24 @@ pub struct ZeroViewApp {
 
 impl ZeroViewApp {
     pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // 后台静默预热语法高亮引擎与 Mermaid 系统字体库，避免首次打开带代码块/图表的文档掉帧。
-        cx.background_executor()
-            .spawn(async move {
+        // 后台计算池静默预热语法高亮引擎与 Mermaid 系统字体库，避免首次打开带代码块/图表的文档掉帧。
+        cx.spawn(async move |_, _| {
+            run_compute(|| {
                 let _ = crate::syntax::SyntaxEngine::global();
                 crate::mermaid::warmup_font_db();
             })
-            .detach();
+            .await;
+        })
+        .detach();
 
         let config = AppConfig::load();
-        let custom_dir = AppConfig::custom_themes_dir();
-        let theme = find_theme(&config.theme_id, Some(&custom_dir));
+        // 启动首帧先零磁盘 I/O 使用内置主题，避免自定义主题目录扫描阻塞首屏；随后后台异步合并自定义主题。
+        let available_themes = builtin_themes();
+        let theme = available_themes
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(&config.theme_id))
+            .cloned()
+            .unwrap_or_else(|| available_themes[0].clone());
 
         let find_input = cx.new(|cx| {
             let mut inp = SimpleTextInput::new("Find in document...", cx);
@@ -297,12 +306,26 @@ impl ZeroViewApp {
             inp.apply_theme(&theme);
             inp
         });
-        // 系统字体列表在启动时取一次：字体选择器每帧过滤都复用这份数据。
-        // 以 `.` 开头的是平台内部隐藏字族（如 .SystemUIFont），不适合展示给用户。
-        let mut font_families = cx.text_system().all_font_names();
-        font_families.retain(|name| !name.is_empty() && !name.starts_with('.'));
-        font_families.sort_by_key(|name| name.to_lowercase());
-        font_families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        // 系统字体枚举推迟到后台计算线程完成，避免启动首帧被数百种系统字体扫描拖慢。
+        let text_system_bg = cx.text_system().clone();
+        cx.spawn(async move |this, cx| {
+            let families = run_compute(move || {
+                let mut names = text_system_bg.all_font_names();
+                names.retain(|name| !name.is_empty() && !name.starts_with('.'));
+                names.sort_by_key(|name| name.to_lowercase());
+                names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                names
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.font_families = families;
+                if this.show_preferences {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        let font_families = Vec::new();
 
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
             SimpleInputEvent::Changed(_) => this.refresh_find(cx),
@@ -393,6 +416,7 @@ impl ZeroViewApp {
             font_picker: None,
             font_filter_input,
             font_families,
+            available_themes,
             active_popover: None,
             top_menu_bounds: Rc::new(RefCell::new(Vec::new())),
             toast: None,
@@ -413,6 +437,7 @@ impl ZeroViewApp {
         };
 
         app.start_watcher_event_loop(watcher_ev_rx, cx);
+        app.refresh_themes_async(cx);
 
         if has_initial_args {
             app.handle_initial_paths_async(initial_paths, window, cx);
@@ -1657,9 +1682,44 @@ impl ZeroViewApp {
         cx.notify();
     }
 
-    pub fn apply_theme_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// 后台异步扫描自定义主题目录并刷新内存缓存，绝不阻塞 UI 渲染或启动首帧。
+    pub fn refresh_themes_async(&mut self, cx: &mut Context<Self>) {
         let custom_dir = AppConfig::custom_themes_dir();
-        let theme = find_theme(id, Some(&custom_dir));
+        cx.spawn(async move |this, cx| {
+            let themes = run_blocking_io(move || all_themes(Some(&custom_dir))).await;
+            let _ = this.update(cx, |this, cx| {
+                this.available_themes = themes;
+                // 若用户配置指向自定义主题，后台加载完成后立即生效
+                if !this.theme.id.eq_ignore_ascii_case(&this.config.theme_id)
+                    && let Some(matched) = this
+                        .available_themes
+                        .iter()
+                        .find(|t| t.id.eq_ignore_ascii_case(&this.config.theme_id))
+                        .cloned()
+                {
+                    this.theme = matched;
+                    this.sync_config_to_tabs(cx);
+                    return;
+                }
+                if matches!(
+                    this.active_popover,
+                    Some(ActivePopover::Themes | ActivePopover::TopMenu(TopMenuKind::Theme))
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_theme_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let theme = self
+            .available_themes
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(id))
+            .cloned()
+            .or_else(|| self.available_themes.first().cloned())
+            .unwrap_or_else(|| builtin_themes().into_iter().next().unwrap());
         self.theme = theme.clone();
         self.config.theme_id = theme.id.clone();
         self.sync_config_to_tabs(cx);
@@ -1744,7 +1804,14 @@ impl ZeroViewApp {
         if self.active_popover.as_ref() == Some(&target) {
             self.active_popover = None;
         } else {
+            let needs_theme_refresh = matches!(
+                target,
+                ActivePopover::Themes | ActivePopover::TopMenu(TopMenuKind::Theme)
+            );
             self.active_popover = Some(target);
+            if needs_theme_refresh {
+                self.refresh_themes_async(cx);
+            }
         }
         cx.notify();
     }
@@ -2890,6 +2957,48 @@ impl ZeroViewApp {
             return;
         };
         let rep = self.replace_input.read(cx).text().to_string();
+        let doc_bytes = ed.read(cx).doc.buffer.len_bytes();
+        if !self.find_matches.is_empty() {
+            let matches_snapshot = self.find_matches.clone();
+            let replaced = ed.update(cx, |e, cx| {
+                let res = e.doc.replace_current_in_matches(&matches_snapshot, &rep);
+                if res.is_some() {
+                    cx.notify();
+                }
+                res
+            });
+            if let Some((removed_ix, delta)) = replaced {
+                if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
+                    self.refresh_find(cx);
+                    return;
+                }
+                // 大文档原地更新剩余匹配区间偏移量，零主线程全文搜索并瞬间跳到下一处匹配。
+                let mut updated = self.find_matches.clone();
+                if removed_ix < updated.len() {
+                    updated.remove(removed_ix);
+                    if delta != 0 {
+                        for m in &mut updated[removed_ix..] {
+                            m.range.start = (m.range.start as isize + delta).max(0) as usize;
+                            m.range.end = (m.range.end as isize + delta).max(0) as usize;
+                        }
+                    }
+                }
+                self.find_matches = updated.clone();
+                let idx = ed.update(cx, |e, cx| {
+                    let idx = e.doc.jump_next_match(&updated);
+                    e.find_matches = updated;
+                    e.active_find_idx = idx;
+                    if idx.is_some() {
+                        e.scroll_to_cursor();
+                    }
+                    cx.notify();
+                    idx
+                });
+                self.current_match_idx = idx;
+                cx.notify();
+                return;
+            }
+        }
         let opts = self.find_options.clone();
         ed.update(cx, |e, cx| {
             e.doc.replace_current_match(&opts, &rep);

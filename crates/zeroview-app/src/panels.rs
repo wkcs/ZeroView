@@ -14,7 +14,6 @@ use gpui::{
 use gpui::WindowControlArea;
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
-use zeroview_theme::all_themes;
 use zeroview_workspace::{AppConfig, SidebarTab};
 
 impl ZeroViewApp {
@@ -822,8 +821,6 @@ impl ZeroViewApp {
                     position,
                 }) => Some(self.render_tab_context_popover(tab_index, path, position, cx)),
                 Some(ActivePopover::Themes) => {
-                    let custom_dir = AppConfig::custom_themes_dir();
-                    let themes = all_themes(Some(&custom_dir));
                     Some(
                         div()
                             .id("theme-popover")
@@ -861,7 +858,7 @@ impl ZeroViewApp {
                             .children({
                                 let mut group: Option<bool> = None;
                                 let mut rows: Vec<AnyElement> = Vec::new();
-                                for (ix, t) in themes.into_iter().enumerate() {
+                                for (ix, t) in self.available_themes.iter().enumerate() {
                                     if group != Some(t.is_dark) {
                                         group = Some(t.is_dark);
                                         rows.push(
@@ -903,7 +900,7 @@ impl ZeroViewApp {
                                                 this.apply_theme_by_id(&tid, cx);
                                                 this.active_popover = None;
                                             }))
-                                            .child(t.name)
+                                            .child(t.name.clone())
                                             .when(is_cur, |d| {
                                                 d.child(ui_icon(
                                                     UiIcon::Check,
@@ -2011,15 +2008,13 @@ impl ZeroViewApp {
                 )),
             TopMenuKind::Theme => {
                 let c = &self.theme.colors;
-                let custom_dir = AppConfig::custom_themes_dir();
-                let themes = all_themes(Some(&custom_dir));
                 self.popup_menu_box("tm-theme-box", 210.0)
                     .max_h(px(420.0))
                     .overflow_y_scroll()
                     .children({
                         let mut group: Option<bool> = None;
                         let mut rows: Vec<AnyElement> = Vec::new();
-                        for (ix, t) in themes.into_iter().enumerate() {
+                        for (ix, t) in self.available_themes.iter().enumerate() {
                             if group != Some(t.is_dark) {
                                 group = Some(t.is_dark);
                                 rows.push(
@@ -2074,7 +2069,7 @@ impl ZeroViewApp {
                                                     c.text_secondary.gpui()
                                                 },
                                             ))
-                                            .child(t.name),
+                                            .child(t.name.clone()),
                                     )
                                     .when(is_cur, |d| {
                                         d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))

@@ -739,4 +739,49 @@ mod tests {
         assert!(doc.undo());
         assert!(doc.buffer.text().starts_with("foo bar foo baz\n"));
     }
+
+    #[test]
+    fn incremental_formatting_and_in_place_match_replace_work() {
+        let mut doc = Document::new(1, "# Head\n\n- [ ] task item\n\nhello world hello\n", None);
+        // 切换任务复选框走增量解析
+        let task_ix = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::ListItem { task: Some(_), .. }))
+            .unwrap();
+        assert!(doc.toggle_task_block(task_ix));
+        assert!(doc.last_block_edit.is_some());
+        assert!(doc.buffer.text().contains("- [x] task item"));
+
+        // 选中 "world" 加粗并再取消加粗，均走增量解析
+        let w_pos = doc.buffer.text().find("world").unwrap();
+        doc.selection = Selection::new(w_pos, w_pos + 5);
+        doc.toggle_inline_wrap("**");
+        assert!(doc.last_block_edit.is_some());
+        assert!(doc.buffer.text().contains("**world**"));
+        doc.toggle_inline_wrap("**");
+        assert!(!doc.buffer.text().contains("**world**"));
+
+        // 插入链接走增量解析
+        doc.insert_link();
+        assert!(doc.last_block_edit.is_some());
+        assert!(doc.buffer.text().contains("[world](https://)"));
+
+        // 基于已有匹配列表原地单处替换
+        let opts = FindOptions {
+            query: "hello".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: false,
+        };
+        let matches = doc.find_all(&opts).unwrap();
+        assert_eq!(matches.len(), 2);
+        doc.selection = Selection::new(matches[0].range.start, matches[0].range.end);
+        let (idx, delta) = doc
+            .replace_current_in_matches(&matches, "greetings")
+            .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(delta, "greetings".len() as isize - "hello".len() as isize);
+        assert!(doc.buffer.text().contains("greetings"));
+    }
 }

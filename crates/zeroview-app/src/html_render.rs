@@ -179,6 +179,7 @@ pub fn render_inline_markup_text(
 pub struct HtmlRenderer<'a> {
     theme: &'a Theme,
     body_font: Font,
+    italic_body_font: Font,
     mono_font: Font,
     text_system: Arc<TextSystem>,
     base_sz: f32,
@@ -257,11 +258,14 @@ impl<'a> HtmlRenderer<'a> {
                 });
             }
         });
+        let text_system = cx.text_system().clone();
+        let italic_body_font = crate::fonts::italic_font(&text_system, &body_font);
         let mut renderer = Self {
             theme,
             body_font,
+            italic_body_font,
             mono_font,
-            text_system: cx.text_system().clone(),
+            text_system,
             base_sz,
             line_height_mult,
             content_w: content_w.max(160.0),
@@ -301,8 +305,13 @@ impl<'a> HtmlRenderer<'a> {
         (self.block_ix << 12) ^ self.seq
     }
 
-    /// 由给定字体推导斜体字体（原字族没有斜体字面时自动换成带斜体的字族）。
+    /// 由给定字体推导斜体字体（原字族没有斜体字面时自动换成带斜体的字族），优先复用已缓存斜体正文字体。
     fn italic_of(&self, font: &Font) -> Font {
+        if font.family == self.body_font.family {
+            let mut f = self.italic_body_font.clone();
+            f.weight = font.weight;
+            return f;
+        }
         crate::fonts::italic_font(&self.text_system, font)
     }
 
@@ -2295,10 +2304,23 @@ fn open_badge_target(href: &str, doc_dir: Option<&Path>, cx: &mut App) {
     }
     if let Some(dir) = doc_dir {
         let candidate = dir.join(href.trim_start_matches("./"));
-        if candidate.exists() {
-            let _ = open_path_with_default(&candidate);
-            return;
-        }
+        let href_owned = href.to_string();
+        cx.spawn(async move |cx| {
+            let opened = crate::io_pool::run_blocking_io(move || {
+                if candidate.exists() {
+                    let _ = open_path_with_default(&candidate);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await;
+            if !opened {
+                let _ = cx.update(|app| app.open_url(&href_owned));
+            }
+        })
+        .detach();
+        return;
     }
     cx.open_url(href);
 }

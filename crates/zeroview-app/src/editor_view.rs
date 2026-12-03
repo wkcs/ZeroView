@@ -1228,22 +1228,46 @@ impl MarkdownEditor {
         }
         if let Some(rest) = target.strip_prefix("file://") {
             let path = PathBuf::from(percent_decode(rest));
-            if path.exists() {
-                cx.emit(EditorEvent::OpenExternalFile(path));
-                return;
-            }
+            let fallback_url = target.to_string();
+            cx.spawn(async move |this, cx| {
+                let exists = crate::io_pool::run_blocking_io(move || path.exists().then_some(path))
+                    .await;
+                let _ = this.update(cx, |_, cx| {
+                    if let Some(existing) = exists {
+                        cx.emit(EditorEvent::OpenExternalFile(existing));
+                    } else {
+                        cx.open_url(&fallback_url);
+                    }
+                });
+            })
+            .detach();
+            return;
         }
         if has_url_scheme(target) {
             cx.open_url(target);
             return;
         }
-        // 相对/绝对路径：去掉 `#锚点` 后相对当前文档目录解析
+        // 相对/绝对路径：去掉 `#锚点` 后放后台 I/O 池相对当前文档目录解析，避免网络盘卡主线程。
         let path_part = target.split('#').next().unwrap_or(target);
-        if !path_part.is_empty()
-            && let Some(path) = resolve_image_path(self.doc.path.as_deref(), path_part)
-            && path.exists()
-        {
-            cx.emit(EditorEvent::OpenExternalFile(path));
+        if !path_part.is_empty() {
+            let doc_path = self.doc.path.clone();
+            let path_part_owned = path_part.to_string();
+            let fallback_url = target.to_string();
+            cx.spawn(async move |this, cx| {
+                let resolved = crate::io_pool::run_blocking_io(move || {
+                    resolve_image_path(doc_path.as_deref(), &path_part_owned)
+                        .filter(|p| p.exists())
+                })
+                .await;
+                let _ = this.update(cx, |_, cx| {
+                    if let Some(existing) = resolved {
+                        cx.emit(EditorEvent::OpenExternalFile(existing));
+                    } else {
+                        cx.open_url(&fallback_url);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         cx.open_url(target);
@@ -1998,22 +2022,29 @@ impl MarkdownEditor {
         if let Some(item) = cx.read_from_clipboard() {
             for entry in item.entries() {
                 if let ClipboardEntry::Image(gpui_img) = entry {
-                    if let Ok(decoded) = image::load_from_memory(&gpui_img.bytes) {
-                        let rgba = decoded.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        if let Ok((_saved, md_ref)) = save_rgba_png(
-                            self.doc.path.as_deref(),
-                            &self.config.image_save_folder,
-                            w,
-                            h,
-                            rgba.as_raw(),
-                        ) {
-                            self.doc.insert_text(&md_ref);
-                            cx.emit(EditorEvent::Notify(format!("Image saved: {md_ref}")));
-                            self.emit_changed(cx);
-                            return;
+                    let raw_bytes = gpui_img.bytes.clone();
+                    let doc_path = self.doc.path.clone();
+                    let folder = self.config.image_save_folder.clone();
+                    cx.spawn(async move |this, cx| {
+                        let saved = crate::io_pool::run_blocking_io(move || {
+                            let decoded = image::load_from_memory(&raw_bytes).ok()?;
+                            let rgba = decoded.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            save_rgba_png(doc_path.as_deref(), &folder, w, h, rgba.as_raw())
+                                .ok()
+                                .map(|(_, md_ref)| md_ref)
+                        })
+                        .await;
+                        if let Some(md_ref) = saved {
+                            let _ = this.update(cx, |this, cx| {
+                                this.doc.insert_text(&md_ref);
+                                cx.emit(EditorEvent::Notify(format!("Image saved: {md_ref}")));
+                                this.emit_changed(cx);
+                            });
                         }
-                    }
+                    })
+                    .detach();
+                    return;
                 }
             }
             if let Some(text) = item.text() {
@@ -2023,20 +2054,30 @@ impl MarkdownEditor {
             }
         }
 
-        // 2. Fallback to arboard for OS native RGBA image paste (e.g. Windows/macOS screenshots)
+        // 2. Fallback to arboard for OS native RGBA image paste (主线程读取剪贴板，后台编码写盘)
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(img_data) = cb.get_image() {
-                if let Ok((_saved, md_ref)) = save_rgba_png(
-                    self.doc.path.as_deref(),
-                    &self.config.image_save_folder,
-                    img_data.width as u32,
-                    img_data.height as u32,
-                    &img_data.bytes,
-                ) {
-                    self.doc.insert_text(&md_ref);
-                    cx.emit(EditorEvent::Notify(format!("Screenshot saved: {md_ref}")));
-                    self.emit_changed(cx);
-                }
+                let w = img_data.width as u32;
+                let h = img_data.height as u32;
+                let rgba_bytes = img_data.bytes.into_owned();
+                let doc_path = self.doc.path.clone();
+                let folder = self.config.image_save_folder.clone();
+                cx.spawn(async move |this, cx| {
+                    let saved = crate::io_pool::run_blocking_io(move || {
+                        save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes)
+                            .ok()
+                            .map(|(_, md_ref)| md_ref)
+                    })
+                    .await;
+                    if let Some(md_ref) = saved {
+                        let _ = this.update(cx, |this, cx| {
+                            this.doc.insert_text(&md_ref);
+                            cx.emit(EditorEvent::Notify(format!("Screenshot saved: {md_ref}")));
+                            this.emit_changed(cx);
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -2309,19 +2350,52 @@ impl MarkdownEditor {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        let mut image_paths = Vec::new();
         for p in paths.paths() {
             if is_image_path(p) {
-                if let Ok((_saved, md_ref)) =
-                    import_image_file(p, self.doc.path.as_deref(), &self.config.image_save_folder)
-                {
-                    self.doc.insert_text(&format!("{md_ref}\n"));
-                    cx.emit(EditorEvent::Notify(format!("Inserted image: {md_ref}")));
-                    self.emit_changed(cx);
-                }
+                image_paths.push(p.clone());
             } else {
                 cx.emit(EditorEvent::OpenExternalFile(p.clone()));
             }
         }
+        if image_paths.is_empty() {
+            return;
+        }
+        let doc_path = self.doc.path.clone();
+        let folder = self.config.image_save_folder.clone();
+        cx.spawn(async move |this, cx| {
+            let imported = crate::io_pool::run_blocking_io(move || {
+                let mut refs = Vec::new();
+                for p in image_paths {
+                    if let Ok((_saved, md_ref)) =
+                        import_image_file(&p, doc_path.as_deref(), &folder)
+                    {
+                        refs.push(md_ref);
+                    }
+                }
+                refs
+            })
+            .await;
+            if imported.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut snippet = String::new();
+                for md_ref in &imported {
+                    snippet.push_str(md_ref);
+                    snippet.push('\n');
+                }
+                this.doc.insert_text(&snippet);
+                let msg = if imported.len() == 1 {
+                    format!("Inserted image: {}", imported[0])
+                } else {
+                    format!("Inserted {} images", imported.len())
+                };
+                cx.emit(EditorEvent::Notify(msg));
+                this.emit_changed(cx);
+            });
+        })
+        .detach();
     }
 
     // --- Rendering helpers ---

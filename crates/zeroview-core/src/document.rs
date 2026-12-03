@@ -143,6 +143,17 @@ pub struct DiskStamp {
     pub len: u64,
 }
 
+/// 后台线程预解析完成的磁盘内容快照，回主线程只需 O(1) 字段交换即可完成无卡顿重载。
+#[derive(Debug, Clone)]
+pub struct ParsedDiskSnapshot {
+    pub buffer: TextBuffer,
+    pub blocks: Vec<MarkdownBlock>,
+    pub outline: Vec<OutlineItem>,
+    pub stats: DocumentStats,
+    pub saved_len: usize,
+    pub saved_hash: u64,
+}
+
 /// 后台外部变更探测的结果，供主线程无阻塞合并进 `Document`。
 #[derive(Debug, Clone)]
 pub enum DiskProbeResult {
@@ -150,7 +161,7 @@ pub enum DiskProbeResult {
     Missing,
     Changed {
         stamp: DiskStamp,
-        normalized_text: String,
+        snapshot: Box<ParsedDiskSnapshot>,
     },
 }
 
@@ -170,7 +181,8 @@ fn disk_stamp(path: &Path) -> Option<DiskStamp> {
     })
 }
 
-/// 在后台 I/O 线程中执行外部文件变更探测：仅当时间戳或大小变化时才读取并解码正文。
+/// 在后台 I/O 线程中执行外部文件变更探测与预解析：
+/// 仅当时间戳或大小变化时才读取、解码并在后台完成块/大纲/统计构建，避免重载大文件阻塞主线程。
 pub fn probe_external_file_change(
     path: &Path,
     known_stamp: Option<DiskStamp>,
@@ -186,14 +198,31 @@ pub fn probe_external_file_change(
         return DiskProbeResult::Unchanged;
     };
     let decoded = decode_markdown_bytes(&bytes);
-    let normalized_text = if decoded.contains('\r') {
-        decoded.replace("\r\n", "\n")
+    let normalized = if decoded.contains('\r') {
+        Cow::Owned(decoded.replace("\r\n", "\n"))
     } else {
-        decoded
+        Cow::Borrowed(decoded.as_str())
+    };
+    let buffer = TextBuffer::from_str(normalized.as_ref());
+    let blocks = parse_blocks(&buffer);
+    let outline = extract_outline(&blocks);
+    let stats = compute_stats_buffer(&buffer);
+    let saved_len = buffer.len_bytes();
+    let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
+        content_hash(&buffer)
+    } else {
+        0
     };
     DiskProbeResult::Changed {
         stamp,
-        normalized_text,
+        snapshot: Box::new(ParsedDiskSnapshot {
+            buffer,
+            blocks,
+            outline,
+            stats,
+            saved_len,
+            saved_hash,
+        }),
     }
 }
 
@@ -218,20 +247,35 @@ pub fn save_rope_to_disk(path: &Path, rope: &ropey::Rope) -> std::io::Result<Dis
     }))
 }
 
-/// 逐 chunk 对比 Rope 与目标字符串，无需将 Rope 物化为完整 `String`。
-fn rope_equals_str(rope: &ropey::Rope, target: &str) -> bool {
-    if rope.len_bytes() != target.len() {
+/// 逐 chunk 对比两份 Rope 内容是否完全一致，无需构造整份 `String`。
+fn rope_equals_rope(a: &ropey::Rope, b: &ropey::Rope) -> bool {
+    if a.len_bytes() != b.len_bytes() {
         return false;
     }
-    let mut rest = target.as_bytes();
-    for chunk in rope.chunks() {
-        let cb = chunk.as_bytes();
-        if rest.len() < cb.len() || &rest[..cb.len()] != cb {
+    let mut a_chunks = a.chunks();
+    let mut b_chunks = b.chunks();
+    let mut a_cur: &[u8] = &[];
+    let mut b_cur: &[u8] = &[];
+    loop {
+        if a_cur.is_empty() {
+            match a_chunks.next() {
+                Some(s) => a_cur = s.as_bytes(),
+                None => return b_cur.is_empty() && b_chunks.next().is_none(),
+            }
+        }
+        if b_cur.is_empty() {
+            match b_chunks.next() {
+                Some(s) => b_cur = s.as_bytes(),
+                None => return false,
+            }
+        }
+        let n = a_cur.len().min(b_cur.len());
+        if a_cur[..n] != b_cur[..n] {
             return false;
         }
-        rest = &rest[cb.len()..];
+        a_cur = &a_cur[n..];
+        b_cur = &b_cur[n..];
     }
-    rest.is_empty()
 }
 
 /// 外部修改检测的结果。
@@ -420,15 +464,12 @@ impl Document {
                 ReloadOutcome::Unchanged
             }
             DiskProbeResult::Unchanged => ReloadOutcome::Unchanged,
-            DiskProbeResult::Changed {
-                stamp,
-                normalized_text,
-            } => {
+            DiskProbeResult::Changed { stamp, snapshot } => {
                 let was_missing = self.disk_missing;
                 // 先记下读取前的版本：若读取期间文件又被改写，下一轮仍能检测到。
                 self.disk_stamp = Some(stamp);
                 self.disk_missing = false;
-                if rope_equals_str(self.buffer.rope(), &normalized_text) {
+                if rope_equals_rope(self.buffer.rope(), snapshot.buffer.rope()) {
                     self.mark_saved();
                     return if was_missing {
                         ReloadOutcome::Restored
@@ -440,7 +481,7 @@ impl Document {
                     self.dirty = true;
                     return ReloadOutcome::Conflict;
                 }
-                self.replace_with_disk_content(&normalized_text);
+                self.replace_with_disk_snapshot(*snapshot);
                 ReloadOutcome::Reloaded
             }
         }
@@ -456,16 +497,25 @@ impl Document {
         self.apply_disk_probe(probe)
     }
 
-    /// 用磁盘内容整体替换文档：尽可能保住光标位置，撤销历史随旧缓冲一起丢弃。
-    fn replace_with_disk_content(&mut self, text: &str) {
+    /// 用后台已预解析的磁盘快照 O(1) 替换当前文档：零主线程重解析，尽可能保住光标位置。
+    fn replace_with_disk_snapshot(&mut self, snapshot: ParsedDiskSnapshot) {
         let cursor = self.selection.head;
-        self.buffer = TextBuffer::from_str(text);
+        self.buffer = snapshot.buffer;
         let clamped = self.buffer.clamp_byte_to_char_boundary(cursor);
         self.selection = Selection::collapsed(clamped);
         self.selection_reversed = false;
-        self.mark_saved();
-        self.reparse();
-        self.refresh_stats_if_due(true);
+        self.blocks = snapshot.blocks;
+        self.outline = snapshot.outline;
+        self.stats = snapshot.stats;
+        self.stats_stale = false;
+        self.stats_at = Some(Instant::now());
+        self.saved_len = snapshot.saved_len;
+        self.saved_hash = snapshot.saved_hash;
+        self.local_dirty = false;
+        self.disk_missing = false;
+        self.dirty = false;
+        self.last_block_edit = None;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
     }
 
     /// 记录当前内容为已保存状态（写完盘或刚打开文件时调用）。
@@ -927,6 +977,18 @@ impl Document {
         self.insert_text("\n");
     }
 
+    /// 替换指定范围并设置精确的目标选区，统一走增量重解析，避免大文档格式化操作退化为全量解析。
+    fn replace_range_with_selection(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        next_selection: Selection,
+    ) {
+        self.replace_range(range, new_text, CoalesceKind::None);
+        self.selection = next_selection;
+        self.selection_reversed = self.selection.head < self.selection.anchor;
+    }
+
     /// Toggles `[ ]` <-> `[x]` at the task list item block index.
     pub fn toggle_task_block(&mut self, block_index: usize) -> bool {
         let Some(block) = self.blocks.get(block_index).cloned() else {
@@ -940,11 +1002,7 @@ impl Document {
         {
             let replacement = if checked { "[ ]" } else { "[x]" };
             let saved_sel = self.selection.clone();
-            self.buffer
-                .apply_edit(cb_range, replacement, saved_sel.clone(), CoalesceKind::None);
-            self.selection = saved_sel;
-            self.mark_modified();
-            self.reparse();
+            self.replace_range_with_selection(cb_range, replacement, saved_sel);
             true
         } else {
             false
@@ -958,12 +1016,7 @@ impl Document {
         if range.is_empty() {
             let pos = range.start;
             let insert = format!("{marker}{marker}");
-            let saved = self.selection.clone();
-            self.buffer
-                .apply_edit(pos..pos, &insert, saved, CoalesceKind::None);
-            self.selection = Selection::collapsed(pos + mlen);
-            self.mark_modified();
-            self.reparse();
+            self.replace_range_with_selection(pos..pos, &insert, Selection::collapsed(pos + mlen));
             return;
         }
 
@@ -972,15 +1025,11 @@ impl Document {
         {
             let inner = selected[mlen..selected.len() - mlen].to_string();
             let new_end = range.start + inner.len();
-            self.buffer.apply_edit(
+            self.replace_range_with_selection(
                 range.clone(),
                 &inner,
-                self.selection.clone(),
-                CoalesceKind::None,
+                Selection::new(range.start, new_end),
             );
-            self.selection = Selection::new(range.start, new_end);
-            self.mark_modified();
-            self.reparse();
             return;
         }
 
@@ -992,15 +1041,11 @@ impl Document {
                 let outer = (range.start - mlen)..(range.end + mlen);
                 let new_start = range.start - mlen;
                 let new_end = new_start + selected.len();
-                self.buffer.apply_edit(
+                self.replace_range_with_selection(
                     outer,
                     &selected,
-                    self.selection.clone(),
-                    CoalesceKind::None,
+                    Selection::new(new_start, new_end),
                 );
-                self.selection = Selection::new(new_start, new_end);
-                self.mark_modified();
-                self.reparse();
                 return;
             }
         }
@@ -1008,11 +1053,7 @@ impl Document {
         let wrapped = format!("{marker}{selected}{marker}");
         let new_start = range.start + mlen;
         let new_end = new_start + selected.len();
-        self.buffer
-            .apply_edit(range, &wrapped, self.selection.clone(), CoalesceKind::None);
-        self.selection = Selection::new(new_start, new_end);
-        self.mark_modified();
-        self.reparse();
+        self.replace_range_with_selection(range, &wrapped, Selection::new(new_start, new_end));
     }
 
     pub fn insert_link(&mut self) {
@@ -1026,11 +1067,7 @@ impl Document {
         let snippet = format!("[{label}](https://)");
         let url_start = range.start + label.len() + 3;
         let url_end = url_start + "https://".len();
-        self.buffer
-            .apply_edit(range, &snippet, self.selection.clone(), CoalesceKind::None);
-        self.selection = Selection::new(url_start, url_end);
-        self.mark_modified();
-        self.reparse();
+        self.replace_range_with_selection(range, &snippet, Selection::new(url_start, url_end));
     }
 
     /// Sets current line heading level (`0` = paragraph, `1..=6` = H1..H6).
@@ -1127,21 +1164,41 @@ impl Document {
         Some(idx)
     }
 
+    /// 基于已有排序匹配列表 O(log M) 替换当前或下一处匹配，彻底避免大文档单次替换重新全文检索。
+    /// 返回 `Some((被替换项下标, 字节长度变化量))` 供调用方原地平移剩余匹配区间。
+    pub fn replace_current_in_matches(
+        &mut self,
+        matches: &[FindMatch],
+        replacement: &str,
+    ) -> Option<(usize, isize)> {
+        if matches.is_empty() {
+            return None;
+        }
+        let cur = self.selection.range();
+        let idx = match matches.binary_search_by_key(&cur.start, |m| m.range.start) {
+            Ok(i) if matches[i].range == cur => i,
+            _ => next_match_index(matches, cur.end)?,
+        };
+        let target = matches[idx].range.clone();
+        if target.end > self.buffer.len_bytes() {
+            return None;
+        }
+        let normalized_len = if replacement.contains('\r') {
+            replacement.replace("\r\n", "\n").len()
+        } else {
+            replacement.len()
+        };
+        let delta = normalized_len as isize - target.len() as isize;
+        self.replace_range(target, replacement, CoalesceKind::None);
+        Some((idx, delta))
+    }
+
     pub fn replace_current_match(&mut self, options: &FindOptions, replacement: &str) -> bool {
         let Ok(matches) = self.find_all(options) else {
             return false;
         };
-        let cur = self.selection.range();
-        if let Some(m) = matches.iter().find(|m| m.range == cur) {
-            self.replace_range(m.range.clone(), replacement, CoalesceKind::None);
-            true
-        } else if self.jump_next_match(&matches).is_some() {
-            let new_cur = self.selection.range();
-            self.replace_range(new_cur, replacement, CoalesceKind::None);
-            true
-        } else {
-            false
-        }
+        self.replace_current_in_matches(&matches, replacement)
+            .is_some()
     }
 
     pub fn replace_all_matches(&mut self, options: &FindOptions, replacement: &str) -> usize {
