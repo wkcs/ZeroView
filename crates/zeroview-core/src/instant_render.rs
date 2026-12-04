@@ -522,3 +522,57 @@ fn compute_style_for_slice(
     }
     style
 }
+
+/// 按给定的缓冲字节覆盖区间集合（如 IME 组合区间或搜索命中区间）精确细分 `StyledRun`。
+/// 仅对 `display_range.len() == buffer_range.len()` 的 1:1 映射 Run 做切分；
+/// 对长度发生变化的替换型 Run（如行内公式 Unicode 替换）保持整体不变。
+pub fn split_styled_runs(runs: &[StyledRun], overlay_ranges: &[Range<usize>]) -> Vec<StyledRun> {
+    if overlay_ranges.is_empty() || runs.is_empty() {
+        return runs.to_vec();
+    }
+    let mut out = Vec::with_capacity(runs.len() + overlay_ranges.len() * 2);
+    let mut cuts: Vec<usize> = Vec::new();
+    for run in runs {
+        let buf_len = run.buffer_range.len();
+        let disp_len = run.display_range.len();
+        if buf_len == 0 || disp_len == 0 || buf_len != disp_len {
+            out.push(run.clone());
+            continue;
+        }
+        cuts.clear();
+        cuts.push(run.buffer_range.start);
+        cuts.push(run.buffer_range.end);
+        for ov in overlay_ranges {
+            if ov.is_empty() {
+                continue;
+            }
+            if ov.start > run.buffer_range.start && ov.start < run.buffer_range.end {
+                cuts.push(ov.start);
+            }
+            if ov.end > run.buffer_range.start && ov.end < run.buffer_range.end {
+                cuts.push(ov.end);
+            }
+        }
+        if cuts.len() == 2 {
+            out.push(run.clone());
+            continue;
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for win in cuts.windows(2) {
+            let b_start = win[0];
+            let b_end = win[1];
+            if b_start >= b_end {
+                continue;
+            }
+            let d_start = run.display_range.start + (b_start - run.buffer_range.start);
+            let d_end = run.display_range.start + (b_end - run.buffer_range.start);
+            out.push(StyledRun {
+                display_range: d_start..d_end,
+                buffer_range: b_start..b_end,
+                style: run.style.clone(),
+            });
+        }
+    }
+    out
+}

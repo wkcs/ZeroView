@@ -21,6 +21,7 @@ pub use document::{
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{
     DISPLAY_LINE_MAX_BYTES, InlineStyle, OffsetSegment, ProjectedLine, StyledRun,
+    split_styled_runs,
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
@@ -39,6 +40,7 @@ pub use table_edit::{TableAlign, TableModel};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
 
     #[test]
     fn instant_render_hides_and_reveals_markers_losslessly() {
@@ -1026,5 +1028,57 @@ mod tests {
         assert!(!file_doc.dirty);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi abc");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn split_styled_runs_precisely_slices_by_overlay_ranges() {
+        let line = "Hello **world** test";
+        let sel = Selection::collapsed(0);
+        let proj = ProjectedLine::project_live(line, 100, 0, false, &sel, false, 0, true, true);
+        // 原始 runs: "Hello " (100..106), "world" (108..113, bold), " test" (115..120)
+        // 用跨越第 1 个和第 2 个 run 的 overlay [102..111] 切分
+        let split = split_styled_runs(&proj.runs, &[102..111]);
+        let slices: Vec<(Range<usize>, &str, bool)> = split
+            .iter()
+            .map(|r| {
+                (
+                    r.buffer_range.clone(),
+                    &proj.display_text[r.display_range.clone()],
+                    r.style.bold,
+                )
+            })
+            .collect();
+        assert_eq!(
+            slices,
+            vec![
+                (100..102, "He", false),
+                (102..106, "llo ", false),
+                (108..111, "wor", true),
+                (111..113, "ld", true),
+                (115..120, " test", false),
+            ]
+        );
+        for r in &split {
+            assert_eq!(r.display_range.len(), r.buffer_range.len());
+        }
+    }
+
+    #[test]
+    fn split_styled_runs_preserves_collapsed_math_runs() {
+        let line = "x $a^2$ y";
+        let sel = Selection::collapsed(0);
+        let proj = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
+        // overlay 落在行内公式折叠替换区间中间时，不破坏其映射
+        let split = split_styled_runs(&proj.runs, &[3..5]);
+        assert!(split.iter().any(|r| r.style.math));
+
+        // 对字节长度确实发生变化的替换型公式（`\pi` 3 字节 -> `π` 2 字节），保持整体不切分
+        let pi_line = r"x $\pi$ y";
+        let pi_proj = ProjectedLine::project_live(pi_line, 0, 0, false, &sel, false, 0, true, true);
+        let pi_split = split_styled_runs(&pi_proj.runs, &[4..5]);
+        let math_runs: Vec<&StyledRun> = pi_split.iter().filter(|r| r.style.math).collect();
+        assert_eq!(math_runs.len(), 1);
+        assert_eq!(math_runs[0].buffer_range, 3..6);
+        assert_eq!(math_runs[0].display_range.len(), "π".len());
     }
 }
