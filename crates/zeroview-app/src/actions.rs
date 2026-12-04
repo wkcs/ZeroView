@@ -154,12 +154,9 @@ pub enum ShortcutHint {
     Paste,
     SelectAll,
     Find,
-    #[allow(dead_code)] // Task 6/7 接入后移除
     FindNext,
-    #[allow(dead_code)] // Task 6/7 接入后移除
     FindPrev,
     Replace,
-    #[allow(dead_code)] // Task 6/7 接入后移除
     GlobalSearch,
     QuickOpen,
     LineStart,

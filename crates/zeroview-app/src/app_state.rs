@@ -11,7 +11,8 @@ use gpui::Action;
 use gpui::{
     AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
     Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, Subscription, Timer, UniformListScrollHandle, Window, div, prelude::*, px,
+    ScrollStrategy, SharedString, Subscription, Timer, UniformListScrollHandle, Window, div,
+    prelude::*, px,
 };
 use std::cell::Cell;
 #[cfg(not(target_os = "macos"))]
@@ -20,10 +21,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use zeroview_core::search::{next_match_index, prev_match_index};
 use zeroview_core::{
-    Document, FindMatch, FindOptions, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult,
-    ViewMode, find_matches_rope, format_open_error, parse_disk_snapshot_bytes,
-    probe_external_file_change, read_disk_bytes_with_stamp, replace_all_in_rope, save_rope_to_disk,
+    Document, FindMatch, FindOptions, QuickOpenCandidate, ReloadOutcome,
+    STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode, find_matches_rope, format_open_error,
+    parse_disk_snapshot_bytes, probe_external_file_change, rank_quick_open_paths,
+    read_disk_bytes_with_stamp, replace_all_in_rope, save_rope_to_disk, validate_find_options,
 };
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
@@ -197,6 +200,13 @@ pub struct ToastNotice {
     pub duration: Duration,
 }
 
+/// 订阅回调无法直接拿到 `Window` 时，通过轻量待聚焦标记在下一帧 `render` 中完成输入框聚焦与全选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingFocusTarget {
+    Find,
+    Replace,
+}
+
 const BUILTIN_README_MD: &str = include_str!("../../../README.md");
 
 pub struct ZeroViewApp {
@@ -238,6 +248,9 @@ pub struct ZeroViewApp {
     quick_open_generation: u64,
     /// Quick Open 在飞后台扫描取消令牌（关闭弹窗或切换工作区时协作中止 Samba 遍历）。
     quick_open_cancel: Option<CancelToken>,
+    pub quick_open_selected: usize,
+    pub quick_open_candidates: Vec<QuickOpenCandidate>,
+    pub quick_open_scroll: UniformListScrollHandle,
     pub show_find_bar: bool,
     pub show_replace_row: bool,
     pub find_input: Entity<SimpleTextInput>,
@@ -245,6 +258,7 @@ pub struct ZeroViewApp {
     pub find_options: FindOptions,
     pub find_matches: Vec<FindMatch>,
     pub current_match_idx: Option<usize>,
+    pub find_error: Option<String>,
     /// 异步全文搜索代际号，每次输入变更或清空时递增以丢弃过期后台结果。
     find_generation: u64,
     /// 防抖异步配置落盘代际号，合并连续配置变更并在专用 I/O 池写盘。
@@ -260,6 +274,7 @@ pub struct ZeroViewApp {
     pub pending_close: Option<CloseConfirm>,
     pub pending_reload: Option<ReloadConfirm>,
     pub pending_focus_editor: bool,
+    pending_focus_input: Option<PendingFocusTarget>,
     pub show_about: bool,
     pub show_preferences: bool,
     /// 偏好设置里展开的字体选择器；关闭偏好设置时一并收起。
@@ -317,17 +332,17 @@ impl ZeroViewApp {
             .unwrap_or_else(|| available_themes[0].clone());
 
         let find_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("Find in document...", cx);
+            let mut inp = SimpleTextInput::new("在当前文档中查找...", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let replace_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("Replace with...", cx);
+            let mut inp = SimpleTextInput::new("替换为...", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let quick_open_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("Quick Open file...", cx);
+            let mut inp = SimpleTextInput::new("输入文件名快速打开...", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
@@ -364,15 +379,85 @@ impl ZeroViewApp {
 
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
             SimpleInputEvent::Changed(_) => this.refresh_find(cx),
-            SimpleInputEvent::Submitted(_) => this.find_next(cx),
+            SimpleInputEvent::Submitted(text) => {
+                if *text != this.find_options.query {
+                    this.refresh_find(cx);
+                }
+                this.find_next(cx);
+            }
+            SimpleInputEvent::ShiftSubmitted(text) => {
+                if *text != this.find_options.query {
+                    this.refresh_find(cx);
+                }
+                this.find_prev(cx);
+            }
+            SimpleInputEvent::Tab if this.show_replace_row => {
+                this.pending_focus_input = Some(PendingFocusTarget::Replace);
+                cx.notify();
+            }
             _ => {}
         });
-        let s2 = cx.subscribe(&replace_input, |this, _, event, cx| {
-            if let SimpleInputEvent::Submitted(_) = event {
-                this.replace_one(cx);
+        let s2 = cx.subscribe(&replace_input, |this, _, event, cx| match event {
+            SimpleInputEvent::Submitted(_) => this.replace_one(cx),
+            SimpleInputEvent::ShiftTab => {
+                this.pending_focus_input = Some(PendingFocusTarget::Find);
+                cx.notify();
             }
+            _ => {}
         });
-        let s3 = cx.subscribe(&quick_open_input, |_, _, _, cx| {
+        let s3 = cx.subscribe(&quick_open_input, |this, _, event, cx| {
+            if !this.show_quick_open {
+                return;
+            }
+            match event {
+                SimpleInputEvent::Changed(_) => {
+                    this.quick_open_selected = 0;
+                    this.refresh_quick_open_candidates(cx);
+                    this.quick_open_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                SimpleInputEvent::MoveUp => {
+                    if let Some((next, wrapped)) = step_cyclic_selection(
+                        this.quick_open_selected,
+                        this.quick_open_candidates.len(),
+                        false,
+                    ) {
+                        this.quick_open_selected = next;
+                        let strategy = if wrapped {
+                            ScrollStrategy::Bottom
+                        } else {
+                            ScrollStrategy::Top
+                        };
+                        this.quick_open_scroll.scroll_to_item(next, strategy);
+                    }
+                }
+                SimpleInputEvent::MoveDown => {
+                    if let Some((next, wrapped)) = step_cyclic_selection(
+                        this.quick_open_selected,
+                        this.quick_open_candidates.len(),
+                        true,
+                    ) {
+                        this.quick_open_selected = next;
+                        let strategy = if wrapped {
+                            ScrollStrategy::Top
+                        } else {
+                            ScrollStrategy::Bottom
+                        };
+                        this.quick_open_scroll.scroll_to_item(next, strategy);
+                    }
+                }
+                SimpleInputEvent::Submitted(_) => {
+                    if let Some(cand) = this
+                        .quick_open_candidates
+                        .get(this.quick_open_selected)
+                        .cloned()
+                    {
+                        this.close_quick_open();
+                        this.pending_focus_editor = true;
+                        this.open_path_impl(cand.path, true, cx);
+                    }
+                }
+                _ => {}
+            }
             cx.notify();
         });
         let s4 = cx.subscribe(&sidebar_inline_input, |this, _, event, cx| {
@@ -431,6 +516,9 @@ impl ZeroViewApp {
             quick_open_indexing: false,
             quick_open_generation: 0,
             quick_open_cancel: None,
+            quick_open_selected: 0,
+            quick_open_candidates: Vec::new(),
+            quick_open_scroll: UniformListScrollHandle::new(),
             show_find_bar: false,
             show_replace_row: false,
             find_input,
@@ -438,6 +526,7 @@ impl ZeroViewApp {
             find_options: FindOptions::default(),
             find_matches: Vec::new(),
             current_match_idx: None,
+            find_error: None,
             find_generation: 0,
             config_save_generation: 0,
             show_quick_open: false,
@@ -451,6 +540,7 @@ impl ZeroViewApp {
             pending_close: None,
             pending_reload: None,
             pending_focus_editor: false,
+            pending_focus_input: None,
             show_about: false,
             show_preferences: false,
             font_picker: None,
@@ -1107,6 +1197,8 @@ impl ZeroViewApp {
         self.show_replace_row = false;
         self.find_matches.clear();
         self.current_match_idx = None;
+        self.find_error = None;
+        self.pending_focus_input = None;
     }
 
     fn push_tab(&mut self, doc: Document, is_remote: bool, cx: &mut Context<Self>) {
@@ -1117,7 +1209,7 @@ impl ZeroViewApp {
         let sub = cx.subscribe(&editor, |this, _, event, cx| match event {
             EditorEvent::DocumentChanged => {
                 if this.show_find_bar {
-                    this.refresh_find(cx);
+                    this.refresh_find_matches_only(cx);
                 }
                 cx.notify();
             }
@@ -1148,6 +1240,9 @@ impl ZeroViewApp {
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
             self.sync_watcher_targets(cx);
+            if self.show_find_bar {
+                self.refresh_find_matches_only(cx);
+            }
             // 切换到另一篇文档时立即按需检查一次外部磁盘变动。
             self.sync_active_document_async(cx);
             cx.notify();
@@ -1240,6 +1335,9 @@ impl ZeroViewApp {
             self.active_tab -= 1;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
+        }
+        if self.show_find_bar && !self.tabs.is_empty() {
+            self.refresh_find_matches_only(cx);
         }
         self.sync_watcher_targets(cx);
     }
@@ -1869,6 +1967,8 @@ impl ZeroViewApp {
         self.tree_scan_pending = false;
         self.quick_open_root = None;
         self.quick_open_files.clear();
+        self.quick_open_candidates.clear();
+        self.quick_open_selected = 0;
         self.quick_open_indexing = false;
         self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
         if let Some(cancel) = self.quick_open_cancel.take() {
@@ -3173,11 +3273,30 @@ impl ZeroViewApp {
 
     pub fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         // 空状态下没有可搜索的文档，保持空状态页不弹出查找条。
-        if self.active_editor().is_none() {
+        let Some(ed) = self.active_editor() else {
             return;
-        }
+        };
+        let selected_seed = {
+            let doc = &ed.read(cx).doc;
+            let range = doc.selection.range();
+            if !range.is_empty() && range.len() <= 256 {
+                let text = doc.buffer.slice_string(range);
+                is_valid_find_seed(&text).then_some(text)
+            } else {
+                None
+            }
+        };
         self.show_find_bar = true;
         self.show_replace_row = with_replace;
+        self.pending_focus_editor = false;
+        self.pending_focus_input = None;
+        self.find_input.update(cx, |inp, cx| {
+            if let Some(seed) = selected_seed {
+                inp.set_text_selected(seed, None, cx);
+            } else {
+                inp.select_all_text(cx);
+            }
+        });
         window.focus(&self.find_input.read(cx).focus_handle);
         self.refresh_find(cx);
         cx.notify();
@@ -3185,6 +3304,7 @@ impl ZeroViewApp {
 
     pub fn clear_find_highlights(&mut self, cx: &mut Context<Self>) {
         self.find_generation = self.find_generation.wrapping_add(1);
+        self.find_error = None;
         self.find_matches.clear();
         self.current_match_idx = None;
         if let Some(ed) = self.active_editor() {
@@ -3197,7 +3317,61 @@ impl ZeroViewApp {
         cx.notify();
     }
 
+    fn apply_find_results_on_editor(
+        &mut self,
+        ed: &Entity<MarkdownEditor>,
+        matches: Vec<FindMatch>,
+        jump_to_next: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_error = None;
+        self.find_matches = matches.clone();
+        let idx = ed.update(cx, |e, cx| {
+            e.find_matches = matches;
+            let idx = if jump_to_next {
+                next_match_index(&e.find_matches, e.doc.selection.range().end)
+            } else {
+                e.active_find_idx.filter(|&i| i < e.find_matches.len())
+            };
+            e.active_find_idx = idx;
+            if jump_to_next && let Some(ix) = idx {
+                let range = e.find_matches[ix].range.clone();
+                e.jump_to_match_range(range, cx);
+            } else {
+                cx.notify();
+            }
+            idx
+        });
+        self.current_match_idx = idx;
+        cx.notify();
+    }
+
+    fn clear_editor_find_on_error(
+        &mut self,
+        ed: &Entity<MarkdownEditor>,
+        err: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_error = Some(err);
+        self.find_matches.clear();
+        self.current_match_idx = None;
+        ed.update(cx, |e, cx| {
+            e.find_matches.clear();
+            e.active_find_idx = None;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        self.refresh_find_impl(true, cx);
+    }
+
+    fn refresh_find_matches_only(&mut self, cx: &mut Context<Self>) {
+        self.refresh_find_impl(false, cx);
+    }
+
+    fn refresh_find_impl(&mut self, jump_to_next: bool, cx: &mut Context<Self>) {
         let Some(ed) = self.active_editor() else {
             return;
         };
@@ -3207,6 +3381,7 @@ impl ZeroViewApp {
         let find_gen = self.find_generation;
 
         if self.find_options.query.is_empty() {
+            self.find_error = None;
             self.find_matches.clear();
             self.current_match_idx = None;
             ed.update(cx, |e, cx| {
@@ -3219,26 +3394,22 @@ impl ZeroViewApp {
         }
 
         let opts = self.find_options.clone();
+        if let Err(err) = validate_find_options(&opts) {
+            self.clear_editor_find_on_error(&ed, err, cx);
+            return;
+        }
+        self.find_error = None;
+
         let (doc_id, doc_rev, doc_bytes) = {
             let doc = &ed.read(cx).doc;
             (doc.id, doc.edit_revision, doc.buffer.len_bytes())
         };
 
         if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
-            let matches = ed.read(cx).doc.find_all(&opts).unwrap_or_default();
-            self.find_matches = matches.clone();
-            let idx = ed.update(cx, |e, cx| {
-                let idx = e.doc.jump_next_match(&matches);
-                e.find_matches = matches;
-                e.active_find_idx = idx;
-                if idx.is_some() {
-                    e.scroll_to_cursor();
-                }
-                cx.notify();
-                idx
-            });
-            self.current_match_idx = idx;
-            cx.notify();
+            match ed.read(cx).doc.find_all(&opts) {
+                Ok(matches) => self.apply_find_results_on_editor(&ed, matches, jump_to_next, cx),
+                Err(err) => self.clear_editor_find_on_error(&ed, err, cx),
+            }
             return;
         }
 
@@ -3258,7 +3429,7 @@ impl ZeroViewApp {
             if !still_current {
                 return;
             }
-            let matches = run_compute(move || find_matches_rope(&rope, &opts).unwrap_or_default()).await;
+            let result = run_compute(move || find_matches_rope(&rope, &opts)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.find_generation != find_gen {
                     return;
@@ -3273,67 +3444,73 @@ impl ZeroViewApp {
                 if !matches_doc {
                     return;
                 }
-                this.find_matches = matches.clone();
-                let idx = active.update(cx, |e, cx| {
-                    let idx = e.doc.jump_next_match(&matches);
-                    e.find_matches = matches;
-                    e.active_find_idx = idx;
-                    if idx.is_some() {
-                        e.scroll_to_cursor();
+                match result {
+                    Ok(matches) => {
+                        this.apply_find_results_on_editor(&active, matches, jump_to_next, cx)
                     }
-                    cx.notify();
-                    idx
-                });
-                this.current_match_idx = idx;
-                cx.notify();
+                    Err(err) => this.clear_editor_find_on_error(&active, err, cx),
+                }
             });
         })
         .detach();
     }
 
-    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+    fn jump_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let matches = self.find_matches.clone();
         let idx = ed.update(cx, |e, cx| {
-            let idx = e.doc.jump_next_match(&matches);
+            let idx = if forward {
+                next_match_index(&e.find_matches, e.doc.selection.range().end)
+            } else {
+                prev_match_index(&e.find_matches, e.doc.selection.range().start)
+            };
             e.active_find_idx = idx;
-            if idx.is_some() {
-                e.scroll_to_cursor();
+            if let Some(ix) = idx {
+                let range = e.find_matches[ix].range.clone();
+                e.jump_to_match_range(range, cx);
+            } else {
+                cx.notify();
             }
-            cx.notify();
             idx
         });
         self.current_match_idx = idx;
         cx.notify();
     }
 
+    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+        self.jump_find_match(true, cx);
+    }
+
     pub fn find_prev(&mut self, cx: &mut Context<Self>) {
-        let Some(ed) = self.active_editor() else {
-            return;
-        };
-        let matches = self.find_matches.clone();
-        let idx = ed.update(cx, |e, cx| {
-            let idx = e.doc.jump_prev_match(&matches);
-            e.active_find_idx = idx;
-            if idx.is_some() {
-                e.scroll_to_cursor();
-            }
-            cx.notify();
-            idx
-        });
-        self.current_match_idx = idx;
-        cx.notify();
+        self.jump_find_match(false, cx);
     }
 
     pub fn replace_one(&mut self, cx: &mut Context<Self>) {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let rep = self.replace_input.read(cx).text().to_string();
-        let doc_bytes = ed.read(cx).doc.buffer.len_bytes();
+        self.find_options.query = self.find_input.read(cx).text().to_string();
         let opts = self.find_options.clone();
+        if opts.query.is_empty() {
+            return;
+        }
+        if let Err(err) = validate_find_options(&opts) {
+            self.clear_editor_find_on_error(&ed, err.clone(), cx);
+            self.notify_error_toast(format!("替换失败: {err}"), cx);
+            return;
+        }
+        self.find_error = None;
+        let rep = self.replace_input.read(cx).text().to_string();
+        let (doc_bytes, is_loading_full) = {
+            let doc = &ed.read(cx).doc;
+            (doc.buffer.len_bytes(), doc.is_loading_full)
+        };
+        if is_loading_full {
+            self.notify_toast("大文件正在后台加载中，请稍候再替换", cx);
+            return;
+        }
+
         if !self.find_matches.is_empty() {
             let matches_snapshot = self.find_matches.clone();
             let replaced = ed.update(cx, |e, cx| {
@@ -3347,6 +3524,7 @@ impl ZeroViewApp {
             });
             match replaced {
                 Ok(Some((removed_ix, delta))) => {
+                    self.notify_toast("已替换 1 处匹配", cx);
                     if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
                         self.refresh_find(cx);
                         return;
@@ -3362,55 +3540,70 @@ impl ZeroViewApp {
                             }
                         }
                     }
-                    self.find_matches = updated.clone();
-                    let idx = ed.update(cx, |e, cx| {
-                        let idx = e.doc.jump_next_match(&updated);
-                        e.find_matches = updated;
-                        e.active_find_idx = idx;
-                        if idx.is_some() {
-                            e.scroll_to_cursor();
-                        }
-                        cx.notify();
-                        idx
-                    });
-                    self.current_match_idx = idx;
-                    cx.notify();
+                    self.apply_find_results_on_editor(&ed, updated, true, cx);
                     return;
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    self.clear_editor_find_on_error(&ed, err.clone(), cx);
                     self.notify_error_toast(format!("替换失败: {err}"), cx);
                     return;
                 }
             }
         }
-        ed.update(cx, |e, cx| {
-            e.doc.replace_current_match(&opts, &rep);
-            cx.notify();
+        let replaced = ed.update(cx, |e, cx| {
+            let ok = e.doc.replace_current_match(&opts, &rep);
+            if ok {
+                cx.notify();
+            }
+            ok
         });
-        self.refresh_find(cx);
+        if replaced {
+            self.notify_toast("已替换 1 处匹配", cx);
+            self.refresh_find(cx);
+        } else {
+            self.notify_toast("已替换 0 处匹配", cx);
+        }
     }
 
     pub fn replace_all(&mut self, cx: &mut Context<Self>) {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let rep = self.replace_input.read(cx).text().to_string();
+        self.find_options.query = self.find_input.read(cx).text().to_string();
         let opts = self.find_options.clone();
         if opts.query.is_empty() {
             return;
         }
-        let (doc_id, doc_rev, doc_bytes) = {
+        if let Err(err) = validate_find_options(&opts) {
+            self.clear_editor_find_on_error(&ed, err.clone(), cx);
+            self.notify_error_toast(format!("替换失败: {err}"), cx);
+            return;
+        }
+        self.find_error = None;
+        let rep = self.replace_input.read(cx).text().to_string();
+        let (doc_id, doc_rev, doc_bytes, is_loading_full) = {
             let doc = &ed.read(cx).doc;
-            (doc.id, doc.edit_revision, doc.buffer.len_bytes())
+            (
+                doc.id,
+                doc.edit_revision,
+                doc.buffer.len_bytes(),
+                doc.is_loading_full,
+            )
         };
+        if is_loading_full {
+            self.notify_toast("大文件正在后台加载中，请稍候再替换", cx);
+            return;
+        }
         if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
             let count = ed.update(cx, |e, cx| {
                 let c = e.doc.replace_all_matches(&opts, &rep);
-                cx.notify();
+                if c > 0 {
+                    cx.notify();
+                }
                 c
             });
-            self.notify_toast(format!("Replaced {count} matches"), cx);
+            self.notify_toast(format!("已替换 {count} 处匹配"), cx);
             self.refresh_find(cx);
             return;
         }
@@ -3418,8 +3611,7 @@ impl ZeroViewApp {
         // 大文档（>= 128KB）：在专用 CPU 计算池单遍 O(N) 构造替换文本，避免主线程冻结。
         let rope = ed.read(cx).doc.buffer.rope_snapshot();
         cx.spawn(async move |this, cx| {
-            let result =
-                run_compute(move || replace_all_in_rope(&rope, &opts, &rep)).await;
+            let result = run_compute(move || replace_all_in_rope(&rope, &opts, &rep)).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some((count, replaced))) => {
                     let Some(active) = this.active_editor() else {
@@ -3436,14 +3628,15 @@ impl ZeroViewApp {
                         ok
                     });
                     if applied {
-                        this.notify_toast(format!("Replaced {count} matches"), cx);
+                        this.notify_toast(format!("已替换 {count} 处匹配"), cx);
                         this.refresh_find(cx);
                     }
                 }
                 Ok(None) => {
-                    this.notify_toast("Replaced 0 matches", cx);
+                    this.notify_toast("已替换 0 处匹配", cx);
                 }
                 Err(err) => {
+                    this.find_error = Some(err.clone());
                     this.notify_error_toast(format!("替换失败: {err}"), cx);
                 }
             });
@@ -3859,12 +4052,53 @@ impl ZeroViewApp {
     fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         self.open_find(false, window, cx);
     }
+    fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.show_find_bar || !self.find_matches.is_empty() {
+            self.find_next(cx);
+        }
+    }
+    fn on_find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.show_find_bar || !self.find_matches.is_empty() {
+            self.find_prev(cx);
+        }
+    }
     fn on_replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
         self.open_find(true, window, cx);
     }
+
+    pub fn refresh_quick_open_candidates(&mut self, cx: &Context<Self>) {
+        let query = self.quick_open_input.read(cx).text().to_string();
+        let source_list: &[PathBuf] = if self.workspace_tree.root.is_some() {
+            &self.quick_open_files
+        } else {
+            &self.config.recent_files
+        };
+        self.quick_open_candidates = rank_quick_open_paths(
+            &query,
+            source_list,
+            self.workspace_tree.root.as_deref(),
+            &self.config.recent_files,
+            50,
+        );
+        if self.quick_open_candidates.is_empty() {
+            self.quick_open_selected = 0;
+        } else {
+            self.quick_open_selected = self
+                .quick_open_selected
+                .min(self.quick_open_candidates.len() - 1);
+        }
+    }
+
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_quick_open = true;
+        self.quick_open_selected = 0;
+        self.pending_focus_editor = false;
+        self.pending_focus_input = None;
         self.ensure_quick_open_index_async(cx);
+        self.refresh_quick_open_candidates(cx);
+        self.quick_open_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.quick_open_input
+            .update(cx, |inp, cx| inp.select_all_text(cx));
         window.focus(&self.quick_open_input.read(cx).focus_handle);
         cx.notify();
     }
@@ -3908,6 +4142,7 @@ impl ZeroViewApp {
                 this.quick_open_cancel = None;
                 this.quick_open_files = files;
                 this.quick_open_indexing = false;
+                this.refresh_quick_open_candidates(cx);
                 cx.notify();
             });
         })
@@ -4012,6 +4247,7 @@ impl ZeroViewApp {
             self.cancel_sidebar_inline_edit(Some(window), cx);
         } else if self.show_find_bar {
             self.show_find_bar = false;
+            self.pending_focus_input = None;
             self.clear_find_highlights(cx);
             self.focus_active_editor(window, cx);
         } else if let Some(ed) = self.active_editor() {
@@ -4043,6 +4279,20 @@ impl Render for ZeroViewApp {
         if self.pending_focus_editor {
             self.pending_focus_editor = false;
             self.focus_active_editor(window, cx);
+        }
+        if let Some(target) = self.pending_focus_input.take() {
+            match target {
+                PendingFocusTarget::Find => {
+                    self.find_input
+                        .update(cx, |inp, cx| inp.select_all_text(cx));
+                    window.focus(&self.find_input.read(cx).focus_handle);
+                }
+                PendingFocusTarget::Replace => {
+                    self.replace_input
+                        .update(cx, |inp, cx| inp.select_all_text(cx));
+                    window.focus(&self.replace_input.read(cx).focus_handle);
+                }
+            }
         }
         let sb_progress = self.step_sidebar_animation(window);
         let full_sb_w = self.sidebar_width_clamped(window);
@@ -4175,6 +4425,8 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_export_docx))
             .on_action(cx.listener(Self::on_toggle_about))
             .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
             .on_action(cx.listener(Self::on_replace))
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -4414,12 +4666,36 @@ fn stale_inline_edit_notice(
     }
 }
 
+/// 判断从编辑器选区提取的文本是否适合自动回填至查找框（非空、单行且不超过 256 字节）。
+fn is_valid_find_seed(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 256 && !text.contains(['\n', '\r'])
+}
+
+/// 列表键盘上下循环移动辅助：返回 `Some((下一索引, 是否发生边界回绕))`。
+fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    let cur = current.min(len - 1);
+    if forward {
+        if cur + 1 >= len {
+            Some((0, true))
+        } else {
+            Some((cur + 1, false))
+        }
+    } else if cur == 0 {
+        Some((len - 1, true))
+    } else {
+        Some((cur - 1, false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DeleteConfirmMode, SidebarInlineEdit, adaptive_doc_sync_interval,
-        adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
-        should_skip_auto_save, stale_inline_edit_notice,
+        adaptive_tree_reconcile_interval, delete_success_toast_for_platform, is_valid_find_seed,
+        should_skip_auto_save, stale_inline_edit_notice, step_cyclic_selection,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -4591,5 +4867,21 @@ mod tests {
             ),
             "已永久删除 demo.md"
         );
+    }
+
+    #[test]
+    fn find_seed_and_cyclic_selection_helpers_enforce_bounds() {
+        assert!(!is_valid_find_seed(""));
+        assert!(is_valid_find_seed("中文词条"));
+        assert!(!is_valid_find_seed("line1\nline2"));
+        assert!(!is_valid_find_seed("line1\rline2"));
+        assert!(is_valid_find_seed(&"a".repeat(256)));
+        assert!(!is_valid_find_seed(&"a".repeat(257)));
+
+        assert_eq!(step_cyclic_selection(0, 0, true), None);
+        assert_eq!(step_cyclic_selection(0, 3, true), Some((1, false)));
+        assert_eq!(step_cyclic_selection(2, 3, true), Some((0, true)));
+        assert_eq!(step_cyclic_selection(0, 3, false), Some((2, true)));
+        assert_eq!(step_cyclic_selection(2, 3, false), Some((1, false)));
     }
 }

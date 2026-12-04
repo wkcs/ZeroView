@@ -353,7 +353,6 @@ fn resolve_anchor_scroll_offset(
 }
 
 /// 查找跳转落点所在块的自动展开策略。
-#[allow(dead_code)] // Task 6 接入后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockRevealTarget {
     SourceBlock(usize),
@@ -362,7 +361,6 @@ enum BlockRevealTarget {
 }
 
 /// 根据行号在有序块列表中二分定位应切换为源码展示的块目标。
-#[allow(dead_code)] // Task 6 接入后移除
 fn resolve_block_reveal_target(blocks: &[MarkdownBlock], line: usize) -> BlockRevealTarget {
     let ix = blocks.partition_point(|b| b.line_range.end <= line);
     let Some(block) = blocks.get(ix).filter(|b| line >= b.line_range.start) else {
@@ -1430,7 +1428,6 @@ impl MarkdownEditor {
     }
 
     /// 查找跳转落入可折叠或可视化块（Frontmatter、HTML、Mermaid、表格）时自动切换至源码展开态。
-    #[allow(dead_code)] // Task 6 接入后移除
     pub fn reveal_block_for_offset(&mut self, offset: usize) {
         let clamped = self.doc.buffer.clamp_byte_to_char_boundary(offset);
         let line = self.doc.buffer.byte_to_line(clamped);
@@ -1456,7 +1453,6 @@ impl MarkdownEditor {
     }
 
     /// 跳转到指定缓冲区间：安全钳位至字符边界、提交 IME 组合、设置选区、展开宿主块并滚动入视口。
-    #[allow(dead_code)] // Task 6 接入后移除
     pub fn jump_to_match_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
         let s = self

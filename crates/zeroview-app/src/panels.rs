@@ -12,8 +12,9 @@ use crate::ui_scale;
 #[cfg(not(target_os = "macos"))]
 use gpui::{Action, point};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Window, anchored, div, prelude::*, px,
+    AnyElement, Context, Div, Entity, Font, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, SharedString, Stateful, StyledText, TextRun, Window, anchored,
+    div, prelude::*, px, uniform_list,
 };
 // 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
 #[cfg(target_os = "windows")]
@@ -673,6 +674,11 @@ impl ZeroViewApp {
 
     pub fn render_find_bar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
+        let showing_conflict_banner = self
+            .active_editor()
+            .is_some_and(|ed| should_show_conflict_banner(&ed.read(cx).doc));
+        let top_offset = find_bar_top_offset_px(showing_conflict_banner);
+        let has_error = self.find_error.is_some();
         let match_label = if self.find_matches.is_empty() {
             if self.find_input.read(cx).text().is_empty() {
                 "0 / 0".to_string()
@@ -686,12 +692,17 @@ impl ZeroViewApp {
                 self.find_matches.len()
             )
         };
+        let rep_toggle_tip = if self.show_replace_row {
+            "收起替换行".to_string()
+        } else {
+            format!("展开替换行 ({})", shortcut_label(ShortcutHint::Replace))
+        };
 
         div()
             .absolute()
-            .top(px(38.0))
+            .top(px(top_offset))
             .right(px(24.0))
-            .w(px(400.0))
+            .w(px(420.0))
             .p_2()
             .rounded(px(6.0))
             .bg(c.popup_bg.gpui())
@@ -709,13 +720,44 @@ impl ZeroViewApp {
                     .gap_1()
                     .child(
                         div()
+                            .id("f-rep-toggle")
+                            .w(px(20.0))
+                            .h(px(24.0))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(c.accent_soft.gpui()))
+                            .cursor_pointer()
+                            .tooltip(self.build_tooltip(rep_toggle_tip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_replace_row = !this.show_replace_row;
+                                cx.notify();
+                            }))
+                            .child(ui_icon(
+                                if self.show_replace_row {
+                                    UiIcon::ChevronDown
+                                } else {
+                                    UiIcon::ChevronRight
+                                },
+                                12.0,
+                                c.text_secondary.gpui(),
+                            )),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .px_2()
                             .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(c.editor_bg.gpui())
                             .border_1()
-                            .border_color(c.border.gpui())
+                            .border_color(if has_error {
+                                c.danger.gpui()
+                            } else {
+                                c.border.gpui()
+                            })
                             .flex()
                             .flex_row()
                             .items_center()
@@ -723,24 +765,29 @@ impl ZeroViewApp {
                             .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
                             .child(div().flex_1().min_w_0().child(self.find_input.clone())),
                     )
-                    .child(self.flag_btn(
-                        "f-case",
-                        "Aa",
-                        self.find_options.case_sensitive,
-                        cx,
-                        |o| {
-                            o.case_sensitive = !o.case_sensitive;
-                        },
-                    ))
+                    .child(
+                        self.flag_btn(
+                            "f-case",
+                            "Aa",
+                            self.find_options.case_sensitive,
+                            cx,
+                            |o| {
+                                o.case_sensitive = !o.case_sensitive;
+                            },
+                        )
+                        .tooltip(self.build_tooltip("区分大小写")),
+                    )
                     .child(
                         self.flag_btn("f-word", "\\b", self.find_options.whole_word, cx, |o| {
                             o.whole_word = !o.whole_word;
-                        }),
+                        })
+                        .tooltip(self.build_tooltip("全词匹配")),
                     )
                     .child(
                         self.flag_btn("f-regex", ".*", self.find_options.use_regex, cx, |o| {
                             o.use_regex = !o.use_regex;
-                        }),
+                        })
+                        .tooltip(self.build_tooltip("使用正则表达式")),
                     )
                     .child(
                         div()
@@ -752,20 +799,42 @@ impl ZeroViewApp {
                     .child(
                         self.icon_btn("f-prev", UiIcon::ArrowUp, 12.5, cx, |this, cx| {
                             this.find_prev(cx);
-                        }),
+                        })
+                        .tooltip(self.build_tooltip(format!(
+                            "上一个匹配 ({})",
+                            shortcut_label(ShortcutHint::FindPrev)
+                        ))),
                     )
                     .child(
                         self.icon_btn("f-next", UiIcon::ArrowDown, 12.5, cx, |this, cx| {
                             this.find_next(cx);
-                        }),
+                        })
+                        .tooltip(self.build_tooltip(format!(
+                            "下一个匹配 ({})",
+                            shortcut_label(ShortcutHint::FindNext)
+                        ))),
                     )
                     .child(
                         self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
                             this.show_find_bar = false;
+                            this.pending_focus_editor = true;
                             this.clear_find_highlights(cx);
-                        }),
+                        })
+                        .tooltip(self.build_tooltip("关闭查找栏 (Esc)")),
                     ),
             )
+            .when_some(self.find_error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(24.0))
+                        .pr_1()
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.danger.gpui())
+                        .child(err.clone()),
+                )
+            })
             .when(self.show_replace_row, |d| {
                 d.child(
                     div()
@@ -773,6 +842,7 @@ impl ZeroViewApp {
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .child(div().w(px(20.0)).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
@@ -784,12 +854,18 @@ impl ZeroViewApp {
                                 .border_color(c.border.gpui())
                                 .child(self.replace_input.clone()),
                         )
-                        .child(self.small_btn("f-rep1", "替换", cx, |this, cx| {
-                            this.replace_one(cx);
-                        }))
-                        .child(self.small_btn("f-repall", "全部", cx, |this, cx| {
-                            this.replace_all(cx);
-                        })),
+                        .child(
+                            self.small_btn("f-rep1", "替换", cx, |this, cx| {
+                                this.replace_one(cx);
+                            })
+                            .tooltip(self.build_tooltip("替换当前匹配 (Enter)")),
+                        )
+                        .child(
+                            self.small_btn("f-repall", "全部", cx, |this, cx| {
+                                this.replace_all(cx);
+                            })
+                            .tooltip(self.build_tooltip("替换全部匹配")),
+                        ),
                 )
             })
     }
@@ -1137,32 +1213,11 @@ impl ZeroViewApp {
                 None => None,
             })
             .when(self.show_quick_open, |d| {
-                let query = self.quick_open_input.read(cx).text().to_string();
-                let needle = query.trim().to_ascii_lowercase();
-                let source_list: &[std::path::PathBuf] = if self.workspace_tree.root.is_some() {
-                    &self.quick_open_files
-                } else {
-                    &self.config.recent_files
-                };
-                let mut candidates: Vec<std::path::PathBuf> = source_list
-                    .iter()
-                    .filter(|p| {
-                        if needle.is_empty() {
-                            return true;
-                        }
-                        let name_match = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&needle));
-                        name_match || p.to_string_lossy().to_ascii_lowercase().contains(&needle)
-                    })
-                    .take(15)
-                    .cloned()
-                    .collect();
-                if candidates.is_empty() && needle.is_empty() {
-                    candidates = self.config.recent_files.iter().take(10).cloned().collect();
-                }
-                let indexing_hint = self.quick_open_indexing && candidates.is_empty();
+                let candidates_len = self.quick_open_candidates.len();
+                let indexing_hint = self.quick_open_indexing && candidates_len == 0;
+                let empty_hint = !self.quick_open_indexing && candidates_len == 0;
+                let row_h = ui_scale::metric(30.0);
+                let list_h = ((candidates_len as f32) * f32::from(row_h)).min(300.0);
 
                 d.child(
                     div()
@@ -1187,8 +1242,8 @@ impl ZeroViewApp {
                         )
                         .child(
                             div()
-                                .w(px(480.0))
-                                .max_h(px(380.0))
+                                .w(px(520.0))
+                                .max_h(px(396.0))
                                 .p_3()
                                 .rounded(px(8.0))
                                 .bg(c.popup_bg.gpui())
@@ -1223,72 +1278,184 @@ impl ZeroViewApp {
                                     d.child(
                                         div()
                                             .px_2()
-                                            .py_2()
+                                            .py_3()
                                             .text_xs()
                                             .text_color(c.text_muted.gpui())
                                             .child("正在后台索引工作区文件..."),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .id("qo-list-scroll")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .children(candidates.into_iter().enumerate().map(
-                                            |(ix, p)| {
-                                                let label = p
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
-                                                    .unwrap_or("File")
-                                                    .to_string();
-                                                let sub = p.to_string_lossy().to_string();
-                                                div()
-                                                    .id(("qo-item", ix))
-                                                    .px_2()
-                                                    .py(px(5.0))
-                                                    .rounded(px(4.0))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_2()
-                                                    .text_xs()
-                                                    .hover(|s| s.bg(c.accent_soft.gpui()))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.close_quick_open();
-                                                            this.open_path(p.clone(), window, cx);
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(c.text_primary.gpui())
-                                                            .child(ui_icon(
-                                                                UiIcon::FileText,
-                                                                13.0,
-                                                                c.text_muted.gpui(),
-                                                            ))
-                                                            .child(label),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_color(c.text_muted.gpui())
-                                                            .child(sub),
-                                                    )
-                                            },
-                                        )),
-                                ),
+                                .when(empty_hint, |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_xs()
+                                            .text_color(c.text_muted.gpui())
+                                            .child("未找到匹配的文档"),
+                                    )
+                                })
+                                .when(candidates_len > 0, |d| {
+                                    d.child(
+                                        div().w_full().h(px(list_h)).min_h_0().child(
+                                            uniform_list(
+                                                "qo-list-scroll",
+                                                candidates_len,
+                                                cx.processor(
+                                                    move |this,
+                                                          range: std::ops::Range<usize>,
+                                                          window,
+                                                          cx| {
+                                                        let c = &this.theme.colors;
+                                                        let base_font = window.text_style().font();
+                                                        let accent = c.accent.gpui();
+                                                        let accent_soft = c.accent_soft.gpui();
+                                                        let hover_bg =
+                                                            c.accent_soft.gpui().opacity(0.45);
+                                                        let text_primary = c.text_primary.gpui();
+                                                        let text_muted = c.text_muted.gpui();
+
+                                                        let mut items: Vec<AnyElement> =
+                                                            Vec::with_capacity(
+                                                                range
+                                                                    .end
+                                                                    .saturating_sub(range.start),
+                                                            );
+                                                        for ix in range {
+                                                            let Some(cand) =
+                                                                this.quick_open_candidates.get(ix)
+                                                            else {
+                                                                continue;
+                                                            };
+                                                            let selected =
+                                                                ix == this.quick_open_selected;
+                                                            let cand_path = cand.path.clone();
+                                                            let name_el =
+                                                                build_highlighted_styled_text(
+                                                                    &cand.display_name,
+                                                                    &cand.name_highlights,
+                                                                    &base_font,
+                                                                    text_primary,
+                                                                    FontWeight::MEDIUM,
+                                                                    accent,
+                                                                );
+                                                            let has_dir = !cand.rel_dir.is_empty();
+                                                            let dir_el = has_dir.then(|| {
+                                                                build_highlighted_styled_text(
+                                                                    &cand.rel_dir,
+                                                                    &cand.dir_highlights,
+                                                                    &base_font,
+                                                                    text_muted,
+                                                                    FontWeight::NORMAL,
+                                                                    accent,
+                                                                )
+                                                            });
+
+                                                            items.push(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(row_h)
+                                                                    .pb(px(2.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .id(("qo-item", ix))
+                                                                            .w_full()
+                                                                            .h_full()
+                                                                            .px_2()
+                                                                            .rounded(px(4.0))
+                                                                            .border_l_2()
+                                                                            .border_color(
+                                                                                if selected {
+                                                                                    accent
+                                                                                } else {
+                                                                                    gpui::transparent_black()
+                                                                                },
+                                                                            )
+                                                                            .when(selected, |d| {
+                                                                                d.bg(accent_soft)
+                                                                            })
+                                                                            .when(!selected, |d| {
+                                                                                d.hover(move |s| {
+                                                                                    s.bg(hover_bg)
+                                                                                })
+                                                                            })
+                                                                            .flex()
+                                                                            .flex_row()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .gap_2()
+                                                                            .text_xs()
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    this.close_quick_open();
+                                                                                    this.open_path(
+                                                                                        cand_path.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                div()
+                                                                                    .min_w_0()
+                                                                                    .max_w(px(280.0))
+                                                                                    .flex()
+                                                                                    .flex_row()
+                                                                                    .items_center()
+                                                                                    .gap_1p5()
+                                                                                    .child(ui_icon(
+                                                                                        UiIcon::FileText,
+                                                                                        13.0,
+                                                                                        if selected {
+                                                                                            accent
+                                                                                        } else {
+                                                                                            text_muted
+                                                                                        },
+                                                                                    ))
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .flex_1()
+                                                                                            .min_w_0()
+                                                                                            .truncate()
+                                                                                            .child(name_el),
+                                                                                    ),
+                                                                            )
+                                                                            .when_some(dir_el, |d, el| {
+                                                                                d.child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .truncate()
+                                                                                        .text_right()
+                                                                                        .child(el),
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .into_any_element(),
+                                                            );
+                                                        }
+                                                        items
+                                                    },
+                                                ),
+                                            )
+                                            .w_full()
+                                            .h_full()
+                                            .track_scroll(self.quick_open_scroll.clone()),
+                                        ),
+                                    )
+                                })
+                                .when(self.quick_open_indexing && candidates_len > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px_2()
+                                            .text_xs()
+                                            .text_color(c.text_muted.gpui())
+                                            .child("正在后台继续索引工作区文件..."),
+                                    )
+                                }),
                         ),
                 )
             })
@@ -1910,7 +2077,7 @@ impl ZeroViewApp {
                     ))
             }
             TopMenuKind::Edit => self
-                .popup_menu_box("tm-edit-box", 218.0)
+                .popup_menu_box("tm-edit-box", 232.0)
                 .child(self.editor_menu_entry(
                     "tm-undo",
                     None,
@@ -1973,6 +2140,32 @@ impl ZeroViewApp {
                     },
                 ))
                 .child(self.menu_entry(
+                    "tm-find-next",
+                    None,
+                    "查找下一个",
+                    shortcut_label(ShortcutHint::FindNext),
+                    false,
+                    cx,
+                    |this, _, cx| {
+                        if this.show_find_bar || !this.find_matches.is_empty() {
+                            this.find_next(cx);
+                        }
+                    },
+                ))
+                .child(self.menu_entry(
+                    "tm-find-prev",
+                    None,
+                    "查找上一个",
+                    shortcut_label(ShortcutHint::FindPrev),
+                    false,
+                    cx,
+                    |this, _, cx| {
+                        if this.show_find_bar || !this.find_matches.is_empty() {
+                            this.find_prev(cx);
+                        }
+                    },
+                ))
+                .child(self.menu_entry(
                     "tm-replace",
                     Some(UiIcon::Search),
                     "替换...",
@@ -1981,6 +2174,21 @@ impl ZeroViewApp {
                     cx,
                     |this, w, cx| {
                         this.open_find(true, w, cx);
+                    },
+                ))
+                .child(self.menu_sep())
+                .child(self.menu_entry(
+                    "tm-global-search",
+                    Some(UiIcon::Search),
+                    "全局搜索...",
+                    shortcut_label(ShortcutHint::GlobalSearch),
+                    false,
+                    cx,
+                    |this, w, cx| {
+                        let fh = this.focus_handle.clone();
+                        w.defer(cx, move |window, cx| {
+                            fh.dispatch_action(&GlobalSearch, window, cx);
+                        });
                     },
                 ))
                 .child(self.menu_entry(
@@ -3396,7 +3604,7 @@ impl ZeroViewApp {
         icon_size: f32,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let c = &self.theme.colors;
         div()
             .id(id)
@@ -3420,7 +3628,7 @@ impl ZeroViewApp {
         label: &'static str,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let c = &self.theme.colors;
         div()
             .id(id)
@@ -3444,7 +3652,7 @@ impl ZeroViewApp {
         active: bool,
         cx: &Context<Self>,
         mutate: impl Fn(&mut zeroview_core::FindOptions) + 'static,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let c = &self.theme.colors;
         div()
             .id(id)
@@ -3930,6 +4138,11 @@ fn about_shortcut_groups_for_platform(
                     "查找 / 查找与替换",
                     pair(ShortcutHint::Find, ShortcutHint::Replace),
                 ),
+                (
+                    "查找下一个 / 上一个",
+                    pair(ShortcutHint::FindNext, ShortcutHint::FindPrev),
+                ),
+                ("全局搜索", k(ShortcutHint::GlobalSearch).to_string()),
                 ("快速打开", k(ShortcutHint::QuickOpen).to_string()),
                 (
                     "行首 / 行尾",
@@ -4014,6 +4227,96 @@ fn about_shortcut_groups_for_platform(
     groups
 }
 
+/// 计算查找条顶部绝对偏移：存在外部冲突横幅（36px）时自动下移避让。
+fn find_bar_top_offset_px(showing_conflict_banner: bool) -> f32 {
+    if showing_conflict_banner { 74.0 } else { 38.0 }
+}
+
+/// 按匹配字符下标集合将文本切分为 `(子串, 是否高亮)` 连续片段（安全支持 ASCII 与多字节 UTF-8 字符）。
+pub(crate) fn split_text_highlight_segments(
+    text: &str,
+    matched_char_indices: &[usize],
+) -> Vec<(String, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if matched_char_indices.is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+    let sorted_buf: Vec<usize>;
+    let sorted: &[usize] = if matched_char_indices.windows(2).all(|w| w[0] < w[1]) {
+        matched_char_indices
+    } else {
+        let mut buf = matched_char_indices.to_vec();
+        buf.sort_unstable();
+        buf.dedup();
+        sorted_buf = buf;
+        &sorted_buf
+    };
+
+    let mut segments = Vec::new();
+    let mut cur_hl = false;
+    let mut seg_start_byte = 0usize;
+    let mut m_pos = 0usize;
+
+    for (char_ix, (byte_ix, _)) in text.char_indices().enumerate() {
+        while m_pos < sorted.len() && sorted[m_pos] < char_ix {
+            m_pos += 1;
+        }
+        let is_hl = m_pos < sorted.len() && sorted[m_pos] == char_ix;
+        if byte_ix == 0 {
+            cur_hl = is_hl;
+        } else if is_hl != cur_hl {
+            segments.push((text[seg_start_byte..byte_ix].to_string(), cur_hl));
+            seg_start_byte = byte_ix;
+            cur_hl = is_hl;
+        }
+    }
+    if seg_start_byte < text.len() {
+        segments.push((text[seg_start_byte..].to_string(), cur_hl));
+    }
+    segments
+}
+
+/// 基于 `split_text_highlight_segments` 生成单行高亮 `StyledText`，保证连贯字距与单行省略号截断。
+fn build_highlighted_styled_text(
+    text: &str,
+    matched_char_indices: &[usize],
+    base_font: &Font,
+    base_color: Hsla,
+    base_weight: FontWeight,
+    highlight_color: Hsla,
+) -> StyledText {
+    let mut normal_font = base_font.clone();
+    normal_font.weight = base_weight;
+    let mut hl_font = base_font.clone();
+    hl_font.weight = FontWeight::SEMIBOLD;
+
+    let segments = split_text_highlight_segments(text, matched_char_indices);
+    let runs: Vec<TextRun> = segments
+        .into_iter()
+        .filter(|(s, _)| !s.is_empty())
+        .map(|(seg, hl)| TextRun {
+            len: seg.len(),
+            font: if hl {
+                hl_font.clone()
+            } else {
+                normal_font.clone()
+            },
+            color: if hl { highlight_color } else { base_color },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    let shared: SharedString = text.to_string().into();
+    if runs.is_empty() {
+        StyledText::new(shared)
+    } else {
+        StyledText::new(shared).with_runs(runs)
+    }
+}
+
 /// 生成标签页悬停提示文本：有磁盘路径时显示路径，外部删除或移动后追加警示说明。
 fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> String {
     path.map(|p| {
@@ -4030,7 +4333,8 @@ fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> Str
 mod tests {
     use super::{
         about_shortcut_groups_for_platform, close_confirm_copy, delete_confirm_copy_for_platform,
-        format_tab_tooltip, should_show_conflict_banner,
+        find_bar_top_offset_px, format_tab_tooltip, should_show_conflict_banner,
+        split_text_highlight_segments,
     };
     use crate::app_state::{CloseScope, DeleteConfirm, DeleteConfirmMode};
     use std::path::{Path, PathBuf};
@@ -4164,6 +4468,8 @@ mod tests {
             .collect();
         assert!(!mac_keys.iter().any(|k| k.contains("Ctrl+")));
         assert!(mac_keys.iter().any(|k| k.contains("⌘⌥F")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘G")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘⇧F")));
         assert!(mac_keys.iter().any(|k| k.contains("⌘⇧`")));
         assert!(mac_keys.iter().any(|k| k.contains("⌘M")));
         assert!(mac_keys.iter().any(|k| k.contains("⌘⌫")));
@@ -4174,6 +4480,8 @@ mod tests {
             .collect();
         assert!(!win_keys.iter().any(|k| k.contains('⌘')));
         assert!(win_keys.iter().any(|k| k.contains("Ctrl+H")));
+        assert!(win_keys.iter().any(|k| k.contains("F3")));
+        assert!(win_keys.iter().any(|k| k.contains("Ctrl+Shift+F")));
         assert!(win_keys.iter().any(|k| k.contains("Ctrl+`")));
         assert!(win_keys.iter().any(|k| k.contains("Ctrl+Y")));
         assert!(!win_groups[0].1.iter().any(|(d, _)| *d == "最小化窗口"));
@@ -4188,5 +4496,37 @@ mod tests {
         let (lbl_quit, sub_quit) = close_confirm_copy(&CloseScope::Quit, 2);
         assert_eq!(lbl_quit, "退出");
         assert!(sub_quit.starts_with("退出前有 2 个文档"));
+    }
+
+    #[test]
+    fn find_bar_top_offset_avoids_conflict_banner_overlap() {
+        assert_eq!(find_bar_top_offset_px(false), 38.0);
+        assert_eq!(find_bar_top_offset_px(true), 74.0);
+    }
+
+    #[test]
+    fn highlight_segments_split_ascii_and_cjk_matched_indices() {
+        let segs = split_text_highlight_segments("工作笔记.md", &[2, 3]);
+        assert_eq!(
+            segs,
+            vec![
+                ("工作".to_string(), false),
+                ("笔记".to_string(), true),
+                (".md".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            split_text_highlight_segments("abc", &[2, 0, 2, 99]),
+            vec![
+                ("a".to_string(), true),
+                ("b".to_string(), false),
+                ("c".to_string(), true),
+            ]
+        );
+        assert!(split_text_highlight_segments("", &[0]).is_empty());
+        assert_eq!(
+            split_text_highlight_segments("notes.md", &[]),
+            vec![("notes.md".to_string(), false)]
+        );
     }
 }

@@ -242,7 +242,6 @@ fn apply_text_replacement(
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Task 6/7 接入后移除
 pub enum SimpleInputEvent {
     Changed(String),
     Submitted(String),
@@ -307,7 +306,6 @@ impl SimpleTextInput {
     }
 
     /// 配置是否启用 `NavInput` 导航键事件转发。
-    #[allow(dead_code)] // Task 6/7 接入后移除
     pub fn with_nav_keys(mut self, enabled: bool) -> Self {
         self.emit_nav_keys = enabled;
         self
