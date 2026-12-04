@@ -6,7 +6,7 @@ use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Stateful, Window, div, prelude::*, px, uniform_list,
+    MouseDownEvent, SharedString, Stateful, Window, div, prelude::*, px, uniform_list,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -1420,7 +1420,8 @@ impl ZeroViewApp {
                                     )
                                     .into_any_element()
                                 } else {
-                                    div().child(title).into_any_element()
+                                    // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
+                                    SharedString::from(title).into_any_element()
                                 };
                                 let left_slot =
                                     div().w(px(14.0)).h(px(14.0)).flex_shrink_0().into_any_element();
@@ -1521,7 +1522,8 @@ impl ZeroViewApp {
                                         }))
                                     })
                                     .into_any_element();
-                                let title_el = div().child(title).into_any_element();
+                                // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
+                                let title_el = SharedString::from(title).into_any_element();
                                 this.render_outline_row(
                                     "sb-outline-item",
                                     ix,

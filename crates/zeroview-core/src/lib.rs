@@ -1673,4 +1673,111 @@ mod tests {
         assert_eq!(doc.outline[0].title, "架构 与 设计文档 v2");
         assert_eq!(doc.outline[1].title, "细节");
     }
+
+    #[test]
+    fn replace_current_in_matches_rejects_stale_or_invalid_ranges_and_validates_options() {
+        // 1. 过期/错位区间（内容不匹配、反向区间、越界区间、非 UTF-8 字符边界）必须返回 None 且缓冲不变
+        let original = "中文 alpha foobar foo\n";
+        let mut doc = Document::new(1, original, None);
+        let literal_opts = FindOptions {
+            query: "foo".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: false,
+        };
+        let wrong_text_matches = vec![FindMatch { range: 7..10 }]; // "alp"
+        assert_eq!(
+            doc.replace_current_in_matches(&wrong_text_matches, &literal_opts, "BAR"),
+            Ok(None)
+        );
+        assert_eq!(doc.buffer.text(), original);
+
+        let rev_range = std::ops::Range { start: 10, end: 7 };
+        assert_eq!(
+            doc.replace_current_in_matches(&[FindMatch { range: rev_range }], &literal_opts, "BAR"),
+            Ok(None)
+        );
+        assert_eq!(doc.buffer.text(), original);
+
+        assert_eq!(
+            doc.replace_current_in_matches(&[FindMatch { range: 0..999 }], &literal_opts, "BAR"),
+            Ok(None)
+        );
+        assert_eq!(doc.buffer.text(), original);
+
+        // "中" 为 3 字节 (0..3)，1..4 落在 UTF-8 字符内部，必须拒绝
+        assert_eq!(
+            doc.replace_current_in_matches(&[FindMatch { range: 1..4 }], &literal_opts, "BAR"),
+            Ok(None)
+        );
+        assert_eq!(doc.buffer.text(), original);
+
+        // 2. 区分大小写与全词边界校验：即使区间内容字面相同，不符合大小写或全词边界也必须拒绝
+        let whole_opts = FindOptions {
+            query: "foo".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+        };
+        let foobar_pos = original.find("foobar").unwrap();
+        let stale_non_word = vec![FindMatch {
+            range: foobar_pos..(foobar_pos + 3),
+        }];
+        assert_eq!(
+            doc.replace_current_in_matches(&stale_non_word, &whole_opts, "qux"),
+            Ok(None)
+        );
+        assert_eq!(doc.buffer.text(), original);
+
+        // 正常全词匹配应成功替换
+        let word_pos = original.rfind("foo").unwrap();
+        let valid_word = vec![FindMatch {
+            range: word_pos..(word_pos + 3),
+        }];
+        doc.selection = Selection::new(word_pos, word_pos + 3);
+        let res = doc
+            .replace_current_in_matches(&valid_word, &whole_opts, "qux")
+            .unwrap();
+        assert_eq!(res, Some((0, 0)));
+        assert_eq!(doc.buffer.text(), "中文 alpha foobar qux\n");
+
+        // 3. 大小写不敏感匹配校验：敏感模式拒绝 "Foo"，不敏感模式正常替换
+        let mut doc_ci = Document::new(2, "prefix Foo suffix", None);
+        let foo_range = 7..10;
+        let ci_matches = vec![FindMatch {
+            range: foo_range.clone(),
+        }];
+        doc_ci.selection = Selection::new(foo_range.start, foo_range.end);
+        assert_eq!(
+            doc_ci.replace_current_in_matches(&ci_matches, &literal_opts, "baz"),
+            Ok(None)
+        );
+        assert_eq!(doc_ci.buffer.text(), "prefix Foo suffix");
+
+        let ci_opts = FindOptions {
+            query: "foo".into(),
+            case_sensitive: false,
+            whole_word: true,
+            use_regex: false,
+        };
+        let ci_res = doc_ci
+            .replace_current_in_matches(&ci_matches, &ci_opts, "baz")
+            .unwrap();
+        assert_eq!(ci_res, Some((0, 0)));
+        assert_eq!(doc_ci.buffer.text(), "prefix baz suffix");
+
+        // 4. 正则模式传入过期区间同样拒绝改写
+        let mut doc_re = Document::new(3, "item-xx", None);
+        let re_opts = FindOptions {
+            query: r"item-\d+".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        assert_eq!(
+            doc_re.replace_current_in_matches(&[FindMatch { range: 0..7 }], &re_opts, "ok"),
+            Ok(None)
+        );
+        assert_eq!(doc_re.buffer.text(), "item-xx");
+    }
 }

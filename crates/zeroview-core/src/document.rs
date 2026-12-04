@@ -5,9 +5,8 @@ use crate::outline::{
     shift_collapsed_offsets, update_outline_incremental,
 };
 use crate::search::{
-    FindMatch, FindOptions, expand_replacement_for_match, find_matches, next_match_index,
-    prev_match_index, replace_all_with_options, try_expand_replacement_for_match,
-    validate_find_options,
+    FindMatch, FindOptions, find_matches, is_literal_match_at, next_match_index, prev_match_index,
+    replace_all_with_options, try_expand_replacement_for_match, validate_find_options,
 };
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
@@ -1842,7 +1841,7 @@ impl Document {
         replacement: &str,
     ) -> Result<Option<(usize, isize)>, String> {
         validate_find_options(options)?;
-        if self.is_loading_full || matches.is_empty() {
+        if self.is_loading_full || matches.is_empty() || options.query.is_empty() {
             return Ok(None);
         }
         let cur = self.selection.range();
@@ -1854,7 +1853,11 @@ impl Document {
             },
         };
         let target = matches[idx].range.clone();
-        if target.end > self.buffer.len_bytes() {
+        if target.start > target.end
+            || target.end > self.buffer.len_bytes()
+            || !self.buffer.is_char_boundary(target.start)
+            || !self.buffer.is_char_boundary(target.end)
+        {
             return Ok(None);
         }
         let expanded = if options.use_regex {
@@ -1874,11 +1877,28 @@ impl Document {
             {
                 local_expanded
             } else {
-                // 仅当局部窗口未精准命中（例如极罕见的全文锚点场景）时回退全文。
+                // 仅当局部窗口未精准命中（例如极罕见的全文锚点场景）时回退全文；仍未命中则拒绝改写。
                 let text = self.buffer.text();
-                expand_replacement_for_match(&text, target.clone(), options, replacement)?
+                let Some(full_expanded) =
+                    try_expand_replacement_for_match(&text, target.clone(), options, replacement)?
+                else {
+                    return Ok(None);
+                };
+                full_expanded
             }
         } else {
+            // 仅抽取目标区间及其前后各 1 个字符的最小局部窗口，校验字面内容、大小写与全词边界。
+            let rope = self.buffer.rope();
+            let c_start = rope.byte_to_char(target.start);
+            let c_end = rope.byte_to_char(target.end);
+            let ctx_c_start = c_start.saturating_sub(1);
+            let ctx_c_end = (c_end + 1).min(rope.len_chars());
+            let ctx_start_byte = rope.char_to_byte(ctx_c_start);
+            let local = rope.slice(ctx_c_start..ctx_c_end).to_string();
+            let local_range = (target.start - ctx_start_byte)..(target.end - ctx_start_byte);
+            if !is_literal_match_at(&local, local_range, options)? {
+                return Ok(None);
+            }
             replacement.to_string()
         };
         let normalized_len = if expanded.contains('\r') {

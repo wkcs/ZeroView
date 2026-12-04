@@ -173,6 +173,29 @@ pub(crate) fn try_expand_replacement_for_match(
     Ok(None)
 }
 
+/// 校验 `text` 中 `match_range` 是否精确满足非正则查找选项（含大小写敏感与全词边界语义）。
+pub(crate) fn is_literal_match_at(
+    text: &str,
+    match_range: Range<usize>,
+    options: &FindOptions,
+) -> Result<bool, String> {
+    if options.query.is_empty()
+        || match_range.start >= match_range.end
+        || match_range.end > text.len()
+        || !text.is_char_boundary(match_range.start)
+        || !text.is_char_boundary(match_range.end)
+    {
+        return Ok(false);
+    }
+    if options.case_sensitive && !options.whole_word {
+        return Ok(text[match_range] == options.query);
+    }
+    let regex = compile_find_regex(options)?;
+    Ok(regex
+        .find_at(text, match_range.start)
+        .is_some_and(|m| m.start() == match_range.start && m.end() == match_range.end))
+}
+
 /// 按查找选项为单个匹配区间展开替换文本（正则模式支持 `$1`/`$2`/`${name}`/`$$` 捕获组）。
 pub fn expand_replacement_for_match(
     text: &str,

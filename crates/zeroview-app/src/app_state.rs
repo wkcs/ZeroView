@@ -1177,8 +1177,12 @@ impl ZeroViewApp {
                 });
                 match outcome {
                     ReloadOutcome::Reloaded => {
-                        if this.show_find_bar {
-                            this.refresh_find(cx);
+                        if this.show_find_bar
+                            && this
+                                .active_editor()
+                                .is_some_and(|active| active.read(cx).doc.id == doc_id)
+                        {
+                            this.refresh_find_matches_only(cx);
                         }
                         this.notify_toast(format!("已同步「{title}」的磁盘内容"), cx);
                     }
@@ -1327,9 +1331,41 @@ impl ZeroViewApp {
         cx.notify();
     }
 
+    /// 切换或打开文档并完成可选跳转后，同步刷新查找高亮（不移动光标）与大纲滚动位置。
+    fn sync_find_and_outline_after_tab_change(&mut self, cx: &mut Context<Self>) {
+        if self.show_find_bar {
+            self.refresh_find_matches_only(cx);
+        }
+        self.scroll_outline_to_active(cx);
+    }
+
+    /// 切换至已打开的标签页并执行可选跳转，保持跳转光标不被后续查找刷新拉走。
+    fn switch_to_existing_tab_with_jump(
+        &mut self,
+        existing: usize,
+        focus_after: bool,
+        jump_range: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = existing;
+        if focus_after {
+            self.pending_focus_editor = true;
+        }
+        if let Some(range) = jump_range {
+            self.apply_or_queue_jump_on_tab(existing, range, cx);
+        }
+        self.sync_find_and_outline_after_tab_change(cx);
+        self.sync_watcher_targets(cx);
+        self.sync_active_document_async(cx);
+        cx.notify();
+    }
+
     pub fn new_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc = Document::new(self.alloc_doc_id(), "", None);
         self.push_tab(doc, false, cx);
+        if self.show_find_bar {
+            self.refresh_find_matches_only(cx);
+        }
         self.focus_active_editor(window, cx);
     }
 
@@ -1909,6 +1945,30 @@ impl ZeroViewApp {
         }
     }
 
+    /// 阶段 1 打开完成后统一创建标签、应用待定跳转并同步查找与大纲状态。
+    fn finish_staged_open_tab(
+        &mut self,
+        doc: Document,
+        path: &Path,
+        is_remote: bool,
+        focus_after: bool,
+        pending_range: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.record_recent_file(path);
+        self.schedule_config_save(cx);
+        self.sync_native_menus(cx);
+        if focus_after {
+            self.pending_focus_editor = true;
+        }
+        // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
+        self.push_tab(doc, is_remote, cx);
+        if let Some(range) = pending_range {
+            self.apply_or_queue_jump_on_tab(self.active_tab, range, cx);
+        }
+        self.sync_find_and_outline_after_tab_change(cx);
+    }
+
     fn open_path_with_jump(
         &mut self,
         path: PathBuf,
@@ -1928,16 +1988,7 @@ impl ZeroViewApp {
             .iter()
             .position(|e| e.read(cx).doc.path.as_ref() == Some(&path))
         {
-            self.active_tab = existing;
-            if focus_after {
-                self.pending_focus_editor = true;
-            }
-            if let Some(range) = jump_range {
-                self.apply_or_queue_jump_on_tab(existing, range, cx);
-            }
-            self.sync_watcher_targets(cx);
-            self.sync_active_document_async(cx);
-            cx.notify();
+            self.switch_to_existing_tab_with_jump(existing, focus_after, jump_range, cx);
             return;
         }
         if let Some(range) = jump_range {
@@ -1972,42 +2023,30 @@ impl ZeroViewApp {
                     .iter()
                     .position(|e| e.read(cx).doc.path.as_ref() == Some(&path))
                 {
-                    this.active_tab = existing;
-                    if focus_after {
-                        this.pending_focus_editor = true;
-                    }
-                    if let Some(range) = pending_range {
-                        this.apply_or_queue_jump_on_tab(existing, range, cx);
-                    }
-                    cx.notify();
+                    this.switch_to_existing_tab_with_jump(existing, focus_after, pending_range, cx);
                     return;
                 }
                 match res {
                     Ok(StagedOpenResult::Complete(doc)) => {
-                        this.config.record_recent_file(&path);
-                        this.schedule_config_save(cx);
-                        this.sync_native_menus(cx);
-                        if focus_after {
-                            this.pending_focus_editor = true;
-                        }
-                        // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
-                        this.push_tab(doc, is_remote, cx);
-                        if let Some(range) = pending_range {
-                            this.apply_or_queue_jump_on_tab(this.active_tab, range, cx);
-                        }
+                        this.finish_staged_open_tab(
+                            doc,
+                            &path,
+                            is_remote,
+                            focus_after,
+                            pending_range,
+                            cx,
+                        );
                     }
                     Ok(StagedOpenResult::Preview { doc, total_bytes }) => {
-                        this.config.record_recent_file(&path);
-                        this.schedule_config_save(cx);
-                        this.sync_native_menus(cx);
-                        if focus_after {
-                            this.pending_focus_editor = true;
-                        }
                         let doc_id = doc.id;
-                        this.push_tab(doc, is_remote, cx);
-                        if let Some(range) = pending_range {
-                            this.apply_or_queue_jump_on_tab(this.active_tab, range, cx);
-                        }
+                        this.finish_staged_open_tab(
+                            doc,
+                            &path,
+                            is_remote,
+                            focus_after,
+                            pending_range,
+                            cx,
+                        );
                         this.spawn_staged_full_load(doc_id, path.clone(), total_bytes, cx);
                     }
                     Err(err) => {
@@ -2095,8 +2134,11 @@ impl ZeroViewApp {
                             ed.jump_to_match_range(pending_range, cx);
                         });
                     }
-                    if this.show_find_bar {
-                        this.refresh_find(cx);
+                    if this
+                        .active_editor()
+                        .is_some_and(|active| active.read(cx).doc.id == doc_id)
+                    {
+                        this.sync_find_and_outline_after_tab_change(cx);
                     }
                     this.sync_watcher_targets(cx);
                     let mb = (total_bytes as f64) / (1024.0 * 1024.0);
@@ -2446,6 +2488,7 @@ impl ZeroViewApp {
         let doc = Document::new(self.alloc_doc_id(), BUILTIN_README_MD, None)
             .with_virtual_title("README.md");
         self.push_tab(doc, false, cx);
+        self.sync_find_and_outline_after_tab_change(cx);
         self.focus_active_editor(window, cx);
     }
 
@@ -2963,8 +3006,13 @@ impl ZeroViewApp {
         }
         if self.tabs.is_empty() {
             self.enter_empty_state();
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        } else {
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            if self.show_find_bar {
+                self.refresh_find_matches_only(cx);
+            }
         }
 
         self.config.recent_files.retain(|p| {
@@ -3929,8 +3977,12 @@ impl ZeroViewApp {
         self.set_sidebar_open(next_open);
         self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
-        if next_open && self.config.sidebar_tab == SidebarTab::Files {
-            self.request_workspace_refresh_async(cx);
+        if next_open {
+            match self.config.sidebar_tab {
+                SidebarTab::Files => self.request_workspace_refresh_async(cx),
+                SidebarTab::Outline => self.scroll_outline_to_active(cx),
+                SidebarTab::Search => {}
+            }
         }
         cx.notify();
     }
@@ -4174,7 +4226,7 @@ impl ZeroViewApp {
                                     .active_editor()
                                     .is_some_and(|active| active.read(cx).doc.id == doc_id)
                             {
-                                this.refresh_find(cx);
+                                this.refresh_find_matches_only(cx);
                             }
                             this.pending_focus_editor = true;
                             this.notify_toast(format!("已从磁盘重新加载「{title}」"), cx);
@@ -4391,18 +4443,19 @@ impl ZeroViewApp {
             .iter()
             .position(|e| e.read(cx).doc.path.as_ref() == Some(&norm_path))
         {
-            self.active_tab = existing;
-            self.sync_watcher_targets(cx);
-            self.apply_or_queue_jump_on_tab(existing, range, cx);
+            self.switch_to_existing_tab_with_jump(existing, false, Some(range), cx);
             self.focus_active_editor(window, cx);
-            self.sync_active_document_async(cx);
-            cx.notify();
             return;
         }
         self.open_path_with_jump(norm_path, true, Some(range), cx);
     }
 
-    fn on_global_search(&mut self, _: &GlobalSearch, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_global_search(
+        &mut self,
+        _: &GlobalSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_popover = None;
         self.close_quick_open();
         self.set_sidebar_open(true);
@@ -4698,22 +4751,31 @@ impl Render for ZeroViewApp {
                 .flex_col()
                 .when_some(conflict_banner, |d, banner| d.child(banner))
                 .child(
+                    // 查找栏挂载于冲突横幅之下的独立相对定位容器内，天然避让标题栏、标签栏与冲突横幅。
                     div()
+                        .relative()
                         .flex_1()
                         .w_full()
                         .min_w_0()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(ed),
+                        .child(ed)
+                        .when(self.show_find_bar, |d| {
+                            d.child(self.render_find_bar(window, cx))
+                        }),
                 )
         } else {
             div()
+                .relative()
                 .flex_1()
                 .h_full()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
                 .child(self.render_empty_state(cx))
+                .when(self.show_find_bar, |d| {
+                    d.child(self.render_find_bar(window, cx))
+                })
         };
 
         let splitter_el = if sb_progress > 0.01 {
@@ -4910,9 +4972,6 @@ impl Render for ZeroViewApp {
                     )
                     .child(self.render_statusbar(window, cx)),
             )
-            .when(self.show_find_bar, |d| {
-                d.child(self.render_find_bar(window, cx))
-            })
             .when(self.has_active_overlay(), |d| {
                 d.child(self.render_popovers_and_modals(window, cx))
             })

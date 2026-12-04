@@ -674,10 +674,6 @@ impl ZeroViewApp {
 
     pub fn render_find_bar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let showing_conflict_banner = self
-            .active_editor()
-            .is_some_and(|ed| should_show_conflict_banner(&ed.read(cx).doc));
-        let top_offset = find_bar_top_offset_px(showing_conflict_banner);
         let has_error = self.find_error.is_some();
         let match_label = if self.find_matches.is_empty() {
             if self.find_input.read(cx).text().is_empty() {
@@ -699,9 +695,11 @@ impl ZeroViewApp {
         };
 
         div()
+            .id("find-bar")
+            .occlude()
             .absolute()
-            .top(px(top_offset))
-            .right(px(24.0))
+            .top(px(FIND_BAR_TOP_INSET_PX))
+            .right(px(FIND_BAR_RIGHT_INSET_PX))
             .w(px(420.0))
             .p_2()
             .rounded(px(6.0))
@@ -709,6 +707,8 @@ impl ZeroViewApp {
             .border_1()
             .border_color(c.border.gpui())
             .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .gap_1p5()
@@ -2188,10 +2188,7 @@ impl ZeroViewApp {
                     false,
                     cx,
                     |this, w, cx| {
-                        let fh = this.focus_handle.clone();
-                        w.defer(cx, move |window, cx| {
-                            fh.dispatch_action(&GlobalSearch, window, cx);
-                        });
+                        this.on_global_search(&GlobalSearch, w, cx);
                     },
                 ))
                 .child(self.menu_entry(
@@ -2382,7 +2379,7 @@ impl ZeroViewApp {
                     } else {
                         UiIcon::SidebarOpen
                     }),
-                    "侧栏 (文件/大纲)",
+                    "侧栏 (文件/大纲/搜索)",
                     shortcut_label(ShortcutHint::ToggleSidebar),
                     self.sidebar_open,
                     cx,
@@ -4241,10 +4238,9 @@ fn about_shortcut_groups_for_platform(
     groups
 }
 
-/// 计算查找条顶部绝对偏移：存在外部冲突横幅（36px）时自动下移避让。
-fn find_bar_top_offset_px(showing_conflict_banner: bool) -> f32 {
-    if showing_conflict_banner { 74.0 } else { 38.0 }
-}
+/// 查找条在编辑区相对定位容器内的顶部与右侧内边距（容器已位于标题栏、标签栏与冲突横幅之下）。
+const FIND_BAR_TOP_INSET_PX: f32 = 8.0;
+const FIND_BAR_RIGHT_INSET_PX: f32 = 24.0;
 
 /// 按匹配字符下标集合将文本切分为 `(子串, 是否高亮)` 连续片段（安全支持 ASCII 与多字节 UTF-8 字符）。
 pub(crate) fn split_text_highlight_segments(
@@ -4346,9 +4342,9 @@ fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> Str
 #[cfg(test)]
 mod tests {
     use super::{
-        about_shortcut_groups_for_platform, close_confirm_copy, delete_confirm_copy_for_platform,
-        find_bar_top_offset_px, format_tab_tooltip, should_show_conflict_banner,
-        split_text_highlight_segments,
+        FIND_BAR_RIGHT_INSET_PX, FIND_BAR_TOP_INSET_PX, about_shortcut_groups_for_platform,
+        close_confirm_copy, delete_confirm_copy_for_platform, format_tab_tooltip,
+        should_show_conflict_banner, split_text_highlight_segments,
     };
     use crate::app_state::{CloseScope, DeleteConfirm, DeleteConfirmMode};
     use std::path::{Path, PathBuf};
@@ -4513,9 +4509,11 @@ mod tests {
     }
 
     #[test]
-    fn find_bar_top_offset_avoids_conflict_banner_overlap() {
-        assert_eq!(find_bar_top_offset_px(false), 38.0);
-        assert_eq!(find_bar_top_offset_px(true), 74.0);
+    fn find_bar_relative_insets_stay_positive_and_compact() {
+        const {
+            assert!(FIND_BAR_TOP_INSET_PX > 0.0 && FIND_BAR_TOP_INSET_PX <= 16.0);
+            assert!(FIND_BAR_RIGHT_INSET_PX > 0.0 && FIND_BAR_RIGHT_INSET_PX <= 32.0);
+        }
     }
 
     #[test]
