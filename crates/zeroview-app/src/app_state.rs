@@ -4037,6 +4037,9 @@ impl ZeroViewApp {
         self.config.typewriter_mode = !self.config.typewriter_mode;
         let on = self.config.typewriter_mode;
         self.sync_config_to_tabs(cx);
+        if on && let Some(ed) = self.active_editor() {
+            ed.update(cx, |e, cx| e.request_typewriter_center(cx));
+        }
         self.notify_toast(
             if on {
                 "Typewriter Mode: On"

@@ -506,6 +506,59 @@ fn resolve_anchor_scroll_offset(
     -desired_scrolled
 }
 
+/// 根据视口高度与行高计算编辑器动态上下留白 `(top_pad, bottom_pad)`。
+/// 打字机模式开启时按视口半高留白，确保文档首行与末行均可平稳滚动到视口垂直中线；
+/// 首次布局尚未知视口高度（`<= 40px`）时安全回退默认留白。
+pub(crate) fn compute_typewriter_padding(
+    viewport_height: f32,
+    line_height: f32,
+    enabled: bool,
+) -> (f32, f32) {
+    if !enabled {
+        return (32.0, 140.0);
+    }
+    if viewport_height > 40.0 {
+        let top = (viewport_height * 0.5 - line_height * 0.5).max(80.0);
+        let bottom = top + 40.0;
+        (top, bottom)
+    } else {
+        (260.0, 340.0)
+    }
+}
+
+/// 计算打字机模式下将当前视觉行 `(line_top, line_bot)`（屏幕坐标）居中至视口中线所需的滚动偏移。
+/// 带 `1.5px` 死区防微抖，并将目标偏移钳位在 `[-max_scroll.max(0.0), 0.0]` 内。
+pub(crate) fn compute_typewriter_scroll_offset(
+    cur_offset_y: f32,
+    line_top: f32,
+    line_bot: f32,
+    vp_top: f32,
+    vp_h: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    if vp_h <= 1.0 {
+        return None;
+    }
+    let cursor_mid = (line_top + line_bot) * 0.5;
+    let vp_mid = vp_top + vp_h * 0.5;
+    let delta = vp_mid - cursor_mid;
+    if delta.abs() <= 1.5 {
+        return None;
+    }
+    let next_y = (cur_offset_y + delta).clamp(-max_scroll.max(0.0), 0.0);
+    if (next_y - cur_offset_y).abs() > 0.5 {
+        Some(next_y)
+    } else {
+        None
+    }
+}
+
+/// 计算空行恒定像素高度（固定 `1.0x` 行高，下限 `16px`），
+/// 保证估算高度与渲染高度完全一致，消除光标经过空行时的垂直跳变。
+pub(crate) fn blank_line_height_px(base_font_size: f32, line_height_mult: f32) -> f32 {
+    (base_font_size * line_height_mult).max(16.0)
+}
+
 /// 查找跳转落点所在块的自动展开策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockRevealTarget {
@@ -773,6 +826,7 @@ fn block_sig(block: &MarkdownBlock) -> BlockSig {
 struct HeightEstimateCtx {
     content_w: f32,
     base_sz: f32,
+    line_height_mult: f32,
     line_h: f32,
     source_mode: bool,
 }
@@ -794,8 +848,8 @@ fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
         (avg_cols / cpr).ceil().max(1.0) * count
     };
     match &block.kind {
-        // 空行在阅读态只占半行高（光标所在空行除外），与渲染保持同步。
-        BlockKind::BlankLine => (lh * 0.5).max(8.0),
+        // 空行始终保持恒定 1.0x 行高，与渲染严格同步，消除光标经过时的垂直硬跳。
+        BlockKind::BlankLine => blank_line_height_px(ctx.base_sz, ctx.line_height_mult),
         BlockKind::Heading { level, .. } => {
             let scale = match level {
                 1 => 2.00,
@@ -1180,8 +1234,10 @@ pub struct MarkdownEditor {
     cached_mono_font: Font,
     /// 当前视口（含文档末尾光标修正）对应的大纲标题索引。
     pub viewport_active_outline_idx: Option<usize>,
-    /// 上次执行 Scroll Spy 判定时的垂直滚动偏移，用于防抖跳过静止帧。
-    last_scroll_spy_y: Cell<f32>,
+    /// 上次执行 Scroll Spy 判定时的垂直滚动偏移，用于防抖跳过静止帧（共享给帧末布局回调）。
+    last_scroll_spy_y: Rc<Cell<f32>>,
+    /// 打字机模式待在帧末布局就绪后居中当前光标视觉行的标记。
+    pending_typewriter_center: Rc<Cell<bool>>,
     /// 是否已登记下一帧的滚动偏移检查，防止滚轮惯性事件堆积调度。
     scroll_spy_frame_pending: Cell<bool>,
     _sub: Subscription,
@@ -1256,7 +1312,8 @@ impl MarkdownEditor {
             cached_italic_body_font,
             cached_mono_font,
             viewport_active_outline_idx: initial_outline,
-            last_scroll_spy_y: Cell::new(0.0),
+            last_scroll_spy_y: Rc::new(Cell::new(0.0)),
+            pending_typewriter_center: Rc::new(Cell::new(false)),
             scroll_spy_frame_pending: Cell::new(false),
             _sub: sub,
         }
@@ -1280,6 +1337,9 @@ impl MarkdownEditor {
     pub fn apply_theme(&mut self, theme: Theme, config: AppConfig, cx: &mut Context<Self>) {
         self.theme = theme.clone();
         self.config = config;
+        if !self.config.typewriter_mode {
+            self.pending_typewriter_center.set(false);
+        }
         self.cached_body_font = resolve_body_font(&self.theme, &self.config);
         self.cached_italic_body_font =
             crate::fonts::italic_font(&cx.text_system(), &self.cached_body_font);
@@ -1304,6 +1364,7 @@ impl MarkdownEditor {
         self.mermaid_pan = None;
         self.pending_scroll = None;
         self.pending_mode_anchor.set(None);
+        self.pending_typewriter_center.set(false);
         self.vscroll_cover.set((0.0, 0.0));
         self.last_block_to_child.borrow_mut().reset(0, 0);
         self.line_records.borrow_mut().clear();
@@ -1318,13 +1379,9 @@ impl MarkdownEditor {
 
         // 重置并按最新块结构重建虚拟高度索引，避免残留旧版实测高度导致空白或错位。
         *self.vlayout.borrow_mut() = VirtualScrollModel::default();
-        let base_sz = self.config.font_size * self.zoom_scale;
+        let base_sz = self.base_font_size();
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
-        let top_pad = if self.config.typewriter_mode {
-            260.0
-        } else {
-            32.0
-        };
+        let top_pad = self.editor_top_pad();
         let estimate_w = self.effective_content_width(max_w);
         self.sync_virtual_layout(estimate_w, base_sz, top_pad);
 
@@ -1333,11 +1390,7 @@ impl MarkdownEditor {
         let scrolled = (-f32::from(cur_off.y)).max(0.0);
         let vp_h = f32::from(self.scroll_handle.bounds().size.height);
         let model_h = self.vlayout.borrow().content_height();
-        let bottom_pad = if self.config.typewriter_mode {
-            340.0
-        } else {
-            140.0
-        };
+        let (_, bottom_pad) = self.typewriter_padding();
         let max_scroll = if vp_h > 1.0 {
             (model_h + bottom_pad - vp_h).max(0.0)
         } else {
@@ -1576,6 +1629,7 @@ impl MarkdownEditor {
         self.active_table_cell = None;
         self.active_table_source = None;
         self.active_source_block = None;
+        self.pending_typewriter_center.set(false);
         self.doc.set_cursor(byte_offset, false);
         let target_block = self.doc.active_block_index().unwrap_or(0);
         self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
@@ -1790,9 +1844,22 @@ impl MarkdownEditor {
         true
     }
 
+    /// 请求在下一帧布局完成后将当前光标所在视觉行居中（仅打字机模式开启时生效）。
+    pub fn request_typewriter_center(&mut self, cx: &mut Context<Self>) {
+        if !self.config.typewriter_mode {
+            return;
+        }
+        self.pending_typewriter_center.set(true);
+        self.scroll_to_cursor();
+        cx.notify();
+    }
+
     pub fn scroll_to_cursor(&mut self) {
         if let Some(block_ix) = self.doc.active_block_index() {
             self.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
+        }
+        if self.config.typewriter_mode {
+            self.pending_typewriter_center.set(true);
         }
     }
 
@@ -1805,6 +1872,7 @@ impl MarkdownEditor {
         HeightEstimateCtx {
             content_w,
             base_sz,
+            line_height_mult: self.config.line_height,
             line_h: base_sz * self.config.line_height,
             source_mode: self.doc.view_mode == ViewMode::Source,
         }
@@ -2009,6 +2077,7 @@ impl MarkdownEditor {
         self.active_source_block = None;
         self.doc.toggle_view_mode();
         self.pending_scroll = None;
+        self.pending_typewriter_center.set(false);
         self.pending_mode_anchor.set(anchor);
         cx.notify();
     }
@@ -2044,6 +2113,8 @@ impl MarkdownEditor {
     }
 
     fn apply_scrollbar_drag(&self, pointer_y: Pixels, geom: &ScrollbarGeometry, grab_offset: f32) {
+        // 手动拖拽滚动条属于自由浏览，清空待执行的打字机居中标记避免画面回弹。
+        self.pending_typewriter_center.set(false);
         let local_y = self.scrollbar_local_y(pointer_y, geom);
         let new_y = geom.scroll_offset_for_pointer_y(local_y, grab_offset);
         let cur_x = self.scroll_handle.offset().x;
@@ -2112,6 +2183,20 @@ impl MarkdownEditor {
 
     fn base_font_size(&self) -> f32 {
         (self.config.font_size * self.zoom_scale).clamp(11.0, 32.0)
+    }
+
+    /// 计算当前视口下的动态上下留白 `(top_pad, bottom_pad)`（与 `VirtualHeightIndex` 共用同一份 `base_font_size()`）。
+    fn typewriter_padding(&self) -> (f32, f32) {
+        compute_typewriter_padding(
+            f32::from(self.scroll_handle.bounds().size.height),
+            self.base_font_size() * self.config.line_height,
+            self.config.typewriter_mode,
+        )
+    }
+
+    /// 返回当前编辑器的顶部留白像素值。
+    fn editor_top_pad(&self) -> f32 {
+        self.typewriter_padding().0
     }
 
     fn body_font(&self) -> Font {
@@ -3330,6 +3415,7 @@ impl MarkdownEditor {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let was_selecting = self.is_selecting;
         let pending_link = self.pending_link_click.take();
         self.link_press = None;
         self.is_selecting = false;
@@ -3341,6 +3427,18 @@ impl MarkdownEditor {
             && self.doc.selection.is_collapsed()
         {
             self.activate_link(&url, cx);
+            return;
+        }
+        // 打字机模式下仅在正文普通左键单击（非拖选、非链接点击、非表格单元格编辑）松手后居中，
+        // 避免鼠标按下瞬间跳动导致拖选错位。
+        if self.config.typewriter_mode
+            && was_selecting
+            && self.doc.selection.is_collapsed()
+            && !self.link_click_consumed
+            && self.active_table_cell.is_none()
+        {
+            self.pending_typewriter_center.set(true);
+            cx.notify();
         }
     }
 
@@ -3626,14 +3724,9 @@ impl MarkdownEditor {
         let el = match &block.kind {
             BlockKind::BlankLine => {
                 let line_idx = block.line_range.start;
-                // 空行只承担段落间的呼吸感：阅读态压到半行高收紧版式；
-                // 光标所在空行恢复整行高，插入符与输入体验保持不变。
-                let full_h = base_sz * self.config.line_height;
-                let row_h = if self.doc.cursor_line() == line_idx {
-                    full_h
-                } else {
-                    (full_h * 0.5).max(8.0)
-                };
+                // 空行统一采用恒定 1.0x 行高（不再区分光标是否在当前行），
+                // 与高度估算严格一致，彻底消除光标经过空行时的垂直跳变。
+                let row_h = blank_line_height_px(base_sz, self.config.line_height);
                 let mut line = self.make_live_line(
                     line_idx,
                     0,
@@ -3755,24 +3848,52 @@ impl MarkdownEditor {
                 heading_font.weight = FontWeight::BOLD;
                 let prefix_len = marker_range.len();
                 let show_border = *level <= 2;
+                let top_pad_px = if *level == 1 {
+                    18.0
+                } else if *level == 2 {
+                    14.0
+                } else {
+                    10.0
+                };
+                let show_level_badge = self.doc.view_mode == ViewMode::LivePreview
+                    && self.doc.cursor_line() == line_idx;
+                // 左侧外挂 H1–H6 徽标垂直居中对齐标题首行，不占正文宽度、不触发水平位移。
+                let badge_top =
+                    top_pad_px + ((base_sz * scale * self.config.line_height) - 18.0).max(0.0) * 0.5;
+                let badge_text_color = self.theme.colors.syntax_marker.gpui();
+                let badge_bg_color = self.theme.colors.code_inline_bg.gpui().opacity(0.65);
 
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .pt(px(if *level == 1 {
-                        18.0
-                    } else if *level == 2 {
-                        14.0
-                    } else {
-                        10.0
-                    }))
+                    .pt(px(top_pad_px))
                     .pb(px(if show_border { 4.0 } else { 2.0 }))
                     .mb(px(6.0))
                     .when(show_border, |d| {
                         d.border_b_1()
                             .border_color(self.theme.colors.border_subtle.gpui())
+                    })
+                    .when(show_level_badge, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(-34.0))
+                                .top(px(badge_top))
+                                .w(px(26.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .bg(badge_bg_color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font(mono_font)
+                                .text_size(px(10.5))
+                                .text_color(badge_text_color)
+                                .child(format!("H{level}")),
+                        )
                     })
                     .child(self.make_live_line_opts(
                         line_idx,
@@ -3788,7 +3909,7 @@ impl MarkdownEditor {
                         },
                         None,
                         None,
-                        true,
+                        false,
                         true,
                         false,
                         cx,
@@ -6862,18 +6983,11 @@ impl Render for MarkdownEditor {
         }
 
         let active_block = self.doc.active_block_index();
-        let base_sz = self.config.font_size * self.zoom_scale;
+        let base_sz = self.base_font_size();
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
-        let typewriter_pad = if self.config.typewriter_mode {
-            px(260.0)
-        } else {
-            px(32.0)
-        };
-        let bottom_pad = if self.config.typewriter_mode {
-            px(340.0)
-        } else {
-            px(140.0)
-        };
+        let (top_pad_px, bottom_pad_px) = self.typewriter_padding();
+        let typewriter_pad = px(top_pad_px);
+        let bottom_pad = px(bottom_pad_px);
 
         // 虚拟滚动：只构建视口（加预取缓冲区）内的块，其余用占位高度撑开滚动条。
         let estimate_w = self.effective_content_width(max_w);
@@ -7047,6 +7161,12 @@ impl Render for MarkdownEditor {
         let sb_for_sync = self.scroll_handle.clone();
         let metrics_ref = self.rendered_scroll_metrics.clone();
         let mode_anchor_ref = self.pending_mode_anchor.clone();
+        let typewriter_enabled = self.config.typewriter_mode;
+        let pending_typewriter_center_ref = self.pending_typewriter_center.clone();
+        let last_scroll_spy_y_ref = self.last_scroll_spy_y.clone();
+        let cur_line = self.doc.cursor_line();
+        let cur_byte = self.doc.cursor_byte();
+        let cur_block_ix = active_block;
         let line_records_ref = self.line_records.clone();
         let block_to_child_ref = self.last_block_to_child.clone();
         let vlayout_ref = self.vlayout.clone();
@@ -7189,6 +7309,78 @@ impl Render for MarkdownEditor {
                         } else {
                             false
                         };
+                        // 帧末布局就绪后执行打字机精准像素居中（优先取软换行后的视觉行边界，未命中行记录时回退块边界）。
+                        let typewriter_moved = if !anchor_moved
+                            && typewriter_enabled
+                            && pending_typewriter_center_ref.get()
+                        {
+                            let offset = sb_for_sync.offset();
+                            let offset_y = f32::from(offset.y);
+                            let target_band: Option<(f32, f32)> = {
+                                let records = line_records_ref.borrow();
+                                records
+                                    .iter()
+                                    .find(|r| r.line_index == cur_line)
+                                    .map(|rec| {
+                                        if let Some(wl) = rec.wrapped_lines.first() {
+                                            let disp = rec.projected.buffer_to_display(cur_byte);
+                                            if let Some(pt) =
+                                                wl.position_for_index(disp, rec.line_height)
+                                            {
+                                                let top = f32::from(rec.bounds.top() + pt.y);
+                                                return (top, top + f32::from(rec.line_height));
+                                            }
+                                        }
+                                        (
+                                            f32::from(rec.bounds.top()),
+                                            f32::from(rec.bounds.bottom()),
+                                        )
+                                    })
+                            }
+                            .or_else(|| {
+                                // `bounds_for_item` 返回未叠加滚动偏移的内容坐标，需加上 `offset_y` 对齐屏幕坐标系。
+                                let block_ix = cur_block_ix?;
+                                let child_ix = block_to_child_ref.borrow().get(block_ix)?;
+                                let item_b = sb_for_sync.bounds_for_item(child_ix)?;
+                                Some((
+                                    f32::from(item_b.top()) + offset_y,
+                                    f32::from(item_b.bottom()) + offset_y,
+                                ))
+                            });
+
+                            if let Some((line_top, line_bot)) = target_band {
+                                pending_typewriter_center_ref.set(false);
+                                let vp = sb_for_sync.bounds();
+                                let max_scroll = f32::from(sb_for_sync.max_offset().height);
+                                if let Some(next_y) = compute_typewriter_scroll_offset(
+                                    offset_y,
+                                    line_top,
+                                    line_bot,
+                                    f32::from(vp.top()),
+                                    f32::from(vp.size.height),
+                                    max_scroll,
+                                ) {
+                                    sb_for_sync.set_offset(point(offset.x, px(next_y)));
+                                    last_scroll_spy_y_ref.set((-next_y).max(0.0));
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                // 若目标块已在本帧渲染窗口内仍无几何（或无有效块），清空标志防止死循环；
+                                // 若超大文档跨屏跳转首帧块尚未挂载，则保留标志待下一帧挂载完毕再居中。
+                                let block_in_window = match cur_block_ix {
+                                    Some(ix) => ix >= window_range.0 && ix < window_range.1,
+                                    None => true,
+                                };
+                                if block_in_window {
+                                    pending_typewriter_center_ref.set(false);
+                                }
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         // 实测几何校验：预取区不够就下一帧拉宽，完全跑出视口则直接贴回。
                         let cov = if observe_heights {
                             let btc = block_to_child_ref.borrow();
@@ -7229,6 +7421,7 @@ impl Render for MarkdownEditor {
                         let prev = metrics_ref.get();
                         let changed = anchor_moved
                             || heights_changed
+                            || typewriter_moved
                             || cover_changed
                             || snapped
                             || (new_metrics.0 - prev.0).abs() > 0.5
@@ -7249,6 +7442,8 @@ impl Render for MarkdownEditor {
                     .overflow_x_hidden()
                     .track_scroll(&self.scroll_handle)
                     .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                        // 滚轮自由阅读时立即取消待执行的打字机居中，确保画面绝不回弹。
+                        this.pending_typewriter_center.set(false);
                         this.schedule_scroll_spy_check(window, cx);
                     }))
                     .px(px(48.0))
@@ -9504,5 +9699,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn typewriter_padding_and_center_scroll_math_are_accurate() {
+        use super::{compute_typewriter_padding, compute_typewriter_scroll_offset};
+
+        // 关闭打字机模式返回默认留白
+        assert_eq!(compute_typewriter_padding(800.0, 26.0, false), (32.0, 140.0));
+        // 开启打字机模式按视口半高动态留白
+        let (top, bot) = compute_typewriter_padding(800.0, 26.0, true);
+        assert!((top - 387.0).abs() < 0.5);
+        assert!((bot - 427.0).abs() < 0.5);
+        // 矮视口留白下限钳位（top >= 80, bot = top + 40）
+        assert_eq!(compute_typewriter_padding(120.0, 26.0, true), (80.0, 120.0));
+        // 未知或极小视口尺寸（<= 40px）安全回退
+        assert_eq!(compute_typewriter_padding(0.0, 26.0, true), (260.0, 340.0));
+        assert_eq!(compute_typewriter_padding(40.0, 26.0, true), (260.0, 340.0));
+
+        // 光标在视口偏下（line=600..626, vp=0..800 -> vp_mid=400, cursor_mid=613 -> delta=-213）
+        let next = compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
+        assert_eq!(next, Some(-313.0));
+        // 非零视口顶部偏移同样精准对齐中线（vp=50..850 -> vp_mid=450, cursor_mid=250 -> delta=+200）
+        let shifted = compute_typewriter_scroll_offset(-400.0, 237.0, 263.0, 50.0, 800.0, 2000.0);
+        assert_eq!(shifted, Some(-200.0));
+        // 1.5px 死区内不重复微抖（delta = 0 与 delta = 1.5）
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 387.0, 413.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 385.5, 411.5, 0.0, 800.0, 2000.0),
+            None
+        );
+        // 超过滚动上界钳位到 0.0；已在 0.0 时不再重复返回
+        let clamped_top =
+            compute_typewriter_scroll_offset(-50.0, 100.0, 126.0, 0.0, 800.0, 2000.0);
+        assert_eq!(clamped_top, Some(0.0));
+        assert_eq!(
+            compute_typewriter_scroll_offset(0.0, 100.0, 126.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        // 超过滚动下界钳位到 -max_scroll；已在底界不再重复返回
+        let clamped_bot =
+            compute_typewriter_scroll_offset(-1900.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
+        assert_eq!(clamped_bot, Some(-2000.0));
+        assert_eq!(
+            compute_typewriter_scroll_offset(-2000.0, 600.0, 626.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        // max_scroll <= 0 时安全钳位至 0.0，且视口高度 <= 1.0 直接返回 None
+        assert_eq!(
+            compute_typewriter_scroll_offset(0.0, 600.0, 626.0, 0.0, 800.0, 0.0),
+            None
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-12.0, 600.0, 626.0, 0.0, 800.0, -10.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 1.0, 2000.0),
+            None
+        );
+    }
+
+    #[test]
+    fn blank_line_height_matches_full_line_height_without_jump() {
+        use super::{HeightEstimateCtx, blank_line_height_px, estimate_block_height};
+
+        assert!((blank_line_height_px(16.0, 1.6) - 25.6).abs() < 0.01);
+        assert!((blank_line_height_px(10.0, 1.2) - 16.0).abs() < 0.01);
+
+        // 估算高度与空行恒定渲染高度严格一致，不随光标进入/离开而跳变
+        let blank = MarkdownBlock {
+            id: 0,
+            range: 0..0,
+            line_range: 0..1,
+            kind: BlockKind::BlankLine,
+        };
+        let ctx = HeightEstimateCtx {
+            content_w: 760.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 16.0 * 1.6,
+            source_mode: false,
+        };
+        assert!((estimate_block_height(&blank, ctx) - blank_line_height_px(16.0, 1.6)).abs() < 1e-4);
     }
 }
