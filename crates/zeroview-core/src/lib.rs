@@ -1500,6 +1500,73 @@ mod tests {
         // 非法区间（反向或越界）报错，使用 Range { start, end } 避开 clippy::reversed_empty_ranges
         let rev_range = std::ops::Range { start: 3, end: 1 };
         assert!(expand_replacement_for_match("abcd", rev_range, &named_opts, "$1").is_err());
+
+        // 非正则模式入口同样校验反转、越界与非 UTF-8 字符边界
+        assert!(expand_replacement_for_match("中文", 0..1, &literal_opts, "x").is_err());
+        assert!(expand_replacement_for_match("中文", 0..99, &literal_opts, "x").is_err());
+        let rev_cn = std::ops::Range { start: 3, end: 0 };
+        assert!(expand_replacement_for_match("中文", rev_cn, &literal_opts, "x").is_err());
+    }
+
+    #[test]
+    fn multiline_regex_single_replace_handles_anchors_word_boundaries_and_multiline_captures() {
+        let md = "prefix line\nkey_1 = val_a\nkey_2 = val_b\nsuffix line\n";
+        let mut doc = Document::new(1, md, None);
+        let line_opts = FindOptions {
+            query: r"^(\bkey_\d+\b)\s*=\s*(\w+)$".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        let matches = doc.find_all(&line_opts).unwrap();
+        assert_eq!(matches.len(), 2);
+        doc.selection = Selection::new(matches[1].range.start, matches[1].range.end);
+        let (ix, _) = doc
+            .replace_current_in_matches(&matches, &line_opts, "$2 <- $1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ix, 1);
+        assert_eq!(
+            doc.buffer.text(),
+            "prefix line\nkey_1 = val_a\nval_b <- key_2\nsuffix line\n"
+        );
+
+        let multi_md = "header\n## Alpha\nBody 1\n## Beta\nBody 2\nfooter\n";
+        let mut doc2 = Document::new(2, multi_md, None);
+        let cross_opts = FindOptions {
+            query: r"(?m)^## (\w+)\n(Body \d+)$".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        let m2 = doc2.find_all(&cross_opts).unwrap();
+        assert_eq!(m2.len(), 2);
+        doc2.selection = Selection::new(m2[0].range.start, m2[0].range.end);
+        let (ix2, _) = doc2
+            .replace_current_in_matches(&m2, &cross_opts, "### $1: $2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ix2, 0);
+        assert_eq!(
+            doc2.buffer.text(),
+            "header\n### Alpha: Body 1\n## Beta\nBody 2\nfooter\n"
+        );
+
+        let anchor_md = "alpha\nbeta\ngamma";
+        let mut doc3 = Document::new(3, anchor_md, None);
+        let z_opts = FindOptions {
+            query: r"(gamma)\z".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        let mz = doc3.find_all(&z_opts).unwrap();
+        assert_eq!(mz.len(), 1);
+        doc3.selection = Selection::new(mz[0].range.start, mz[0].range.end);
+        doc3.replace_current_in_matches(&mz, &z_opts, "[$1]")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc3.buffer.text(), "alpha\nbeta\n[gamma]");
     }
 
     #[test]

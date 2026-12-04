@@ -137,22 +137,27 @@ pub fn find_matches_rope(rope: &Rope, options: &FindOptions) -> Result<Vec<FindM
     find_matches(&text, options)
 }
 
-/// 按查找选项为单个匹配区间展开替换文本（正则模式支持 `$1`/`$2`/`${name}`/`$$` 捕获组）。
-pub fn expand_replacement_for_match(
-    text: &str,
-    match_range: Range<usize>,
-    options: &FindOptions,
-    replacement: &str,
-) -> Result<String, String> {
-    if !options.use_regex || options.query.is_empty() {
-        return Ok(replacement.to_string());
-    }
+fn validate_match_range(text: &str, match_range: &Range<usize>) -> Result<(), String> {
     if match_range.start > match_range.end
         || match_range.end > text.len()
         || !text.is_char_boundary(match_range.start)
         || !text.is_char_boundary(match_range.end)
     {
         return Err("无效的匹配区间".to_string());
+    }
+    Ok(())
+}
+
+/// 内部展开 helper：当匹配区间在 `text` 上精确命中时返回 `Ok(Some(展开文本))`，未命中返回 `Ok(None)`。
+pub(crate) fn try_expand_replacement_for_match(
+    text: &str,
+    match_range: Range<usize>,
+    options: &FindOptions,
+    replacement: &str,
+) -> Result<Option<String>, String> {
+    validate_match_range(text, &match_range)?;
+    if !options.use_regex || options.query.is_empty() {
+        return Ok(Some(replacement.to_string()));
     }
 
     let regex = compile_find_regex(options)?;
@@ -163,9 +168,22 @@ pub fn expand_replacement_for_match(
     {
         let mut expanded = String::with_capacity(replacement.len());
         caps.expand(replacement, &mut expanded);
-        return Ok(expanded);
+        return Ok(Some(expanded));
     }
-    Ok(replacement.to_string())
+    Ok(None)
+}
+
+/// 按查找选项为单个匹配区间展开替换文本（正则模式支持 `$1`/`$2`/`${name}`/`$$` 捕获组）。
+pub fn expand_replacement_for_match(
+    text: &str,
+    match_range: Range<usize>,
+    options: &FindOptions,
+    replacement: &str,
+) -> Result<String, String> {
+    match try_expand_replacement_for_match(text, match_range, options, replacement)? {
+        Some(expanded) => Ok(expanded),
+        None => Ok(replacement.to_string()),
+    }
 }
 
 /// 单遍线性 O(N) 构造全部替换后的文本，彻底规避反复 `String::replace_range` 的 O(K·N) 平方退化。
@@ -345,30 +363,29 @@ pub fn fuzzy_match_subsequence(query: &str, target: &str) -> Option<FuzzyMatch> 
         .chars()
         .map(|c| c.to_lowercase().next().unwrap_or(c))
         .collect();
-    let t_orig: Vec<char> = target.chars().collect();
     let m = q_chars.len();
-    let n = t_orig.len();
-    if n < m {
-        return None;
-    }
 
-    let t_lower: Vec<char> = t_orig
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-
-    // 先做 O(N) 贪心预检，非子序列直接返回，避免无意义的状态表分配。
+    // 在分配 t_orig / t_lower 之前先对 target.chars() 做零堆分配流式子序列预检，未命中直接返回 None。
     let mut qi = 0usize;
-    for &tc in &t_lower {
-        if tc == q_chars[qi] {
-            qi += 1;
-            if qi == m {
-                break;
+    let mut n = 0usize;
+    for tc in target.chars() {
+        n += 1;
+        if qi < m {
+            let tc_lower = tc.to_lowercase().next().unwrap_or(tc);
+            if tc_lower == q_chars[qi] {
+                qi += 1;
             }
         }
     }
-    if qi < m {
+    if qi < m || n < m {
         return None;
+    }
+
+    let mut t_orig: Vec<char> = Vec::with_capacity(n);
+    let mut t_lower: Vec<char> = Vec::with_capacity(n);
+    for c in target.chars() {
+        t_orig.push(c);
+        t_lower.push(c.to_lowercase().next().unwrap_or(c));
     }
 
     let word_starts: Vec<bool> = (0..n).map(|j| is_fuzzy_word_start(&t_orig, j)).collect();

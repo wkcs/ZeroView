@@ -3,7 +3,8 @@ use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range
 use crate::outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
 use crate::search::{
     FindMatch, FindOptions, expand_replacement_for_match, find_matches, next_match_index,
-    prev_match_index, replace_all_with_options, validate_find_options,
+    prev_match_index, replace_all_with_options, try_expand_replacement_for_match,
+    validate_find_options,
 };
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
@@ -1776,8 +1777,26 @@ impl Document {
             return Ok(None);
         }
         let expanded = if options.use_regex {
-            let text = self.buffer.text();
-            expand_replacement_for_match(&text, target.clone(), options, replacement)?
+            // 优先仅截取覆盖匹配行及上下各一行的局部窗口，避免大文档单次替换触发 O(N) 全文复制。
+            let start_line = self.buffer.byte_to_line(target.start);
+            let end_line = self.buffer.byte_to_line(target.end);
+            let last_line = self.buffer.len_lines().saturating_sub(1);
+            let win_start = self.buffer.line_to_byte(start_line.saturating_sub(1));
+            let win_end = self
+                .buffer
+                .line_full_byte_range((end_line + 1).min(last_line))
+                .end;
+            let local_slice = self.buffer.slice_string(win_start..win_end);
+            let local_range = (target.start - win_start)..(target.end - win_start);
+            if let Some(local_expanded) =
+                try_expand_replacement_for_match(&local_slice, local_range, options, replacement)?
+            {
+                local_expanded
+            } else {
+                // 仅当局部窗口未精准命中（例如极罕见的全文锚点场景）时回退全文。
+                let text = self.buffer.text();
+                expand_replacement_for_match(&text, target.clone(), options, replacement)?
+            }
         } else {
             replacement.to_string()
         };
