@@ -202,7 +202,7 @@ pub struct ToastNotice {
 
 /// 订阅回调无法直接拿到 `Window` 时，通过轻量待聚焦标记在下一帧 `render` 中完成输入框聚焦与全选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingFocusTarget {
+pub(crate) enum PendingFocusTarget {
     Find,
     Replace,
 }
@@ -274,7 +274,7 @@ pub struct ZeroViewApp {
     pub pending_close: Option<CloseConfirm>,
     pub pending_reload: Option<ReloadConfirm>,
     pub pending_focus_editor: bool,
-    pending_focus_input: Option<PendingFocusTarget>,
+    pub(crate) pending_focus_input: Option<PendingFocusTarget>,
     pub show_about: bool,
     pub show_preferences: bool,
     /// 偏好设置里展开的字体选择器；关闭偏好设置时一并收起。
@@ -3329,7 +3329,7 @@ impl ZeroViewApp {
         let idx = ed.update(cx, |e, cx| {
             e.find_matches = matches;
             let idx = if jump_to_next {
-                next_match_index(&e.find_matches, e.doc.selection.range().end)
+                find_match_index_for_selection(&e.find_matches, e.doc.selection.range(), false)
             } else {
                 e.active_find_idx.filter(|&i| i < e.find_matches.len())
             };
@@ -3413,7 +3413,16 @@ impl ZeroViewApp {
             return;
         }
 
-        // 大文档（>= 128KB）：主线程仅取 O(1) Rope 快照并交由专用 CPU 计算池异步搜索。
+        // 大文档（>= 128KB）：进入 60ms 防抖异步搜索前先清空旧查询匹配，防止窗口期内替换/跳转误用旧区间。
+        self.find_matches.clear();
+        self.current_match_idx = None;
+        ed.update(cx, |e, cx| {
+            e.find_matches.clear();
+            e.active_find_idx = None;
+            cx.notify();
+        });
+        cx.notify();
+
         let rope = ed.read(cx).doc.buffer.rope_snapshot();
         cx.spawn(async move |this, cx| {
             Timer::after(Duration::from_millis(60)).await;
@@ -3461,7 +3470,7 @@ impl ZeroViewApp {
         };
         let idx = ed.update(cx, |e, cx| {
             let idx = if forward {
-                next_match_index(&e.find_matches, e.doc.selection.range().end)
+                find_match_index_for_selection(&e.find_matches, e.doc.selection.range(), true)
             } else {
                 prev_match_index(&e.find_matches, e.doc.selection.range().start)
             };
@@ -4671,6 +4680,22 @@ fn is_valid_find_seed(text: &str) -> bool {
     !text.is_empty() && text.len() <= 256 && !text.contains(['\n', '\r'])
 }
 
+/// 选择查找结果的下一处匹配下标：
+/// - 刷新/增量输入/选区回填（`advance_past_current == false`）以 `selection.start` 为锚点，稳停当前已选匹配；
+/// - 显式「查找下一个」（`advance_past_current == true`）以 `selection.end` 为锚点推进至下一处。
+fn find_match_index_for_selection(
+    matches: &[FindMatch],
+    selection: std::ops::Range<usize>,
+    advance_past_current: bool,
+) -> Option<usize> {
+    let anchor = if advance_past_current {
+        selection.end
+    } else {
+        selection.start
+    };
+    next_match_index(matches, anchor)
+}
+
 /// 列表键盘上下循环移动辅助：返回 `Some((下一索引, 是否发生边界回绕))`。
 fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(usize, bool)> {
     if len == 0 {
@@ -4694,13 +4719,14 @@ fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(u
 mod tests {
     use super::{
         DeleteConfirmMode, SidebarInlineEdit, adaptive_doc_sync_interval,
-        adaptive_tree_reconcile_interval, delete_success_toast_for_platform, is_valid_find_seed,
-        should_skip_auto_save, stale_inline_edit_notice, step_cyclic_selection,
+        adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
+        find_match_index_for_selection, is_valid_find_seed, should_skip_auto_save,
+        stale_inline_edit_notice, step_cyclic_selection,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::time::Duration;
-    use zeroview_core::{CoalesceKind, Document};
+    use zeroview_core::{CoalesceKind, Document, FindMatch};
     use zeroview_workspace::{WatchMode, WorkspaceTree};
 
     #[test]
@@ -4883,5 +4909,24 @@ mod tests {
         assert_eq!(step_cyclic_selection(2, 3, true), Some((0, true)));
         assert_eq!(step_cyclic_selection(0, 3, false), Some((2, true)));
         assert_eq!(step_cyclic_selection(2, 3, false), Some((1, false)));
+    }
+
+    #[test]
+    fn find_match_anchor_keeps_current_hit_on_seed_and_typing_while_find_next_advances() {
+        let matches = vec![
+            FindMatch { range: 0..3 },
+            FindMatch { range: 10..13 },
+        ];
+        // 选中 "foo" (0..3) 按 Cmd+F 回填或增量键入 "f"->"fo"->"foo" 时，以 start=0 为锚点应稳停第 0 项
+        assert_eq!(find_match_index_for_selection(&matches, 0..3, false), Some(0));
+        assert_eq!(find_match_index_for_selection(&matches, 0..2, false), Some(0));
+        // 显式「查找下一个」以 end=3 为锚点应推进到第 1 项 (10..13)
+        assert_eq!(find_match_index_for_selection(&matches, 0..3, true), Some(1));
+        // 单次替换后选区折叠在替换末尾 (3..3)，refresh_find 仍能前进至后续匹配
+        let after_replace = vec![FindMatch { range: 10..13 }];
+        assert_eq!(
+            find_match_index_for_selection(&after_replace, 3..3, false),
+            Some(0)
+        );
     }
 }

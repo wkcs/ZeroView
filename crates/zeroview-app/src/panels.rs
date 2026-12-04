@@ -817,6 +817,7 @@ impl ZeroViewApp {
                     .child(
                         self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
                             this.show_find_bar = false;
+                            this.pending_focus_input = None;
                             this.pending_focus_editor = true;
                             this.clear_find_highlights(cx);
                         })
@@ -1401,7 +1402,9 @@ impl ZeroViewApp {
                                                                             .child(
                                                                                 div()
                                                                                     .min_w_0()
-                                                                                    .max_w(px(280.0))
+                                                                                    .when(has_dir, |d| {
+                                                                                        d.max_w(px(280.0))
+                                                                                    })
                                                                                     .flex()
                                                                                     .flex_row()
                                                                                     .items_center()
