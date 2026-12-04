@@ -217,6 +217,8 @@ pub struct ZeroViewApp {
     doc_remote_flags: HashMap<u64, bool>,
     /// 正在异步写盘中的文档 id，防止并发重复保存及外部变更误报。
     saving_doc_ids: HashSet<u64>,
+    /// 正在异步从磁盘强制重载中的文档 id，防止重入及写盘竞态。
+    reloading_doc_ids: HashSet<u64>,
     /// 正在异步打开中的文件路径，防止双击/连点重复打开。
     opening_paths: HashSet<PathBuf>,
     /// 大文件两阶段加载的在飞取消令牌（按 `doc.id` 索引），关闭标签页时立即中止后台读盘/解析。
@@ -411,6 +413,7 @@ impl ZeroViewApp {
             last_doc_sync_duration: Duration::ZERO,
             doc_remote_flags: HashMap::new(),
             saving_doc_ids: HashSet::new(),
+            reloading_doc_ids: HashSet::new(),
             opening_paths: HashSet::new(),
             staged_load_cancels: HashMap::new(),
             quick_open_root: None,
@@ -917,14 +920,19 @@ impl ZeroViewApp {
         }
     }
 
-    /// 对存在未保存改动且未处于保存中/外部冲突/IME组合态的文档发起异步 Rope 快照流式写盘。
+    /// 对存在未保存改动且未处于保存中/重载中/外部冲突/IME组合态的文档发起异步 Rope 快照流式写盘。
     fn trigger_async_auto_save(&mut self, cx: &mut Context<Self>) {
         let pending_reload_doc_id = self.pending_reload.as_ref().map(|r| r.doc_id);
         for tab in &self.tabs {
             let (doc_id, payload) = {
                 let r = tab.read(cx);
                 let doc = &r.doc;
-                if should_skip_auto_save(doc, &self.saving_doc_ids, pending_reload_doc_id) {
+                if should_skip_auto_save(
+                    doc,
+                    &self.saving_doc_ids,
+                    pending_reload_doc_id,
+                    self.reloading_doc_ids.contains(&doc.id),
+                ) {
                     continue;
                 }
                 (doc.id, doc.prepare_async_save())
@@ -977,7 +985,7 @@ impl ZeroViewApp {
             let r = ed.read(cx);
             (r.doc.id, r.doc.disk_probe_args())
         };
-        if self.saving_doc_ids.contains(&doc_id) {
+        if self.saving_doc_ids.contains(&doc_id) || self.reloading_doc_ids.contains(&doc_id) {
             return;
         }
         let Some((path, known_stamp, was_missing)) = probe_args else {
@@ -996,6 +1004,10 @@ impl ZeroViewApp {
                 this.doc_sync_in_flight = false;
                 this.last_doc_sync_at = Instant::now();
                 this.last_doc_sync_duration = elapsed;
+
+                if this.reloading_doc_ids.contains(&doc_id) {
+                    return;
+                }
 
                 let Some(target_ed) = this
                     .tabs
@@ -1197,6 +1209,7 @@ impl ZeroViewApp {
         }
         self.doc_remote_flags.remove(&doc_id);
         self.saving_doc_ids.remove(&doc_id);
+        self.reloading_doc_ids.remove(&doc_id);
         if self
             .pending_reload
             .as_ref()
@@ -1368,9 +1381,16 @@ impl ZeroViewApp {
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => {
                 let ed = self.tabs[ix].clone();
+                let (doc_id, title) = {
+                    let doc = &ed.read(cx).doc;
+                    (doc.id, doc.title())
+                };
+                if self.reloading_doc_ids.contains(&doc_id) {
+                    self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
+                    return;
+                }
                 Self::commit_editor_preedit(&ed, cx);
                 if let Some(payload) = ed.read(cx).doc.prepare_async_save() {
-                    let doc_id = ed.read(cx).doc.id;
                     if !self.saving_doc_ids.insert(doc_id) {
                         return;
                     }
@@ -1480,6 +1500,14 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if targets.iter().any(|&ix| {
+            self.tabs
+                .get(ix)
+                .is_some_and(|t| self.reloading_doc_ids.contains(&t.read(cx).doc.id))
+        }) {
+            self.notify_toast("有文档正在从磁盘重新加载，请稍后再保存关闭", cx);
+            return;
+        }
         let target_doc_ids: Vec<u64> = targets
             .iter()
             .filter_map(|&ix| self.tabs.get(ix).map(|t| t.read(cx).doc.id))
@@ -1525,8 +1553,16 @@ impl ZeroViewApp {
 
     /// 退出前异步保存所有已命名脏文档；未命名的文档逐个弹出另存为。
     fn save_dirty_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_indices = self.dirty_tab_indices(cx);
+        if dirty_indices
+            .iter()
+            .any(|&ix| self.reloading_doc_ids.contains(&self.tabs[ix].read(cx).doc.id))
+        {
+            self.notify_toast("有文档正在从磁盘重新加载，请稍后再保存退出", cx);
+            return;
+        }
         let mut jobs = Vec::new();
-        for ix in self.dirty_tab_indices(cx) {
+        for ix in dirty_indices {
             let ed = self.tabs[ix].clone();
             Self::commit_editor_preedit(&ed, cx);
             let doc = &ed.read(cx).doc;
@@ -2532,6 +2568,7 @@ impl ZeroViewApp {
                 }
                 self.doc_remote_flags.remove(&doc_id);
                 self.saving_doc_ids.remove(&doc_id);
+                self.reloading_doc_ids.remove(&doc_id);
                 if self
                     .pending_reload
                     .as_ref()
@@ -2668,14 +2705,22 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if ed.read(cx).doc.is_loading_full {
+        let (doc_id, title, is_loading_full) = {
+            let doc = &ed.read(cx).doc;
+            (doc.id, doc.title(), doc.is_loading_full)
+        };
+        if is_loading_full {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可保存", cx);
             return;
         }
+        if self.reloading_doc_ids.contains(&doc_id) {
+            self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
+            return;
+        }
         Self::commit_editor_preedit(&ed, cx);
-        let (doc_id, was_missing, payload) = {
+        let (was_missing, payload) = {
             let r = ed.read(cx);
-            (r.doc.id, r.doc.disk_missing, r.doc.prepare_async_save())
+            (r.doc.disk_missing, r.doc.prepare_async_save())
         };
         let Some(payload) = payload else {
             if let Some(ix) = self.tabs.iter().position(|t| t.read(cx).doc.id == doc_id) {
@@ -2737,8 +2782,16 @@ impl ZeroViewApp {
         let Some(ed) = self.tabs.get(ix).cloned() else {
             return;
         };
-        if ed.read(cx).doc.is_loading_full {
+        let (doc_id, title, is_loading_full) = {
+            let doc = &ed.read(cx).doc;
+            (doc.id, doc.title(), doc.is_loading_full)
+        };
+        if is_loading_full {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可另存为", cx);
+            return;
+        }
+        if self.reloading_doc_ids.contains(&doc_id) {
+            self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
             return;
         }
         Self::commit_editor_preedit(&ed, cx);
@@ -3552,6 +3605,9 @@ impl ZeroViewApp {
             };
             (doc.id, doc.title(), p, doc.dirty)
         };
+        if self.reloading_doc_ids.contains(&doc_id) {
+            return;
+        }
         if dirty {
             self.active_popover = None;
             self.pending_reload = Some(ReloadConfirm {
@@ -3576,16 +3632,27 @@ impl ZeroViewApp {
         else {
             return;
         };
-        let Some(path) = ed.read(cx).doc.path.clone() else {
-            return;
+        let (path, title) = {
+            let doc = &ed.read(cx).doc;
+            let Some(path) = doc.path.clone() else {
+                return;
+            };
+            (path, doc.title())
         };
-        let title = ed.read(cx).doc.title();
+        if self.saving_doc_ids.contains(&doc_id) {
+            self.notify_toast(format!("「{title}」正在保存，请稍后再重新加载"), cx);
+            return;
+        }
+        if !self.reloading_doc_ids.insert(doc_id) {
+            return;
+        }
         if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
             cancel.cancel();
         }
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || zeroview_core::load_full_disk_snapshot(&path)).await;
             let _ = this.update(cx, |this, cx| {
+                this.reloading_doc_ids.remove(&doc_id);
                 match res {
                     Ok((stamp, snapshot)) => {
                         if let Some(target) = this
@@ -3760,19 +3827,17 @@ impl ZeroViewApp {
         }
     }
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_close.is_some() {
-            self.pending_close = None;
-            self.focus_active_editor(window, cx);
-        } else if self.pending_reload.is_some() {
+        if self.pending_reload.is_some() {
             self.pending_reload = None;
+            self.focus_active_editor(window, cx);
+        } else if self.pending_close.is_some() {
+            self.pending_close = None;
             self.focus_active_editor(window, cx);
         } else if self.pending_delete.is_some() {
             self.pending_delete = None;
             self.focus_active_editor(window, cx);
-        } else if self.sidebar_inline_edit.is_some() {
-            self.cancel_sidebar_inline_edit(Some(window), cx);
-        } else if self.show_quick_open {
-            self.close_quick_open();
+        } else if self.show_about {
+            self.show_about = false;
             self.focus_active_editor(window, cx);
         } else if self.show_preferences {
             // 字体选择器展开时，Esc 先收起选择器，再按一次才关弹窗。
@@ -3782,11 +3847,13 @@ impl ZeroViewApp {
                 self.show_preferences = false;
                 self.focus_active_editor(window, cx);
             }
-        } else if self.show_about {
-            self.show_about = false;
+        } else if self.show_quick_open {
+            self.close_quick_open();
             self.focus_active_editor(window, cx);
         } else if self.active_popover.is_some() {
             self.active_popover = None;
+        } else if self.sidebar_inline_edit.is_some() {
+            self.cancel_sidebar_inline_edit(Some(window), cx);
         } else if self.show_find_bar {
             self.show_find_bar = false;
             self.clear_find_highlights(cx);
@@ -4122,11 +4189,12 @@ fn adaptive_doc_sync_interval(
     }
 }
 
-/// 判断某文档在当前周期是否应跳过自动保存（避免覆盖外部冲突或打断输入法组合）。
+/// 判断某文档在当前周期是否应跳过自动保存（避免覆盖外部冲突、写盘/重载竞态或打断输入法组合）。
 fn should_skip_auto_save(
     doc: &Document,
     saving_doc_ids: &HashSet<u64>,
     pending_reload_doc_id: Option<u64>,
+    is_reloading: bool,
 ) -> bool {
     !doc.dirty
         || doc.disk_missing
@@ -4134,6 +4202,7 @@ fn should_skip_auto_save(
         || doc.is_composing()
         || saving_doc_ids.contains(&doc.id)
         || pending_reload_doc_id == Some(doc.id)
+        || is_reloading
 }
 
 fn this_inline_edit_affected(edit: Option<&SidebarInlineEdit>, deleted_path: &Path) -> bool {
@@ -4310,33 +4379,34 @@ mod tests {
         let mut saving = HashSet::new();
 
         // 干净文档跳过。
-        assert!(should_skip_auto_save(&doc, &saving, None));
+        assert!(should_skip_auto_save(&doc, &saving, None, false));
 
         // 存在本地修改时允许自动保存。
         doc.replace_range(5..5, "!", CoalesceKind::None);
-        assert!(!should_skip_auto_save(&doc, &saving, None));
+        assert!(!should_skip_auto_save(&doc, &saving, None, false));
 
-        // 正在写盘中或正在确认重载时跳过。
+        // 正在写盘中、确认重载中或重载进行中时跳过，防止并发竞态反写放弃的本地改动。
         saving.insert(doc.id);
-        assert!(should_skip_auto_save(&doc, &saving, None));
+        assert!(should_skip_auto_save(&doc, &saving, None, false));
         saving.clear();
-        assert!(should_skip_auto_save(&doc, &saving, Some(doc.id)));
+        assert!(should_skip_auto_save(&doc, &saving, Some(doc.id), false));
+        assert!(should_skip_auto_save(&doc, &saving, None, true));
 
         // 磁盘文件缺失或存在外部冲突时必须跳过，防止静默覆盖外部改动。
         doc.disk_missing = true;
-        assert!(should_skip_auto_save(&doc, &saving, None));
+        assert!(should_skip_auto_save(&doc, &saving, None, false));
         doc.disk_missing = false;
         doc.external_conflict = true;
-        assert!(should_skip_auto_save(&doc, &saving, None));
+        assert!(should_skip_auto_save(&doc, &saving, None, false));
         doc.external_conflict = false;
 
         // 输入法处于活跃预编辑组合态时必须跳过，避免写盘打断或写入半成品。
         doc.update_composition(None, "nihao");
         assert!(doc.is_composing());
-        assert!(should_skip_auto_save(&doc, &saving, None));
+        assert!(should_skip_auto_save(&doc, &saving, None, false));
         doc.commit_current_preedit();
         assert!(!doc.is_composing());
-        assert!(!should_skip_auto_save(&doc, &saving, None));
+        assert!(!should_skip_auto_save(&doc, &saving, None, false));
     }
 
     #[test]

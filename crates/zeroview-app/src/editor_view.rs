@@ -1093,6 +1093,11 @@ impl MarkdownEditor {
         self.line_records.borrow_mut().clear();
         self.find_matches.clear();
         self.active_find_idx = None;
+        self.outline_collapsed.clear();
+        self.pending_link_click = None;
+        self.link_press = None;
+        self.link_click_consumed = false;
+        self.link_cursor_active = false;
         self.stats_in_flight_rev = None;
 
         // 重置并按最新块结构重建虚拟高度索引，避免残留旧版实测高度导致空白或错位。

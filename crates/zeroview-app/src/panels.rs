@@ -1411,6 +1411,7 @@ impl ZeroViewApp {
                         ),
                 )
             })
+            .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
             .when_some(self.pending_delete.as_ref(), |d, confirm| {
                 d.child(self.render_delete_confirm_modal(confirm, cx))
             })
@@ -1420,7 +1421,6 @@ impl ZeroViewApp {
             .when_some(self.pending_reload.as_ref(), |d, confirm| {
                 d.child(self.render_reload_confirm_modal(confirm, cx))
             })
-            .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
     }
 
     pub fn render_toast(
