@@ -7,10 +7,12 @@ license.workspace = true
 [dependencies]
 directories.workspace = true
 notify.workspace = true
+ropey.workspace = true
 serde.workspace = true
 smol.workspace = true
 toml.workspace = true
 trash.workspace = true
+zeroview-core = { path = "../zeroview-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

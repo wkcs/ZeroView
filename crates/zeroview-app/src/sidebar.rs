@@ -1097,6 +1097,7 @@ impl ZeroViewApp {
                     .into_any_element()
                 }
             }
+            SidebarTab::Search => div().into_any_element(),
         };
 
         div()

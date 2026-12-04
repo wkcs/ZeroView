@@ -7769,10 +7769,12 @@ dependencies = [
  "directories",
  "libc",
  "notify",
+ "ropey",
  "serde",
  "smol",
  "toml 0.8.23",
  "trash",
+ "zeroview-core",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod file_tree;
 pub mod watcher;
+pub mod workspace_search;
 
 pub use config::{AppConfig, SidebarTab};
 #[cfg(windows)]
@@ -15,6 +16,10 @@ pub use file_tree::{
     validate_entry_name,
 };
 pub use watcher::{WatchMode, WatchSignal, WorkspaceWatcher};
+pub use workspace_search::{
+    SearchLineHit, WorkspaceSearchConfig, WorkspaceSearchFileResult, WorkspaceSearchOutcome,
+    build_line_snippet, search_workspace_files,
+};
 
 #[cfg(test)]
 mod tests {
@@ -731,5 +736,308 @@ mod tests {
         assert!(protected_file.is_file(), "目标目录中的文件必须完好保留");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_search_prioritizes_unsaved_open_docs_and_ignores_excluded_dirs() {
+        let dir = std::env::temp_dir().join(format!("zeroview-ws-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+
+        let disk_only = dir.join("notes/alpha.md");
+        let opened = dir.join("notes/beta.md");
+        let ignored = dir.join(".git/ignored.md");
+        std::fs::write(&disk_only, "第一行\n包含目标关键字的中文长句测试\n").unwrap();
+        std::fs::write(&opened, "磁盘旧内容\n").unwrap();
+        std::fs::write(&ignored, "目标关键字不应被扫到\n").unwrap();
+
+        let open_docs = vec![(
+            opened.clone(),
+            ropey::Rope::from_str("第一行\n内存中未保存的目标关键字\n"),
+        )];
+        let opts = zeroview_core::FindOptions {
+            query: "目标关键字".into(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let outcome = search_workspace_files(
+            Some(&dir),
+            &open_docs,
+            &opts,
+            &WorkspaceSearchConfig::for_local(),
+            &cancelled,
+        )
+        .unwrap();
+
+        assert!(!outcome.cancelled);
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.files.len(), 2);
+        assert_eq!(outcome.total_matches, 2);
+        for file in &outcome.files {
+            assert_ne!(file.path, ignored);
+            for hit in &file.matches {
+                assert_eq!(&hit.preview_text[hit.highlight_range.clone()], "目标关键字");
+                assert_eq!(hit.line_number, 2);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_respects_size_limit_truncation_and_cancel_token() {
+        let dir = std::env::temp_dir().join(format!("zeroview-ws-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("big.md");
+        let small = dir.join("small.md");
+        std::fs::write(&big, "needle\n".repeat(400)).unwrap();
+        std::fs::write(&small, "needle one\nneedle two\nneedle three\n").unwrap();
+
+        let opts = zeroview_core::FindOptions {
+            query: "needle".into(),
+            ..zeroview_core::FindOptions::default()
+        };
+        let mut cfg = WorkspaceSearchConfig::for_local();
+        cfg.max_file_bytes = 256;
+        cfg.max_total_matches = 2;
+
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let outcome = search_workspace_files(Some(&dir), &[], &opts, &cfg, &cancelled).unwrap();
+        assert_eq!(outcome.skipped_large_files, 1);
+        assert_eq!(outcome.total_matches, 2);
+        assert!(outcome.truncated);
+
+        // 预先置位取消令牌应立即中止
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancelled_out =
+            search_workspace_files(Some(&dir), &[], &opts, &cfg, &cancelled).unwrap();
+        assert!(cancelled_out.cancelled);
+        assert_eq!(cancelled_out.total_matches, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_dedups_canonical_paths_handles_multiline_and_cjk_snippets() {
+        let dir =
+            std::env::temp_dir().join(format!("zeroview-ws-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        let file_a = dir.join("sub/doc.md");
+        std::fs::write(&file_a, "disk old needle\n").unwrap();
+
+        // 通过规范化路径（如 macOS /private/var）及相对点路径与磁盘路径去重，内存 Rope 必须胜出
+        let canon_file_a = std::fs::canonicalize(&file_a).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "zeroview-ws-outside-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&outside);
+
+        let long_prefix = "🚀".repeat(60);
+        let long_suffix = "中文".repeat(60);
+        let rope_a_text = format!(
+            "第一行\n{long_prefix} needle {long_suffix}\nalpha\nbeta\n"
+        );
+        let open_docs = vec![
+            (canon_file_a.clone(), ropey::Rope::from_str(&rope_a_text)),
+            (
+                outside.clone(),
+                ropey::Rope::from_str("first\r\nalpha\r\nbeta\r\n"),
+            ),
+        ];
+
+        // 1. 仅匹配内存版 "needle"，且同一文件不得重复出现；长行按字符安全截断并保留两侧省略号
+        let opts_needle = zeroview_core::FindOptions {
+            query: "needle".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let out_needle = search_workspace_files(
+            Some(&dir),
+            &open_docs,
+            &opts_needle,
+            &WorkspaceSearchConfig::for_local(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(out_needle.files.len(), 1);
+        assert_eq!(out_needle.total_matches, 1);
+        let hit = &out_needle.files[0].matches[0];
+        assert_eq!(hit.line_number, 2);
+        assert!(hit.preview_text.starts_with('…'));
+        assert!(hit.preview_text.ends_with('…'));
+        assert_eq!(&hit.preview_text[hit.highlight_range.clone()], "needle");
+
+        // 2. 跨行正则匹配（含 \n 与 \r\n）与无工作区仅搜 open_docs：高亮钳位到首行，绝不越界崩溃
+        let opts_multiline = zeroview_core::FindOptions {
+            query: r"alpha\r?\nbeta".into(),
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: true,
+        };
+        let out_no_root = search_workspace_files(
+            None,
+            &open_docs,
+            &opts_multiline,
+            &WorkspaceSearchConfig::for_remote(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(out_no_root.files.len(), 2);
+        for f in &out_no_root.files {
+            for h in &f.matches {
+                assert_eq!(&h.preview_text[h.highlight_range.clone()], "alpha");
+            }
+        }
+
+        // 3. 非法正则直接报错；空查询返回空结果
+        let bad_regex = zeroview_core::FindOptions {
+            query: "[unclosed".into(),
+            use_regex: true,
+            ..Default::default()
+        };
+        assert!(
+            search_workspace_files(
+                Some(&dir),
+                &[],
+                &bad_regex,
+                &WorkspaceSearchConfig::for_local(),
+                &cancelled
+            )
+            .is_err()
+        );
+        let empty_opts = zeroview_core::FindOptions::default();
+        let empty_out = search_workspace_files(
+            Some(&dir),
+            &open_docs,
+            &empty_opts,
+            &WorkspaceSearchConfig::for_local(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(empty_out.total_matches, 0);
+        assert!(empty_out.files.is_empty());
+
+        // 4. 远端配置与 SidebarTab::Search 序列化
+        let remote = WorkspaceSearchConfig::for_remote();
+        assert_eq!(remote.max_files, 800);
+        assert_eq!(remote.max_depth, 6);
+        assert_eq!(remote.max_file_bytes, 1024 * 1024);
+        let cfg = AppConfig {
+            sidebar_tab: SidebarTab::Search,
+            ..AppConfig::default()
+        };
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.sidebar_tab, SidebarTab::Search);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_respects_per_file_cap_and_max_files_and_gb18030() {
+        let dir =
+            std::env::temp_dir().join(format!("zeroview-ws-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let multi = dir.join("multi.md");
+        std::fs::write(&multi, "hit\n".repeat(5)).unwrap();
+
+        let mut cfg = WorkspaceSearchConfig::for_local();
+        cfg.max_matches_per_file = 2;
+        cfg.max_total_matches = 100;
+        let opts = zeroview_core::FindOptions {
+            query: "hit".into(),
+            ..Default::default()
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let out = search_workspace_files(Some(&dir), &[], &opts, &cfg, &cancelled).unwrap();
+        assert_eq!(out.files.len(), 1);
+        assert_eq!(out.files[0].matches.len(), 2);
+        assert_eq!(out.files[0].total_in_file, 5);
+        assert_eq!(out.total_matches, 2);
+        assert!(out.truncated);
+
+        // 再写一个文件，验证 max_files 边界：1 个文件上限命中 2 个文件时置 truncated
+        let extra = dir.join("gbk.md");
+        // "第一行\n中文 hit\n" 中的 "中文" GB18030 编码为 [0xD6, 0xD0, 0xCE, 0xC4]
+        let mut gbk_bytes = b"line1\n".to_vec();
+        gbk_bytes.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+        gbk_bytes.extend_from_slice(b" hit\n");
+        std::fs::write(&extra, gbk_bytes).unwrap();
+        let mut file_cap_cfg = WorkspaceSearchConfig::for_local();
+        file_cap_cfg.max_files = 1;
+        let capped =
+            search_workspace_files(Some(&dir), &[], &opts, &file_cap_cfg, &cancelled).unwrap();
+        assert_eq!(capped.scanned_files, 1);
+        assert!(capped.truncated);
+
+        // 验证非 UTF-8（GB18030）与 UTF-16LE BOM 磁盘文件均可正确解码检索
+        let utf16 = dir.join("utf16.md");
+        let mut utf16_bytes = vec![0xFFu8, 0xFE];
+        for unit in "第一行\n中文编码测试\n".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16, utf16_bytes).unwrap();
+
+        let full = search_workspace_files(
+            Some(&dir),
+            &[],
+            &zeroview_core::FindOptions {
+                query: "中文".into(),
+                ..Default::default()
+            },
+            &WorkspaceSearchConfig::for_local(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(full.files.len(), 2);
+        for f in &full.files {
+            assert_eq!(
+                &f.matches[0].preview_text[f.matches[0].highlight_range.clone()],
+                "中文"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_line_snippet_handles_utf8_boundaries_exact_window_and_huge_match() {
+        // 1. 恰好 50 字符前后缀：不拼接省略号
+        let exact_prefix = "中".repeat(50);
+        let exact_suffix = "文".repeat(50);
+        let exact_line = format!("{exact_prefix}HIT{exact_suffix}");
+        let start = exact_prefix.len();
+        let end = start + 3;
+        let (preview, hl) = build_line_snippet(&exact_line, start, end);
+        assert_eq!(preview, exact_line);
+        assert_eq!(&preview[hl], "HIT");
+
+        // 2. 52 字符前后缀 + 故意传入多字节字符中间的字节下标：对齐边界后仍有 51 字符，拼接 '…'
+        let over_prefix = "😀".repeat(52);
+        let over_suffix = "🎉".repeat(52);
+        let over_line = format!("{over_prefix}HIT{over_suffix}");
+        let o_start = over_prefix.len();
+        let o_end = o_start + 3;
+        let (over_preview, over_hl) = build_line_snippet(&over_line, o_start - 2, o_end + 2);
+        assert!(over_preview.starts_with('…'));
+        assert!(over_preview.ends_with('…'));
+        assert_eq!(&over_preview[over_hl], "😀HIT🎉");
+
+        // 3. 超长单行匹配（> 256 字符）：安全截断并保留合法 highlight_range
+        let huge_line = "a".repeat(400);
+        let (huge_preview, huge_hl) = build_line_snippet(&huge_line, 0, huge_line.len());
+        assert!(huge_preview.ends_with('…'));
+        assert_eq!(huge_preview[huge_hl].chars().count(), 256);
     }
 }

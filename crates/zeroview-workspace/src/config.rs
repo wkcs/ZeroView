@@ -8,6 +8,7 @@ pub enum SidebarTab {
     #[default]
     Files,
     Outline,
+    Search,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
