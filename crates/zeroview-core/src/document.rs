@@ -550,6 +550,10 @@ impl Document {
                 "大文件全文仍在后台加载中，暂禁止保存以避免截断内容",
             ));
         }
+        // 写盘前先提交活跃的 IME 组合文本，避免将未提交的临时态连同脏状态写入磁盘。
+        if self.is_composing() {
+            self.commit_current_preedit();
+        }
         let Some(path) = self.path.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -938,6 +942,10 @@ impl Document {
         if self.is_loading_full {
             // 全文仍在后台加载中：禁止改动预览文本，防止编辑丢失或截断原文件。
             return;
+        }
+        // 既有编辑入口保护：进入直接编辑前先提交活跃的 IME 预编辑，防止 composition 偏移与缓冲脱节。
+        if self.is_composing() {
+            self.commit_current_preedit();
         }
         let normalized = if new_text.contains('\r') {
             Cow::Owned(new_text.replace("\r\n", "\n"))

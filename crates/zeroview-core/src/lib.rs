@@ -979,4 +979,52 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), "alpha beta ");
     }
+
+    #[test]
+    fn ime_composition_is_committed_before_direct_edits_and_save() {
+        // 组合态中调用 delete_forward：应先提交当前预编辑，再删除目标字符，且 Undo 顺序正确
+        let mut doc = Document::new(1, "hello ", None);
+        doc.set_cursor(6, false);
+        doc.update_composition(None, "nihao");
+        assert!(doc.is_composing());
+        doc.set_cursor(6, false);
+        doc.delete_forward();
+        assert!(!doc.is_composing());
+        assert_eq!(doc.buffer.text(), "hello ihao");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello nihao");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello ");
+
+        // 组合态中调用 insert_text：应先提交预编辑再插入字符，不导致 composition 偏移错乱
+        doc.set_cursor(6, false);
+        doc.update_composition(None, "ni");
+        assert!(doc.is_composing());
+        doc.insert_text("!");
+        assert!(!doc.is_composing());
+        assert_eq!(doc.buffer.text(), "hello ni!");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello ni");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello ");
+
+        // 组合态中调用 save：写盘前应先提交当前预编辑并结束组合态
+        let path = std::env::temp_dir().join(format!(
+            "zeroview_ime_save_test_{}_{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut file_doc = Document::new(2, "hi ", Some(path.clone()));
+        file_doc.set_cursor(3, false);
+        file_doc.update_composition(None, "abc");
+        assert!(file_doc.is_composing());
+        file_doc.save().unwrap();
+        assert!(!file_doc.is_composing());
+        assert!(!file_doc.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi abc");
+        let _ = std::fs::remove_file(&path);
+    }
 }
