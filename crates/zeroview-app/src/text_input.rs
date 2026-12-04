@@ -21,11 +21,19 @@ actions!(
         InputDelete,
         InputLeft,
         InputRight,
+        InputWordLeft,
+        InputWordRight,
         InputSelectLeft,
         InputSelectRight,
+        InputSelectWordLeft,
+        InputSelectWordRight,
         InputSelectAll,
         InputHome,
         InputEnd,
+        InputSelectHome,
+        InputSelectEnd,
+        InputDeleteWordBackward,
+        InputDeleteToLineStart,
         InputPaste,
         InputCopy,
         InputCut,
@@ -39,7 +47,7 @@ pub fn bind_simple_input_keys(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     let mod_key = "ctrl";
 
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new("backspace", InputBackspace, Some("SimpleInput")),
         KeyBinding::new("delete", InputDelete, Some("SimpleInput")),
         KeyBinding::new("left", InputLeft, Some("SimpleInput")),
@@ -52,8 +60,140 @@ pub fn bind_simple_input_keys(cx: &mut App) {
         KeyBinding::new(&format!("{mod_key}-x"), InputCut, Some("SimpleInput")),
         KeyBinding::new("home", InputHome, Some("SimpleInput")),
         KeyBinding::new("end", InputEnd, Some("SimpleInput")),
+        KeyBinding::new("shift-home", InputSelectHome, Some("SimpleInput")),
+        KeyBinding::new("shift-end", InputSelectEnd, Some("SimpleInput")),
         KeyBinding::new("enter", InputSubmit, Some("SimpleInput")),
+    ];
+
+    // macOS 输入框遵循系统原生行首尾与按词导航/删除习惯
+    #[cfg(target_os = "macos")]
+    bindings.extend([
+        KeyBinding::new("cmd-left", InputHome, Some("SimpleInput")),
+        KeyBinding::new("cmd-right", InputEnd, Some("SimpleInput")),
+        KeyBinding::new("cmd-shift-left", InputSelectHome, Some("SimpleInput")),
+        KeyBinding::new("cmd-shift-right", InputSelectEnd, Some("SimpleInput")),
+        KeyBinding::new("alt-left", InputWordLeft, Some("SimpleInput")),
+        KeyBinding::new("alt-right", InputWordRight, Some("SimpleInput")),
+        KeyBinding::new("alt-shift-left", InputSelectWordLeft, Some("SimpleInput")),
+        KeyBinding::new("alt-shift-right", InputSelectWordRight, Some("SimpleInput")),
+        KeyBinding::new(
+            "alt-backspace",
+            InputDeleteWordBackward,
+            Some("SimpleInput"),
+        ),
+        KeyBinding::new("cmd-backspace", InputDeleteToLineStart, Some("SimpleInput")),
     ]);
+
+    // Windows / Linux 输入框按词导航与按词删除
+    #[cfg(not(target_os = "macos"))]
+    bindings.extend([
+        KeyBinding::new("ctrl-left", InputWordLeft, Some("SimpleInput")),
+        KeyBinding::new("ctrl-right", InputWordRight, Some("SimpleInput")),
+        KeyBinding::new("ctrl-shift-left", InputSelectWordLeft, Some("SimpleInput")),
+        KeyBinding::new(
+            "ctrl-shift-right",
+            InputSelectWordRight,
+            Some("SimpleInput"),
+        ),
+        KeyBinding::new(
+            "ctrl-backspace",
+            InputDeleteWordBackward,
+            Some("SimpleInput"),
+        ),
+    ]);
+
+    cx.bind_keys(bindings);
+}
+
+/// 将字节偏移安全钳位至字符串合法的 UTF-8 字符边界。
+fn clamp_char_boundary(text: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// 计算单行输入框双击 `byte_idx` 命中的词区间（复用 UAX#29 分词并合并标识符内的 `_`）。
+fn word_range_at_str(text: &str, byte_idx: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let idx = clamp_char_boundary(text, byte_idx);
+    let mut tokens: Vec<(usize, usize, bool)> = Vec::new();
+    for (off, tok) in text.split_word_bound_indices() {
+        let end = off + tok.len();
+        let is_ident = tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_ident
+            && let Some(last) = tokens.last_mut()
+            && last.2
+            && last.1 == off
+        {
+            last.1 = end;
+            continue;
+        }
+        tokens.push((off, end, is_ident));
+    }
+    if tokens.is_empty() {
+        return 0..text.len();
+    }
+    for &(s, e, _) in &tokens {
+        if idx >= s && idx < e {
+            return s..e;
+        }
+    }
+    let (s, e, _) = tokens[tokens.len() - 1];
+    s..e
+}
+
+/// 计算从 `byte_idx` 向左跳转一个词后的 UTF-8 字节偏移（跳过纯空白段）。
+fn prev_word_offset(text: &str, byte_idx: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte_idx);
+    if idx == 0 {
+        return 0;
+    }
+    let prefix = &text[..idx];
+    let mut last_start = 0;
+    for (offset, word) in prefix.split_word_bound_indices() {
+        if !word.chars().all(|c| c.is_whitespace()) {
+            last_start = offset;
+        }
+    }
+    last_start
+}
+
+/// 计算从 `byte_idx` 向右跳转一个词后的 UTF-8 字节偏移（跳过纯空白段）。
+fn next_word_offset(text: &str, byte_idx: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte_idx);
+    if idx >= text.len() {
+        return text.len();
+    }
+    let suffix = &text[idx..];
+    for (offset, word) in suffix.split_word_bound_indices() {
+        let end = offset + word.len();
+        if end > 0 && !word.chars().all(|c| c.is_whitespace()) {
+            return idx + end;
+        }
+    }
+    text.len()
+}
+
+/// 根据相对 `new_text` 的 UTF-16 选区计算绝对选区字节范围与是否反向。
+fn resolve_ime_selection_range(
+    range_start: usize,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> (Range<usize>, bool) {
+    if let Some(r) = new_selected_range_utf16 {
+        let rel_start = zeroview_core::utf16_offset_in_str(new_text, r.start);
+        let rel_end = zeroview_core::utf16_offset_in_str(new_text, r.end);
+        let start = range_start + rel_start;
+        let end = range_start + rel_end;
+        (start.min(end)..start.max(end), end < start)
+    } else {
+        let caret = range_start + new_text.len();
+        (caret..caret, false)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +299,7 @@ impl SimpleTextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.selection_reversed = false;
         cx.notify();
     }
 
@@ -221,7 +362,9 @@ impl SimpleTextInput {
     }
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+        let start = self.offset_from_utf16(range.start);
+        let end = self.offset_from_utf16(range.end);
+        start.min(end)..start.max(end)
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -247,6 +390,7 @@ impl SimpleTextInput {
     }
 
     fn left(&mut self, _: &InputLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -255,6 +399,7 @@ impl SimpleTextInput {
     }
 
     fn right(&mut self, _: &InputRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {
@@ -262,39 +407,125 @@ impl SimpleTextInput {
         }
     }
 
+    fn word_left(&mut self, _: &InputWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        let offset = prev_word_offset(&self.content, self.cursor_offset());
+        self.move_to(offset, cx);
+    }
+
+    fn word_right(&mut self, _: &InputWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        let offset = next_word_offset(&self.content, self.cursor_offset());
+        self.move_to(offset, cx);
+    }
+
     fn select_left(&mut self, _: &InputSelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         self.select_to(self.previous_boundary(self.cursor_offset()), cx);
     }
 
     fn select_right(&mut self, _: &InputSelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
+    fn select_word_left(
+        &mut self,
+        _: &InputSelectWordLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_range = None;
+        let offset = prev_word_offset(&self.content, self.cursor_offset());
+        self.select_to(offset, cx);
+    }
+
+    fn select_word_right(
+        &mut self,
+        _: &InputSelectWordRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_range = None;
+        let offset = next_word_offset(&self.content, self.cursor_offset());
+        self.select_to(offset, cx);
+    }
+
     fn select_all(&mut self, _: &InputSelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         self.move_to(0, cx);
         self.select_to(self.content.len(), cx);
     }
 
     fn home(&mut self, _: &InputHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         self.move_to(0, cx);
     }
 
     fn end(&mut self, _: &InputEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         self.move_to(self.content.len(), cx);
     }
 
+    fn select_home(&mut self, _: &InputSelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.select_to(0, cx);
+    }
+
+    fn select_end(&mut self, _: &InputSelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.select_to(self.content.len(), cx);
+    }
+
     fn backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(None, "", window, cx);
+        }
     }
 
     fn delete(&mut self, _: &InputDelete, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn delete_word_backward(
+        &mut self,
+        _: &InputDeleteWordBackward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_range = None;
+        if self.selected_range.is_empty() {
+            let offset = prev_word_offset(&self.content, self.cursor_offset());
+            self.select_to(offset, cx);
+        }
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn delete_to_line_start(
+        &mut self,
+        _: &InputDeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_range = None;
+        if self.selected_range.is_empty() {
+            self.select_to(0, cx);
+        }
+        if !self.selected_range.is_empty() {
+            self.replace_text_in_range(None, "", window, cx);
+        }
     }
 
     fn paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
@@ -325,8 +556,25 @@ impl SimpleTextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.is_selecting = true;
+        self.marked_range = None;
         let idx = self.index_for_mouse_position(event.position);
+        if event.click_count >= 3 {
+            // 三击全选整个单行输入框内容，并关闭拖选避免松手微动缩回选区
+            self.is_selecting = false;
+            self.selection_reversed = false;
+            self.selected_range = 0..self.content.len();
+            cx.notify();
+            return;
+        }
+        if event.click_count == 2 {
+            // 双击按 UAX#29 词边界（合并下划线标识符）选中整个词
+            self.is_selecting = false;
+            self.selection_reversed = false;
+            self.selected_range = word_range_at_str(&self.content, idx);
+            cx.notify();
+            return;
+        }
+        self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(idx, cx);
         } else {
@@ -399,6 +647,7 @@ impl EntityInputHandler for SimpleTextInput {
         self.content = updated.clone().into();
         let caret = range.start + new_text.len();
         self.selected_range = caret..caret;
+        self.selection_reversed = false;
         self.marked_range.take();
         cx.emit(SimpleInputEvent::Changed(updated));
         cx.notify();
@@ -429,11 +678,11 @@ impl EntityInputHandler for SimpleTextInput {
         } else {
             self.marked_range = None;
         }
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|nr| nr.start + range.start..nr.end + range.start)
-            .unwrap_or(range.start + new_text.len()..range.start + new_text.len());
+        // `new_selected_range_utf16` 是相对 `new_text` 的 UTF-16 偏移，需局部换算再加 `range.start`
+        let (sel, reversed) =
+            resolve_ime_selection_range(range.start, new_text, new_selected_range_utf16);
+        self.selected_range = sel;
+        self.selection_reversed = reversed;
         cx.emit(SimpleInputEvent::Changed(updated));
         cx.notify();
     }
@@ -476,6 +725,9 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let line_pt = self.last_bounds?.localize(&pt)?;
+        if self.content.is_empty() {
+            return Some(0);
+        }
         if self.multiline_wrap {
             let wl = self.last_wrapped.first()?;
             let utf8_idx = match wl.closest_index_for_position(line_pt, self.last_line_height) {
@@ -484,7 +736,7 @@ impl EntityInputHandler for SimpleTextInput {
             return Some(self.offset_to_utf16(utf8_idx));
         }
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_idx = last_layout.index_for_x(pt.x - line_pt.x)?;
+        let utf8_idx = last_layout.index_for_x(line_pt.x)?;
         Some(self.offset_to_utf16(utf8_idx))
     }
 }
@@ -893,13 +1145,21 @@ impl Render for SimpleTextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_backward))
+            .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -922,5 +1182,71 @@ impl Render for SimpleTextInput {
 impl Focusable for SimpleTextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_range_at_merges_underscores_and_respects_cjk_boundaries() {
+        let s = "hello foo_bar_baz 中文测试";
+        assert_eq!(&s[word_range_at_str(s, 1)], "hello");
+        assert_eq!(&s[word_range_at_str(s, 7)], "foo_bar_baz");
+        assert_eq!(&s[word_range_at_str(s, 10)], "foo_bar_baz");
+        // CJK 按 UAX#29 词元切分，不把整句吞成单块
+        let cjk_pos = s.find("中").unwrap();
+        let cjk_range = word_range_at_str(s, cjk_pos);
+        assert_eq!(&s[cjk_range], "中");
+    }
+
+    #[test]
+    fn prev_and_next_word_offset_handle_spaces_and_unicode() {
+        let s = "alpha  beta 你好";
+        assert_eq!(prev_word_offset(s, s.len()), s.find("好").unwrap());
+        assert_eq!(
+            prev_word_offset(s, s.find("你").unwrap()),
+            s.find("beta").unwrap()
+        );
+        assert_eq!(prev_word_offset(s, s.find("beta").unwrap()), 0);
+        assert_eq!(next_word_offset(s, 0), 5);
+        assert_eq!(next_word_offset(s, 5), s.find(" ").unwrap() + 6);
+    }
+
+    #[test]
+    fn resolve_ime_selection_range_uses_relative_utf16_offsets() {
+        // 组合范围前存在多字节中文与 Emoji（代理对）
+        let prefix = "中文😀";
+        let range_start = prefix.len();
+        let new_text = "你😀好";
+        // new_text 中："你"占 1 UTF-16（3B），"😀"占 2 UTF-16（4B），"好"占 1 UTF-16（3B）
+        let (sel, reversed) = resolve_ime_selection_range(range_start, new_text, Some(1..3));
+        assert!(!reversed);
+        assert_eq!(sel, (range_start + 3)..(range_start + 7));
+        assert_eq!(
+            &new_text[(sel.start - range_start)..(sel.end - range_start)],
+            "😀"
+        );
+
+        let (caret, rev2) = resolve_ime_selection_range(range_start, new_text, None);
+        assert!(!rev2);
+        assert_eq!(
+            caret,
+            (range_start + new_text.len())..(range_start + new_text.len())
+        );
+
+        // 验证越界钳位与反向选区标记
+        let (rev_sel, reversed) = resolve_ime_selection_range(range_start, new_text, Some(99..1));
+        assert!(reversed);
+        assert_eq!(rev_sel, (range_start + 3)..(range_start + new_text.len()));
+    }
+
+    #[test]
+    fn word_helpers_handle_empty_and_boundary_inputs() {
+        assert_eq!(word_range_at_str("", 0), 0..0);
+        assert_eq!(word_range_at_str("_leading_trail_", 100), 0..15);
+        assert_eq!(prev_word_offset("", 0), 0);
+        assert_eq!(next_word_offset("abc", 99), 3);
     }
 }

@@ -43,7 +43,9 @@ fn main() {
 
             bind_keymaps(cx);
             bind_simple_input_keys(cx);
-            cx.set_menus(build_app_menus());
+            // 临时使用内置默认主题初始化原生菜单，Task 8 将接入 ZeroViewApp 动态菜单同步。
+            let default_themes = zeroview_theme::builtin_themes();
+            cx.set_menus(build_app_menus(&default_themes, "github", &[]));
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
