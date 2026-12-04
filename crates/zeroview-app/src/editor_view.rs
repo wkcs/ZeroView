@@ -2360,11 +2360,17 @@ impl MarkdownEditor {
     }
 
     fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.doc.backspace();
         self.emit_changed(cx);
     }
 
     fn on_delete(&mut self, _: &DeleteForward, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.doc.delete_forward();
         self.emit_changed(cx);
     }
@@ -2375,6 +2381,9 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.doc.delete_word_backward();
         self.marked_range = self.doc.composition_range();
         self.emit_changed(cx);
@@ -2386,12 +2395,21 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_active_composition(true, cx);
+        if self.active_table_cell.is_some() {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
         self.doc.smart_delete_to_line_start();
-        self.emit_changed(cx);
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
+        }
     }
 
     fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.doc.smart_enter();
         self.emit_changed(cx);
     }
@@ -2401,9 +2419,12 @@ impl MarkdownEditor {
         if self.active_table_cell.is_some() {
             return;
         }
-        self.commit_active_composition(true, cx);
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
         self.doc.smart_soft_break();
-        self.emit_changed(cx);
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
+        }
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2411,9 +2432,12 @@ impl MarkdownEditor {
             self.move_table_cell_tab(true, window, cx);
             return;
         }
-        self.commit_active_composition(true, cx);
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
         self.doc.indent_selection();
-        self.emit_changed(cx);
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
+        }
     }
 
     fn on_shift_tab(&mut self, _: &ShiftTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2421,9 +2445,12 @@ impl MarkdownEditor {
             self.move_table_cell_tab(false, window, cx);
             return;
         }
-        self.commit_active_composition(true, cx);
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
         self.doc.outdent_selection();
-        self.emit_changed(cx);
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
+        }
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -5707,10 +5734,20 @@ impl EntityInputHandler for MarkdownEditor {
         // 仅在非 IME 组合态且未指定显式替换范围的单字符输入时尝试自动配对/包裹/跳过。
         if let Some(ch) =
             should_trigger_smart_type(self.doc.is_composing(), range_utf16.is_none(), new_text)
-            && self.doc.try_smart_type_char(ch)
         {
-            self.emit_changed(cx);
-            return;
+            let rev_before = self.doc.edit_revision;
+            if self.doc.try_smart_type_char(ch) {
+                if self.doc.edit_revision != rev_before {
+                    self.emit_changed(cx);
+                } else {
+                    // 闭合符跳过未修改缓冲，仅同步光标状态，避免多余广播 DocumentChanged。
+                    self.preferred_x = None;
+                    self.sync_viewport_outline_with_cursor(cx);
+                    self.scroll_to_cursor();
+                    cx.notify();
+                }
+                return;
+            }
         }
         let range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
         let target_empty = range
