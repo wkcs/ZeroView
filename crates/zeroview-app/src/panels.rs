@@ -1,12 +1,14 @@
 use crate::actions::*;
 use crate::app_state::{
-    ActivePopover, CloseConfirm, CloseScope, FontPickTarget, TopMenuKind, ZeroViewApp,
+    ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
+    ReloadConfirm, TopMenuKind, ZeroViewApp,
 };
+use crate::editor_view::MarkdownEditor;
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
-    Action, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    Action, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Window, anchored, div, point, prelude::*, px,
 };
 // 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
@@ -769,6 +771,125 @@ impl ZeroViewApp {
             })
     }
 
+    /// 当当前文档存在未处理的外部修改冲突时，在编辑区顶部渲染 36px 警示横幅。
+    pub fn render_conflict_banner(
+        &self,
+        ed: &Entity<MarkdownEditor>,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let doc = &ed.read(cx).doc;
+        if !should_show_conflict_banner(doc) {
+            return None;
+        }
+        let doc_id = doc.id;
+        let c = &self.theme.colors;
+        let ed_dismiss = ed.clone();
+
+        Some(
+            div()
+                .id("conflict-banner")
+                .w_full()
+                .h(px(36.0))
+                .flex_shrink_0()
+                .px_3()
+                .bg(c.danger.gpui_alpha(26))
+                .border_b_1()
+                .border_color(c.danger.gpui_alpha(96))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ui_icon(UiIcon::Info, 14.0, c.danger.gpui()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_primary.gpui())
+                                .child("文件已在磁盘被外部修改，当前标签页存在未保存变更。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("conflict-reload")
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(c.danger.gpui_alpha(120))
+                                .bg(c.popup_bg.gpui())
+                                .text_xs()
+                                .text_color(c.danger.gpui())
+                                .hover(|s| s.bg(c.danger.gpui_alpha(32)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.force_reload_tab(doc_id, cx);
+                                }))
+                                .child("从磁盘重载（放弃本地）"),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-overwrite")
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .bg(c.accent.gpui())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(gpui::white())
+                                .hover(|s| s.opacity(0.9))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_tab_by_doc_id(doc_id, window, cx);
+                                    this.focus_active_editor(window, cx);
+                                }))
+                                .child("以本地覆盖保存"),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-dismiss")
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(5.0))
+                                .text_xs()
+                                .text_color(c.text_secondary.gpui())
+                                .hover(|s| {
+                                    s.bg(c.border_subtle.gpui())
+                                        .text_color(c.text_primary.gpui())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    ed_dismiss.update(cx, |ed, cx| {
+                                        ed.doc.conflict_banner_dismissed = true;
+                                        cx.notify();
+                                    });
+                                    this.focus_active_editor(window, cx);
+                                    cx.notify();
+                                }))
+                                .child("暂不处理"),
+                        ),
+                ),
+        )
+    }
+
     pub fn render_popovers_and_modals(
         &self,
         _: &mut Window,
@@ -1296,6 +1417,9 @@ impl ZeroViewApp {
             .when_some(self.pending_close.as_ref(), |d, confirm| {
                 d.child(self.render_close_confirm_modal(confirm, cx))
             })
+            .when_some(self.pending_reload.as_ref(), |d, confirm| {
+                d.child(self.render_reload_confirm_modal(confirm, cx))
+            })
             .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
     }
 
@@ -1627,6 +1751,17 @@ impl ZeroViewApp {
                         cx,
                         |this, w, cx| {
                             this.prompt_save_as(w, cx);
+                        },
+                    ))
+                    .child(self.menu_entry(
+                        "tm-reload",
+                        Some(UiIcon::Refresh),
+                        "从磁盘重新加载",
+                        "",
+                        false,
+                        cx,
+                        |this, w, cx| {
+                            this.on_reload_from_disk(&ReloadFromDisk, w, cx);
                         },
                     ))
                     .child(self.menu_entry(
@@ -2345,20 +2480,37 @@ impl ZeroViewApp {
 
     fn render_delete_confirm_modal(
         &self,
-        confirm: &crate::app_state::DeleteConfirm,
+        confirm: &DeleteConfirm,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let kind_label = if confirm.is_dir {
-            "文件夹"
-        } else {
-            "文档"
-        };
+        let (title, subtitle, confirm_label, is_permanent) =
+            delete_confirm_copy_for_platform(confirm, cfg!(target_os = "macos"));
         let path_text = confirm.path.display().to_string();
         let icon = if confirm.is_dir {
             UiIcon::Folder
         } else {
             UiIcon::FileText
+        };
+        let badge_bg = if is_permanent {
+            c.danger.gpui_alpha(30)
+        } else {
+            c.accent_soft.gpui()
+        };
+        let badge_fg = if is_permanent {
+            c.danger.gpui()
+        } else {
+            c.accent.gpui()
+        };
+        let title_col = if is_permanent {
+            c.danger.gpui()
+        } else {
+            c.text_primary.gpui()
+        };
+        let primary_bg = if is_permanent {
+            c.danger.gpui()
+        } else {
+            c.accent.gpui()
         };
 
         div()
@@ -2388,12 +2540,16 @@ impl ZeroViewApp {
                     .rounded(px(10.0))
                     .bg(c.popup_bg.gpui())
                     .border_1()
-                    .border_color(c.border_subtle.gpui())
+                    .border_color(if is_permanent {
+                        c.danger.gpui_alpha(120)
+                    } else {
+                        c.border_subtle.gpui()
+                    })
                     .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // 头部：警示图标 + 标题 + 一句说明
+                    // 头部：警示图标 + 标题 + 说明
                     .child(
                         div()
                             .px(px(18.0))
@@ -2408,11 +2564,11 @@ impl ZeroViewApp {
                                     .w(px(26.0))
                                     .h(px(26.0))
                                     .rounded(px(6.0))
-                                    .bg(c.accent_soft.gpui())
+                                    .bg(badge_bg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(ui_icon(UiIcon::Trash, 13.5, c.danger.gpui())),
+                                    .child(ui_icon(UiIcon::Trash, 13.5, badge_fg)),
                             )
                             .child(
                                 div()
@@ -2425,16 +2581,14 @@ impl ZeroViewApp {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c.text_primary.gpui())
-                                            .child(format!("删除{kind_label}")),
+                                            .text_color(title_col)
+                                            .child(title),
                                     )
                                     .child(
-                                        div().text_xs().text_color(c.text_secondary.gpui()).child(
-                                            format!(
-                                                "将永久删除 “{}”，该操作无法撤销。",
-                                                confirm.name
-                                            ),
-                                        ),
+                                        div()
+                                            .text_xs()
+                                            .text_color(c.text_secondary.gpui())
+                                            .child(subtitle),
                                     ),
                             )
                             .child(self.icon_btn(
@@ -2444,6 +2598,7 @@ impl ZeroViewApp {
                                 cx,
                                 |this, cx| {
                                     this.pending_delete = None;
+                                    this.pending_focus_editor = true;
                                     cx.notify();
                                 },
                             )),
@@ -2531,7 +2686,7 @@ impl ZeroViewApp {
                                     .px(px(14.0))
                                     .py(px(5.0))
                                     .rounded(px(5.0))
-                                    .bg(c.danger.gpui())
+                                    .bg(primary_bg)
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::white())
@@ -2540,7 +2695,174 @@ impl ZeroViewApp {
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.confirm_delete_entry(w, cx);
                                     }))
-                                    .child("删除"),
+                                    .child(confirm_label),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_reload_confirm_modal(
+        &self,
+        confirm: &ReloadConfirm,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let doc_id = confirm.doc_id;
+        let path_text = confirm.path.display().to_string();
+
+        div()
+            .id("reload-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .bg(gpui::black().opacity(0.24))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.pending_reload = None;
+                    this.focus_active_editor(w, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("reload-confirm-card")
+                    .w(px(420.0))
+                    .rounded(px(10.0))
+                    .bg(c.popup_bg.gpui())
+                    .border_1()
+                    .border_color(c.border_subtle.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .pt(px(16.0))
+                            .pb(px(12.0))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .bg(c.danger.gpui_alpha(28))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui_icon(UiIcon::Refresh, 13.5, c.danger.gpui())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_primary.gpui())
+                                            .child("从磁盘重新加载"),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(c.text_secondary.gpui()).child(
+                                            format!(
+                                                "文档 “{}” 存在未保存的修改。重新加载将放弃全部本地更改并替换为磁盘最新版本。",
+                                                confirm.title
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(self.icon_btn(
+                                "reload-close",
+                                UiIcon::Close,
+                                12.0,
+                                cx,
+                                |this, cx| {
+                                    this.pending_reload = None;
+                                    this.pending_focus_editor = true;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div().px(px(18.0)).pb(px(2.0)).child(
+                            div()
+                                .py(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_xs()
+                                .child(ui_icon(UiIcon::FileText, 13.0, c.text_muted.gpui()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(c.text_muted.gpui())
+                                        .child(path_text),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(12.0))
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(c.border_subtle.gpui())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("reload-cancel")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .text_xs()
+                                    .text_color(c.text_secondary.gpui())
+                                    .hover(|s| {
+                                        s.bg(c.border_subtle.gpui())
+                                            .text_color(c.text_primary.gpui())
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.pending_reload = None;
+                                        this.focus_active_editor(w, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("reload-confirm")
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(c.danger.gpui())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.force_reload_tab(doc_id, cx);
+                                    }))
+                                    .child("放弃本地并重新加载"),
                             ),
                     ),
             )
@@ -3331,6 +3653,46 @@ fn stat_row(
         )
 }
 
+/// 判断当前文档是否需要展示顶部外部冲突警示横幅。
+fn should_show_conflict_banner(doc: &zeroview_core::Document) -> bool {
+    doc.external_conflict && !doc.conflict_banner_dismissed
+}
+
+/// 生成两段式删除确认弹窗的平台化文案与高危样式标记。
+fn delete_confirm_copy_for_platform(
+    confirm: &DeleteConfirm,
+    is_macos: bool,
+) -> (&'static str, String, &'static str, bool) {
+    match &confirm.mode {
+        DeleteConfirmMode::Trash => {
+            if is_macos {
+                (
+                    "移至废纸篓",
+                    format!("将把 “{}” 移至废纸篓，后续可在系统中还原。", confirm.name),
+                    "移至废纸篓",
+                    false,
+                )
+            } else {
+                (
+                    "移至回收站",
+                    format!("将把 “{}” 移至回收站，后续可在系统中还原。", confirm.name),
+                    "移至回收站",
+                    false,
+                )
+            }
+        }
+        DeleteConfirmMode::PermanentFallback { reason } => (
+            "无法移至回收站",
+            format!(
+                "此位置不支持回收站（{reason}）。是否改为永久删除 “{}”？该操作无法撤销。",
+                confirm.name
+            ),
+            "确认永久删除",
+            true,
+        ),
+    }
+}
+
 /// 生成标签页悬停提示文本：有磁盘路径时显示路径，外部删除或移动后追加警示说明。
 fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> String {
     path.map(|p| {
@@ -3345,8 +3707,14 @@ fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::format_tab_tooltip;
-    use std::path::Path;
+    use super::{
+        delete_confirm_copy_for_platform, format_tab_tooltip, should_show_conflict_banner,
+    };
+    use crate::app_state::{DeleteConfirm, DeleteConfirmMode};
+    use std::path::{Path, PathBuf};
+    use zeroview_core::{
+        CoalesceKind, DiskProbeResult, DiskStamp, Document, parse_disk_snapshot_bytes,
+    };
 
     #[test]
     fn formats_tab_tooltip_for_normal_missing_and_unnamed_tabs() {
@@ -3357,5 +3725,101 @@ mod tests {
             "/tmp/notes/demo.md（磁盘文件已删除或移动）"
         );
         assert_eq!(format_tab_tooltip(None, false), "尚未保存到磁盘");
+    }
+
+    #[test]
+    fn conflict_banner_visibility_tracks_conflict_dismiss_and_resolution() {
+        let mut doc = Document::new(1, "hello", Some(PathBuf::from("/tmp/conflict.md")));
+        assert!(!should_show_conflict_banner(&doc));
+
+        doc.replace_range(5..5, " local", CoalesceKind::None);
+        let snapshot = parse_disk_snapshot_bytes(b"remote disk");
+        let _ = doc.apply_disk_probe(DiskProbeResult::Changed {
+            stamp: DiskStamp {
+                mtime: None,
+                len: snapshot.saved_len as u64,
+            },
+            snapshot: Box::new(snapshot),
+        });
+        assert!(should_show_conflict_banner(&doc));
+
+        // 暂不处理仅收起当前横幅，但保留 external_conflict 标志。
+        doc.conflict_banner_dismissed = true;
+        assert!(!should_show_conflict_banner(&doc));
+        assert!(doc.external_conflict);
+
+        // 再次检测到外部改动会重新弹出横幅。
+        let snapshot2 = parse_disk_snapshot_bytes(b"remote disk v2");
+        let _ = doc.apply_disk_probe(DiskProbeResult::Changed {
+            stamp: DiskStamp {
+                mtime: None,
+                len: snapshot2.saved_len as u64,
+            },
+            snapshot: Box::new(snapshot2),
+        });
+        assert!(should_show_conflict_banner(&doc));
+
+        // 以本地覆盖保存成功后应自动关闭冲突横幅。
+        let payload = doc.prepare_async_save().unwrap();
+        doc.finish_async_save(payload.revision, payload.saved_len, payload.saved_hash, None);
+        assert!(!should_show_conflict_banner(&doc));
+        assert!(!doc.external_conflict);
+
+        // 再次进入冲突后强制从磁盘重载，同样应清掉冲突与横幅。
+        doc.replace_range(0..0, "edit ", CoalesceKind::None);
+        let snapshot3 = parse_disk_snapshot_bytes(b"remote disk v3");
+        let _ = doc.apply_disk_probe(DiskProbeResult::Changed {
+            stamp: DiskStamp {
+                mtime: None,
+                len: snapshot3.saved_len as u64,
+            },
+            snapshot: Box::new(snapshot3),
+        });
+        assert!(should_show_conflict_banner(&doc));
+
+        let reload_snap = parse_disk_snapshot_bytes(b"remote disk v3");
+        doc.force_replace_with_disk_snapshot(None, reload_snap);
+        assert!(!should_show_conflict_banner(&doc));
+        assert!(!doc.external_conflict);
+    }
+
+    #[test]
+    fn delete_confirm_copy_renders_trash_and_permanent_fallback_stages() {
+        let trash_confirm = DeleteConfirm {
+            path: PathBuf::from("/tmp/demo.md"),
+            name: "demo.md".to_string(),
+            is_dir: false,
+            has_dirty_tab: false,
+            mode: DeleteConfirmMode::Trash,
+        };
+        let (title_mac, sub_mac, btn_mac, perm_mac) =
+            delete_confirm_copy_for_platform(&trash_confirm, true);
+        assert_eq!(title_mac, "移至废纸篓");
+        assert!(sub_mac.contains("demo.md"));
+        assert!(sub_mac.contains("废纸篓"));
+        assert_eq!(btn_mac, "移至废纸篓");
+        assert!(!perm_mac);
+
+        let (title_win, sub_win, btn_win, perm_win) =
+            delete_confirm_copy_for_platform(&trash_confirm, false);
+        assert_eq!(title_win, "移至回收站");
+        assert!(sub_win.contains("回收站"));
+        assert_eq!(btn_win, "移至回收站");
+        assert!(!perm_win);
+
+        let fallback_confirm = DeleteConfirm {
+            mode: DeleteConfirmMode::PermanentFallback {
+                reason: "网络磁盘不支持系统回收站".to_string(),
+            },
+            ..trash_confirm
+        };
+        let (title_fb, sub_fb, btn_fb, perm_fb) =
+            delete_confirm_copy_for_platform(&fallback_confirm, true);
+        assert_eq!(title_fb, "无法移至回收站");
+        assert!(sub_fb.contains("网络磁盘不支持系统回收站"));
+        assert!(sub_fb.contains("demo.md"));
+        assert!(sub_fb.contains("无法撤销"));
+        assert_eq!(btn_fb, "确认永久删除");
+        assert!(perm_fb);
     }
 }

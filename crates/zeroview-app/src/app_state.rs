@@ -28,10 +28,10 @@ use zeroview_export::{
 };
 use zeroview_theme::{Theme, all_themes, builtin_themes};
 use zeroview_workspace::{
-    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree,
-    collect_markdown_files_cancellable, create_folder, create_markdown_file, delete_entry,
-    is_markdown_file, is_remote_filesystem, move_entry, next_available_folder_name,
-    next_available_markdown_name, rename_entry, scan_visible_tree,
+    AppConfig, DeleteError, SidebarTab, WatchMode, WatchSignal, WorkspaceTree,
+    collect_markdown_files_cancellable, create_folder, create_markdown_file, is_markdown_file,
+    is_remote_filesystem, move_entry, next_available_folder_name, next_available_markdown_name,
+    permanently_delete_entry, rename_entry, scan_visible_tree, trash_entry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +101,30 @@ pub enum SidebarInlineEdit {
     Rename { target: PathBuf, is_dir: bool },
 }
 
+/// 删除确认弹窗阶段：优先尝试系统回收站，不支持时降级为永久删除二次确认。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteConfirmMode {
+    /// 优先移至系统废纸篓/回收站。
+    Trash,
+    /// 目标位置不支持回收站时的二次永久删除确认。
+    PermanentFallback { reason: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
     pub has_dirty_tab: bool,
+    pub mode: DeleteConfirmMode,
+}
+
+/// 从磁盘强制重新加载前的未保存修改丢失确认信息。
+#[derive(Debug, Clone)]
+pub struct ReloadConfirm {
+    pub doc_id: u64,
+    pub title: String,
+    pub path: PathBuf,
 }
 
 /// 关闭范围：单个标签页、一组标签页或整个应用。
@@ -230,6 +248,7 @@ pub struct ZeroViewApp {
     pub selected_tree_dir: Option<PathBuf>,
     pub pending_delete: Option<DeleteConfirm>,
     pub pending_close: Option<CloseConfirm>,
+    pub pending_reload: Option<ReloadConfirm>,
     pub pending_focus_editor: bool,
     pub show_about: bool,
     pub show_preferences: bool,
@@ -417,6 +436,7 @@ impl ZeroViewApp {
             selected_tree_dir: None,
             pending_delete: None,
             pending_close: None,
+            pending_reload: None,
             pending_focus_editor: false,
             show_about: false,
             show_preferences: false,
@@ -897,13 +917,14 @@ impl ZeroViewApp {
         }
     }
 
-    /// 对存在未保存改动且未处于保存中的文档发起异步 Rope 快照流式写盘。
+    /// 对存在未保存改动且未处于保存中/外部冲突/IME组合态的文档发起异步 Rope 快照流式写盘。
     fn trigger_async_auto_save(&mut self, cx: &mut Context<Self>) {
+        let pending_reload_doc_id = self.pending_reload.as_ref().map(|r| r.doc_id);
         for tab in &self.tabs {
             let (doc_id, payload) = {
                 let r = tab.read(cx);
                 let doc = &r.doc;
-                if !doc.dirty || doc.disk_missing || self.saving_doc_ids.contains(&doc.id) {
+                if should_skip_auto_save(doc, &self.saving_doc_ids, pending_reload_doc_id) {
                     continue;
                 }
                 (doc.id, doc.prepare_async_save())
@@ -943,7 +964,10 @@ impl ZeroViewApp {
 
     /// 异步检测并同步**当前激活展示的标签页**的外部磁盘变更（不扫描后台未展示标签页）。
     pub(crate) fn sync_active_document_async(&mut self, cx: &mut Context<Self>) {
-        if self.pending_close.is_some() || self.doc_sync_in_flight {
+        if self.pending_close.is_some()
+            || self.pending_reload.is_some()
+            || self.doc_sync_in_flight
+        {
             return;
         }
         let Some(ed) = self.active_editor() else {
@@ -1173,6 +1197,13 @@ impl ZeroViewApp {
         }
         self.doc_remote_flags.remove(&doc_id);
         self.saving_doc_ids.remove(&doc_id);
+        if self
+            .pending_reload
+            .as_ref()
+            .is_some_and(|r| r.doc_id == doc_id)
+        {
+            self.pending_reload = None;
+        }
         if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
             cancel.cancel();
         }
@@ -1337,6 +1368,7 @@ impl ZeroViewApp {
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => {
                 let ed = self.tabs[ix].clone();
+                Self::commit_editor_preedit(&ed, cx);
                 if let Some(payload) = ed.read(cx).doc.prepare_async_save() {
                     let doc_id = ed.read(cx).doc.id;
                     if !self.saving_doc_ids.insert(doc_id) {
@@ -1454,9 +1486,10 @@ impl ZeroViewApp {
             .collect();
         let mut jobs = Vec::new();
         for &ix in &targets {
-            let Some(ed) = self.tabs.get(ix) else {
+            let Some(ed) = self.tabs.get(ix).cloned() else {
                 continue;
             };
+            Self::commit_editor_preedit(&ed, cx);
             let doc = &ed.read(cx).doc;
             if doc.dirty
                 && let Some(payload) = doc.prepare_async_save()
@@ -1494,7 +1527,9 @@ impl ZeroViewApp {
     fn save_dirty_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut jobs = Vec::new();
         for ix in self.dirty_tab_indices(cx) {
-            let doc = &self.tabs[ix].read(cx).doc;
+            let ed = self.tabs[ix].clone();
+            Self::commit_editor_preedit(&ed, cx);
+            let doc = &ed.read(cx).doc;
             if let Some(payload) = doc.prepare_async_save()
                 && self.saving_doc_ids.insert(doc.id)
             {
@@ -2058,6 +2093,7 @@ impl ZeroViewApp {
             || self.show_preferences
             || self.pending_delete.is_some()
             || self.pending_close.is_some()
+            || self.pending_reload.is_some()
             || self.show_about
     }
 
@@ -2411,87 +2447,46 @@ impl ZeroViewApp {
             name,
             is_dir,
             has_dirty_tab,
+            mode: DeleteConfirmMode::Trash,
         });
         cx.notify();
     }
 
+    /// 确认删除目录项：首段优先移至回收站；若目标磁盘不支持回收站则降级为永久删除二次确认。
     pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_delete.take() else {
             return;
         };
         let _ = window;
+        let del_path = confirm.path.clone();
+        let mode = confirm.mode.clone();
         cx.spawn(async move |this, cx| {
-            let del_path = confirm.path.clone();
-            let res = run_blocking_io(move || delete_entry(&del_path)).await;
+            let res: Result<(), DeleteError> = match mode {
+                DeleteConfirmMode::Trash => run_blocking_io(move || trash_entry(&del_path)).await,
+                DeleteConfirmMode::PermanentFallback { .. } => {
+                    run_blocking_io(move || permanently_delete_entry(&del_path))
+                        .await
+                        .map_err(DeleteError::Io)
+                }
+            };
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(()) => {
-                        if this.sidebar_inline_edit.as_ref().is_some_and(|e| match e {
-                            SidebarInlineEdit::CreateFile { parent_dir }
-                            | SidebarInlineEdit::CreateFolder { parent_dir } => {
-                                parent_dir.starts_with(&confirm.path)
-                            }
-                            SidebarInlineEdit::Rename { target, .. } => {
-                                target.starts_with(&confirm.path)
-                            }
-                        }) {
-                            this.sidebar_inline_edit = None;
-                        }
-                        if confirm.is_dir {
-                            this.workspace_tree
-                                .expanded_dirs
-                                .retain(|d| !d.starts_with(&confirm.path));
-                        }
-
-                        let mut ix = this.tabs.len();
-                        while ix > 0 {
-                            ix -= 1;
-                            let (matches, doc_id) = {
-                                let doc = &this.tabs[ix].read(cx).doc;
-                                let m = doc.path.as_ref().is_some_and(|p| {
-                                    if confirm.is_dir {
-                                        p.starts_with(&confirm.path)
-                                    } else {
-                                        p == &confirm.path
-                                    }
-                                });
-                                (m, doc.id)
-                            };
-                            if matches {
-                                this.tabs.remove(ix);
-                                if ix < this.tab_subs.len() {
-                                    let _ = this.tab_subs.remove(ix);
-                                }
-                                this.doc_remote_flags.remove(&doc_id);
-                                this.saving_doc_ids.remove(&doc_id);
-                                if let Some(cancel) = this.staged_load_cancels.remove(&doc_id) {
-                                    cancel.cancel();
-                                }
-                                if ix < this.active_tab {
-                                    this.active_tab = this.active_tab.saturating_sub(1);
-                                }
-                            }
-                        }
-                        if this.tabs.is_empty() {
-                            this.enter_empty_state();
-                        } else if this.active_tab >= this.tabs.len() {
-                            this.active_tab = this.tabs.len() - 1;
-                        }
-
-                        this.config.recent_files.retain(|p| {
-                            if confirm.is_dir {
-                                !p.starts_with(&confirm.path)
-                            } else {
-                                p != &confirm.path
-                            }
-                        });
-                        this.schedule_config_save(cx);
-                        this.request_workspace_refresh_async(cx);
-                        this.sync_watcher_targets(cx);
-                        this.pending_focus_editor = true;
-                        this.notify_toast(format!("已删除 {}", confirm.name), cx);
+                        let toast_msg = delete_success_toast_for_platform(
+                            &confirm.name,
+                            &confirm.mode,
+                            cfg!(target_os = "macos"),
+                        );
+                        this.finish_delete_entry_cleanup(&confirm, toast_msg, cx);
                     }
-                    Err(err) => {
+                    Err(DeleteError::TrashUnsupported(reason)) => {
+                        // 目标位置不支持回收站时保留上下文，切换为红色永久删除二次确认弹窗。
+                        this.pending_delete = Some(DeleteConfirm {
+                            mode: DeleteConfirmMode::PermanentFallback { reason },
+                            ..confirm
+                        });
+                    }
+                    Err(DeleteError::Io(err)) => {
                         this.notify_error_toast(format!("删除失败: {err}"), cx);
                     }
                 }
@@ -2499,6 +2494,77 @@ impl ZeroViewApp {
             });
         })
         .detach();
+    }
+
+    fn finish_delete_entry_cleanup(
+        &mut self,
+        confirm: &DeleteConfirm,
+        toast_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        if this_inline_edit_affected(self.sidebar_inline_edit.as_ref(), &confirm.path) {
+            self.sidebar_inline_edit = None;
+        }
+        if confirm.is_dir {
+            self.workspace_tree
+                .expanded_dirs
+                .retain(|d| !d.starts_with(&confirm.path));
+        }
+
+        let mut ix = self.tabs.len();
+        while ix > 0 {
+            ix -= 1;
+            let (matches, doc_id) = {
+                let doc = &self.tabs[ix].read(cx).doc;
+                let m = doc.path.as_ref().is_some_and(|p| {
+                    if confirm.is_dir {
+                        p.starts_with(&confirm.path)
+                    } else {
+                        p == &confirm.path
+                    }
+                });
+                (m, doc.id)
+            };
+            if matches {
+                self.tabs.remove(ix);
+                if ix < self.tab_subs.len() {
+                    let _ = self.tab_subs.remove(ix);
+                }
+                self.doc_remote_flags.remove(&doc_id);
+                self.saving_doc_ids.remove(&doc_id);
+                if self
+                    .pending_reload
+                    .as_ref()
+                    .is_some_and(|r| r.doc_id == doc_id)
+                {
+                    self.pending_reload = None;
+                }
+                if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
+                    cancel.cancel();
+                }
+                if ix < self.active_tab {
+                    self.active_tab = self.active_tab.saturating_sub(1);
+                }
+            }
+        }
+        if self.tabs.is_empty() {
+            self.enter_empty_state();
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+
+        self.config.recent_files.retain(|p| {
+            if confirm.is_dir {
+                !p.starts_with(&confirm.path)
+            } else {
+                p != &confirm.path
+            }
+        });
+        self.schedule_config_save(cx);
+        self.request_workspace_refresh_async(cx);
+        self.sync_watcher_targets(cx);
+        self.pending_focus_editor = true;
+        self.notify_toast(toast_msg, cx);
     }
 
     // --- File Dialogs ---
@@ -2564,25 +2630,57 @@ impl ZeroViewApp {
             .detach();
     }
 
+    /// 手动写盘前提交活跃 IME 预编辑，避免漏写或保留过期组合区间。
+    fn commit_editor_preedit(ed: &Entity<MarkdownEditor>, cx: &mut Context<Self>) {
+        ed.update(cx, |ed, cx| {
+            let had = ed.doc.is_composing() || ed.marked_range.is_some();
+            ed.doc.commit_current_preedit();
+            ed.marked_range = ed.doc.composition_range();
+            if had {
+                cx.notify();
+            }
+        });
+    }
+
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let (doc_id, is_loading_full, was_missing, payload) = {
-            let r = ed.read(cx);
-            (
-                r.doc.id,
-                r.doc.is_loading_full,
-                r.doc.disk_missing,
-                r.doc.prepare_async_save(),
-            )
+        self.save_editor_tab(ed, window, cx);
+    }
+
+    /// 按文档 ID 触发手动保存（供外部冲突警示横幅「以本地覆盖保存」按钮复用）。
+    pub fn save_tab_by_doc_id(&mut self, doc_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self
+            .tabs
+            .iter()
+            .find(|t| t.read(cx).doc.id == doc_id)
+            .cloned()
+        else {
+            return;
         };
-        if is_loading_full {
+        self.save_editor_tab(ed, window, cx);
+    }
+
+    fn save_editor_tab(
+        &mut self,
+        ed: Entity<MarkdownEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ed.read(cx).doc.is_loading_full {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可保存", cx);
             return;
         }
+        Self::commit_editor_preedit(&ed, cx);
+        let (doc_id, was_missing, payload) = {
+            let r = ed.read(cx);
+            (r.doc.id, r.doc.disk_missing, r.doc.prepare_async_save())
+        };
         let Some(payload) = payload else {
-            self.prompt_save_as(window, cx);
+            if let Some(ix) = self.tabs.iter().position(|t| t.read(cx).doc.id == doc_id) {
+                self.save_tab_as_then(ix, SaveAfter::Nothing, window, cx);
+            }
             return;
         };
         if !self.saving_doc_ids.insert(doc_id) {
@@ -2643,6 +2741,7 @@ impl ZeroViewApp {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可另存为", cx);
             return;
         }
+        Self::commit_editor_preedit(&ed, cx);
         let (doc_id, dir, title, rope, rev, saved_len, file_format) = {
             let r = ed.read(cx);
             let dir = r
@@ -3436,6 +3535,95 @@ impl ZeroViewApp {
     fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_save_as(window, cx);
     }
+    pub fn on_reload_from_disk(
+        &mut self,
+        _: &ReloadFromDisk,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        let (doc_id, title, path, dirty) = {
+            let doc = &ed.read(cx).doc;
+            let Some(p) = doc.path.clone() else {
+                self.notify_toast("未保存的新建文档无法从磁盘重新加载", cx);
+                return;
+            };
+            (doc.id, doc.title(), p, doc.dirty)
+        };
+        if dirty {
+            self.active_popover = None;
+            self.pending_reload = Some(ReloadConfirm {
+                doc_id,
+                title,
+                path,
+            });
+            cx.notify();
+        } else {
+            self.force_reload_tab(doc_id, cx);
+        }
+    }
+
+    /// 异步从磁盘强制全量重载指定标签页，覆盖内存内容并清理冲突标记。
+    pub fn force_reload_tab(&mut self, doc_id: u64, cx: &mut Context<Self>) {
+        self.pending_reload = None;
+        let Some(ed) = self
+            .tabs
+            .iter()
+            .find(|t| t.read(cx).doc.id == doc_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(path) = ed.read(cx).doc.path.clone() else {
+            return;
+        };
+        let title = ed.read(cx).doc.title();
+        if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
+            cancel.cancel();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking_io(move || zeroview_core::load_full_disk_snapshot(&path)).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((stamp, snapshot)) => {
+                        if let Some(target) = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.read(cx).doc.id == doc_id)
+                            .cloned()
+                        {
+                            target.update(cx, |ed, cx| {
+                                ed.doc.commit_current_preedit();
+                                ed.marked_range = None;
+                                ed.doc.force_replace_with_disk_snapshot(stamp, snapshot);
+                                ed.doc.is_loading_full = false;
+                                ed.doc.loading_total_bytes = None;
+                                ed.reset_layout_after_reload();
+                                cx.notify();
+                            });
+                            if this.show_find_bar
+                                && this
+                                    .active_editor()
+                                    .is_some_and(|active| active.read(cx).doc.id == doc_id)
+                            {
+                                this.refresh_find(cx);
+                            }
+                            this.pending_focus_editor = true;
+                            this.notify_toast(format!("已从磁盘重新加载「{title}」"), cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.pending_focus_editor = true;
+                        this.notify_error_toast(format!("重新加载失败: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab(self.active_tab, window, cx);
     }
@@ -3575,6 +3763,9 @@ impl ZeroViewApp {
         if self.pending_close.is_some() {
             self.pending_close = None;
             self.focus_active_editor(window, cx);
+        } else if self.pending_reload.is_some() {
+            self.pending_reload = None;
+            self.focus_active_editor(window, cx);
         } else if self.pending_delete.is_some() {
             self.pending_delete = None;
             self.focus_active_editor(window, cx);
@@ -3635,13 +3826,25 @@ impl Render for ZeroViewApp {
         let visible_sb_w = full_sb_w * sb_progress;
 
         let editor_area = if let Some(ed) = self.active_editor() {
+            let conflict_banner = self.render_conflict_banner(&ed, cx);
             div()
                 .flex_1()
                 .h_full()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(ed)
+                .flex()
+                .flex_col()
+                .when_some(conflict_banner, |d, banner| d.child(banner))
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(ed),
+                )
         } else {
             div()
                 .flex_1()
@@ -3735,6 +3938,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_reload_from_disk))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::export_html_action))
@@ -3918,6 +4122,45 @@ fn adaptive_doc_sync_interval(
     }
 }
 
+/// 判断某文档在当前周期是否应跳过自动保存（避免覆盖外部冲突或打断输入法组合）。
+fn should_skip_auto_save(
+    doc: &Document,
+    saving_doc_ids: &HashSet<u64>,
+    pending_reload_doc_id: Option<u64>,
+) -> bool {
+    !doc.dirty
+        || doc.disk_missing
+        || doc.external_conflict
+        || doc.is_composing()
+        || saving_doc_ids.contains(&doc.id)
+        || pending_reload_doc_id == Some(doc.id)
+}
+
+fn this_inline_edit_affected(edit: Option<&SidebarInlineEdit>, deleted_path: &Path) -> bool {
+    edit.is_some_and(|e| match e {
+        SidebarInlineEdit::CreateFile { parent_dir }
+        | SidebarInlineEdit::CreateFolder { parent_dir } => parent_dir.starts_with(deleted_path),
+        SidebarInlineEdit::Rename { target, .. } => target.starts_with(deleted_path),
+    })
+}
+
+fn delete_success_toast_for_platform(
+    name: &str,
+    mode: &DeleteConfirmMode,
+    is_macos: bool,
+) -> String {
+    match mode {
+        DeleteConfirmMode::Trash => {
+            if is_macos {
+                format!("已移至废纸篓 {name}")
+            } else {
+                format!("已移至回收站 {name}")
+            }
+        }
+        DeleteConfirmMode::PermanentFallback { .. } => format!("已永久删除 {name}"),
+    }
+}
+
 /// 纯内存检查行内编辑目标或其父目录是否仍存在于当前可见目录树中（零磁盘 syscall）。
 fn stale_inline_edit_notice(
     edit: &SidebarInlineEdit,
@@ -3943,11 +4186,14 @@ fn stale_inline_edit_notice(
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarInlineEdit, adaptive_doc_sync_interval, adaptive_tree_reconcile_interval,
-        stale_inline_edit_notice,
+        DeleteConfirmMode, SidebarInlineEdit, adaptive_doc_sync_interval,
+        adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
+        should_skip_auto_save, stale_inline_edit_notice,
     };
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::time::Duration;
+    use zeroview_core::{CoalesceKind, Document};
     use zeroview_workspace::{WatchMode, WorkspaceTree};
 
     #[test]
@@ -4056,5 +4302,62 @@ mod tests {
     fn external_path_helper_smoke_check() {
         let p = PathBuf::from("/tmp/example.md");
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("example.md"));
+    }
+
+    #[test]
+    fn auto_save_skips_conflict_composing_missing_saving_and_pending_reload() {
+        let mut doc = Document::new(7, "hello", Some(PathBuf::from("/tmp/doc.md")));
+        let mut saving = HashSet::new();
+
+        // 干净文档跳过。
+        assert!(should_skip_auto_save(&doc, &saving, None));
+
+        // 存在本地修改时允许自动保存。
+        doc.replace_range(5..5, "!", CoalesceKind::None);
+        assert!(!should_skip_auto_save(&doc, &saving, None));
+
+        // 正在写盘中或正在确认重载时跳过。
+        saving.insert(doc.id);
+        assert!(should_skip_auto_save(&doc, &saving, None));
+        saving.clear();
+        assert!(should_skip_auto_save(&doc, &saving, Some(doc.id)));
+
+        // 磁盘文件缺失或存在外部冲突时必须跳过，防止静默覆盖外部改动。
+        doc.disk_missing = true;
+        assert!(should_skip_auto_save(&doc, &saving, None));
+        doc.disk_missing = false;
+        doc.external_conflict = true;
+        assert!(should_skip_auto_save(&doc, &saving, None));
+        doc.external_conflict = false;
+
+        // 输入法处于活跃预编辑组合态时必须跳过，避免写盘打断或写入半成品。
+        doc.update_composition(None, "nihao");
+        assert!(doc.is_composing());
+        assert!(should_skip_auto_save(&doc, &saving, None));
+        doc.commit_current_preedit();
+        assert!(!doc.is_composing());
+        assert!(!should_skip_auto_save(&doc, &saving, None));
+    }
+
+    #[test]
+    fn delete_success_toast_adapts_to_platform_and_mode() {
+        assert_eq!(
+            delete_success_toast_for_platform("demo.md", &DeleteConfirmMode::Trash, true),
+            "已移至废纸篓 demo.md"
+        );
+        assert_eq!(
+            delete_success_toast_for_platform("demo.md", &DeleteConfirmMode::Trash, false),
+            "已移至回收站 demo.md"
+        );
+        assert_eq!(
+            delete_success_toast_for_platform(
+                "demo.md",
+                &DeleteConfirmMode::PermanentFallback {
+                    reason: "unsupported".to_string()
+                },
+                true,
+            ),
+            "已永久删除 demo.md"
+        );
     }
 }

@@ -1072,6 +1072,62 @@ impl MarkdownEditor {
             .update(cx, |i, _| i.apply_theme(&theme));
     }
 
+    /// 全量重载磁盘内容后清理临时编辑态与缓存，并按最新块结构重建虚拟高度索引与滚动边界。
+    pub fn reset_layout_after_reload(&mut self) {
+        self.active_table_cell = None;
+        self.active_table_source = None;
+        self.active_source_block = None;
+        self.marked_range = self.doc.composition_range();
+        self.is_selecting = false;
+        self.preferred_x = None;
+        self.table_drag = None;
+        self.table_settle = None;
+        self.table_layout.borrow_mut().clear();
+        self.mermaid_views.clear();
+        self.mermaid_active = None;
+        self.mermaid_pan = None;
+        self.pending_scroll = None;
+        self.pending_mode_anchor.set(None);
+        self.vscroll_cover.set((0.0, 0.0));
+        self.last_block_to_child.borrow_mut().reset(0, 0);
+        self.line_records.borrow_mut().clear();
+        self.find_matches.clear();
+        self.active_find_idx = None;
+        self.stats_in_flight_rev = None;
+
+        // 重置并按最新块结构重建虚拟高度索引，避免残留旧版实测高度导致空白或错位。
+        *self.vlayout.borrow_mut() = VirtualScrollModel::default();
+        let base_sz = self.config.font_size * self.zoom_scale;
+        let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
+        let top_pad = if self.config.typewriter_mode {
+            260.0
+        } else {
+            32.0
+        };
+        let estimate_w = self.effective_content_width(max_w);
+        self.sync_virtual_layout(estimate_w, base_sz, top_pad);
+
+        // 若新版本比原文档更短，将滚动偏移夹紧到重建后的有效高度范围内。
+        let cur_off = self.scroll_handle.offset();
+        let scrolled = (-f32::from(cur_off.y)).max(0.0);
+        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
+        let model_h = self.vlayout.borrow().content_height();
+        let bottom_pad = if self.config.typewriter_mode {
+            340.0
+        } else {
+            140.0
+        };
+        let max_scroll = if vp_h > 1.0 {
+            (model_h + bottom_pad - vp_h).max(0.0)
+        } else {
+            model_h
+        };
+        if scrolled > max_scroll {
+            self.scroll_handle
+                .set_offset(point(cur_off.x, px(-max_scroll)));
+        }
+    }
+
     /// 根据重载结果复位临时编辑态并请求重绘。
     fn handle_reload_outcome(
         &mut self,
@@ -1080,10 +1136,7 @@ impl MarkdownEditor {
     ) -> ReloadOutcome {
         match outcome {
             ReloadOutcome::Reloaded => {
-                self.active_table_cell = None;
-                self.active_table_source = None;
-                self.active_source_block = None;
-                self.marked_range = None;
+                self.reset_layout_after_reload();
                 cx.notify();
             }
             ReloadOutcome::Missing | ReloadOutcome::Restored => {
