@@ -36,9 +36,7 @@ actions!(
         Redo,
         Cut,
         Copy,
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         CopyAsPlainText,
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         CopyAsHtml,
         Paste,
         PasteAsPlainText,
@@ -158,6 +156,8 @@ pub enum ShortcutHint {
     Cut,
     Copy,
     Paste,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    PasteAsPlainText,
     SelectAll,
     Find,
     FindNext,
@@ -258,6 +258,8 @@ pub const fn shortcut_label_for_platform(hint: ShortcutHint, is_macos: bool) -> 
         (ShortcutHint::Copy, false) => "Ctrl+C",
         (ShortcutHint::Paste, true) => "⌘V",
         (ShortcutHint::Paste, false) => "Ctrl+V",
+        (ShortcutHint::PasteAsPlainText, true) => "⌘⇧V",
+        (ShortcutHint::PasteAsPlainText, false) => "Ctrl+Shift+V",
         (ShortcutHint::SelectAll, true) => "⌘A",
         (ShortcutHint::SelectAll, false) => "Ctrl+A",
         (ShortcutHint::Find, true) => "⌘F",
@@ -1080,5 +1082,13 @@ mod tests {
         assert_eq!(copy_plain_ix, copy_ix + 1);
         assert_eq!(copy_html_ix, copy_ix + 2);
         assert_eq!(paste_plain_ix, paste_ix + 1);
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::PasteAsPlainText, true),
+            "⌘⇧V"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::PasteAsPlainText, false),
+            "Ctrl+Shift+V"
+        );
     }
 }

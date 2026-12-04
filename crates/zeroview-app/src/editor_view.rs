@@ -31,14 +31,18 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
     HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock, ParsedDiskSnapshot, ProjectedLine,
-    ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex, parse_html_nodes,
+    ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex, html_to_markdown_if_rich,
+    parse_html_nodes, strip_markdown_to_plain_text,
 };
-use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
+use zeroview_export::{
+    import_image_file, is_image_path, markdown_to_html_fragment, resolve_image_path, save_rgba_png,
+};
 use zeroview_theme::Theme;
 use zeroview_workspace::AppConfig;
 
@@ -2467,29 +2471,103 @@ impl MarkdownEditor {
         }
     }
 
+    /// 判断当前主文档光标（或选区起点）是否处于代码块内。
+    fn is_cursor_in_code_block(&self) -> bool {
+        is_selection_in_code_block(&self.doc)
+    }
+
+    /// 读取当前主文档选区内的原始 Markdown 文本；选区为空或处于表格单元格编辑态时返回 `None`。
+    fn selected_markdown_text(&self) -> Option<String> {
+        if self.active_table_cell.is_some() {
+            return None;
+        }
+        let range = self
+            .doc
+            .buffer
+            .clamp_range_to_char_boundary(self.doc.selection.range());
+        if range.is_empty() {
+            None
+        } else {
+            Some(self.doc.buffer.slice_string(range))
+        }
+    }
+
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let range = self.doc.selection.range();
-        if !range.is_empty() {
-            let selected = self.doc.buffer.slice_string(range);
+        if let Some(selected) = self.selected_markdown_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
         }
     }
 
+    fn on_copy_plain(&mut self, _: &CopyAsPlainText, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_markdown_text() else {
+            return;
+        };
+        let plain = strip_markdown_to_plain_text(&selected);
+        cx.write_to_clipboard(ClipboardItem::new_string(plain));
+        cx.emit(EditorEvent::Notify("已复制为纯文本".into()));
+    }
+
+    fn on_copy_html(&mut self, _: &CopyAsHtml, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_markdown_text() else {
+            return;
+        };
+        let fragment = markdown_to_html_fragment(&selected, &self.theme.colors.syntax_theme);
+        let plain = strip_markdown_to_plain_text(&selected);
+        match with_system_clipboard(|cb| cb.set_html(fragment.as_str(), Some(plain.as_str()))) {
+            Some(Ok(())) => {
+                cx.emit(EditorEvent::Notify("已复制为 HTML".into()));
+            }
+            _ => {
+                cx.write_to_clipboard(ClipboardItem::new_string(fragment));
+                cx.emit(EditorEvent::Notify(
+                    "已复制 HTML 源码（系统富文本剪贴板不可用）".into(),
+                ));
+            }
+        }
+    }
+
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        let range = self.doc.selection.range();
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
+        let range = self
+            .doc
+            .buffer
+            .clamp_range_to_char_boundary(self.doc.selection.range());
         if !range.is_empty() {
             let selected = self.doc.buffer.slice_string(range.clone());
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             self.doc.replace_range(range, "", CoalesceKind::None);
+        }
+        if self.doc.edit_revision != rev_before || was_composing {
             self.emit_changed(cx);
         }
     }
 
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        // 1. Check GPUI clipboard for image or text
-        if let Some(item) = cx.read_from_clipboard() {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
+
+        // 1. 检查 GPUI 剪贴板：若存在图片且纯文本为空，沿用既有异步 PNG 落盘并插入图片流程
+        let gpui_item = cx.read_from_clipboard();
+        let gpui_plain = gpui_item
+            .as_ref()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty());
+
+        if gpui_plain.is_none()
+            && let Some(item) = gpui_item.as_ref()
+        {
             for entry in item.entries() {
                 if let ClipboardEntry::Image(gpui_img) = entry {
+                    if was_composing {
+                        self.emit_changed(cx);
+                    }
                     let raw_bytes = gpui_img.bytes.clone();
                     let doc_path = self.doc.path.clone();
                     let folder = self.config.image_save_folder.clone();
@@ -2505,9 +2583,12 @@ impl MarkdownEditor {
                         .await;
                         if let Some(md_ref) = saved {
                             let _ = this.update(cx, |this, cx| {
+                                let rev = this.doc.edit_revision;
                                 this.doc.insert_text(&md_ref);
-                                cx.emit(EditorEvent::Notify(format!("Image saved: {md_ref}")));
-                                this.emit_changed(cx);
+                                if this.doc.edit_revision != rev {
+                                    cx.emit(EditorEvent::Notify(format!("Image saved: {md_ref}")));
+                                    this.emit_changed(cx);
+                                }
                             });
                         }
                     })
@@ -2515,38 +2596,109 @@ impl MarkdownEditor {
                     return;
                 }
             }
-            if let Some(text) = item.text() {
-                self.doc.insert_text(&text);
-                self.emit_changed(cx);
-                return;
-            }
         }
 
-        // 2. Fallback to arboard for OS native RGBA image paste (主线程读取剪贴板，后台编码写盘)
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(img_data) = cb.get_image() {
-                let w = img_data.width as u32;
-                let h = img_data.height as u32;
-                let rgba_bytes = img_data.bytes.into_owned();
-                let doc_path = self.doc.path.clone();
-                let folder = self.config.image_save_folder.clone();
-                cx.spawn(async move |this, cx| {
-                    let saved = crate::io_pool::run_blocking_io(move || {
-                        save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes)
-                            .ok()
-                            .map(|(_, md_ref)| md_ref)
-                    })
-                    .await;
-                    if let Some(md_ref) = saved {
-                        let _ = this.update(cx, |this, cx| {
-                            this.doc.insert_text(&md_ref);
+        // 2. 提取纯文本（优先 GPUI 剪贴板，缺失时回退共享系统剪贴板）
+        let plain = gpui_plain.or_else(|| {
+            with_system_clipboard(|cb| cb.get_text().ok())
+                .flatten()
+                .filter(|s| !s.is_empty())
+        });
+
+        let in_code_block = self.is_cursor_in_code_block();
+
+        // 3. 正文区选字贴 URL 自动成链（优先于 HTML→Markdown 富文本转换）
+        if !in_code_block
+            && let Some(raw_plain) = plain.as_deref()
+            && self.doc.try_paste_url_on_selection(raw_plain)
+        {
+            if self.doc.edit_revision != rev_before || was_composing {
+                self.emit_changed(cx);
+            }
+            return;
+        }
+
+        // 4. 正文区尝试读取 HTML 并执行智能粘贴路由，代码块内或无语义 HTML 自动退回纯文本
+        let html = if in_code_block {
+            None
+        } else {
+            with_system_clipboard(|cb| cb.get().html().ok())
+                .flatten()
+                .filter(|s| !s.is_empty())
+        };
+
+        if let Some(text) =
+            resolve_smart_paste_text(in_code_block, plain.as_deref(), html.as_deref())
+            && !text.is_empty()
+        {
+            self.doc.insert_text(&text);
+            if self.doc.edit_revision != rev_before || was_composing {
+                self.emit_changed(cx);
+            }
+            return;
+        }
+
+        // 5. 纯截图兜底：通过共享系统剪贴板读取原生 RGBA 图片，后台编码写盘
+        if let Some(img_data) = with_system_clipboard(|cb| cb.get_image().ok()).flatten() {
+            if was_composing {
+                self.emit_changed(cx);
+            }
+            let w = img_data.width as u32;
+            let h = img_data.height as u32;
+            let rgba_bytes = img_data.bytes.into_owned();
+            let doc_path = self.doc.path.clone();
+            let folder = self.config.image_save_folder.clone();
+            cx.spawn(async move |this, cx| {
+                let saved = crate::io_pool::run_blocking_io(move || {
+                    save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes)
+                        .ok()
+                        .map(|(_, md_ref)| md_ref)
+                })
+                .await;
+                if let Some(md_ref) = saved {
+                    let _ = this.update(cx, |this, cx| {
+                        let rev = this.doc.edit_revision;
+                        this.doc.insert_text(&md_ref);
+                        if this.doc.edit_revision != rev {
                             cx.emit(EditorEvent::Notify(format!("Screenshot saved: {md_ref}")));
                             this.emit_changed(cx);
-                        });
-                    }
-                })
-                .detach();
-            }
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        if was_composing {
+            self.emit_changed(cx);
+        }
+    }
+
+    fn on_paste_plain(&mut self, _: &PasteAsPlainText, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
+
+        // 仅读取纯文本（GPUI 优先，回退系统剪贴板），跳过 HTML 转换与选字贴 URL 成链
+        let plain = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                with_system_clipboard(|cb| cb.get_text().ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            });
+
+        if let Some(text) = plain {
+            self.doc.insert_text(&text);
+        }
+
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
         }
     }
 
@@ -6605,8 +6757,11 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_copy_plain))
+            .on_action(cx.listener(Self::on_copy_html))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_paste_plain))
             .on_action(cx.listener(Self::on_bold))
             .on_action(cx.listener(Self::on_italic))
             .on_action(cx.listener(Self::on_inline_code))
@@ -6777,6 +6932,67 @@ fn should_trigger_smart_type(
         return None;
     }
     Some(ch)
+}
+
+/// 进程级可复用系统剪贴板句柄。
+///
+/// 按需懒初始化并长期保活，避免频繁开关剪贴板会话，同时在 Linux X11/Wayland 下维持富文本剪贴板所有权。
+static SHARED_CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+
+/// 通过共享 `arboard::Clipboard` 执行剪贴板操作；锁中毒时安全恢复，初始化失败时返回 `None` 平滑降级。
+fn with_system_clipboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
+    let mutex = SHARED_CLIPBOARD.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    let cb = guard.as_mut()?;
+    Some(f(cb))
+}
+
+/// 根据光标是否位于代码块内以及剪贴板纯文本/HTML 内容，决策智能粘贴应插入的最终文本。
+///
+/// - 代码块内（`in_code_block == true`）：禁用 HTML→Markdown 转换，仅保留非空纯文本；
+/// - 正文区（`in_code_block == false`）：优先尝试将语义富文本 HTML 转为 Markdown，
+///   若 HTML 不存在、无语义（如 IDE 扁平着色纯代码 HTML）或转换结果为空，则回退非空纯文本。
+fn resolve_smart_paste_text(
+    in_code_block: bool,
+    plain: Option<&str>,
+    html: Option<&str>,
+) -> Option<String> {
+    let plain = plain.filter(|s| !s.is_empty());
+    if !in_code_block
+        && let Some(md) = html
+            .filter(|s| !s.is_empty())
+            .and_then(html_to_markdown_if_rich)
+        && !md.is_empty()
+    {
+        return Some(md);
+    }
+    plain.map(ToOwned::to_owned)
+}
+
+/// 判断文档当前光标或非空选区起点所在块是否为代码块。
+fn is_selection_in_code_block(doc: &Document) -> bool {
+    let line_is_code_block = |line: usize| -> bool {
+        let ix = doc.blocks.partition_point(|b| b.line_range.end <= line);
+        matches!(
+            doc.blocks.get(ix),
+            Some(b) if line >= b.line_range.start && matches!(b.kind, BlockKind::CodeBlock { .. })
+        )
+    };
+
+    if matches!(
+        doc.active_block_index().and_then(|ix| doc.blocks.get(ix)),
+        Some(b) if matches!(b.kind, BlockKind::CodeBlock { .. })
+    ) {
+        return true;
+    }
+    if !doc.selection.is_collapsed() {
+        let start_line = doc.buffer.byte_to_line(doc.selection.range().start);
+        return line_is_code_block(start_line);
+    }
+    false
 }
 
 /// 根据滚动视口高度与正文字号行高计算翻页导航跨越的行数（下限 10 行）。
@@ -8507,5 +8723,92 @@ mod tests {
         assert_eq!(should_trigger_smart_type(false, true, "ab"), None);
         assert_eq!(should_trigger_smart_type(false, true, "中文"), None);
         assert_eq!(should_trigger_smart_type(false, true, ""), None);
+    }
+
+    #[test]
+    fn smart_paste_router_respects_code_block_rich_html_and_plain_fallback() {
+        use super::resolve_smart_paste_text;
+
+        let rich = "<p>Hello <strong>World</strong></p>";
+        let ide = "<div style=\"color:#d4d4d4;font-family:Menlo, monospace;\"><div><span style=\"color:#569cd6;\">let</span> x = 1;</div></div>";
+
+        // 正文区遇到富文本 HTML -> 转为 Markdown
+        assert_eq!(
+            resolve_smart_paste_text(false, Some("Hello World"), Some(rich)).as_deref(),
+            Some("Hello **World**")
+        );
+        // 代码块内始终保持纯文本
+        assert_eq!(
+            resolve_smart_paste_text(true, Some("Hello World"), Some(rich)).as_deref(),
+            Some("Hello World")
+        );
+        // IDE 无语义着色 HTML -> 退回纯文本
+        assert_eq!(
+            resolve_smart_paste_text(false, Some("let x = 1;"), Some(ide)).as_deref(),
+            Some("let x = 1;")
+        );
+        // 无 HTML -> 直接贴纯文本（含纯空格缩进不被错误裁剪）
+        assert_eq!(
+            resolve_smart_paste_text(false, Some("纯文本"), None).as_deref(),
+            Some("纯文本")
+        );
+        assert_eq!(
+            resolve_smart_paste_text(false, Some("    "), None).as_deref(),
+            Some("    ")
+        );
+        // 仅 HTML 无纯文本（None 或空串）-> 正文区转 Markdown，代码块内不强转返回 None
+        assert_eq!(
+            resolve_smart_paste_text(false, None, Some(rich)).as_deref(),
+            Some("Hello **World**")
+        );
+        assert_eq!(
+            resolve_smart_paste_text(false, Some(""), Some(rich)).as_deref(),
+            Some("Hello **World**")
+        );
+        assert_eq!(resolve_smart_paste_text(true, None, Some(rich)), None);
+        // 两者均为空或空串 -> 返回 None
+        assert_eq!(resolve_smart_paste_text(false, None, None), None);
+        assert_eq!(resolve_smart_paste_text(false, Some(""), Some("")), None);
+        assert_eq!(resolve_smart_paste_text(true, Some(""), None), None);
+    }
+
+    #[test]
+    fn selection_in_code_block_checks_active_and_range_start() {
+        use super::is_selection_in_code_block;
+        use zeroview_core::{Document, Selection};
+
+        let text = "顶部段落\n```rust\nlet x = 1;\n```\n底部段落";
+        let mut doc = Document::new(1, text, None);
+        let code_pos = text.find("let x").unwrap();
+        let tail_pos = text.find("底部").unwrap();
+
+        // 顶部普通段落 -> false
+        doc.set_cursor(0, false);
+        assert!(!is_selection_in_code_block(&doc));
+
+        // 代码块内部折叠光标 -> true
+        doc.set_cursor(code_pos, false);
+        assert!(is_selection_in_code_block(&doc));
+
+        // 选区从代码块起点拖到正文（head 在正文，range.start 在代码块）-> true
+        doc.selection = Selection {
+            anchor: code_pos,
+            head: tail_pos + "底部".len(),
+        };
+        assert!(is_selection_in_code_block(&doc));
+
+        // 选区从正文反向拖到代码块（head 在代码块）-> true
+        doc.selection = Selection {
+            anchor: tail_pos + "底部".len(),
+            head: code_pos,
+        };
+        assert!(is_selection_in_code_block(&doc));
+
+        // 选区完全在底部普通段落 -> false
+        doc.selection = Selection {
+            anchor: tail_pos,
+            head: tail_pos + "底部".len(),
+        };
+        assert!(!is_selection_in_code_block(&doc));
     }
 }

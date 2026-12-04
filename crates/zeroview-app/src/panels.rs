@@ -2115,11 +2115,35 @@ impl ZeroViewApp {
                     cx,
                 ))
                 .child(self.editor_menu_entry(
+                    "tm-copy-plain",
+                    None,
+                    "复制为纯文本",
+                    "",
+                    CopyAsPlainText,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-copy-html",
+                    None,
+                    "复制为 HTML",
+                    "",
+                    CopyAsHtml,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
                     "tm-paste",
                     None,
                     "粘贴",
                     shortcut_label(ShortcutHint::Paste),
                     Paste,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-paste-plain",
+                    None,
+                    "粘贴为纯文本",
+                    shortcut_label(ShortcutHint::PasteAsPlainText),
+                    PasteAsPlainText,
                     cx,
                 ))
                 .child(self.editor_menu_entry(
