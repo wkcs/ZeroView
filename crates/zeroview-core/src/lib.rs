@@ -1061,24 +1061,67 @@ mod tests {
         for r in &split {
             assert_eq!(r.display_range.len(), r.buffer_range.len());
         }
+
+        // 空 overlay 切片或空字节区间（如 102..102）应保持原 runs 不变
+        assert_eq!(split_styled_runs(&proj.runs, &[]), proj.runs);
+        assert_eq!(split_styled_runs(&proj.runs, &[102..102]), proj.runs);
+
+        // 重叠多区间 [101..104, 102..111, 109..112] 应正确去重排序切分
+        let multi = split_styled_runs(&proj.runs, &[101..104, 102..111, 109..112]);
+        let multi_slices: Vec<(Range<usize>, &str, bool)> = multi
+            .iter()
+            .map(|r| {
+                (
+                    r.buffer_range.clone(),
+                    &proj.display_text[r.display_range.clone()],
+                    r.style.bold,
+                )
+            })
+            .collect();
+        assert_eq!(
+            multi_slices,
+            vec![
+                (100..101, "H", false),
+                (101..102, "e", false),
+                (102..104, "ll", false),
+                (104..106, "o ", false),
+                (108..109, "w", true),
+                (109..111, "or", true),
+                (111..112, "l", true),
+                (112..113, "d", true),
+                (115..120, " test", false),
+            ]
+        );
     }
 
     #[test]
     fn split_styled_runs_preserves_collapsed_math_runs() {
-        let line = "x $a^2$ y";
         let sel = Selection::collapsed(0);
-        let proj = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
-        // overlay 落在行内公式折叠替换区间中间时，不破坏其映射
-        let split = split_styled_runs(&proj.runs, &[3..5]);
-        assert!(split.iter().any(|r| r.style.math));
 
-        // 对字节长度确实发生变化的替换型公式（`\pi` 3 字节 -> `π` 2 字节），保持整体不切分
+        // 等长替换型折叠公式：`a^2` (3 字节) -> `a²` (3 字节)，不得按字节切入 `'²'` 中间
+        let line = "x $a^2$ y";
+        let proj = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
+        let split = split_styled_runs(&proj.runs, &[3..5]);
+        let math_slices: Vec<&str> = split
+            .iter()
+            .filter_map(|r| {
+                // 所有返回 Run 的 display_range 必须为合法 UTF-8 切片（不会 panic）
+                let s = &proj.display_text[r.display_range.clone()];
+                r.style.math.then_some(s)
+            })
+            .collect();
+        assert_eq!(math_slices, vec!["a²"]);
+
+        // 不等长替换型折叠公式：`\pi` (3 字节) -> `π` (2 字节)，保持整体不切分
         let pi_line = r"x $\pi$ y";
         let pi_proj = ProjectedLine::project_live(pi_line, 0, 0, false, &sel, false, 0, true, true);
         let pi_split = split_styled_runs(&pi_proj.runs, &[4..5]);
-        let math_runs: Vec<&StyledRun> = pi_split.iter().filter(|r| r.style.math).collect();
-        assert_eq!(math_runs.len(), 1);
-        assert_eq!(math_runs[0].buffer_range, 3..6);
-        assert_eq!(math_runs[0].display_range.len(), "π".len());
+        let pi_math_runs: Vec<&StyledRun> = pi_split.iter().filter(|r| r.style.math).collect();
+        assert_eq!(pi_math_runs.len(), 1);
+        assert_eq!(pi_math_runs[0].buffer_range, 3..6);
+        assert_eq!(&pi_proj.display_text[pi_math_runs[0].display_range.clone()], "π");
+        for r in &pi_split {
+            let _ = &pi_proj.display_text[r.display_range.clone()];
+        }
     }
 }

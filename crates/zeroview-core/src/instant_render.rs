@@ -14,6 +14,8 @@ pub struct InlineStyle {
     pub math: bool,
     pub subsup: bool,
     pub is_marker: bool,
+    /// 该 Run 的展示文本是否为非原样截取的替换内容（如折叠态行内公式 Unicode 替换），切分时必须保持整体。
+    pub is_replaced: bool,
     pub link_url: Option<String>,
 }
 
@@ -254,6 +256,7 @@ impl ProjectedLine {
                     buffer_range: interval,
                     style: InlineStyle {
                         math: true,
+                        is_replaced: true,
                         ..InlineStyle::default()
                     },
                 });
@@ -524,8 +527,8 @@ fn compute_style_for_slice(
 }
 
 /// 按给定的缓冲字节覆盖区间集合（如 IME 组合区间或搜索命中区间）精确细分 `StyledRun`。
-/// 仅对 `display_range.len() == buffer_range.len()` 的 1:1 映射 Run 做切分；
-/// 对长度发生变化的替换型 Run（如行内公式 Unicode 替换）保持整体不变。
+/// 仅对非替换型且 `display_range.len() == buffer_range.len()` 的 1:1 映射 Run 做切分；
+/// 对替换型 Run（如折叠态行内公式 Unicode 替换，含等长替换如 `a^2` -> `a²`）及长度变化 Run 保持整体不变。
 pub fn split_styled_runs(runs: &[StyledRun], overlay_ranges: &[Range<usize>]) -> Vec<StyledRun> {
     if overlay_ranges.is_empty() || runs.is_empty() {
         return runs.to_vec();
@@ -535,7 +538,7 @@ pub fn split_styled_runs(runs: &[StyledRun], overlay_ranges: &[Range<usize>]) ->
     for run in runs {
         let buf_len = run.buffer_range.len();
         let disp_len = run.display_range.len();
-        if buf_len == 0 || disp_len == 0 || buf_len != disp_len {
+        if run.style.is_replaced || buf_len == 0 || disp_len == 0 || buf_len != disp_len {
             out.push(run.clone());
             continue;
         }
