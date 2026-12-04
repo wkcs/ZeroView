@@ -104,13 +104,10 @@ fn find_one_indent_removal_range(leading_ws: &str, line_start: usize) -> Option<
         Some(line_start..(line_start + 1))
     } else if leading_ws.starts_with("  ") {
         Some(line_start..(line_start + 2))
-    } else if let Some(tab_pos) = leading_ws.rfind('\t') {
-        Some((line_start + tab_pos)..(line_start + tab_pos + 1))
-    } else if leading_ws.ends_with("  ") {
-        let end = line_start + leading_ws.len();
-        Some((end - 2)..end)
     } else {
-        None
+        leading_ws
+            .rfind('\t')
+            .map(|tab_pos| (line_start + tab_pos)..(line_start + tab_pos + 1))
     }
 }
 
@@ -201,7 +198,7 @@ fn is_fence_close_line(line: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && rest[count * fence_char.len_utf8()..].trim().is_empty()
 }
 
-/// 向前扫描最多 64 行（至文档尾），判断是否已存在对应的孤立闭合围栏。
+/// 向前扫描最多 64 行（至文档尾），通过同字符围栏配对跟踪判断是否已存在未被后续围栏消解的孤立闭合围栏。
 fn has_unmatched_closing_fence(
     doc: &Document,
     from_line_idx: usize,
@@ -216,19 +213,33 @@ fn has_unmatched_closing_fence(
                 OpeningFenceKind::Tilde(_) => '~',
                 OpeningFenceKind::Dollar => unreachable!(),
             };
+            // 记录当前尚未闭合的内部围栏 `(长度, 是否为裸围栏)`：
+            // 完整裸代码块（一对裸围栏）会相互消解；只有残余可匹配 `min_len` 的孤立裸围栏才视为已有闭合。
+            let mut open_inner: Option<(usize, bool)> = None;
             for scan in (from_line_idx + 1)..end {
                 let candidate = doc.buffer.line_text(scan);
-                if is_fence_close_line(&candidate, fence_char, min_len) {
-                    return true;
+                let Some((fc, len, _, lang)) = parse_fence_open(&candidate) else {
+                    continue;
+                };
+                if fc != fence_char {
+                    continue;
                 }
-                // 若在找到纯闭合围栏前先遇到同符号且带语言标识的新开围栏，则说明下方属于独立代码块。
-                if let Some((fc, _, _, Some(_))) = parse_fence_open(&candidate)
-                    && fc == fence_char
-                {
-                    return false;
+                match open_inner {
+                    None => {
+                        open_inner = Some((len, lang.is_none()));
+                    }
+                    Some((open_len, is_bare)) => {
+                        if lang.is_none() && len >= open_len {
+                            open_inner = None;
+                        } else if is_bare && open_len >= min_len && lang.is_some() && len >= open_len
+                        {
+                            // 先前未闭合的裸围栏在遇到同级别带语言新开围栏前仍孤立存在，判定为当前开围栏的闭合。
+                            return true;
+                        }
+                    }
                 }
             }
-            false
+            matches!(open_inner, Some((open_len, true)) if open_len >= min_len)
         }
         OpeningFenceKind::Dollar => {
             // 统计后续 `$$` 独立围栏行数量：奇数个说明存在尚未配对的孤立闭合围栏。
@@ -246,13 +257,25 @@ fn has_unmatched_closing_fence(
 
 /// 提取 `line_text` 在光标列 `col_bytes` 以内的前导空白（空格或 Tab）。
 fn leading_ws_before_caret(line_text: &str, col_bytes: usize) -> &str {
-    let clamped = col_bytes.min(line_text.len());
-    let prefix = &line_text[..clamped];
-    let ws_len = prefix
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    &prefix[..ws_len]
+    let bytes = line_text.as_bytes();
+    let limit = col_bytes.min(bytes.len());
+    let mut ws_len = 0usize;
+    while ws_len < limit && matches!(bytes[ws_len], b' ' | b'\t') {
+        ws_len += 1;
+    }
+    &line_text[..ws_len]
+}
+
+/// 判断给定行是否为已闭合代码块的结束围栏行。
+fn is_code_block_close_line(block: &MarkdownBlock, line_idx: usize) -> bool {
+    matches!(
+        block.kind,
+        BlockKind::CodeBlock {
+            fence_end_range: Some(_),
+            ..
+        }
+    ) && line_idx + 1 == block.line_range.end
+        && line_idx > block.line_range.start
 }
 
 /// 计算逻辑行在当前视图模式下的可见正文起始字节偏移：
@@ -466,14 +489,9 @@ pub(crate) fn smart_enter_impl(doc: &mut Document) {
     if let Some(block) = active_block {
         match block.kind {
             // 2. 代码块内容行回车继承前导空白（截断到光标列以内）
-            BlockKind::CodeBlock {
-                fence_end_range, ..
-            } => {
+            BlockKind::CodeBlock { .. } => {
                 let is_open_line = line_idx == block.line_range.start;
-                let is_close_line = fence_end_range.is_some()
-                    && line_idx + 1 == block.line_range.end
-                    && line_idx > block.line_range.start;
-                if !is_open_line && !is_close_line {
+                if !is_open_line && !is_code_block_close_line(&block, line_idx) {
                     let col_bytes = head.saturating_sub(line_range.start);
                     let ws = leading_ws_before_caret(&line_text, col_bytes);
                     let insert = format!("\n{ws}");
@@ -614,7 +632,12 @@ impl Document {
         let prev_char = line_prefix.chars().next_back();
         let next_char = line_suffix.chars().next();
 
-        // 2. 闭合符跳过与双标记升级
+        // 2. 奇数反斜杠转义态既不跳过闭合符也不自动配对
+        if has_odd_leading_backslashes(&line_prefix) {
+            return false;
+        }
+
+        // 3. 闭合符跳过与双标记升级
         if try_skip_or_upgrade_closing(
             self,
             ch,
@@ -627,13 +650,10 @@ impl Document {
             return true;
         }
 
-        // 3. 空选区自动配对前置守卫
+        // 4. 空选区自动配对前置守卫
         let Some((open, close)) = matching_pair(ch, in_code_block) else {
             return false;
         };
-        if has_odd_leading_backslashes(&line_prefix) {
-            return false;
-        }
         if !is_auto_pair_right_ok(next_char) {
             return false;
         }
@@ -797,6 +817,9 @@ impl Document {
         let line_range = self.buffer.line_byte_range(line_idx);
         let block = block_for_line(self, line_idx).cloned();
 
+        let is_close_fence = block
+            .as_ref()
+            .is_some_and(|b| is_code_block_close_line(b, line_idx));
         let break_text = match block.map(|b| b.kind) {
             Some(BlockKind::ListItem { content_range, .. })
                 if range.start >= content_range.start =>
@@ -814,7 +837,7 @@ impl Document {
             }) if range.start >= content_range.start => {
                 format!("\n{}", "> ".repeat(depth as usize))
             }
-            Some(BlockKind::CodeBlock { .. }) => {
+            Some(BlockKind::CodeBlock { .. }) if !is_close_fence => {
                 let line_text = self.buffer.line_text(line_idx);
                 let col_bytes = range.start.saturating_sub(line_range.start);
                 let ws = leading_ws_before_caret(&line_text, col_bytes);
@@ -1014,10 +1037,19 @@ impl Document {
         visible_line_content_start(self, self.cursor_line())
     }
 
+    /// `LivePreview` 下若字节偏移落入所在行隐藏前缀区间内，则向上钳位到该行的可见正文起点。
+    fn clamp_out_of_hidden_prefix(&self, offset: usize) -> usize {
+        if self.view_mode != ViewMode::LivePreview {
+            return offset;
+        }
+        let line_idx = self.buffer.byte_to_line(offset);
+        offset.max(visible_line_content_start(self, line_idx))
+    }
+
     /// `Left` 键智能移动目标偏移：`LivePreview` 下自动跨越隐藏块前缀。
     pub fn smart_move_left_offset(&self, extend: bool) -> usize {
         if !extend && !self.selection.is_collapsed() {
-            return self.selection.range().start;
+            return self.clamp_out_of_hidden_prefix(self.selection.range().start);
         }
         let head = self.selection.head;
         let cur_line = self.cursor_line();
@@ -1048,7 +1080,7 @@ impl Document {
     /// `Right` 键智能移动目标偏移：`LivePreview` 下从行尾或前缀内部向右移动直接跳过隐藏前缀。
     pub fn smart_move_right_offset(&self, extend: bool) -> usize {
         if !extend && !self.selection.is_collapsed() {
-            return self.selection.range().end;
+            return self.clamp_out_of_hidden_prefix(self.selection.range().end);
         }
         let head = self.selection.head;
         let cur_line = self.cursor_line();
@@ -1439,5 +1471,100 @@ let s = `keep_backticks`;
         tab_mix.backspace();
         assert_eq!(tab_mix.buffer.text(), " - item");
         assert_eq!(tab_mix.cursor_byte(), 3);
+    }
+
+    #[test]
+    fn fence_auto_close_handles_bare_blocks_and_isolated_closing_fence_correctly() {
+        // 1. 下方已有成对的无语言独立代码块时，上方新开围栏仍应正确自动闭合
+        let mut with_bare_block = Document::new(1, "```rust\n\n```\nplain code\n```", None);
+        with_bare_block.set_cursor(7, false);
+        with_bare_block.smart_enter();
+        assert_eq!(
+            with_bare_block.buffer.text(),
+            "```rust\n\n```\n\n```\nplain code\n```"
+        );
+
+        // 2. 下方确有单个孤立闭合围栏时，不重复插入闭合行
+        let mut with_isolated = Document::new(2, "```rust\nlet a = 1;\n```", None);
+        with_isolated.set_cursor(7, false);
+        with_isolated.smart_enter();
+        assert_eq!(
+            with_isolated.buffer.text(),
+            "```rust\n\nlet a = 1;\n```"
+        );
+
+        // 3. 上方已有孤立闭合围栏且下方另有完整带语言代码块时，不重复插入闭合行
+        let mut isolated_plus_block =
+            Document::new(3, "```rust\nlet a = 1;\n```\n\n```py\nx = 1\n```", None);
+        isolated_plus_block.set_cursor(7, false);
+        isolated_plus_block.smart_enter();
+        assert_eq!(
+            isolated_plus_block.buffer.text(),
+            "```rust\n\nlet a = 1;\n```\n\n```py\nx = 1\n```"
+        );
+
+        // 4. 下方已有带缩进无语言波浪线完整代码块时，仍应正确自动闭合
+        let mut tilde_bare = Document::new(4, "~~~bash\n\n~~~\necho hi\n~~~", None);
+        tilde_bare.set_cursor(7, false);
+        tilde_bare.smart_enter();
+        assert_eq!(
+            tilde_bare.buffer.text(),
+            "~~~bash\n\n~~~\n\n~~~\necho hi\n~~~"
+        );
+
+        // 5. 代码块闭合围栏行按 Shift+Enter 排除代码缩进，按普通硬换行处理
+        let mut close_soft = Document::new(5, "  ```rust\n    code\n  ```", None);
+        close_soft.set_cursor(close_soft.buffer.len_bytes(), false);
+        close_soft.smart_soft_break();
+        assert_eq!(close_soft.buffer.text(), "  ```rust\n    code\n  ```  \n");
+    }
+
+    #[test]
+    fn escaped_closing_delimiter_inserts_literal_instead_of_skipping() {
+        // 1. `"\|"` 按 `"`（奇数个反斜杠）应返回 false，不跳过闭合引号
+        let mut quote = Document::new(1, "\"\\\"", None);
+        quote.set_cursor(2, false);
+        assert!(!quote.try_smart_type_char('"'));
+        quote.insert_text("\"");
+        assert_eq!(quote.buffer.text(), "\"\\\"\"");
+
+        // 2. `(\|)` 按 `)` 应返回 false
+        let mut paren = Document::new(2, "(\\)", None);
+        paren.set_cursor(2, false);
+        assert!(!paren.try_smart_type_char(')'));
+        paren.insert_text(")");
+        assert_eq!(paren.buffer.text(), "(\\))");
+
+        // 3. `*\|*` 按 `*` 应返回 false，既不升级也不跳过
+        let mut star = Document::new(3, "*\\*", None);
+        star.set_cursor(2, false);
+        assert!(!star.try_smart_type_char('*'));
+        star.insert_text("*");
+        assert_eq!(star.buffer.text(), "*\\**");
+
+        // 4. `"\\|"`（偶数个反斜杠）应正常跳过右引号
+        let mut even_quote = Document::new(4, "\"\\\\\"", None);
+        even_quote.set_cursor(3, false);
+        assert!(even_quote.try_smart_type_char('"'));
+        assert_eq!(even_quote.buffer.text(), "\"\\\\\"");
+        assert_eq!(even_quote.cursor_byte(), 4);
+    }
+
+    #[test]
+    fn non_empty_selection_move_clamps_out_of_hidden_prefix() {
+        // 全选后按 Left 在 LivePreview 下应停在标题可见起点，不能隐身到 `## ` 内部
+        let mut doc = Document::new(1, "## 标题\n正文", None);
+        doc.select_all();
+        assert_eq!(doc.smart_move_left_offset(false), 3);
+
+        // 选区结束落在下一行隐藏前缀内时，按 Right 应跳过隐藏前缀落到正文起点
+        let mut doc2 = Document::new(2, "top\n## 标题", None);
+        doc2.selection = Selection::new(0, 5); // 覆盖 "top\n#"
+        assert_eq!(doc2.smart_move_right_offset(false), 7);
+
+        // Source 模式下不跳过隐藏前缀
+        doc.view_mode = ViewMode::Source;
+        doc.select_all();
+        assert_eq!(doc.smart_move_left_offset(false), 0);
     }
 }
