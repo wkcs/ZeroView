@@ -12,11 +12,12 @@ pub mod table_edit;
 
 pub use buffer::{CoalesceKind, CompositionSession, Selection, TextBuffer, utf16_offset_in_str};
 pub use document::{
-    AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, ParsedDiskSnapshot,
-    ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES, STAGED_OPEN_THRESHOLD_BYTES,
-    STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode, format_open_error,
-    is_cloud_provider_error, load_full_disk_snapshot, parse_disk_snapshot_bytes,
-    probe_external_file_change, read_disk_bytes_with_stamp, save_rope_to_disk,
+    AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, FileEncoding,
+    FileFormat, LineEnding, ParsedDiskSnapshot, ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES,
+    STAGED_OPEN_THRESHOLD_BYTES, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode,
+    decode_markdown_bytes_with_format, format_open_error, is_cloud_provider_error,
+    load_full_disk_snapshot, parse_disk_snapshot_bytes, probe_external_file_change,
+    read_disk_bytes_with_stamp, save_rope_to_disk,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use instant_render::{
@@ -539,7 +540,7 @@ mod tests {
         let payload = doc.prepare_async_save().expect("should build payload");
         // 模拟后台写盘期间用户继续编辑文档
         doc.insert_text(" v2");
-        let stamp = save_rope_to_disk(&payload.path, &payload.rope).unwrap();
+        let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format).unwrap();
         doc.finish_async_save(
             payload.revision,
             payload.saved_len,
@@ -552,7 +553,7 @@ mod tests {
 
         // 无并发新编辑时提交写盘应清除 dirty
         let payload2 = doc.prepare_async_save().expect("should build payload2");
-        let stamp2 = save_rope_to_disk(&payload2.path, &payload2.rope).unwrap();
+        let stamp2 = save_rope_to_disk(&payload2.path, &payload2.rope, payload2.file_format).unwrap();
         doc.finish_async_save(
             payload2.revision,
             payload2.saved_len,
@@ -1123,5 +1124,157 @@ mod tests {
         for r in &pi_split {
             let _ = &pi_proj.display_text[r.display_range.clone()];
         }
+    }
+
+    #[test]
+    fn preserves_all_encodings_and_line_endings_on_save_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("zeroview-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sample = "# 标题 Title\n第二行 🚀\n第三行 end";
+        let formats = [
+            FileFormat { encoding: FileEncoding::Utf8, line_ending: LineEnding::Lf },
+            FileFormat { encoding: FileEncoding::Utf8, line_ending: LineEnding::Crlf },
+            FileFormat { encoding: FileEncoding::Utf8Bom, line_ending: LineEnding::Lf },
+            FileFormat { encoding: FileEncoding::Utf8Bom, line_ending: LineEnding::Crlf },
+            FileFormat { encoding: FileEncoding::Utf16Le, line_ending: LineEnding::Lf },
+            FileFormat { encoding: FileEncoding::Utf16Le, line_ending: LineEnding::Crlf },
+            FileFormat { encoding: FileEncoding::Utf16Be, line_ending: LineEnding::Lf },
+            FileFormat { encoding: FileEncoding::Utf16Be, line_ending: LineEnding::Crlf },
+            FileFormat { encoding: FileEncoding::Gb18030, line_ending: LineEnding::Lf },
+            FileFormat { encoding: FileEncoding::Gb18030, line_ending: LineEnding::Crlf },
+        ];
+
+        for (ix, fmt) in formats.iter().enumerate() {
+            let path = dir.join(format!("case_{ix}.md"));
+            let rope = ropey::Rope::from_str(sample);
+            save_rope_to_disk(&path, &rope, *fmt).unwrap();
+
+            let raw = std::fs::read(&path).unwrap();
+            let (decoded, detected) = decode_markdown_bytes_with_format(&raw);
+            assert_eq!(detected, *fmt, "case {ix} format mismatch");
+            assert_eq!(decoded, sample, "case {ix} content mismatch");
+
+            // 通过 Document::open_file 修改后再保存，验证格式仍保持不变
+            let mut doc = Document::open_file(ix as u64 + 1, &path).unwrap();
+            assert_eq!(doc.file_format, *fmt);
+            doc.set_cursor(doc.buffer.len_bytes(), false);
+            doc.insert_text("\n第四行");
+            doc.save().unwrap();
+            let raw2 = std::fs::read(&path).unwrap();
+            let (decoded2, detected2) = decode_markdown_bytes_with_format(&raw2);
+            assert_eq!(detected2, *fmt);
+            assert_eq!(decoded2, format!("{sample}\n第四行"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_leaves_no_temp_files_and_preserves_symlink() {
+        let dir = std::env::temp_dir().join(format!("zeroview-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_file = dir.join("real.md");
+        std::fs::write(&real_file, "v1\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let link_file = dir.join("link.md");
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+            let rope = ropey::Rope::from_str("v2\n");
+            save_rope_to_disk(&link_file, &rope, FileFormat::default()).unwrap();
+
+            assert!(std::fs::symlink_metadata(&link_file).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "v2\n");
+            let mode = std::fs::metadata(&real_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+
+        #[cfg(not(unix))]
+        {
+            let rope = ropey::Rope::from_str("v2\n");
+            save_rope_to_disk(&real_file, &rope, FileFormat::default()).unwrap();
+            assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "v2\n");
+        }
+
+        // 目录中不应残留 .zvtmp. 临时文件
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".zvtmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_conflict_flag_sets_and_clears_properly() {
+        let dir = std::env::temp_dir().join(format!("zeroview-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "base\n").unwrap();
+
+        let mut doc = Document::open_file(1, &path).unwrap();
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("local\n");
+        assert!(doc.dirty);
+        assert!(!doc.external_conflict);
+
+        std::fs::write(&path, "external\r\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.external_conflict);
+        assert!(!doc.conflict_banner_dismissed);
+
+        // 强制重载磁盘版本后，清除冲突标记、恢复磁盘内容并同步新换行格式
+        let (stamp, snap) = load_full_disk_snapshot(&path).unwrap();
+        doc.force_replace_with_disk_snapshot(stamp, snap);
+        assert!(!doc.external_conflict);
+        assert!(!doc.dirty);
+        assert_eq!(doc.buffer.text(), "external\n");
+        assert_eq!(doc.file_format.line_ending, LineEnding::Crlf);
+
+        // 再次制造冲突并通过手动保存清除冲突
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("mine\n");
+        std::fs::write(&path, "external2\r\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.external_conflict);
+        doc.save().unwrap();
+        assert!(!doc.external_conflict);
+        assert!(!doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gb18030_large_multibyte_crlf_handles_output_full_cleanly() {
+        let dir = std::env::temp_dir().join(format!("zeroview-gb-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large_gb18030.md");
+
+        // 构造超过 8192 字节输出缓冲区的多字节中文 + Emoji + 换行文本，覆盖多 chunk 与 OutputFull 分段写盘
+        let unit = "中文多字节内容 🚀 测试行\n";
+        let large_text = unit.repeat(900);
+        let rope = ropey::Rope::from_str(&large_text);
+        let fmt = FileFormat {
+            encoding: FileEncoding::Gb18030,
+            line_ending: LineEnding::Crlf,
+        };
+        save_rope_to_disk(&path, &rope, fmt).unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.len() > 8192 * 2);
+        let (decoded, detected) = decode_markdown_bytes_with_format(&raw);
+        assert_eq!(detected, fmt);
+        assert_eq!(decoded, large_text);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

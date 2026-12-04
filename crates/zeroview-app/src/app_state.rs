@@ -914,7 +914,7 @@ impl ZeroViewApp {
             self.saving_doc_ids.insert(doc_id);
             cx.spawn(async move |this, cx| {
                 let res = run_blocking_io(move || {
-                    let stamp = save_rope_to_disk(&payload.path, &payload.rope);
+                    let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
                     (payload.revision, payload.saved_len, payload.saved_hash, stamp)
                 })
                 .await;
@@ -1395,7 +1395,7 @@ impl ZeroViewApp {
             let results = run_blocking_io(move || {
                 let mut done = Vec::with_capacity(jobs.len());
                 for (doc_id, payload) in jobs {
-                    match save_rope_to_disk(&payload.path, &payload.rope) {
+                    match save_rope_to_disk(&payload.path, &payload.rope, payload.file_format) {
                         Ok(stamp) => done.push((
                             doc_id,
                             payload.revision,
@@ -2590,7 +2590,7 @@ impl ZeroViewApp {
         }
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || {
-                let stamp = save_rope_to_disk(&payload.path, &payload.rope);
+                let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
                 (payload.revision, payload.saved_len, payload.saved_hash, stamp)
             })
             .await;
@@ -2643,7 +2643,7 @@ impl ZeroViewApp {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可另存为", cx);
             return;
         }
-        let (doc_id, dir, title, rope, rev, saved_len) = {
+        let (doc_id, dir, title, rope, rev, saved_len, file_format) = {
             let r = ed.read(cx);
             let dir = r
                 .doc
@@ -2659,6 +2659,7 @@ impl ZeroViewApp {
                 r.doc.buffer.rope_snapshot(),
                 r.doc.edit_revision,
                 r.doc.buffer.len_bytes(),
+                r.doc.file_format,
             )
         };
         let weak = cx.entity().downgrade();
@@ -2676,7 +2677,7 @@ impl ZeroViewApp {
                     let dest = file.path().to_path_buf();
                     let dest_bg = dest.clone();
                     let (stamp_res, is_remote) = run_blocking_io(move || {
-                        let res = save_rope_to_disk(&dest_bg, &rope);
+                        let res = save_rope_to_disk(&dest_bg, &rope, file_format);
                         let remote = if res.is_ok() {
                             is_remote_filesystem(&dest_bg)
                         } else {

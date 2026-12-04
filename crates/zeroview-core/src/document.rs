@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// 字数统计的最短刷新间隔。3MB 级别的文档全量统计约 8~10ms，
@@ -150,6 +151,32 @@ pub struct DiskStamp {
     pub len: u64,
 }
 
+/// 磁盘源文件的字符编码与 BOM 风格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gb18030,
+}
+
+/// 磁盘源文件的行尾换行符风格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+/// 磁盘持久化格式元数据：打开时自动识别，保存时按原格式无损写回。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileFormat {
+    pub encoding: FileEncoding,
+    pub line_ending: LineEnding,
+}
+
 /// 后台线程预解析完成的磁盘内容快照，回主线程只需 O(1) 字段交换即可完成无卡顿重载。
 #[derive(Debug, Clone)]
 pub struct ParsedDiskSnapshot {
@@ -159,6 +186,7 @@ pub struct ParsedDiskSnapshot {
     pub stats: DocumentStats,
     pub saved_len: usize,
     pub saved_hash: u64,
+    pub file_format: FileFormat,
 }
 
 /// 两阶段大文件打开的结果：小文件一步返回完整文档，超大文件先返回首屏预览文档。
@@ -179,13 +207,8 @@ pub fn read_disk_bytes_with_stamp(
 
 /// 在 CPU 计算池中将磁盘原始字节解码并构建完整文档快照（零 I/O）。
 pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
-    let decoded = decode_markdown_bytes(bytes);
-    let normalized = if decoded.contains('\r') {
-        Cow::Owned(decoded.replace("\r\n", "\n"))
-    } else {
-        Cow::Borrowed(decoded.as_str())
-    };
-    let buffer = TextBuffer::from_str(normalized.as_ref());
+    let (normalized, file_format) = decode_markdown_bytes_with_format(bytes);
+    let buffer = TextBuffer::from_str(&normalized);
     let blocks = parse_blocks(&buffer);
     let outline = extract_outline(&blocks);
     let stats = compute_stats_buffer(&buffer);
@@ -202,6 +225,7 @@ pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
         stats,
         saved_len,
         saved_hash,
+        file_format,
     }
 }
 
@@ -253,6 +277,7 @@ pub struct AsyncSavePayload {
     pub rope: ropey::Rope,
     pub saved_len: usize,
     pub saved_hash: u64,
+    pub file_format: FileFormat,
 }
 
 fn disk_stamp(path: &Path) -> Option<DiskStamp> {
@@ -278,50 +303,212 @@ pub fn probe_external_file_change(
     let Ok(bytes) = fs::read(path) else {
         return DiskProbeResult::Unchanged;
     };
-    let decoded = decode_markdown_bytes(&bytes);
-    let normalized = if decoded.contains('\r') {
-        Cow::Owned(decoded.replace("\r\n", "\n"))
-    } else {
-        Cow::Borrowed(decoded.as_str())
-    };
-    let buffer = TextBuffer::from_str(normalized.as_ref());
-    let blocks = parse_blocks(&buffer);
-    let outline = extract_outline(&blocks);
-    let stats = compute_stats_buffer(&buffer);
-    let saved_len = buffer.len_bytes();
-    let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
-        content_hash(&buffer)
-    } else {
-        0
-    };
+    let snapshot = parse_disk_snapshot_bytes(&bytes);
     DiskProbeResult::Changed {
         stamp,
-        snapshot: Box::new(ParsedDiskSnapshot {
-            buffer,
-            blocks,
-            outline,
-            stats,
-            saved_len,
-            saved_hash,
-        }),
+        snapshot: Box::new(snapshot),
     }
 }
 
-/// 零拷贝逐 chunk 流式写入磁盘，避免为大文档分配整份 `String` 副本。
-pub fn save_rope_to_disk(path: &Path, rope: &ropey::Rope) -> std::io::Result<DiskStamp> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+/// 流式写入单个 UTF-8 chunk，并在需要时将 `\n` 原地转换为 `\r\n`。
+fn write_utf8_chunk_with_line_ending(
+    writer: &mut impl Write,
+    chunk: &str,
+    line_ending: LineEnding,
+) -> std::io::Result<()> {
+    if line_ending == LineEnding::Lf || !chunk.contains('\n') {
+        return writer.write_all(chunk.as_bytes());
+    }
+    let bytes = chunk.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > start {
+                writer.write_all(&bytes[start..i])?;
+            }
+            writer.write_all(b"\r\n")?;
+            start = i + 1;
         }
     }
+    if start < bytes.len() {
+        writer.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+/// 按指定的编码（含 BOM）与行尾换行风格将 Rope 流式写入输出流。
+fn write_rope_formatted(
+    writer: &mut impl Write,
+    rope: &ropey::Rope,
+    format: FileFormat,
+) -> std::io::Result<()> {
+    match format.encoding {
+        FileEncoding::Utf8 => {
+            for chunk in rope.chunks() {
+                write_utf8_chunk_with_line_ending(writer, chunk, format.line_ending)?;
+            }
+        }
+        FileEncoding::Utf8Bom => {
+            writer.write_all(&[0xEF, 0xBB, 0xBF])?;
+            for chunk in rope.chunks() {
+                write_utf8_chunk_with_line_ending(writer, chunk, format.line_ending)?;
+            }
+        }
+        FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
+            let le = format.encoding == FileEncoding::Utf16Le;
+            writer.write_all(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] })?;
+            let mut buf = [0u16; 2];
+            for chunk in rope.chunks() {
+                for ch in chunk.chars() {
+                    if ch == '\n' && format.line_ending == LineEnding::Crlf {
+                        let cr: u16 = '\r' as u16;
+                        writer.write_all(&if le { cr.to_le_bytes() } else { cr.to_be_bytes() })?;
+                    }
+                    let encoded = ch.encode_utf16(&mut buf);
+                    for &unit in encoded.iter() {
+                        writer.write_all(&if le {
+                            unit.to_le_bytes()
+                        } else {
+                            unit.to_be_bytes()
+                        })?;
+                    }
+                }
+            }
+        }
+        FileEncoding::Gb18030 => {
+            let mut encoder = encoding_rs::GB18030.new_encoder();
+            let mut out = vec![0u8; 8192];
+            for chunk in rope.chunks() {
+                let piece: Cow<'_, str> =
+                    if format.line_ending == LineEnding::Crlf && chunk.contains('\n') {
+                        Cow::Owned(chunk.replace('\n', "\r\n"))
+                    } else {
+                        Cow::Borrowed(chunk)
+                    };
+                let mut src = piece.as_ref();
+                while !src.is_empty() {
+                    let (res, read, written, _) =
+                        encoder.encode_from_utf8(src, &mut out, false);
+                    if written > 0 {
+                        writer.write_all(&out[..written])?;
+                    }
+                    src = &src[read..];
+                    if matches!(res, encoding_rs::CoderResult::InputEmpty) {
+                        break;
+                    }
+                    // 防御性保护：避免极端情况下缓冲区未推进导致死循环。
+                    if read == 0 && written == 0 {
+                        return Err(std::io::Error::other(
+                            "GB18030 encoder stalled without consuming input or producing output",
+                        ));
+                    }
+                }
+            }
+            loop {
+                let (res, _, written, _) = encoder.encode_from_utf8("", &mut out, true);
+                if written > 0 {
+                    writer.write_all(&out[..written])?;
+                }
+                if matches!(res, encoding_rs::CoderResult::InputEmpty) {
+                    break;
+                }
+                if written == 0 {
+                    return Err(std::io::Error::other(
+                        "GB18030 encoder flush stalled without producing output",
+                    ));
+                }
+            }
+        }
+    }
+    writer.flush()
+}
+
+/// 原子写盘临时文件递增序列号，防止同纳秒内并发或连续保存产生文件名冲突。
+static TMP_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 按原文件编码与换行风格流式写入磁盘，优先采用同目录临时文件 + `sync_all` + 原子 `rename`。
+pub fn save_rope_to_disk(
+    path: &Path,
+    rope: &ropey::Rope,
+    format: FileFormat,
+) -> std::io::Result<DiskStamp> {
+    // 若目标是软链接且指向已存在文件，解析真实目标以防 rename 破坏软链接。
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
     {
-        let file = fs::File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        for chunk in rope.chunks() {
-            writer.write_all(chunk.as_bytes())?;
-        }
-        writer.flush()?;
+        fs::create_dir_all(parent)?;
     }
+
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    let seq = TMP_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.zvtmp.{}.{}.{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("doc"),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        seq,
+    );
+    let tmp_path = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let open_tmp = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path);
+
+    match open_tmp {
+        Ok(tmp_file) => {
+            let write_res = (|| -> std::io::Result<()> {
+                let mut writer = BufWriter::new(tmp_file);
+                write_rope_formatted(&mut writer, rope, format)?;
+                let file = writer.into_inner().map_err(|e| e.into_error())?;
+                file.sync_all()?;
+                if let Some(perms) = existing_perms {
+                    let _ = file.set_permissions(perms);
+                }
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&tmp_path, &target) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+        Err(err)
+            if target.exists()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            // 父目录不可创建临时文件但目标文件本身可写时，降级至直写 + sync_all。
+            let file = fs::File::create(&target)?;
+            let mut writer = BufWriter::new(file);
+            write_rope_formatted(&mut writer, rope, format)?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+        }
+        Err(err) => return Err(err),
+    }
+
     Ok(disk_stamp(path).unwrap_or(DiskStamp {
         mtime: None,
         len: rope.len_bytes() as u64,
@@ -413,6 +600,12 @@ pub struct Document {
     saved_hash: u64,
     /// 上次读写磁盘时的文件版本，用来检测外部修改。
     disk_stamp: Option<DiskStamp>,
+    /// 磁盘持久化格式元数据（编码/BOM 与换行符风格）。
+    pub file_format: FileFormat,
+    /// 外部磁盘已发生变化且与本地未保存修改产生冲突。
+    pub external_conflict: bool,
+    /// 用户是否已手动收起当前冲突横幅。
+    pub conflict_banner_dismissed: bool,
     pub view_mode: ViewMode,
     pub blocks: Vec<MarkdownBlock>,
     pub outline: Vec<OutlineItem>,
@@ -451,6 +644,9 @@ impl Document {
             saved_len,
             saved_hash,
             disk_stamp: None,
+            file_format: FileFormat::default(),
+            external_conflict: false,
+            conflict_banner_dismissed: false,
             view_mode: ViewMode::LivePreview,
             blocks,
             outline,
@@ -467,14 +663,9 @@ impl Document {
 
     pub fn open_file(id: u64, path: &Path) -> std::io::Result<Self> {
         let bytes = fs::read(path)?;
-        let decoded = decode_markdown_bytes(&bytes);
-        // 仅在包含 `\r` 时归一化 CRLF -> LF，LF 文档零整串拷贝
-        let normalized = if decoded.contains('\r') {
-            Cow::Owned(decoded.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(decoded.as_str())
-        };
-        let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
+        let (normalized, file_format) = decode_markdown_bytes_with_format(&bytes);
+        let mut doc = Self::new(id, &normalized, Some(path.to_path_buf()));
+        doc.file_format = file_format;
         doc.disk_stamp = disk_stamp(path);
         Ok(doc)
     }
@@ -488,13 +679,9 @@ impl Document {
         if total_bytes < STAGED_OPEN_THRESHOLD_BYTES {
             let mut bytes = Vec::with_capacity(total_bytes as usize);
             file.read_to_end(&mut bytes)?;
-            let decoded = decode_markdown_bytes(&bytes);
-            let normalized = if decoded.contains('\r') {
-                Cow::Owned(decoded.replace("\r\n", "\n"))
-            } else {
-                Cow::Borrowed(decoded.as_str())
-            };
-            let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
+            let (normalized, file_format) = decode_markdown_bytes_with_format(&bytes);
+            let mut doc = Self::new(id, &normalized, Some(path.to_path_buf()));
+            doc.file_format = file_format;
             doc.disk_stamp = Some(DiskStamp {
                 mtime: meta.modified().ok(),
                 len: total_bytes,
@@ -513,13 +700,9 @@ impl Document {
         }
         preview_buf.truncate(read_n);
         let safe_slice = trim_preview_bytes(&preview_buf);
-        let decoded = decode_markdown_bytes(safe_slice);
-        let normalized = if decoded.contains('\r') {
-            Cow::Owned(decoded.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(decoded.as_str())
-        };
-        let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
+        let (normalized, file_format) = decode_markdown_bytes_with_format(safe_slice);
+        let mut doc = Self::new(id, &normalized, Some(path.to_path_buf()));
+        doc.file_format = file_format;
         doc.is_loading_full = true;
         doc.loading_total_bytes = Some(total_bytes);
         doc.disk_stamp = Some(DiskStamp {
@@ -560,7 +743,7 @@ impl Document {
                 "document has no file path",
             ));
         };
-        let stamp = save_rope_to_disk(path, self.buffer.rope())?;
+        let stamp = save_rope_to_disk(path, self.buffer.rope(), self.file_format)?;
         // 立刻记下写入后的版本，自动保存/手动保存都不会被当成外部修改。
         self.disk_stamp = Some(stamp);
         self.mark_saved();
@@ -585,6 +768,7 @@ impl Document {
             rope: self.buffer.rope_snapshot(),
             saved_len,
             saved_hash,
+            file_format: self.file_format,
         })
     }
 
@@ -600,6 +784,8 @@ impl Document {
         self.saved_len = saved_len;
         self.saved_hash = saved_hash;
         self.disk_missing = false;
+        self.external_conflict = false;
+        self.conflict_banner_dismissed = false;
         if self.edit_revision == payload_revision {
             self.local_dirty = false;
             self.dirty = false;
@@ -641,6 +827,7 @@ impl Document {
                 self.disk_stamp = Some(stamp);
                 self.disk_missing = false;
                 if rope_equals_rope(self.buffer.rope(), snapshot.buffer.rope()) {
+                    self.file_format = snapshot.file_format;
                     self.mark_saved();
                     return if was_missing {
                         ReloadOutcome::Restored
@@ -649,6 +836,8 @@ impl Document {
                     };
                 }
                 if self.local_dirty {
+                    self.external_conflict = true;
+                    self.conflict_banner_dismissed = false;
                     self.dirty = true;
                     return ReloadOutcome::Conflict;
                 }
@@ -668,6 +857,17 @@ impl Document {
         self.apply_disk_probe(probe)
     }
 
+    /// 强制用磁盘快照覆盖当前内存版本（供用户解决外部冲突时选择“重载磁盘版本”调用）。
+    pub fn force_replace_with_disk_snapshot(
+        &mut self,
+        stamp: Option<DiskStamp>,
+        snapshot: ParsedDiskSnapshot,
+    ) {
+        self.disk_stamp = stamp;
+        self.disk_missing = false;
+        self.replace_with_disk_snapshot(snapshot);
+    }
+
     /// 用后台已预解析的磁盘快照 O(1) 替换当前文档：零主线程重解析，尽可能保住光标位置。
     fn replace_with_disk_snapshot(&mut self, snapshot: ParsedDiskSnapshot) {
         let cursor = self.selection.head;
@@ -682,9 +882,12 @@ impl Document {
         self.stats_at = Some(Instant::now());
         self.saved_len = snapshot.saved_len;
         self.saved_hash = snapshot.saved_hash;
+        self.file_format = snapshot.file_format;
         self.local_dirty = false;
         self.composition_saved_dirty = None;
         self.disk_missing = false;
+        self.external_conflict = false;
+        self.conflict_banner_dismissed = false;
         self.dirty = false;
         self.last_block_edit = None;
         self.edit_revision = self.edit_revision.wrapping_add(1);
@@ -701,6 +904,8 @@ impl Document {
         self.local_dirty = false;
         self.composition_saved_dirty = None;
         self.disk_missing = false;
+        self.external_conflict = false;
+        self.conflict_banner_dismissed = false;
         self.dirty = false;
     }
 
@@ -1596,30 +1801,67 @@ impl Document {
     }
 }
 
-/// Decodes raw Markdown file bytes across UTF-8 (with or without BOM), UTF-16 LE/BE,
-/// and common legacy Windows CJK/ANSI encodings (`GB18030` / fallback).
-pub fn decode_markdown_bytes(bytes: &[u8]) -> String {
-    // UTF-8 BOM
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+/// 解码磁盘原始字节并同步识别其编码/BOM 与换行符风格，同时将内存正文归一化为 `\n`。
+pub fn decode_markdown_bytes_with_format(bytes: &[u8]) -> (String, FileFormat) {
+    let (raw_text, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         if let Ok(s) = std::str::from_utf8(rest) {
-            return s.to_string();
+            (s.to_string(), FileEncoding::Utf8Bom)
+        } else {
+            (
+                String::from_utf8_lossy(rest).into_owned(),
+                FileEncoding::Utf8Bom,
+            )
         }
-    }
-    // UTF-16 LE/BE BOM
-    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+    } else if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
-        return decoded.into_owned();
-    }
-    // Strict UTF-8 first
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string();
-    }
-    // Fallback for GBK / GB18030 / Windows ANSI Markdown files
-    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
-    if !had_errors {
-        return decoded.into_owned();
-    }
-    String::from_utf8_lossy(bytes).into_owned()
+        let fe = if enc == encoding_rs::UTF_16LE {
+            FileEncoding::Utf16Le
+        } else if enc == encoding_rs::UTF_16BE {
+            FileEncoding::Utf16Be
+        } else {
+            FileEncoding::Utf8Bom
+        };
+        (decoded.into_owned(), fe)
+    } else if let Ok(s) = std::str::from_utf8(bytes) {
+        if let Some(stripped) = s.strip_prefix('\u{FEFF}') {
+            (stripped.to_string(), FileEncoding::Utf8Bom)
+        } else {
+            (s.to_string(), FileEncoding::Utf8)
+        }
+    } else {
+        let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+        if !had_errors {
+            (decoded.into_owned(), FileEncoding::Gb18030)
+        } else {
+            (
+                String::from_utf8_lossy(bytes).into_owned(),
+                FileEncoding::Utf8,
+            )
+        }
+    };
+
+    let line_ending = if raw_text.contains("\r\n") {
+        LineEnding::Crlf
+    } else {
+        LineEnding::Lf
+    };
+    let normalized = if raw_text.contains('\r') {
+        raw_text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        raw_text
+    };
+    (
+        normalized,
+        FileFormat {
+            encoding,
+            line_ending,
+        },
+    )
+}
+
+/// 兼容旧调用方的解码接口，仅返回归一化后的正文字符串。
+pub fn decode_markdown_bytes(bytes: &[u8]) -> String {
+    decode_markdown_bytes_with_format(bytes).0
 }
 
 /// Returns `true` when `err` originates from the Windows Cloud Files filter (`cldflt.sys`),
