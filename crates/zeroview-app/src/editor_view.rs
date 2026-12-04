@@ -38,7 +38,7 @@ use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
     HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock, ParsedDiskSnapshot, ProjectedLine,
     ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex, html_to_markdown_if_rich,
-    parse_html_nodes, strip_markdown_to_plain_text,
+    parse_html_nodes, strip_markdown_to_plain_text, visible_line_content_start,
 };
 use zeroview_export::{
     import_image_file, is_image_path, markdown_to_html_fragment, resolve_image_path, save_rgba_png,
@@ -303,6 +303,20 @@ struct MermaidPan {
     start: (f32, f32),
 }
 
+/// 编辑器画布右键上下文菜单请求快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorContextMenuRequest {
+    pub position: Point<Pixels>,
+    pub has_selection: bool,
+    pub in_code_block: bool,
+    pub link_url: Option<String>,
+    pub table_cell: Option<ActiveTableCell>,
+    pub table_col_count: usize,
+    pub heading_level: Option<u8>,
+    pub in_blockquote: bool,
+    pub in_list: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     DocumentChanged,
@@ -310,6 +324,8 @@ pub enum EditorEvent {
     Notify(String),
     /// 编辑器视口或光标对应的大纲标题索引变更（`None` 表示位于首个标题之前或文档无大纲）。
     OutlineFocusChanged(Option<usize>),
+    /// 请求在编辑器画布指定窗口坐标弹出动态右键上下文菜单。
+    OpenContextMenu(EditorContextMenuRequest),
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -345,6 +361,121 @@ enum ModeSwitchAnchor {
         frac_in_block: f32,
         top_line_idx: Option<(usize, f32)>,
     },
+}
+
+/// 计算画布非表格区域右键后的目标光标偏移：
+/// - 若当前已有非空选区且命中点位于选区范围内（含边界），返回 `None` 保留原选区；
+/// - 否则返回新光标偏移（`LivePreview` 下若落入隐藏前缀则归位至 `visible_line_content_start`）。
+fn resolve_right_click_cursor_target(doc: &Document, hit_offset: usize) -> Option<usize> {
+    let clamped = doc.buffer.clamp_byte_to_char_boundary(hit_offset);
+    let cur_range = doc
+        .buffer
+        .clamp_range_to_char_boundary(doc.selection.range());
+    if !cur_range.is_empty() && clamped >= cur_range.start && clamped <= cur_range.end {
+        return None;
+    }
+    let line_idx = doc.buffer.byte_to_line(clamped);
+    let content_start = visible_line_content_start(doc, line_idx);
+    Some(clamped.max(content_start))
+}
+
+/// 提取表格单元格 Markdown 文本中的第一个可点击超链接地址（忽略行内代码中的伪链接）。
+fn first_link_in_markdown_cell(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let collapsed = zeroview_core::Selection::collapsed(0);
+    for seg in split_table_cell_br_lines(raw) {
+        let projected =
+            ProjectedLine::project_with_mode(seg, 0, 0, true, &collapsed, false, 0, false);
+        for run in &projected.runs {
+            if let Some(url) = &run.style.link_url
+                && !url.trim().is_empty()
+            {
+                return Some(url.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 无头文档级表格操作：在指定单元格上方或下方插入空行（拒绝在表头上方插行）。
+fn doc_table_insert_row_relative(doc: &mut Document, cell: ActiveTableCell, below: bool) -> bool {
+    if doc.is_loading_full || (cell.is_header && !below) {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let idx = if cell.is_header {
+        0
+    } else if below {
+        (cell.row_ix + 1).min(model.rows.len())
+    } else {
+        cell.row_ix.min(model.rows.len())
+    };
+    model.insert_row(idx);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：删除指定数据行（拒绝删除表头或越界行）。
+fn doc_table_delete_row_at(doc: &mut Document, cell: ActiveTableCell) -> bool {
+    if doc.is_loading_full || cell.is_header {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    if cell.row_ix >= model.rows.len() {
+        return false;
+    }
+    model.remove_row(cell.row_ix);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：在指定单元格左侧或右侧插入空列。
+fn doc_table_insert_col_relative(doc: &mut Document, cell: ActiveTableCell, right: bool) -> bool {
+    if doc.is_loading_full {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let cols = model.col_count();
+    if cols == 0 {
+        return false;
+    }
+    let idx = if right {
+        (cell.col_ix + 1).min(cols)
+    } else {
+        cell.col_ix.min(cols)
+    };
+    model.insert_col(idx);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：删除指定列（单列表格或越界列直接拒绝，防止破坏 Markdown 表格结构）。
+fn doc_table_delete_col_at(doc: &mut Document, cell: ActiveTableCell) -> bool {
+    if doc.is_loading_full {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let cols = model.col_count();
+    if cols <= 1 || cell.col_ix >= cols {
+        return false;
+    }
+    model.remove_col(cell.col_ix);
+    doc.update_table_block(cell.block_ix, &model)
 }
 
 /// Computes the clamped negative `offset.y` placing `target_unscrolled_y` at `vp_top + rel_y`.
@@ -1483,6 +1614,81 @@ impl MarkdownEditor {
     /// 切换某个标题的大纲折叠状态，返回切换后的状态。
     pub fn toggle_outline_collapsed(&mut self, byte_offset: usize) -> bool {
         self.doc.toggle_outline_collapsed(byte_offset)
+    }
+
+    /// 结构变更后将主文档光标稳在目标表格块内，避免表格上方工具栏闪烁消失。
+    fn keep_cursor_in_table_block(&mut self, block_ix: usize) {
+        if let Some(range) = self.doc.blocks.get(block_ix).map(|b| b.range.clone())
+            && !range.contains(&self.doc.cursor_byte())
+        {
+            self.doc.set_cursor(range.start, false);
+        }
+    }
+
+    /// 在指定表格单元格上方或下方插入一行（表头上方无法插入数据行，直接忽略）。
+    pub fn table_insert_row_relative(
+        &mut self,
+        cell: ActiveTableCell,
+        below: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full || (cell.is_header && !below) {
+            return;
+        }
+        self.active_table_cell = None;
+        if doc_table_insert_row_relative(&mut self.doc, cell, below) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 删除指定表格数据行（拒绝删除表头或越界行）。
+    pub fn table_delete_row_at(&mut self, cell: ActiveTableCell, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full || cell.is_header {
+            return;
+        }
+        self.active_table_cell = None;
+        if doc_table_delete_row_at(&mut self.doc, cell) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 在指定表格单元格左侧或右侧插入一列。
+    pub fn table_insert_col_relative(
+        &mut self,
+        cell: ActiveTableCell,
+        right: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        self.active_table_cell = None;
+        if doc_table_insert_col_relative(&mut self.doc, cell, right) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 删除指定表格列（仅剩 1 列时拒绝删除）。
+    pub fn table_delete_col_at(&mut self, cell: ActiveTableCell, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        self.active_table_cell = None;
+        if doc_table_delete_col_at(&mut self.doc, cell) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 从右键上下文菜单打开链接（复用统一的 `#anchor`/本地相对文件/外部 URL 处理逻辑）。
+    pub fn open_context_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_link(url, cx);
+        // 右键菜单没有紧随的表格单元格 click 事件，必须复位消费标记以免吞掉下一次左键单击。
+        self.link_click_consumed = false;
+        window.focus(&self.focus_handle);
     }
 
     /// 激活链接：文档内锚点、外部 URL、相对路径文件各自处理。
@@ -2805,6 +3011,119 @@ impl MarkdownEditor {
         _: &mut Context<Self>,
     ) {
         window.show_character_palette();
+    }
+
+    /// 捕获指定窗口坐标处的编辑器上下文并发射 `EditorEvent::OpenContextMenu`。
+    fn open_context_menu_at(
+        &mut self,
+        pos: Point<Pixels>,
+        table_cell: Option<ActiveTableCell>,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_composition(true, cx);
+        self.is_selecting = false;
+        self.table_drag = None;
+        self.link_press = None;
+        self.pending_link_click = None;
+        self.preferred_x = None;
+
+        if let Some(cell) = table_cell
+            && let Some(block) = self.doc.blocks.get(cell.block_ix).cloned()
+            && let BlockKind::Table { model, .. } = block.kind
+        {
+            // 退出表格单元格内联输入框（输入变更时已实时提交到主文档），
+            // 避免右键菜单出现“看起来启用但静默无反应”的剪贴板陷阱，并将光标稳在表格块内。
+            self.active_table_cell = None;
+            self.doc.set_cursor(block.range.start, false);
+
+            let cell_raw = if cell.is_header {
+                model.headers.get(cell.col_ix).map(String::as_str)
+            } else {
+                model
+                    .rows
+                    .get(cell.row_ix)
+                    .and_then(|r| r.get(cell.col_ix))
+                    .map(String::as_str)
+            }
+            .unwrap_or("");
+            let link_url = first_link_in_markdown_cell(cell_raw);
+            let req = EditorContextMenuRequest {
+                position: pos,
+                has_selection: false,
+                in_code_block: false,
+                link_url,
+                table_cell: Some(cell),
+                table_col_count: model.col_count(),
+                heading_level: None,
+                in_blockquote: false,
+                in_list: false,
+            };
+            cx.emit(EditorEvent::OpenContextMenu(req));
+            cx.notify();
+            return;
+        }
+
+        // 主画布非表格右键：退出可能残留的表格单元格聚焦并定位光标（若落在既有选区内则保留选区）。
+        self.active_table_cell = None;
+        let hit_offset = self.hit_test(pos);
+        if let Some(target_off) = resolve_right_click_cursor_target(&self.doc, hit_offset) {
+            let click_line = self.doc.buffer.byte_to_line(target_off);
+            if let Some(src) = self.active_table_source
+                && (click_line < src.start_line || click_line >= src.end_line)
+            {
+                self.active_table_source = None;
+            }
+            if let Some(sb_ix) = self.active_source_block {
+                let keep = self
+                    .doc
+                    .blocks
+                    .get(sb_ix)
+                    .is_some_and(|b| target_off >= b.range.start && target_off <= b.range.end);
+                if !keep {
+                    self.active_source_block = None;
+                }
+            }
+            self.doc.set_cursor(target_off, false);
+        }
+
+        let has_selection = !self.doc.selection.is_collapsed();
+        let in_code_block = self.is_cursor_in_code_block();
+        let link_url = self.link_at_point(pos);
+        let (heading_level, in_blockquote, in_list) = self
+            .doc
+            .active_block_index()
+            .and_then(|ix| self.doc.blocks.get(ix))
+            .map(|b| match &b.kind {
+                BlockKind::Heading { level, .. } => (Some(*level), false, false),
+                BlockKind::Blockquote { .. } => (None, true, false),
+                BlockKind::ListItem { .. } => (None, false, true),
+                _ => (None, false, false),
+            })
+            .unwrap_or((None, false, false));
+
+        let req = EditorContextMenuRequest {
+            position: pos,
+            has_selection,
+            in_code_block,
+            link_url,
+            table_cell: None,
+            table_col_count: 0,
+            heading_level,
+            in_blockquote,
+            in_list,
+        };
+        cx.emit(EditorEvent::OpenContextMenu(req));
+        cx.notify();
+    }
+
+    fn on_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.open_context_menu_at(event.position, None, cx);
     }
 
     // --- Mouse Handlers ---
@@ -5510,6 +5829,14 @@ impl MarkdownEditor {
                         this.link_click_consumed = false;
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle);
+                        this.open_context_menu_at(event.position, Some(cell_id), cx);
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.link_click_consumed || this.suppress_cell_click {
                         this.link_click_consumed = false;
@@ -5679,6 +6006,14 @@ impl MarkdownEditor {
                             cx.stop_propagation();
                             this.suppress_cell_click = false;
                             this.link_click_consumed = false;
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus_handle);
+                            this.open_context_menu_at(event.position, Some(cell_id), cx);
                         }),
                     )
                     // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
@@ -6788,6 +7123,7 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_insert_hr))
             .on_action(cx.listener(Self::on_char_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -8907,5 +9243,166 @@ mod tests {
         assert!(!should_reset_clipboard_on_error(
             &arboard::Error::ClipboardOccupied
         ));
+    }
+
+    #[test]
+    fn table_context_operations_guard_header_and_single_col_and_update_markdown() {
+        use super::{
+            ActiveTableCell, doc_table_delete_col_at, doc_table_delete_row_at,
+            doc_table_insert_col_relative, doc_table_insert_row_relative,
+        };
+        use zeroview_core::{BlockKind, Document};
+
+        let md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+        let mut doc = Document::new(1, md, None);
+        let table_ix = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .expect("应解析出表格块");
+
+        let header_c0 = ActiveTableCell {
+            block_ix: table_ix,
+            is_header: true,
+            row_ix: 0,
+            col_ix: 0,
+        };
+        let row0_c0 = ActiveTableCell {
+            block_ix: table_ix,
+            is_header: false,
+            row_ix: 0,
+            col_ix: 0,
+        };
+
+        // 1. 表头上方拒绝插行、表头拒绝删行
+        let before = doc.buffer.text();
+        assert!(!doc_table_insert_row_relative(&mut doc, header_c0, false));
+        assert!(!doc_table_delete_row_at(&mut doc, header_c0));
+        assert_eq!(doc.buffer.text(), before);
+
+        // 2. 表头下方插行 -> 插在第 0 数据行之前
+        assert!(doc_table_insert_row_relative(&mut doc, header_c0, true));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.rows[0], vec!["", ""]);
+        assert_eq!(model.rows[1], vec!["1", "2"]);
+        assert_eq!(model.rows[2], vec!["3", "4"]);
+
+        // 3. 数据行上下插行与删除数据行
+        let row1_c0 = ActiveTableCell {
+            block_ix: table_ix,
+            is_header: false,
+            row_ix: 1,
+            col_ix: 0,
+        };
+        assert!(doc_table_insert_row_relative(&mut doc, row1_c0, true));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.rows.len(), 4);
+        assert_eq!(model.rows[2], vec!["", ""]);
+        assert_eq!(model.rows[3], vec!["3", "4"]);
+
+        // 删除刚才插入的第 0 行空行
+        assert!(doc_table_delete_row_at(&mut doc, row0_c0));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.rows[0], vec!["1", "2"]);
+
+        // 4. 左侧/右侧插列与删列，且仅剩 1 列时拒绝删列
+        assert!(doc_table_insert_col_relative(&mut doc, header_c0, false));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.col_count(), 3);
+        assert_eq!(model.headers[1], "A");
+
+        let header_c1 = ActiveTableCell {
+            block_ix: table_ix,
+            is_header: true,
+            row_ix: 0,
+            col_ix: 1,
+        };
+        assert!(doc_table_insert_col_relative(&mut doc, header_c1, true));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.col_count(), 4);
+        assert_eq!(model.headers[1], "A");
+        assert_eq!(model.headers[3], "B");
+
+        // 连续删列直至仅剩 1 列，再删必须拒绝
+        assert!(doc_table_delete_col_at(&mut doc, header_c0));
+        assert!(doc_table_delete_col_at(&mut doc, header_c0));
+        assert!(doc_table_delete_col_at(&mut doc, header_c0));
+        let BlockKind::Table { model, .. } = &doc.blocks[table_ix].kind else {
+            panic!("仍应为表格块");
+        };
+        assert_eq!(model.col_count(), 1);
+        assert!(!doc_table_delete_col_at(&mut doc, header_c0));
+
+        // 5. 大文件首屏只读加载态期间拒绝全部写操作
+        doc.is_loading_full = true;
+        assert!(!doc_table_insert_row_relative(&mut doc, header_c0, true));
+        assert!(!doc_table_insert_col_relative(&mut doc, header_c0, true));
+        assert!(!doc_table_delete_row_at(&mut doc, row0_c0));
+        assert!(!doc_table_delete_col_at(&mut doc, header_c0));
+    }
+
+    #[test]
+    fn right_click_cursor_preserves_selection_and_clamps_hidden_prefix() {
+        use super::resolve_right_click_cursor_target;
+        use zeroview_core::{Document, Selection, ViewMode};
+
+        let mut doc = Document::new(1, "## 标题内容\n普通段落文本", None);
+        let para_start = doc.buffer.text().find("普通").unwrap();
+        let para_end = para_start + "普通段落".len();
+        doc.selection = Selection::new(para_start, para_end);
+
+        // 右键命中既有选区内部（含起止边界）应保留原选区
+        assert_eq!(resolve_right_click_cursor_target(&doc, para_start), None);
+        assert_eq!(
+            resolve_right_click_cursor_target(&doc, para_start + "普通".len()),
+            None
+        );
+        assert_eq!(resolve_right_click_cursor_target(&doc, para_end), None);
+
+        // LivePreview 下右键命中标题隐藏前缀 "## " 内部时应归位至正文起点
+        let heading_content_start = "## ".len();
+        assert_eq!(
+            resolve_right_click_cursor_target(&doc, 0),
+            Some(heading_content_start)
+        );
+        assert_eq!(
+            resolve_right_click_cursor_target(&doc, 2),
+            Some(heading_content_start)
+        );
+
+        // Source 模式下不跳过前缀
+        doc.view_mode = ViewMode::Source;
+        assert_eq!(resolve_right_click_cursor_target(&doc, 0), Some(0));
+    }
+
+    #[test]
+    fn first_link_in_markdown_cell_extracts_links_across_br_and_ignores_inline_code() {
+        use super::first_link_in_markdown_cell;
+
+        assert_eq!(
+            first_link_in_markdown_cell("查看 [官网](https://zeroview.dev) 详情").as_deref(),
+            Some("https://zeroview.dev")
+        );
+        assert_eq!(
+            first_link_in_markdown_cell("首行无链<br>次行 [文档](https://docs.rs)").as_deref(),
+            Some("https://docs.rs")
+        );
+        assert_eq!(
+            first_link_in_markdown_cell("行内代码 `[假链接](https://nope.test)`"),
+            None
+        );
+        assert_eq!(first_link_in_markdown_cell("纯文本单元格"), None);
     }
 }

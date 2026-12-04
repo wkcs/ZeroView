@@ -1,18 +1,16 @@
 use crate::actions::*;
-use crate::editor_view::{EditorEvent, MarkdownEditor};
+use crate::editor_view::{EditorContextMenuRequest, EditorEvent, MarkdownEditor};
 use crate::io_pool::{
     CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
     run_interactive_io, spawn_watcher_service,
 };
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
-#[cfg(not(target_os = "macos"))]
-use gpui::Action;
 use gpui::{
-    AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    ScrollStrategy, SharedString, Subscription, Timer, UniformListScrollHandle, Window, div,
-    prelude::*, px,
+    Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
+    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer, UniformListScrollHandle,
+    Window, div, prelude::*, px,
 };
 use std::cell::Cell;
 #[cfg(not(target_os = "macos"))]
@@ -101,6 +99,7 @@ pub enum ActivePopover {
         path: PathBuf,
         position: Point<Pixels>,
     },
+    EditorContext(EditorContextMenuRequest),
     Themes,
     WordCount,
 }
@@ -1322,6 +1321,12 @@ impl ZeroViewApp {
                     cx.notify();
                 }
             }
+            EditorEvent::OpenContextMenu(req) => {
+                if this.active_editor().as_ref() == Some(&ed) {
+                    this.active_popover = Some(ActivePopover::EditorContext(req.clone()));
+                    cx.notify();
+                }
+            }
         });
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
@@ -2460,7 +2465,6 @@ impl ZeroViewApp {
         .detach();
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn dispatch_editor_action<A: Action>(
         &mut self,
         action: A,

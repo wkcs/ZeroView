@@ -156,7 +156,6 @@ pub enum ShortcutHint {
     Cut,
     Copy,
     Paste,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     PasteAsPlainText,
     SelectAll,
     Find,
@@ -176,11 +175,8 @@ pub enum ShortcutHint {
     DeleteWordBackward,
     DeleteToLineStart,
     // 段落与格式
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading1,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading2,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading3,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading4,
