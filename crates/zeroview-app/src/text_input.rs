@@ -364,7 +364,7 @@ fn hit_test_logical_line_y(lines: &[LogicalLineMetrics], local_y: f32) -> Logica
     for (line_idx, m) in lines.iter().enumerate() {
         let y_bot = y_top + m.height;
         if local_y < y_bot {
-            let clamped_local_y = (local_y - y_top).clamp(0.0, (m.height - 0.001).max(0.0));
+            let clamped_local_y = (local_y - y_top).clamp(0.0, (m.height - 0.5).max(0.0));
             return LogicalLineHit::Inside {
                 line_idx,
                 line_start_byte: line_start,
@@ -1825,6 +1825,19 @@ mod tests {
                 line_idx: 2,
                 line_start_byte: 8,
                 local_y: 25.0,
+            }
+        );
+        // 紧贴超高逻辑行底边时钳位至 height - 0.5，防止浮点 ULP 导致越界 wrap 索引
+        let tall = [LogicalLineMetrics {
+            byte_len: 10,
+            height: 10000.0,
+        }];
+        assert_eq!(
+            hit_test_logical_line_y(&tall, 9999.9),
+            LogicalLineHit::Inside {
+                line_idx: 0,
+                line_start_byte: 0,
+                local_y: 9999.5,
             }
         );
         // 超出末行底边 y = 120.0 返回总长度 15

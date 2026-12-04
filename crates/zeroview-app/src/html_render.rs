@@ -80,9 +80,9 @@ pub(crate) fn split_table_cell_br_lines(raw: &str) -> Vec<&str> {
 
     while i < bytes.len() {
         match bytes[i] {
-            // 跳过行内代码外的反斜杠转义（如 \`、\\），避免转义反引号误开代码跨度
+            // 仅跳过行内代码外的 `\\` 与 `` \` ``，避免行末 `\`（如 `C:\Users\<br>docs`）误吞后续 `<br>`
             b'\\' => {
-                if i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+                if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'`') {
                     i += 2;
                 } else {
                     i += 1;
@@ -312,7 +312,7 @@ pub fn render_inline_markup_text(
         .into_iter()
         .enumerate()
         .map(|(sub_ix, segment)| {
-            let mixed = id_base.1.wrapping_mul(131).wrapping_add(sub_ix);
+            let mixed = id_base.1.wrapping_mul(0x9E37_79B9).wrapping_add(sub_ix);
             let sub_id = (id_base.0, MULTILINE_SUB_ID_BIT | (mixed & !MULTILINE_SUB_ID_BIT));
             render_single_inline_markup_line(
                 sub_id,
@@ -2628,8 +2628,27 @@ mod tests {
         );
         // 非 <br> 标签不被误拆
         assert_eq!(
-            split_table_cell_br_lines("保留 <break> 与 <br class=\"x\"> 文本"),
-            vec!["保留 <break> 与 <br class=\"x\"> 文本"]
+            split_table_cell_br_lines("保留 <break>、<brand> 与 <br class=\"x\"> 文本"),
+            vec!["保留 <break>、<brand> 与 <br class=\"x\"> 文本"]
+        );
+    }
+
+    #[test]
+    fn split_table_cell_br_lines_handles_trailing_backslash_before_br_and_escaped_backslash_before_code() {
+        // 行末反斜杠（如 Windows 路径）紧邻 <br> 必须正常拆行，不得误将 \< 视为转义
+        assert_eq!(
+            split_table_cell_br_lines("C:\\Users\\<br>docs"),
+            vec!["C:\\Users\\", "docs"]
+        );
+        // 双反斜杠转义自身后紧跟反引号应正常开启代码跨度，保护其中的 <br>
+        assert_eq!(
+            split_table_cell_br_lines("\\\\`<br>`"),
+            vec!["\\\\`<br>`"]
+        );
+        // 双反斜杠后的代码跨度结束后再遇 <br> 应正常拆分
+        assert_eq!(
+            split_table_cell_br_lines("\\\\`<br>`<br>after"),
+            vec!["\\\\`<br>`", "after"]
         );
     }
 }

@@ -7674,11 +7674,31 @@ impl Element for LiveLineElement {
 
 /// 将 Markdown 表格单元格文本转换为编辑框多行文本：
 /// 复用行内代码跨度跳过逻辑，仅将行内代码外的 `<br>` / `<br/>` / `<br />`（大小写不敏感）还原为 `\n`，
-/// 并将转义竖线 `\|` 反转义为 `|`。
+/// 并按反斜杠奇偶对称反转义竖线（仅 `|` 前有奇数个连续 `\` 时去掉最后 1 个 `\`）。
 pub(crate) fn table_cell_markdown_to_edit_text(md: &str) -> String {
-    split_table_cell_br_lines(md)
-        .join("\n")
-        .replace("\\|", "|")
+    let joined = split_table_cell_br_lines(md).join("\n");
+    let mut out = String::with_capacity(joined.len());
+    let mut backslashes = 0usize;
+    for ch in joined.chars() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                backslashes += 1;
+            }
+            '|' => {
+                if !backslashes.is_multiple_of(2) {
+                    out.pop();
+                }
+                out.push('|');
+                backslashes = 0;
+            }
+            other => {
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out
 }
 
 /// 将表格单元格多行编辑文本序列化回 Markdown 单元格语法：
@@ -8424,5 +8444,25 @@ mod tests {
             table_cell_markdown_to_edit_text("行1<BR>行2<br/>行3<br />"),
             "行1\n行2\n行3\n"
         );
+    }
+
+    #[test]
+    fn table_cell_backslash_parity_and_trailing_backslash_br_roundtrip() {
+        use super::{table_cell_edit_text_to_markdown, table_cell_markdown_to_edit_text};
+
+        // 反斜杠奇偶反转义对称性：仅奇数个反斜杠后的 | 去掉 1 个转义反斜杠
+        assert_eq!(table_cell_markdown_to_edit_text("a\\|b"), "a|b");
+        assert_eq!(table_cell_markdown_to_edit_text("a\\\\|b"), "a\\\\|b");
+        assert_eq!(table_cell_markdown_to_edit_text("a\\\\\\|b"), "a\\\\|b");
+
+        // 行内代码中的转义竖线往返保持不破列
+        assert_eq!(table_cell_markdown_to_edit_text("`a\\|b`"), "`a|b`");
+        assert_eq!(table_cell_edit_text_to_markdown("`a|b`"), "`a\\|b`");
+
+        // 行末反斜杠 + 换行往返不丢失反斜杠也不吞掉 <br>
+        let win_md = "C:\\Users\\<br>docs";
+        let win_edit = table_cell_markdown_to_edit_text(win_md);
+        assert_eq!(win_edit, "C:\\Users\\\ndocs");
+        assert_eq!(table_cell_edit_text_to_markdown(&win_edit), win_md);
     }
 }
