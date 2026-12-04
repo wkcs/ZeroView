@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 外部原子替换（先删后建）目录时保留展开状态的宽限时间。
@@ -553,7 +554,7 @@ pub fn should_ignore_entry(name: &str) -> bool {
 pub fn search_markdown_files(root: &Path, query: &str, max_results: usize) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let needle = query.trim().to_ascii_lowercase();
-    walk_search(root, &needle, max_results, usize::MAX, 0, &mut results);
+    walk_search(root, &needle, max_results, usize::MAX, 0, None, &mut results);
     results
 }
 
@@ -565,7 +566,28 @@ pub fn collect_markdown_files_bounded(
     max_depth: usize,
 ) -> Vec<PathBuf> {
     let mut results = Vec::new();
-    walk_search(root, "", max_results, max_depth, 0, &mut results);
+    walk_search(root, "", max_results, max_depth, 0, None, &mut results);
+    results
+}
+
+/// 支持协作式取消令牌的有界目录遍历：当用户关闭 Quick Open 或切换工作区时立即中止扫描，
+/// 避免继续占用 Samba/NAS 带宽与后台 I/O 线程。
+pub fn collect_markdown_files_cancellable(
+    root: &Path,
+    max_results: usize,
+    max_depth: usize,
+    cancelled: &AtomicBool,
+) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    walk_search(
+        root,
+        "",
+        max_results,
+        max_depth,
+        0,
+        Some(cancelled),
+        &mut results,
+    );
     results
 }
 
@@ -575,9 +597,13 @@ fn walk_search(
     max_results: usize,
     max_depth: usize,
     depth: usize,
+    cancelled: Option<&AtomicBool>,
     out: &mut Vec<PathBuf>,
 ) {
-    if out.len() >= max_results || depth > max_depth {
+    if out.len() >= max_results
+        || depth > max_depth
+        || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -585,7 +611,7 @@ fn walk_search(
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
-        if out.len() >= max_results {
+        if out.len() >= max_results || cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let path = entry.path();
@@ -610,10 +636,18 @@ fn walk_search(
         }
     }
     for sub in subdirs {
-        if out.len() >= max_results {
+        if out.len() >= max_results || cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        walk_search(&sub, needle, max_results, max_depth, depth + 1, out);
+        walk_search(
+            &sub,
+            needle,
+            max_results,
+            max_depth,
+            depth + 1,
+            cancelled,
+            out,
+        );
     }
 }
 

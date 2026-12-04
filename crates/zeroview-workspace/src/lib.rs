@@ -7,11 +7,11 @@ pub use config::{AppConfig, SidebarTab};
 pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
     FileTreeNode, WorkspaceScanSnapshot, WorkspaceTree, can_move_entry,
-    collect_markdown_files_bounded, create_folder, create_markdown_file, delete_entry,
-    is_cloud_placeholder, is_markdown_file, is_remote_filesystem, is_unc_path_str, move_entry,
-    next_available_folder_name, next_available_markdown_name, normalize_workspace_root,
-    rename_entry, scan_visible_tree, search_markdown_files, should_ignore_entry,
-    validate_entry_name,
+    collect_markdown_files_bounded, collect_markdown_files_cancellable, create_folder,
+    create_markdown_file, delete_entry, is_cloud_placeholder, is_markdown_file,
+    is_remote_filesystem, is_unc_path_str, move_entry, next_available_folder_name,
+    next_available_markdown_name, normalize_workspace_root, rename_entry, scan_visible_tree,
+    search_markdown_files, should_ignore_entry, validate_entry_name,
 };
 pub use watcher::{WatchMode, WatchSignal, WorkspaceWatcher};
 
@@ -587,5 +587,29 @@ mod tests {
         assert!(is_unc_path_str(r"\\?\UNC\nas\notes"));
         assert!(!is_unc_path_str(r"\\?\C:\notes"));
         assert!(!is_remote_filesystem(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn collect_markdown_files_cancellable_stops_immediately_when_cancelled() {
+        use std::sync::atomic::AtomicBool;
+
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_cancel_collect_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.md"), "# a").unwrap();
+        std::fs::write(base.join("sub/b.md"), "# b").unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let aborted = collect_markdown_files_cancellable(&base, 100, 8, &cancelled);
+        assert!(aborted.is_empty(), "已取消状态应立即中止目录遍历并返回空列表");
+
+        let active = AtomicBool::new(false);
+        let found = collect_markdown_files_cancellable(&base, 100, 8, &active);
+        assert_eq!(found.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

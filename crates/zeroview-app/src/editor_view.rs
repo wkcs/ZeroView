@@ -32,9 +32,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, Document, FindMatch, HtmlAlign,
-    HtmlNode, InlineStyle, MarkdownBlock, ProjectedLine, ReloadOutcome, TableAlign, TableModel,
-    ViewMode, VirtualHeightIndex, parse_html_nodes,
+    BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
+    HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock, ParsedDiskSnapshot, ProjectedLine,
+    ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex, parse_html_nodes,
 };
 use zeroview_export::{import_image_file, is_image_path, resolve_image_path, save_rgba_png};
 use zeroview_theme::Theme;
@@ -851,6 +851,53 @@ struct RenderPendingJobs {
     mermaid: Vec<MermaidRenderJob>,
 }
 
+/// 单个围栏代码块超过该行数时启用块内可视区虚拟化，仅渲染视口附近行。
+const CODE_BLOCK_VIRTUAL_THRESHOLD: usize = 120;
+/// 单个围栏代码块超过该行数时跳过全块语法高亮，避免数万行日志块撑爆计算池与缓存。
+const MAX_HIGHLIGHT_BLOCK_LINES: usize = 2000;
+/// 单个 Markdown 表格超过该数据行数时启用块内行虚拟化与列宽抽样估算。
+const TABLE_VIRTUAL_ROW_THRESHOLD: usize = 80;
+const TABLE_WIDTH_SAMPLE_ROWS: usize = 64;
+
+/// 推算单个超巨型块（代码块/表格）内部位于当前视口附近的可见行区间 `[start, end)`。
+#[allow(clippy::too_many_arguments)]
+fn compute_inner_row_window(
+    total_rows: usize,
+    block_top: f32,
+    header_offset: f32,
+    est_row_h: f32,
+    scrolled: f32,
+    vp_h: f32,
+    overscan_rows: usize,
+    pin_row: Option<usize>,
+) -> (usize, usize) {
+    if total_rows == 0 {
+        return (0, 0);
+    }
+    let row_h = est_row_h.max(12.0);
+    let content_top = block_top + header_offset;
+    let vis_top = (scrolled - content_top).max(0.0);
+    let vis_bot = (scrolled + vp_h.max(600.0) - content_top).max(row_h);
+    let mut start = ((vis_top / row_h).floor() as usize).saturating_sub(overscan_rows);
+    let mut end = ((vis_bot / row_h).ceil() as usize + overscan_rows + 1).min(total_rows);
+    if start >= total_rows {
+        start = total_rows.saturating_sub(overscan_rows.max(20));
+        end = total_rows;
+    } else if end <= start {
+        end = (start + overscan_rows.max(20)).min(total_rows);
+    }
+    if let Some(pin) = pin_row
+        && pin < total_rows
+    {
+        if pin < start && start - pin <= 64 {
+            start = pin.saturating_sub(8);
+        } else if pin >= end && pin - end <= 64 {
+            end = (pin + 9).min(total_rows);
+        }
+    }
+    (start, end)
+}
+
 /// 链接跳转修饰键：macOS 只用 Cmd（platform），其他平台只用 Ctrl。
 fn link_modifier_held(modifiers: &Modifiers) -> bool {
     #[cfg(target_os = "macos")]
@@ -1063,6 +1110,17 @@ impl MarkdownEditor {
     ) -> ReloadOutcome {
         let outcome = self.doc.apply_disk_probe(probe);
         self.handle_reload_outcome(outcome, cx)
+    }
+
+    /// 应用大文件两阶段打开后台解析完成的完整快照（O(1) 切换并复位临时编辑态）。
+    pub fn finish_staged_load(
+        &mut self,
+        stamp: Option<DiskStamp>,
+        snapshot: ParsedDiskSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc.finish_staged_load(stamp, snapshot);
+        let _ = self.handle_reload_outcome(ReloadOutcome::Reloaded, cx);
     }
 
     fn commit_active_table_cell(&mut self, new_text: &str, cx: &mut Context<Self>) {
@@ -2977,8 +3035,13 @@ impl MarkdownEditor {
                     None
                 };
 
-                // 图表已命中或正在后台渲染图表时，不必再浪费算力高亮其底层 mermaid 源码
-                let highlights = if mermaid.is_none() && !mermaid_pending {
+                // 图表已命中或正在后台渲染图表时，不必再浪费算力高亮其底层 mermaid 源码；
+                // 超过 MAX_HIGHLIGHT_BLOCK_LINES 的超巨型日志代码块同样跳过高亮保护计算池。
+                let inner_line_count = inner_end.saturating_sub(inner_start);
+                let highlights = if mermaid.is_none()
+                    && !mermaid_pending
+                    && inner_line_count <= MAX_HIGHLIGHT_BLOCK_LINES
+                {
                     let code_lines: Vec<String> = (inner_start..inner_end)
                         .map(|li| self.doc.buffer.line_text(li))
                         .collect();
@@ -3379,6 +3442,54 @@ impl MarkdownEditor {
                             placeholder,
                             cx,
                         ));
+                    } else if inner_line_count > CODE_BLOCK_VIRTUAL_THRESHOLD {
+                        // 超巨型围栏代码块块内虚拟化：按视口裁剪仅构建可见行元素，上下以精确高度占位。
+                        let code_row_h = (base_sz * 0.90 * self.config.line_height + 1.0).max(16.0);
+                        let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+                        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
+                        let block_top = self.vlayout.borrow().top_of(block_ix);
+                        let pin_rel = (doc_cursor_line >= inner_start && doc_cursor_line < inner_end)
+                            .then(|| doc_cursor_line - inner_start);
+                        let (vis_start, vis_end) = compute_inner_row_window(
+                            inner_line_count,
+                            block_top,
+                            44.0,
+                            code_row_h,
+                            scrolled,
+                            vp_h,
+                            24,
+                            pin_rel,
+                        );
+                        if vis_start > 0 {
+                            body = body.child(
+                                div()
+                                    .w_full()
+                                    .h(px(vis_start as f32 * code_row_h))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        for offset in vis_start..vis_end {
+                            let li = inner_start + offset;
+                            let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
+                            body = body.child(self.make_raw_line(
+                                li,
+                                mono_font.clone(),
+                                base_sz * 0.90,
+                                text_primary,
+                                hl,
+                                None,
+                                cx,
+                            ));
+                        }
+                        let tail_lines = inner_line_count.saturating_sub(vis_end);
+                        if tail_lines > 0 {
+                            body = body.child(
+                                div()
+                                    .w_full()
+                                    .h(px(tail_lines as f32 * code_row_h))
+                                    .flex_shrink_0(),
+                            );
+                        }
                     } else {
                         for (offset, li) in (inner_start..inner_end).enumerate() {
                             let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
@@ -4570,7 +4681,32 @@ impl MarkdownEditor {
         // 只有按住跳转修饰键时，单元格内的链接才可点击（否则保持普通文本）。
         let on_link = self.link_click_handler(cx);
         let cols = model.col_count().max(1);
+        let total_rows = model.rows.len();
 
+        // 拖动与松手滑回的共享状态。
+        let drag = self.table_drag.as_ref().filter(|d| d.block_ix == block_ix);
+        let settle = self.table_settle.filter(|s| s.block_ix == block_ix);
+
+        // 超巨型表格（>80 行且非拖拽状态）启用块内可视行虚拟化，避免单表数百行一次性构造数千单元格元素。
+        let est_row_h = (base_sz * 0.92 * 1.45 + 16.0).max(32.0);
+        let virtualize_rows =
+            total_rows > TABLE_VIRTUAL_ROW_THRESHOLD && drag.is_none() && settle.is_none();
+        let (row_vis_start, row_vis_end) = if virtualize_rows {
+            let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+            let vp_h = f32::from(self.scroll_handle.bounds().size.height);
+            let block_top = self.vlayout.borrow().top_of(block_ix);
+            let pin_row = self
+                .active_table_cell
+                .filter(|c| c.block_ix == block_ix && !c.is_header)
+                .map(|c| c.row_ix);
+            compute_inner_row_window(
+                total_rows, block_top, est_row_h, est_row_h, scrolled, vp_h, 16, pin_row,
+            )
+        } else {
+            (0, total_rows)
+        };
+
+        // 列宽估算：小表扫全表，超巨型表只抽样前 64 行 + 当前视口行，将 O(全表) 压到 O(1)。
         let mut col_widths = Vec::with_capacity(cols);
         for col_ix in 0..cols {
             let hdr_chars = model
@@ -4579,9 +4715,22 @@ impl MarkdownEditor {
                 .map(|s| s.width() + 2)
                 .unwrap_or(4);
             let mut max_w_chars = hdr_chars;
-            for row in &model.rows {
-                if let Some(c) = row.get(col_ix) {
-                    max_w_chars = max_w_chars.max(c.width());
+            if virtualize_rows {
+                for row in model.rows.iter().take(TABLE_WIDTH_SAMPLE_ROWS) {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
+                }
+                for row in &model.rows[row_vis_start.max(TABLE_WIDTH_SAMPLE_ROWS).min(total_rows)..row_vis_end] {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
+                }
+            } else {
+                for row in &model.rows {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
                 }
             }
             let est =
@@ -4613,23 +4762,24 @@ impl MarkdownEditor {
             .flex()
             .flex_col();
 
-        // 拖动与松手滑回的共享状态。
-        let drag = self.table_drag.as_ref().filter(|d| d.block_ix == block_ix);
-        let settle = self.table_settle.filter(|s| s.block_ix == block_ix);
         let settle_offset = |axis: TableDragAxis, ix: usize| -> f32 {
             settle
                 .filter(|s| s.axis == axis && s.ix == ix)
                 .map(|s| s.offset)
                 .unwrap_or(0.0)
         };
-        let row_offsets: Vec<f32> = (0..model.rows.len())
-            .map(|ix| {
-                drag.filter(|d| d.axis == TableDragAxis::Row)
-                    .map(|d| Self::table_drag_offset(d, ix))
-                    .unwrap_or(0.0)
-                    + settle_offset(TableDragAxis::Row, ix)
-            })
-            .collect();
+        let row_offsets: Vec<f32> = if virtualize_rows {
+            Vec::new()
+        } else {
+            (0..model.rows.len())
+                .map(|ix| {
+                    drag.filter(|d| d.axis == TableDragAxis::Row)
+                        .map(|d| Self::table_drag_offset(d, ix))
+                        .unwrap_or(0.0)
+                        + settle_offset(TableDragAxis::Row, ix)
+                })
+                .collect()
+        };
         let col_offsets: Vec<f32> = (0..cols)
             .map(|ix| {
                 drag.filter(|d| d.axis == TableDragAxis::Col)
@@ -4796,10 +4946,20 @@ impl MarkdownEditor {
         }
         table_grid = table_grid.child(header_row);
 
-        // Body rows：被拖的行换到末尾渲染（叠在其他行之上），再用相对位移回到指针处。
-        let mut body_rows: Vec<gpui::AnyElement> = Vec::with_capacity(model.rows.len());
+        // Body rows：被拖的行换到末尾渲染（叠在其他行之上），超巨型表仅渲染可视行区间。
+        if virtualize_rows && row_vis_start > 0 {
+            table_grid = table_grid.child(
+                div()
+                    .w_full()
+                    .h(px(row_vis_start as f32 * est_row_h))
+                    .flex_shrink_0(),
+            );
+        }
+        let mut body_rows: Vec<gpui::AnyElement> =
+            Vec::with_capacity(row_vis_end.saturating_sub(row_vis_start));
         let mut floating_row: Option<gpui::AnyElement> = None;
-        for (row_ix, row) in model.rows.iter().enumerate() {
+        for row_ix in row_vis_start..row_vis_end {
+            let row = &model.rows[row_ix];
             let row_group: SharedString = format!("tbl-row-{block_ix}-{row_ix}").into();
             let dragging_this = dragged_row == Some(row_ix);
             let row_shift = row_offsets.get(row_ix).copied().unwrap_or(0.0);
@@ -4974,6 +5134,14 @@ impl MarkdownEditor {
         }
         for row in body_rows {
             table_grid = table_grid.child(row);
+        }
+        if virtualize_rows && row_vis_end < total_rows {
+            table_grid = table_grid.child(
+                div()
+                    .w_full()
+                    .h(px((total_rows - row_vis_end) as f32 * est_row_h))
+                    .flex_shrink_0(),
+            );
         }
         if let Some(row) = floating_row {
             table_grid = table_grid.child(row);
@@ -5870,6 +6038,40 @@ impl Render for MarkdownEditor {
         let self_entity = cx.entity().downgrade();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
 
+        let loading_banner = if self.doc.is_loading_full {
+            let size_mb = self
+                .doc
+                .loading_total_bytes
+                .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "大文件".to_string());
+            Some(
+                div()
+                    .absolute()
+                    .top(px(10.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(999.0))
+                            .bg(self.theme.colors.popup_bg.gpui())
+                            .border_1()
+                            .border_color(self.theme.colors.accent.gpui())
+                            .shadow_md()
+                            .text_xs()
+                            .text_color(self.theme.colors.text_primary.gpui())
+                            .child(format!(
+                                "首屏极速预览中（文件共 {size_mb}），正在后台加载全文并构建完整索引..."
+                            )),
+                    ),
+            )
+        } else {
+            None
+        };
+
         div()
             .id("editor-root")
             .key_context("Editor")
@@ -6016,6 +6218,7 @@ impl Render for MarkdownEditor {
                     .children(scroll_children),
             )
             .children(scrollbar_el)
+            .children(loading_banner)
     }
 }
 
@@ -6883,5 +7086,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inner_row_window_virtualizes_huge_code_block_and_table_accurately() {
+        use super::compute_inner_row_window;
+        // 3000 行巨型代码块：块顶 y=100、头高 28px、行高 20px、滚动到 y=2000、视口高 800px、上下缓冲 10 行
+        let (start, end) = compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, None);
+        assert!(start > 70 && end < 160);
+        assert!(end - start <= 70, "块内虚拟化每帧渲染行数应严格有界");
+
+        // 当光标停留在第 140 行时，该行必须被强制纳入窗口
+        let (s2, e2) =
+            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, Some(140));
+        assert!(s2 <= 140 && 140 < e2);
+
+        // 视口远超表格末尾时仍安全夹逼在合法范围
+        let (s3, e3) = compute_inner_row_window(500, 0.0, 36.0, 32.0, 99999.0, 800.0, 12, None);
+        assert!(s3 <= e3 && e3 <= 500);
     }
 }

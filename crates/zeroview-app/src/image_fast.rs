@@ -66,7 +66,7 @@ pub fn spawn_image_probes<V: 'static>(probes: Vec<ImageProbeKey>, cx: &Context<V
         return;
     }
     cx.spawn(async move |this, cx| {
-        crate::io_pool::run_blocking_io(move || {
+        crate::io_pool::run_background_io(move || {
             for key in probes {
                 let res = probe_local_image_blocking(key.doc_dir.as_deref(), &key.raw_url);
                 finish_local_image_probe(key, res);

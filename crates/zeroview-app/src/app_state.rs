@@ -1,7 +1,8 @@
 use crate::actions::*;
 use crate::editor_view::{EditorEvent, MarkdownEditor};
 use crate::io_pool::{
-    WatcherCmd, WatcherEvent, run_blocking_io, run_compute, spawn_watcher_service,
+    CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
+    run_interactive_io, spawn_watcher_service,
 };
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
@@ -17,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::{
-    Document, FindMatch, FindOptions, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES, ViewMode,
-    find_matches_rope, format_open_error, probe_external_file_change, replace_all_in_rope,
-    save_rope_to_disk,
+    Document, FindMatch, FindOptions, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult,
+    ViewMode, find_matches_rope, format_open_error, parse_disk_snapshot_bytes,
+    probe_external_file_change, read_disk_bytes_with_stamp, replace_all_in_rope, save_rope_to_disk,
 };
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
@@ -27,10 +28,10 @@ use zeroview_export::{
 };
 use zeroview_theme::{Theme, all_themes, builtin_themes};
 use zeroview_workspace::{
-    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree, collect_markdown_files_bounded,
-    create_folder, create_markdown_file, delete_entry, is_markdown_file, is_remote_filesystem,
-    move_entry, next_available_folder_name, next_available_markdown_name, rename_entry,
-    scan_visible_tree,
+    AppConfig, SidebarTab, WatchMode, WatchSignal, WorkspaceTree,
+    collect_markdown_files_cancellable, create_folder, create_markdown_file, delete_entry,
+    is_markdown_file, is_remote_filesystem, move_entry, next_available_folder_name,
+    next_available_markdown_name, rename_entry, scan_visible_tree,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,11 +201,15 @@ pub struct ZeroViewApp {
     saving_doc_ids: HashSet<u64>,
     /// 正在异步打开中的文件路径，防止双击/连点重复打开。
     opening_paths: HashSet<PathBuf>,
+    /// 大文件两阶段加载的在飞取消令牌（按 `doc.id` 索引），关闭标签页时立即中止后台读盘/解析。
+    staged_load_cancels: HashMap<u64, CancelToken>,
     /// Quick Open 后台扫描索引状态（`render()` 仅做纯内存过滤，不碰磁盘）。
     pub quick_open_root: Option<PathBuf>,
     pub quick_open_files: Vec<PathBuf>,
     pub quick_open_indexing: bool,
     quick_open_generation: u64,
+    /// Quick Open 在飞后台扫描取消令牌（关闭弹窗或切换工作区时协作中止 Samba 遍历）。
+    quick_open_cancel: Option<CancelToken>,
     pub show_find_bar: bool,
     pub show_replace_row: bool,
     pub find_input: Entity<SimpleTextInput>,
@@ -388,10 +393,12 @@ impl ZeroViewApp {
             doc_remote_flags: HashMap::new(),
             saving_doc_ids: HashSet::new(),
             opening_paths: HashSet::new(),
+            staged_load_cancels: HashMap::new(),
             quick_open_root: None,
             quick_open_files: Vec::new(),
             quick_open_indexing: false,
             quick_open_generation: 0,
+            quick_open_cancel: None,
             show_find_bar: false,
             show_replace_row: false,
             find_input,
@@ -772,7 +779,7 @@ impl ZeroViewApp {
         let is_remote = self.workspace_is_remote;
 
         cx.spawn(async move |this, cx| {
-            let snapshot = run_blocking_io(move || {
+            let snapshot = run_background_io(move || {
                 scan_visible_tree(
                     &root,
                     &expanded_dirs,
@@ -957,7 +964,7 @@ impl ZeroViewApp {
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             let probe =
-                run_blocking_io(move || probe_external_file_change(&path, known_stamp, was_missing))
+                run_background_io(move || probe_external_file_change(&path, known_stamp, was_missing))
                     .await;
             let elapsed = started.elapsed();
 
@@ -1139,7 +1146,7 @@ impl ZeroViewApp {
             let Some(cfg) = cfg else {
                 return;
             };
-            run_blocking_io(move || {
+            run_background_io(move || {
                 let _ = cfg.save();
             })
             .await;
@@ -1166,6 +1173,9 @@ impl ZeroViewApp {
         }
         self.doc_remote_flags.remove(&doc_id);
         self.saving_doc_ids.remove(&doc_id);
+        if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
+            cancel.cancel();
+        }
         if self.tabs.is_empty() {
             self.enter_empty_state();
         } else if ix < self.active_tab {
@@ -1545,8 +1555,9 @@ impl ZeroViewApp {
         let id = self.alloc_doc_id();
         cx.spawn(async move |this, cx| {
             let path_bg = path.clone();
-            let result = run_blocking_io(move || {
-                let res = Document::open_file(id, &path_bg);
+            // 阶段 1 走高优交互 I/O 池：小文件直接完整打开；>=4MB 大文件仅读前 256KB 秒开首屏预览。
+            let result = run_interactive_io(move || {
+                let res = Document::open_file_staged(id, &path_bg);
                 let is_remote = if res.is_ok() {
                     is_remote_filesystem(&path_bg)
                 } else {
@@ -1572,7 +1583,7 @@ impl ZeroViewApp {
                     return;
                 }
                 match res {
-                    Ok(doc) => {
+                    Ok(StagedOpenResult::Complete(doc)) => {
                         this.config.record_recent_file(&path);
                         this.schedule_config_save(cx);
                         if focus_after {
@@ -1581,9 +1592,102 @@ impl ZeroViewApp {
                         // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
                         this.push_tab(doc, is_remote, cx);
                     }
+                    Ok(StagedOpenResult::Preview { doc, total_bytes }) => {
+                        this.config.record_recent_file(&path);
+                        this.schedule_config_save(cx);
+                        if focus_after {
+                            this.pending_focus_editor = true;
+                        }
+                        let doc_id = doc.id;
+                        this.push_tab(doc, is_remote, cx);
+                        this.spawn_staged_full_load(doc_id, path.clone(), total_bytes, cx);
+                    }
                     Err(err) => {
                         this.notify_error_toast(format_open_error(&path, &err), cx);
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 两阶段大文件打开的第二阶段：
+    /// 低优 I/O 池读取完整字节 → 校验取消令牌 → CPU 计算池解析全量块/大纲/统计 → 主线程 O(1) 无缝切换。
+    fn spawn_staged_full_load(
+        &mut self,
+        doc_id: u64,
+        path: PathBuf,
+        total_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = CancelToken::new();
+        if let Some(old) = self.staged_load_cancels.insert(doc_id, cancel.clone()) {
+            old.cancel();
+        }
+        cx.spawn(async move |this, cx| {
+            let cancel_io = cancel.clone();
+            let path_io = path.clone();
+            let read_res = run_background_io(move || {
+                if cancel_io.is_cancelled() {
+                    return Ok(None);
+                }
+                read_disk_bytes_with_stamp(&path_io).map(Some)
+            })
+            .await;
+
+            let (stamp, raw_bytes) = match read_res {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.staged_load_cancels.remove(&doc_id);
+                        if !cancel.is_cancelled() {
+                            this.notify_error_toast(
+                                format!("大文件后台全文加载失败（保持只读预览以防截断）：{err}"),
+                                cx,
+                            );
+                        }
+                    });
+                    return;
+                }
+            };
+
+            if cancel.is_cancelled() {
+                return;
+            }
+            let cancel_cpu = cancel.clone();
+            let snapshot = run_compute(move || {
+                if cancel_cpu.is_cancelled() {
+                    return None;
+                }
+                Some(parse_disk_snapshot_bytes(&raw_bytes))
+            })
+            .await;
+
+            let Some(snapshot) = snapshot else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.staged_load_cancels.remove(&doc_id);
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(target_ed) = this
+                    .tabs
+                    .iter()
+                    .find(|t| t.read(cx).doc.id == doc_id)
+                    .cloned()
+                {
+                    target_ed.update(cx, |ed, cx| {
+                        ed.finish_staged_load(stamp, snapshot, cx);
+                    });
+                    if this.show_find_bar {
+                        this.refresh_find(cx);
+                    }
+                    this.sync_watcher_targets(cx);
+                    let mb = (total_bytes as f64) / (1024.0 * 1024.0);
+                    this.notify_toast(format!("已完整加载大文件（{mb:.1} MB）"), cx);
+                    cx.notify();
                 }
             });
         })
@@ -1612,6 +1716,9 @@ impl ZeroViewApp {
         self.quick_open_files.clear();
         self.quick_open_indexing = false;
         self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
+        if let Some(cancel) = self.quick_open_cancel.take() {
+            cancel.cancel();
+        }
 
         if update_ui_state {
             self.config.record_recent_folder(&norm_root);
@@ -1686,7 +1793,7 @@ impl ZeroViewApp {
     pub fn refresh_themes_async(&mut self, cx: &mut Context<Self>) {
         let custom_dir = AppConfig::custom_themes_dir();
         cx.spawn(async move |this, cx| {
-            let themes = run_blocking_io(move || all_themes(Some(&custom_dir))).await;
+            let themes = run_background_io(move || all_themes(Some(&custom_dir))).await;
             let _ = this.update(cx, |this, cx| {
                 this.available_themes = themes;
                 // 若用户配置指向自定义主题，后台加载完成后立即生效
@@ -2357,6 +2464,9 @@ impl ZeroViewApp {
                                 }
                                 this.doc_remote_flags.remove(&doc_id);
                                 this.saving_doc_ids.remove(&doc_id);
+                                if let Some(cancel) = this.staged_load_cancels.remove(&doc_id) {
+                                    cancel.cancel();
+                                }
                                 if ix < this.active_tab {
                                     this.active_tab = this.active_tab.saturating_sub(1);
                                 }
@@ -2458,10 +2568,19 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let (doc_id, was_missing, payload) = {
+        let (doc_id, is_loading_full, was_missing, payload) = {
             let r = ed.read(cx);
-            (r.doc.id, r.doc.disk_missing, r.doc.prepare_async_save())
+            (
+                r.doc.id,
+                r.doc.is_loading_full,
+                r.doc.disk_missing,
+                r.doc.prepare_async_save(),
+            )
         };
+        if is_loading_full {
+            self.notify_toast("大文件全文仍在后台加载中，加载完成后即可保存", cx);
+            return;
+        }
         let Some(payload) = payload else {
             self.prompt_save_as(window, cx);
             return;
@@ -2520,6 +2639,10 @@ impl ZeroViewApp {
         let Some(ed) = self.tabs.get(ix).cloned() else {
             return;
         };
+        if ed.read(cx).doc.is_loading_full {
+            self.notify_toast("大文件全文仍在后台加载中，加载完成后即可另存为", cx);
+            return;
+        }
         let (doc_id, dir, title, rope, rev, saved_len) = {
             let r = ed.read(cx);
             let dir = r
@@ -3350,6 +3473,10 @@ impl ZeroViewApp {
         self.quick_open_indexing = true;
         self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
         let qo_gen = self.quick_open_generation;
+        let cancel = CancelToken::new();
+        if let Some(old) = self.quick_open_cancel.replace(cancel.clone()) {
+            old.cancel();
+        }
         let (max_files, max_depth) = if self.workspace_is_remote {
             (800, 6)
         } else {
@@ -3357,14 +3484,16 @@ impl ZeroViewApp {
         };
 
         cx.spawn(async move |this, cx| {
-            let files = run_blocking_io(move || {
-                collect_markdown_files_bounded(&root, max_files, max_depth)
+            let cancel_bg = cancel.clone();
+            let files = run_background_io(move || {
+                collect_markdown_files_cancellable(&root, max_files, max_depth, cancel_bg.flag())
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if this.quick_open_generation != qo_gen {
+                if this.quick_open_generation != qo_gen || cancel.is_cancelled() {
                     return;
                 }
+                this.quick_open_cancel = None;
                 this.quick_open_files = files;
                 this.quick_open_indexing = false;
                 cx.notify();
@@ -3373,11 +3502,24 @@ impl ZeroViewApp {
         .detach();
     }
 
+    /// 关闭 Quick Open 弹窗；若后台索引尚未完成，立即协作取消以释放低优 I/O 线程与 Samba 带宽。
+    pub(crate) fn close_quick_open(&mut self) {
+        self.show_quick_open = false;
+        if self.quick_open_indexing {
+            self.quick_open_indexing = false;
+            self.quick_open_root = None;
+            self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
+            if let Some(cancel) = self.quick_open_cancel.take() {
+                cancel.cancel();
+            }
+        }
+    }
+
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_quick_open {
             self.open_quick_open(window, cx);
         } else {
-            self.show_quick_open = false;
+            self.close_quick_open();
             self.focus_active_editor(window, cx);
             cx.notify();
         }
@@ -3438,7 +3580,7 @@ impl ZeroViewApp {
         } else if self.sidebar_inline_edit.is_some() {
             self.cancel_sidebar_inline_edit(Some(window), cx);
         } else if self.show_quick_open {
-            self.show_quick_open = false;
+            self.close_quick_open();
             self.focus_active_editor(window, cx);
         } else if self.show_preferences {
             // 字体选择器展开时，Esc 先收起选择器，再按一次才关弹窗。

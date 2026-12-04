@@ -30,6 +30,11 @@ pub struct OffsetSegment {
     pub buffer_range: Range<usize>,
 }
 
+/// 单行送入文本整形引擎的最大展示字节数（16KB）。
+/// 超出该上限的压缩超长单行（如单行 JSON/Base64）自动按字符边界做光标邻域窗口裁剪渲染，
+/// 既保留底层完整缓冲区无损读写与编辑映射，又彻底避免 CoreText/DirectWrite 排版卡死。
+pub const DISPLAY_LINE_MAX_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ProjectedLine {
     pub buffer_range: Range<usize>,
@@ -37,6 +42,8 @@ pub struct ProjectedLine {
     pub runs: Vec<StyledRun>,
     pub segments: Vec<OffsetSegment>,
     pub markers_revealed: bool,
+    /// 当前行是否触发了超长单行保护裁剪（底层 Rope 内容完全无损）。
+    pub is_long_line_clipped: bool,
 }
 
 impl ProjectedLine {
@@ -101,6 +108,12 @@ impl ProjectedLine {
         let line_end_byte = line_start_byte + line_text.len();
         let buffer_range = line_start_byte..line_end_byte;
         let sel_range = selection.range();
+
+        // 超长单行保护（>16KB）：仅截取光标周围（或行首）安全 UTF-8 字符窗口送去排版整形，
+        // 避免超长单行压缩 JSON/Base64 引发文本整形卡死或超大纹理内存爆炸。
+        if line_text.len() > DISPLAY_LINE_MAX_BYTES {
+            return Self::project_long_line_window(line_text, line_start_byte, selection);
+        }
 
         let cursor_on_line = selection_touches_range(
             &sel_range,
@@ -184,6 +197,7 @@ impl ProjectedLine {
                     runs: Vec::new(),
                     segments: Vec::new(),
                     markers_revealed: any_revealed,
+                    is_long_line_clipped: false,
                 };
             }
             let len = line_text.len();
@@ -200,6 +214,7 @@ impl ProjectedLine {
                     buffer_range,
                 }],
                 markers_revealed: any_revealed,
+                is_long_line_clipped: false,
             };
         }
 
@@ -301,6 +316,96 @@ impl ProjectedLine {
             runs,
             segments,
             markers_revealed: any_revealed,
+            is_long_line_clipped: false,
+        }
+    }
+
+    /// 超长单行安全窗口投影：光标在本行时围绕光标居中开窗，否则截取行首，并在两端附加省略提示。
+    fn project_long_line_window(
+        line_text: &str,
+        line_start_byte: usize,
+        selection: &Selection,
+    ) -> Self {
+        let total = line_text.len();
+        let line_end_byte = line_start_byte + total;
+        let buffer_range = line_start_byte..line_end_byte;
+        let half = DISPLAY_LINE_MAX_BYTES / 2;
+
+        let raw_start = if selection.head >= line_start_byte && selection.head <= line_end_byte {
+            let rel = selection.head - line_start_byte;
+            rel.saturating_sub(half)
+                .min(total.saturating_sub(DISPLAY_LINE_MAX_BYTES))
+        } else {
+            0
+        };
+        let mut win_start = raw_start.min(total);
+        while win_start < total && !line_text.is_char_boundary(win_start) {
+            win_start += 1;
+        }
+        let mut win_end = (win_start + DISPLAY_LINE_MAX_BYTES).min(total);
+        while win_end > win_start && !line_text.is_char_boundary(win_end) {
+            win_end -= 1;
+        }
+
+        let leading_clipped = win_start > 0;
+        let trailing_clipped = win_end < total;
+        let slice = &line_text[win_start..win_end];
+        let mut display_text = String::with_capacity(slice.len() + 64);
+        let mut runs = Vec::with_capacity(3);
+        let mut segments = Vec::with_capacity(1);
+
+        if leading_clipped {
+            let prefix = "… ";
+            let p_start = display_text.len();
+            display_text.push_str(prefix);
+            let p_end = display_text.len();
+            runs.push(StyledRun {
+                display_range: p_start..p_end,
+                buffer_range: (line_start_byte + win_start)..(line_start_byte + win_start),
+                style: InlineStyle {
+                    is_marker: true,
+                    ..InlineStyle::default()
+                },
+            });
+        }
+
+        let body_disp_start = display_text.len();
+        display_text.push_str(slice);
+        let body_disp_end = display_text.len();
+        let body_buf_range = (line_start_byte + win_start)..(line_start_byte + win_end);
+        segments.push(OffsetSegment {
+            display_range: body_disp_start..body_disp_end,
+            buffer_range: body_buf_range.clone(),
+        });
+        runs.push(StyledRun {
+            display_range: body_disp_start..body_disp_end,
+            buffer_range: body_buf_range,
+            style: InlineStyle::default(),
+        });
+
+        if trailing_clipped {
+            let hidden_kb = ((total - win_end) as f64 / 1024.0).max(0.1);
+            let suffix = format!(" … [行过长，已折叠剩余 {hidden_kb:.1} KB]");
+            let s_start = display_text.len();
+            display_text.push_str(&suffix);
+            let s_end = display_text.len();
+            runs.push(StyledRun {
+                display_range: s_start..s_end,
+                buffer_range: (line_start_byte + win_end)..(line_start_byte + win_end),
+                style: InlineStyle {
+                    is_marker: true,
+                    ..InlineStyle::default()
+                },
+            });
+        }
+
+        Self {
+            buffer_range,
+            display_text,
+            runs,
+            segments,
+            markers_revealed: true,
+            is_long_line_clipped: true,
         }
     }
 

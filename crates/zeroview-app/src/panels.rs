@@ -1032,7 +1032,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                this.show_quick_open = false;
+                                this.close_quick_open();
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1113,7 +1113,7 @@ impl ZeroViewApp {
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.show_quick_open = false;
+                                                            this.close_quick_open();
                                                             this.open_path(p.clone(), window, cx);
                                                         },
                                                     ))

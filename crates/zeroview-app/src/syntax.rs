@@ -35,6 +35,9 @@ pub struct HighlightJob {
     lines: Vec<String>,
 }
 
+/// 单行代码送入 `syntect` 高亮的最大字节数（4KB），防止压缩单行 JS/JSON 拖慢后台计算池。
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+
 /// 高亮缓存上限。大文档里代码块可达上千个，超出时按插入顺序淘汰最旧的条目，
 /// 而不是整体清空——整体清空会让当前视口内所有代码块在同一帧里重新高亮。
 const HIGHLIGHT_CACHE_LIMIT: usize = 768;
@@ -112,6 +115,11 @@ impl SyntaxEngine {
         let mut out = Vec::with_capacity(lines.len());
 
         for &line in lines {
+            if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+                // 超长压缩代码行跳过正则分词高亮，避免单一异常行占满计算线程。
+                out.push(Vec::new());
+                continue;
+            }
             let mut line_with_nl = String::with_capacity(line.len() + 1);
             line_with_nl.push_str(line);
             line_with_nl.push('\n');
@@ -301,5 +309,17 @@ mod tests {
             .lookup_or_highlight_fast(Some("rust"), &large_refs, "InspiredGitHub")
             .expect("后台执行后应命中全局高亮缓存");
         assert_eq!(hit.len(), large_refs.len());
+    }
+
+    #[test]
+    fn ultra_long_minified_code_line_skips_token_highlighting() {
+        let engine = SyntaxEngine::global();
+        let minified = "const a=1;".repeat(600); // 6KB > MAX_HIGHLIGHT_LINE_BYTES (4KB)
+        let lines = ["let x = 42;", minified.as_str(), "let y = 7;"];
+        let res = engine.highlight_block_lines(Some("javascript"), &lines, "InspiredGitHub");
+        assert_eq!(res.len(), 3);
+        assert!(!res[0].is_empty(), "正常代码行应照常输出高亮 span");
+        assert!(res[1].is_empty(), "超长压缩单行应跳过逐 token 高亮保护性能");
+        assert!(!res[2].is_empty(), "后续正常代码行应恢复高亮");
     }
 }

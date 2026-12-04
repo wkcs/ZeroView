@@ -839,6 +839,10 @@ pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
     parse_inline_spans_nested(text, base_offset, 0)
 }
 
+/// 单行行内 Markdown/HTML 语法解析字节上限（8KB）。
+/// 超长单行（如压缩 JSON / Base64）跳过行内嵌套扫描，防止病理性输入引发回溯卡顿。
+pub const INLINE_PARSE_MAX_BYTES: usize = 8 * 1024;
+
 /// 快速预检整段文本是否包含任何行内 Markdown/HTML 语法起始字节。
 #[inline]
 fn has_inline_syntax_byte(bytes: &[u8]) -> bool {
@@ -868,7 +872,7 @@ fn utf8_char_len(first: u8) -> usize {
 /// 投影时按区间嵌套叠加样式。否则 `**[链接](url)**` 会把 Markdown 原文当字面量渲染。
 fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Vec<InlineSpan> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || !has_inline_syntax_byte(bytes) {
+    if bytes.is_empty() || bytes.len() > INLINE_PARSE_MAX_BYTES || !has_inline_syntax_byte(bytes) {
         return Vec::new();
     }
     let mut spans = Vec::new();

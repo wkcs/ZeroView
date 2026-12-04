@@ -8,7 +8,7 @@ use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
 use std::borrow::Cow;
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,6 +20,13 @@ const STATS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 /// 触发后台异步字数统计和全文检索的文档字节阈值（128KB）。
 /// 小于该阈值时在主线程同步完成（< 0.5ms）；达到该阈值后切到后台计算线程。
 pub const STATS_ASYNC_THRESHOLD_BYTES: usize = 128 * 1024;
+
+/// 触发两阶段流式秒开的大文件体积阈值（4MB）。
+/// 超出该体积的文件先在毫秒内读入可见前缀呈现首屏，再在后台流式读完并预解析全文。
+pub const STAGED_OPEN_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 两阶段秒开的首屏预读字节上限（256KB），足以覆盖前数千行阅读视口。
+pub const STAGED_OPEN_PREVIEW_BYTES: usize = 256 * 1024;
 
 /// 回退检测的文档体积上限：同长度替换（覆盖输入、表格改字）每次编辑都会
 /// 触发哈希比对，超大文档上不值得为了圆点精确到每一笔而拖慢输入，
@@ -152,6 +159,80 @@ pub struct ParsedDiskSnapshot {
     pub stats: DocumentStats,
     pub saved_len: usize,
     pub saved_hash: u64,
+}
+
+/// 两阶段大文件打开的结果：小文件一步返回完整文档，超大文件先返回首屏预览文档。
+#[derive(Debug, Clone)]
+pub enum StagedOpenResult {
+    Complete(Document),
+    Preview { doc: Document, total_bytes: u64 },
+}
+
+/// 仅在后台 I/O 线程中读取原始磁盘字节与文件戳（与 CPU 解析解耦，便于分别调度至 I/O 池与计算池）。
+pub fn read_disk_bytes_with_stamp(
+    path: &Path,
+) -> std::io::Result<(Option<DiskStamp>, Vec<u8>)> {
+    let stamp = disk_stamp(path);
+    let bytes = fs::read(path)?;
+    Ok((stamp, bytes))
+}
+
+/// 在 CPU 计算池中将磁盘原始字节解码并构建完整文档快照（零 I/O）。
+pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
+    let decoded = decode_markdown_bytes(bytes);
+    let normalized = if decoded.contains('\r') {
+        Cow::Owned(decoded.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(decoded.as_str())
+    };
+    let buffer = TextBuffer::from_str(normalized.as_ref());
+    let blocks = parse_blocks(&buffer);
+    let outline = extract_outline(&blocks);
+    let stats = compute_stats_buffer(&buffer);
+    let saved_len = buffer.len_bytes();
+    let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
+        content_hash(&buffer)
+    } else {
+        0
+    };
+    ParsedDiskSnapshot {
+        buffer,
+        blocks,
+        outline,
+        stats,
+        saved_len,
+        saved_hash,
+    }
+}
+
+/// 在后台线程一次性读取并完整预解析磁盘文件（供两阶段打开的第二阶段调用）。
+pub fn load_full_disk_snapshot(
+    path: &Path,
+) -> std::io::Result<(Option<DiskStamp>, ParsedDiskSnapshot)> {
+    let (stamp, bytes) = read_disk_bytes_with_stamp(path)?;
+    Ok((stamp, parse_disk_snapshot_bytes(&bytes)))
+}
+
+/// 将首屏预读切片安全裁切到完整行尾或 UTF-8 字符边界，避免把汉字或末尾行拦腰截断。
+fn trim_preview_bytes(raw: &[u8]) -> &[u8] {
+    if raw.is_empty() {
+        return raw;
+    }
+    // UTF-16 BOM：保证偶数长度对齐
+    if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        return &raw[..(raw.len() & !1)];
+    }
+    // 优先在最后一个换行处截断，确保首屏最后一行语法完整
+    if let Some(nl) = raw.iter().rposition(|&b| b == b'\n')
+        && nl > 0
+    {
+        return &raw[..=nl];
+    }
+    // 无换行（如超长压缩单行）：按 UTF-8 有效前缀截断
+    match std::str::from_utf8(raw) {
+        Ok(_) => raw,
+        Err(err) => &raw[..err.valid_up_to()],
+    }
 }
 
 /// 后台外部变更探测的结果，供主线程无阻塞合并进 `Document`。
@@ -319,6 +400,10 @@ pub struct Document {
     pub last_block_edit: Option<BlockEditDelta>,
     /// 磁盘文件已被外部删除或移走（仅在本地保留内存版本）。
     pub disk_missing: bool,
+    /// 大文件两阶段加载期间为 `true`（仅载入首屏预览，保护文档不被截断写盘）。
+    pub is_loading_full: bool,
+    /// 大文件两阶段加载时的磁盘文件总字节数（用于顶部提示条展示进度信息）。
+    pub loading_total_bytes: Option<u64>,
     /// 本地正文相对上次保存点是否存在未保存修改。
     local_dirty: bool,
     /// 上次保存（或打开）时的内容快照：长度 + 哈希，用来判断是否已完全回退。
@@ -357,6 +442,8 @@ impl Document {
             edit_revision: 0,
             last_block_edit: None,
             disk_missing: false,
+            is_loading_full: false,
+            loading_total_bytes: None,
             local_dirty: false,
             saved_len,
             saved_hash,
@@ -389,7 +476,77 @@ impl Document {
         Ok(doc)
     }
 
+    /// 两阶段流式打开：低于 `STAGED_OPEN_THRESHOLD_BYTES` 一次完整打开；
+    /// 达到阈值的大文件先只读前 256KB 秒开首屏，再由调用方在后台补齐全文快照。
+    pub fn open_file_staged(id: u64, path: &Path) -> std::io::Result<StagedOpenResult> {
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let total_bytes = meta.len();
+        if total_bytes < STAGED_OPEN_THRESHOLD_BYTES {
+            let mut bytes = Vec::with_capacity(total_bytes as usize);
+            file.read_to_end(&mut bytes)?;
+            let decoded = decode_markdown_bytes(&bytes);
+            let normalized = if decoded.contains('\r') {
+                Cow::Owned(decoded.replace("\r\n", "\n"))
+            } else {
+                Cow::Borrowed(decoded.as_str())
+            };
+            let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
+            doc.disk_stamp = Some(DiskStamp {
+                mtime: meta.modified().ok(),
+                len: total_bytes,
+            });
+            return Ok(StagedOpenResult::Complete(doc));
+        }
+
+        let preview_cap = STAGED_OPEN_PREVIEW_BYTES.min(total_bytes as usize);
+        let mut preview_buf = vec![0u8; preview_cap];
+        let mut read_n = 0usize;
+        while read_n < preview_cap {
+            match file.read(&mut preview_buf[read_n..])? {
+                0 => break,
+                n => read_n += n,
+            }
+        }
+        preview_buf.truncate(read_n);
+        let safe_slice = trim_preview_bytes(&preview_buf);
+        let decoded = decode_markdown_bytes(safe_slice);
+        let normalized = if decoded.contains('\r') {
+            Cow::Owned(decoded.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(decoded.as_str())
+        };
+        let mut doc = Self::new(id, normalized.as_ref(), Some(path.to_path_buf()));
+        doc.is_loading_full = true;
+        doc.loading_total_bytes = Some(total_bytes);
+        doc.disk_stamp = Some(DiskStamp {
+            mtime: meta.modified().ok(),
+            len: total_bytes,
+        });
+        Ok(StagedOpenResult::Preview { doc, total_bytes })
+    }
+
+    /// 应用两阶段打开后台加载完成的完整文档快照（O(1) 字段交换，保留用户当前光标偏移）。
+    pub fn finish_staged_load(
+        &mut self,
+        stamp: Option<DiskStamp>,
+        snapshot: ParsedDiskSnapshot,
+    ) {
+        self.replace_with_disk_snapshot(snapshot);
+        if stamp.is_some() {
+            self.disk_stamp = stamp;
+        }
+        self.is_loading_full = false;
+        self.loading_total_bytes = None;
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
+        if self.is_loading_full {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "大文件全文仍在后台加载中，暂禁止保存以避免截断内容",
+            ));
+        }
         let Some(path) = self.path.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -405,6 +562,9 @@ impl Document {
 
     /// 构造异步流式写盘快照（主线程仅做 O(1) Rope 引用计数克隆）。
     pub fn prepare_async_save(&self) -> Option<AsyncSavePayload> {
+        if self.is_loading_full {
+            return None;
+        }
         let path = self.path.clone()?;
         let saved_len = self.buffer.len_bytes();
         let saved_hash = if saved_len <= DIRTY_CHECK_MAX_BYTES {
@@ -443,7 +603,11 @@ impl Document {
     }
 
     /// 提取供后台线程执行的磁盘探针参数；无关联路径时返回 `None`。
+    /// 返回后台外部变更探测所需参数；未命名或正处于两阶段预览加载期时返回 `None`。
     pub fn disk_probe_args(&self) -> Option<(PathBuf, Option<DiskStamp>, bool)> {
+        if self.is_loading_full {
+            return None;
+        }
         self.path
             .as_ref()
             .map(|p| (p.clone(), self.disk_stamp, self.disk_missing))
@@ -766,6 +930,10 @@ impl Document {
     }
 
     pub fn replace_range(&mut self, range: Range<usize>, new_text: &str, coalesce: CoalesceKind) {
+        if self.is_loading_full {
+            // 全文仍在后台加载中：禁止改动预览文本，防止编辑丢失或截断原文件。
+            return;
+        }
         let normalized = if new_text.contains('\r') {
             Cow::Owned(new_text.replace("\r\n", "\n"))
         } else {

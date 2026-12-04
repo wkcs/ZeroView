@@ -1,36 +1,77 @@
 use futures::Future;
 use smol::channel::{self, Receiver, Sender};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use zeroview_workspace::{WatchMode, WatchSignal, WorkspaceWatcher};
 
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// 全局专用阻塞 I/O 线程池（固定 4 线程），与 GPUI 计算线程池隔离，
-/// 确保网络盘（Samba/NFS/WebDAV）阻塞 syscall 绝不拖慢 UI 主线程或语法高亮/图表渲染。
-fn io_sender() -> &'static Sender<BlockingJob> {
-    static POOL: OnceLock<Sender<BlockingJob>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = channel::unbounded::<BlockingJob>();
-        for ix in 0..4 {
-            let worker_rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("zv-io-{ix}"))
-                .spawn(move || {
-                    while let Ok(job) = worker_rx.recv_blocking() {
-                        job();
-                    }
-                });
-        }
-        tx
-    })
+/// 轻量级无锁协作取消令牌：用于关闭 Quick Open、切换工作区或提前关闭预览标签页时
+/// 立即中止后台 I/O 扫描与大文件预解析，避免白占 Samba 带宽与线程池槽位。
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
 }
 
-/// 在专用阻塞 I/O 线程池中异步执行磁盘/网络文件系统操作，并将结果通过单次通道返回。
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[inline]
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn flag(&self) -> &Arc<AtomicBool> {
+        &self.flag
+    }
+}
+
+/// 高优先级交互阻塞 I/O 池（固定 4 线程 `zv-io-hi-0..3`）：
+/// 专供打开文件、保存文档、展开目录、点击链接、粘贴/拖拽图片、导出等用户直接等待的交互操作，
+/// 彻底避免被 Quick Open 扫描、定时巡检或后台预读任务饿死。
+fn interactive_io_sender() -> &'static Sender<BlockingJob> {
+    static POOL: OnceLock<Sender<BlockingJob>> = OnceLock::new();
+    POOL.get_or_init(|| spawn_pool("zv-io-hi", 4))
+}
+
+/// 低优先级后台阻塞 I/O 池（固定 2 线程 `zv-io-bg-0..1`）：
+/// 专供 Quick Open 索引、周期目录巡检、外部变更探测、防抖配置落盘与后台大文件续读，
+/// 有界并发既不阻塞高优交互通道，也避免把 Samba/NAS 服务端连接打满。
+fn background_io_sender() -> &'static Sender<BlockingJob> {
+    static POOL: OnceLock<Sender<BlockingJob>> = OnceLock::new();
+    POOL.get_or_init(|| spawn_pool("zv-io-bg", 2))
+}
+
+/// 高优先级交互 I/O 调度入口（供打开/保存/用户交互使用）。
+pub fn run_interactive_io<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> + Send + 'static {
+    dispatch_to_pool(interactive_io_sender(), f)
+}
+
+/// 兼容默认阻塞 I/O 调度入口，默认路由至高优交互 I/O 池。
 pub fn run_blocking_io<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> + Send + 'static {
-    dispatch_to_pool(io_sender(), f)
+    run_interactive_io(f)
+}
+
+/// 低优先级后台 I/O 调度入口（供巡检、Quick Open 索引、非紧急探针与配置持久化使用）。
+pub fn run_background_io<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> + Send + 'static {
+    dispatch_to_pool(background_io_sender(), f)
 }
 
 /// 全局专用 CPU 计算线程池（根据核数自适应 2~6 线程），与阻塞 I/O 池彻底隔离，
@@ -43,19 +84,23 @@ fn compute_sender() -> &'static Sender<BlockingJob> {
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(2, 6);
-        let (tx, rx) = channel::unbounded::<BlockingJob>();
-        for ix in 0..workers {
-            let worker_rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("zv-cpu-{ix}"))
-                .spawn(move || {
-                    while let Ok(job) = worker_rx.recv_blocking() {
-                        job();
-                    }
-                });
-        }
-        tx
+        spawn_pool("zv-cpu", workers)
     })
+}
+
+fn spawn_pool(prefix: &str, workers: usize) -> Sender<BlockingJob> {
+    let (tx, rx) = channel::unbounded::<BlockingJob>();
+    for ix in 0..workers {
+        let worker_rx = rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("{prefix}-{ix}"))
+            .spawn(move || {
+                while let Ok(job) = worker_rx.recv_blocking() {
+                    job();
+                }
+            });
+    }
+    tx
 }
 
 /// 在专用 CPU 计算线程池中异步执行计算密集任务，并将结果通过单次通道返回。
@@ -205,4 +250,57 @@ pub fn spawn_watcher_service() -> (Sender<WatcherCmd>, Receiver<WatcherEvent>) {
         });
 
     (cmd_tx, ev_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CancelToken, run_background_io, run_compute, run_interactive_io};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn interactive_pool_is_isolated_from_saturated_background_pool_and_cancel_token_works() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+        clone.cancel();
+        assert!(token.is_cancelled());
+        assert!(token.flag().load(std::sync::atomic::Ordering::Relaxed));
+
+        // 占满全部 2 条低优后台 I/O 线程，验证高优交互池与 CPU 池仍可毫秒级完成不被队头阻塞
+        let release = Arc::new(Barrier::new(3));
+        let b1 = Arc::clone(&release);
+        let b2 = Arc::clone(&release);
+        let bg1 = run_background_io(move || {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            b1.wait();
+            name
+        });
+        let bg2 = run_background_io(move || {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            b2.wait();
+            name
+        });
+
+        let t0 = Instant::now();
+        let (hi_name, cpu_name) = smol::block_on(async {
+            let hi = run_interactive_io(|| std::thread::current().name().unwrap_or("").to_string())
+                .await;
+            let cpu =
+                run_compute(|| std::thread::current().name().unwrap_or("").to_string()).await;
+            (hi, cpu)
+        });
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "低优后台池满载时高优交互池与计算池不得发生阻塞"
+        );
+        assert!(hi_name.starts_with("zv-io-hi-"), "实际线程名: {hi_name}");
+        assert!(cpu_name.starts_with("zv-cpu-"), "实际线程名: {cpu_name}");
+
+        // 放行低优后台任务并校验线程归属
+        release.wait();
+        let (n1, n2) = smol::block_on(async { (bg1.await, bg2.await) });
+        assert!(n1.starts_with("zv-io-bg-"), "实际线程名: {n1}");
+        assert!(n2.starts_with("zv-io-bg-"), "实际线程名: {n2}");
+    }
 }

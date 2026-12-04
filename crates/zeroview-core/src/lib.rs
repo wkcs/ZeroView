@@ -12,15 +12,20 @@ pub mod table_edit;
 
 pub use buffer::{CoalesceKind, Selection, TextBuffer};
 pub use document::{
-    AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, ReloadOutcome,
-    STATS_ASYNC_THRESHOLD_BYTES, ViewMode, format_open_error, is_cloud_provider_error,
-    probe_external_file_change, save_rope_to_disk,
+    AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, ParsedDiskSnapshot,
+    ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES, STAGED_OPEN_THRESHOLD_BYTES,
+    STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode, format_open_error,
+    is_cloud_provider_error, load_full_disk_snapshot, parse_disk_snapshot_bytes,
+    probe_external_file_change, read_disk_bytes_with_stamp, save_rope_to_disk,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
-pub use instant_render::{InlineStyle, OffsetSegment, ProjectedLine, StyledRun};
+pub use instant_render::{
+    DISPLAY_LINE_MAX_BYTES, InlineStyle, OffsetSegment, ProjectedLine, StyledRun,
+};
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
-    BlockKind, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks, parse_inline_spans,
+    BlockKind, INLINE_PARSE_MAX_BYTES, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks,
+    parse_inline_spans,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
@@ -783,5 +788,105 @@ mod tests {
         assert_eq!(idx, 0);
         assert_eq!(delta, "greetings".len() as isize - "hello".len() as isize);
         assert!(doc.buffer.text().contains("greetings"));
+    }
+
+    #[test]
+    fn ultra_long_line_skips_inline_parse_and_clips_display_window() {
+        // 构造 40KB 超长单行（含 Markdown 标记与多字节汉字），验证：
+        // 1) parse_inline_spans 在超过 8KB 时自动跳过复杂行内嵌套解析；
+        // 2) ProjectedLine 在超过 16KB 时自动按光标邻域开窗裁剪且双向映射精准。
+        let chunk = "数据**加粗**`code`[link](https://example.com) ";
+        let repeat_n = (40 * 1024) / chunk.len() + 2;
+        let long_line = chunk.repeat(repeat_n);
+        assert!(long_line.len() > DISPLAY_LINE_MAX_BYTES * 2);
+        assert!(parse_inline_spans(&long_line, 0).is_empty());
+
+        // 光标在行中段（约 20KB 处），应围绕光标开窗且两侧均有省略提示
+        let mut mid = long_line.len() / 2;
+        while !long_line.is_char_boundary(mid) {
+            mid += 1;
+        }
+        let proj = ProjectedLine::project(
+            &long_line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(mid),
+            true,
+            0,
+        );
+        assert!(proj.is_long_line_clipped);
+        assert!(proj.display_text.len() <= DISPLAY_LINE_MAX_BYTES + 256);
+        assert!(proj.display_text.starts_with("… "));
+        assert!(proj.display_text.contains("行过长，已折叠剩余"));
+
+        // 校验光标位置的双向映射精确无偏移（按完整 UTF-8 字符比较）
+        let disp_at_mid = proj.buffer_to_display(mid);
+        assert_eq!(proj.display_to_buffer(disp_at_mid), mid);
+        let ch_len = long_line[mid..].chars().next().unwrap().len_utf8();
+        assert_eq!(
+            &long_line[mid..mid + ch_len],
+            &proj.display_text[disp_at_mid..disp_at_mid + ch_len]
+        );
+    }
+
+    #[test]
+    fn staged_large_file_open_protects_until_full_snapshot_loaded() {
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join(format!(
+            "zeroview_staged_test_{}_{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // 构造略大于 STAGED_OPEN_THRESHOLD_BYTES（4MB）的 Markdown 测试文件
+        let unit = "## Section Title\n这是一段用于测试超大文件两阶段流式秒开的中文段落内容。\n\n";
+        let repeat_n = (STAGED_OPEN_THRESHOLD_BYTES as usize) / unit.len() + 16;
+        let mut full_content = String::with_capacity(repeat_n * unit.len() + 64);
+        for _ in 0..repeat_n {
+            full_content.push_str(unit);
+        }
+        full_content.push_str("## TAIL_MARKER_END\n");
+        std::fs::write(&path, &full_content).unwrap();
+
+        let opened = Document::open_file_staged(7, &path).unwrap();
+        let (mut doc, total_bytes) = match opened {
+            StagedOpenResult::Preview { doc, total_bytes } => (doc, total_bytes),
+            StagedOpenResult::Complete(_) => panic!("4MB+ 文件应触发两阶段首屏预览"),
+        };
+        assert_eq!(total_bytes as usize, full_content.len());
+        assert!(doc.is_loading_full);
+        assert_eq!(doc.loading_total_bytes, Some(total_bytes));
+        assert!(doc.buffer.len_bytes() <= STAGED_OPEN_PREVIEW_BYTES);
+        assert!(!doc.buffer.text().contains("TAIL_MARKER_END"));
+
+        // 预览加载阶段严禁写盘、禁止修改正文、跳过外部变更探针
+        assert!(doc.prepare_async_save().is_none());
+        assert!(doc.disk_probe_args().is_none());
+        assert!(doc.save().is_err());
+        let preview_len = doc.buffer.len_bytes();
+        doc.insert_text("SHOULD_NOT_INSERT");
+        assert_eq!(doc.buffer.len_bytes(), preview_len);
+
+        // 模拟阶段 2：I/O 池读字节 + 计算池解析 + 主线程 O(1) 切换
+        let (stamp, raw_bytes) = read_disk_bytes_with_stamp(&path).unwrap();
+        let snapshot = parse_disk_snapshot_bytes(&raw_bytes);
+        doc.finish_staged_load(stamp, snapshot);
+
+        assert!(!doc.is_loading_full);
+        assert!(doc.loading_total_bytes.is_none());
+        assert_eq!(doc.buffer.len_bytes(), full_content.len());
+        assert!(doc.buffer.text().ends_with("## TAIL_MARKER_END\n"));
+        assert!(doc.prepare_async_save().is_some());
+
+        // 恢复编辑能力
+        doc.selection = Selection::collapsed(0);
+        doc.insert_text("OK ");
+        assert!(doc.buffer.text().starts_with("OK "));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
