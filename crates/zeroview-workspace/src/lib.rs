@@ -641,11 +641,95 @@ mod tests {
 
     #[test]
     fn unc_path_trash_error_maps_to_unsupported() {
-        assert!(matches!(
-            file_tree::classify_trash_error(trash::Error::CouldNotAccess {
-                target: "smb://share".into()
-            }),
-            DeleteError::TrashUnsupported(_)
+        use std::error::Error as _;
+
+        let unsupported = file_tree::classify_trash_error(trash::Error::CouldNotAccess {
+            target: "smb://share".into(),
+        });
+        assert!(matches!(unsupported, DeleteError::TrashUnsupported(_)));
+        assert!(unsupported.source().is_none());
+
+        let io_err = DeleteError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
         ));
+        assert!(io_err.source().is_some());
+
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+        ))]
+        {
+            for kind in [
+                std::io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::ReadOnlyFilesystem,
+                std::io::ErrorKind::Unsupported,
+                std::io::ErrorKind::NotFound,
+            ] {
+                let err = file_tree::classify_trash_error(trash::Error::FileSystem {
+                    path: PathBuf::from("/mnt/share/.Trash-1000"),
+                    source: std::io::Error::from(kind),
+                });
+                assert!(
+                    matches!(err, DeleteError::TrashUnsupported(_)),
+                    "expected TrashUnsupported for {kind:?}, got {err:?}"
+                );
+            }
+
+            let other = file_tree::classify_trash_error(trash::Error::FileSystem {
+                path: PathBuf::from("/mnt/share/file.md"),
+                source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+            });
+            assert!(matches!(other, DeleteError::Io(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permanently_delete_entry_unlinks_dangling_and_directory_symlinks_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "zeroview_del_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. 悬空软链接：exists() 为 false，但 symlink_metadata 存在，必须可被永久删除
+        let dangling = base.join("dangling_link");
+        std::os::unix::fs::symlink(base.join("does_not_exist"), &dangling).unwrap();
+        assert!(!dangling.exists());
+        assert!(std::fs::symlink_metadata(&dangling).is_ok());
+        permanently_delete_entry(&dangling).unwrap();
+        assert!(
+            matches!(
+                std::fs::symlink_metadata(&dangling),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "悬空软链接删除后应不再存在"
+        );
+
+        // 2. 目录软链接：仅解除链接本身，绝不递归删除目标目录及其文件
+        let target_dir = base.join("real_target_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let protected_file = target_dir.join("keep.md");
+        std::fs::write(&protected_file, "# keep me").unwrap();
+
+        let dir_link = base.join("dir_link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        assert!(dir_link.is_dir());
+        permanently_delete_entry(&dir_link).unwrap();
+        assert!(
+            matches!(
+                std::fs::symlink_metadata(&dir_link),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "目录软链接自身应已被移除"
+        );
+        assert!(target_dir.is_dir(), "目标目录不能被删除");
+        assert!(protected_file.is_file(), "目标目录中的文件必须完好保留");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

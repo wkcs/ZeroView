@@ -790,7 +790,14 @@ impl std::fmt::Display for DeleteError {
     }
 }
 
-impl std::error::Error for DeleteError {}
+impl std::error::Error for DeleteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TrashUnsupported(_) => None,
+            Self::Io(err) => Some(err),
+        }
+    }
+}
 
 /// 将 `trash` crate 返回的错误分类为不支持回收站或普通 I/O 错误。
 pub(crate) fn classify_trash_error(err: trash::Error) -> DeleteError {
@@ -798,25 +805,42 @@ pub(crate) fn classify_trash_error(err: trash::Error) -> DeleteError {
         trash::Error::CouldNotAccess { .. }
         | trash::Error::Unknown { .. }
         | trash::Error::Os { .. } => DeleteError::TrashUnsupported(err.to_string()),
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+        ))]
+        trash::Error::FileSystem { ref source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            DeleteError::TrashUnsupported(err.to_string())
+        }
         other => DeleteError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
-/// 校验待删除路径：禁止删除根目录，并要求目标必须存在。
-fn validate_deletable_path(path: &Path) -> std::io::Result<()> {
+/// 校验待删除路径：禁止删除根目录，并通过 `symlink_metadata` 确认目标自身存在（含悬空软链接）。
+fn validate_deletable_path(path: &Path) -> std::io::Result<fs::Metadata> {
     if path.parent().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "无法删除根目录",
         ));
     }
-    if !path.exists() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "目标文件或文件夹不存在",
-        ));
-    }
-    Ok(())
+    fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "目标文件或文件夹不存在")
+        } else {
+            err
+        }
+    })
 }
 
 /// 优先将文件或目录移入系统废纸篓/回收站；网络盘直接返回 `TrashUnsupported` 以便前端二次确认。
@@ -831,9 +855,10 @@ pub fn trash_entry(path: &Path) -> Result<(), DeleteError> {
 }
 
 /// 永久删除文件或目录（不可撤销，仅在用户二次确认后调用）。
+/// 显式按 `symlink_metadata` 区分真实目录与目录软链接，避免误删软链接目标目录。
 pub fn permanently_delete_entry(path: &Path) -> std::io::Result<()> {
-    validate_deletable_path(path)?;
-    if path.is_dir() {
+    let meta = validate_deletable_path(path)?;
+    if meta.file_type().is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)

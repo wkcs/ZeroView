@@ -196,6 +196,40 @@ fn resolve_ime_selection_range(
     }
 }
 
+/// 解析文本替换的目标字节区间：显式传入区间优先，其次回退到 `marked_range`，最后使用 `selected_range`。
+fn resolve_replacement_range(
+    explicit_range: Option<Range<usize>>,
+    marked_range: Option<&Range<usize>>,
+    selected_range: &Range<usize>,
+) -> Range<usize> {
+    explicit_range
+        .or_else(|| marked_range.cloned())
+        .unwrap_or_else(|| selected_range.clone())
+}
+
+/// 解析替换区间并拼接新文本，同时重置光标至替换末端并退出反向选区与 IME 组合态。
+fn apply_text_replacement(
+    content: &str,
+    explicit_range: Option<Range<usize>>,
+    marked_range: &mut Option<Range<usize>>,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    new_text: &str,
+) -> String {
+    let range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let updated = format!(
+        "{}{}{}",
+        &content[..range.start],
+        new_text,
+        &content[range.end..]
+    );
+    let caret = range.start + new_text.len();
+    *selected_range = caret..caret;
+    *selection_reversed = false;
+    *marked_range = None;
+    updated
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub enum SimpleInputEvent {
@@ -530,6 +564,8 @@ impl SimpleTextInput {
 
     fn paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            // 先清除组合态，避免 replace_text_in_range(None, ...) 优先覆写 marked_range 而非 selected_range
+            self.marked_range = None;
             self.replace_text_in_range(None, &text.replace(['\r', '\n'], " "), window, cx);
         }
     }
@@ -547,6 +583,8 @@ impl SimpleTextInput {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
+            // 先清除组合态，确保剪切删除的文本与写入剪贴板的 selected_range 一致
+            self.marked_range = None;
             self.replace_text_in_range(None, "", window, cx);
         }
     }
@@ -633,22 +671,16 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-        let updated = format!(
-            "{}{}{}",
-            &self.content[..range.start],
+        let explicit_range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
+        let updated = apply_text_replacement(
+            &self.content,
+            explicit_range,
+            &mut self.marked_range,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
             new_text,
-            &self.content[range.end..]
         );
         self.content = updated.clone().into();
-        let caret = range.start + new_text.len();
-        self.selected_range = caret..caret;
-        self.selection_reversed = false;
-        self.marked_range.take();
         cx.emit(SimpleInputEvent::Changed(updated));
         cx.notify();
     }
@@ -661,11 +693,9 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let explicit_range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
+        let range =
+            resolve_replacement_range(explicit_range, self.marked_range.as_ref(), &self.selected_range);
         let updated = format!(
             "{}{}{}",
             &self.content[..range.start],
@@ -1237,9 +1267,68 @@ mod tests {
         );
 
         // 验证越界钳位与反向选区标记
-        let (rev_sel, reversed) = resolve_ime_selection_range(range_start, new_text, Some(99..1));
+        let (rev_sel, reversed) = resolve_ime_selection_range(
+            range_start,
+            new_text,
+            Some(std::ops::Range { start: 99, end: 1 }),
+        );
         assert!(reversed);
         assert_eq!(rev_sel, (range_start + 3)..(range_start + new_text.len()));
+    }
+
+    #[test]
+    fn clearing_marked_range_before_replacement_targets_selected_range() {
+        let mut content = String::from("你好world");
+        let mut marked_range = Some(0.."你好".len());
+        let mut selected_range = "你好".len()..content.len();
+        let mut selection_reversed = false;
+
+        // 存在残留 marked_range 时，None 区间会优先选中 marked_range（这正是 cut/paste 必须先清除它的原因）
+        assert_eq!(
+            resolve_replacement_range(None, marked_range.as_ref(), &selected_range),
+            0.."你好".len()
+        );
+
+        // 模拟 cut：先清除 marked_range 再替换为空字符串，应仅删除 selected_range 而保留组合区原文本
+        marked_range = None;
+        assert_eq!(
+            resolve_replacement_range(None, marked_range.as_ref(), &selected_range),
+            "你好".len()..content.len()
+        );
+        content = apply_text_replacement(
+            &content,
+            None,
+            &mut marked_range,
+            &mut selected_range,
+            &mut selection_reversed,
+            "",
+        );
+        assert_eq!(content, "你好");
+        assert_eq!(selected_range, "你好".len().."你好".len());
+        assert_eq!(marked_range, None);
+
+        // 模拟 paste：marked_range 位于开头而选区位于末尾时，清除 marked_range 后仅覆写 selected_range
+        content = String::from("abc def");
+        marked_range = Some(0..3);
+        selected_range = 4..7;
+        selection_reversed = true;
+        assert_eq!(
+            resolve_replacement_range(None, marked_range.as_ref(), &selected_range),
+            0..3
+        );
+        marked_range = None;
+        content = apply_text_replacement(
+            &content,
+            None,
+            &mut marked_range,
+            &mut selected_range,
+            &mut selection_reversed,
+            "XYZ",
+        );
+        assert_eq!(content, "abc XYZ");
+        assert_eq!(selected_range, 7..7);
+        assert!(!selection_reversed);
+        assert_eq!(marked_range, None);
     }
 
     #[test]
