@@ -1,13 +1,29 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use syntect::highlighting::ThemeSet;
 use syntect::html::highlighted_html_for_string;
 use syntect::parsing::SyntaxSet;
 use zeroview_theme::Theme;
 
-/// Exports Markdown source into a standalone, Typora-styled HTML5 document.
-pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String {
+/// 进程级静态缓存语法定义集，避免每次复制或导出 HTML 重复反序列化 syntect 内置资源。
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+/// 进程级静态缓存代码高亮主题集。
+static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+
+fn cached_syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn cached_theme_set() -> &'static ThemeSet {
+    THEME_SET.get_or_init(ThemeSet::load_defaults)
+}
+
+/// 将 Markdown 源码渲染为干净的 HTML 正文片段（不含 `<!DOCTYPE>`、`<html>` 与 `<body>` 壳）。
+///
+/// 供富文本剪贴板「复制为 HTML」与完整 HTML5 文档导出共同复用。
+pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> String {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_FOOTNOTES);
@@ -15,11 +31,11 @@ pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String 
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
-    let ss = SyntaxSet::load_defaults_newlines();
-    let ts = ThemeSet::load_defaults();
+    let ss = cached_syntax_set();
+    let ts = cached_theme_set();
     let syn_theme = ts
         .themes
-        .get(&theme.colors.syntax_theme)
+        .get(syntax_theme_name)
         .or_else(|| ts.themes.get("InspiredGitHub"))
         .unwrap_or_else(|| ts.themes.values().next().unwrap());
 
@@ -49,7 +65,7 @@ pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String 
                     format!("<pre class=\"mermaid\">{}</pre>\n", escape_html(&code_buf))
                 } else if let Some(syntax) = ss.find_syntax_by_token(&lang)
                     && let Ok(html_block) =
-                        highlighted_html_for_string(&code_buf, &ss, syntax, syn_theme)
+                        highlighted_html_for_string(&code_buf, ss, syntax, syn_theme)
                 {
                     format!("<div class=\"zv-code-block\">{html_block}</div>\n")
                 } else {
@@ -67,6 +83,12 @@ pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String 
 
     let mut body_html = String::new();
     html::push_html(&mut body_html, processed.into_iter());
+    body_html
+}
+
+/// 将 Markdown 源码导出为带 Typora 风格样式的独立 HTML5 文档。
+pub fn export_html_string(title: &str, markdown: &str, theme: &Theme) -> String {
+    let body_html = markdown_to_html_fragment(markdown, &theme.colors.syntax_theme);
 
     let c = &theme.colors;
     format!(

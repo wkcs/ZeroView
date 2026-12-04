@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod document;
 pub mod html;
+pub mod html_to_md;
 pub mod instant_render;
 pub mod layout_index;
 pub mod markdown;
@@ -21,6 +22,9 @@ pub use document::{
     read_disk_bytes_with_stamp, save_rope_to_disk,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
+pub use html_to_md::{
+    detect_paste_url, html_to_markdown, html_to_markdown_if_rich, is_semantic_rich_html,
+};
 pub use instant_render::{
     DISPLAY_LINE_MAX_BYTES, InlineStyle, OffsetSegment, ProjectedLine, StyledRun,
     split_styled_runs,
@@ -1936,5 +1940,88 @@ mod tests {
         let plain =
             strip_markdown_to_plain_text("## **标题**\n- [x] 看 [文档](https://a.test)\n> `code`");
         assert_eq!(plain, "标题\n看 文档\ncode");
+    }
+
+    #[test]
+    fn html_to_markdown_converts_rich_document_structures() {
+        let html = r#"
+        <html><head><title>Ignored</title><style>.a{}</style></head>
+        <body>
+          <h1>Hello &ldquo;World&rdquo;</h1>
+          <p>这是一段 <strong>加粗</strong>、<em>斜体</em>、<del>删除</del>、<mark>高亮</mark> 与 <code>a `b` c</code>，
+          带 <a href="https://example.com/a(1)">链接</a> 和 <img src="pic.png" alt="示例图" />。</p>
+          <ul>
+            <li><input type="checkbox" checked /> 已完成</li>
+            <li>父项<ul><li>子项</li></ul></li>
+          </ul>
+          <blockquote><p>引用第一行<br/>引用第二行</p></blockquote>
+          <pre><code class="language-rust">fn main() {
+    println!("hi");
+}</code></pre>
+          <table>
+            <thead><tr><th>列A</th><th>列B</th></tr></thead>
+            <tbody><tr><td>a|b</td><td>第1行<br>第2行</td></tr></tbody>
+          </table>
+          <noscript>不要出现</noscript>
+          <svg><text>也不要出现</text></svg>
+        </body></html>"#;
+
+        let md = html_to_markdown_if_rich(html).expect("富文本 HTML 应成功转换");
+        assert!(md.contains("# Hello “World”"));
+        assert!(md.contains("**加粗**"));
+        assert!(md.contains("*斜体*"));
+        assert!(md.contains("~~删除~~"));
+        assert!(md.contains("==高亮=="));
+        assert!(md.contains("``a `b` c``"));
+        assert!(
+            md.contains("[链接](https://example.com/a%281%29)")
+                || md.contains("[链接](https://example.com/a\\(1\\))")
+        );
+        assert!(md.contains("![示例图](pic.png)"));
+        assert!(md.contains("- [x] 已完成"));
+        assert!(md.contains("  - 子项"));
+        assert!(md.contains("```rust\nfn main() {\n    println!(\"hi\");\n}\n```"));
+        assert!(md.contains("| 列A | 列B |"));
+        assert!(md.contains("a\\|b"));
+        assert!(md.contains("第1行<br>第2行"));
+        assert!(!md.contains("不要出现"));
+        assert!(!md.contains("也不要出现"));
+        assert!(!md.contains("Ignored"));
+    }
+
+    #[test]
+    fn ide_plain_code_html_falls_back_to_none_and_url_paste_wraps_selection() {
+        // 典型 VS Code / 终端带颜色 span 的纯代码 HTML，不含语义标签，应退回纯文本
+        let ide_html = r#"<meta charset='utf-8'><div style="color:#d4d4d4;font-family:Menlo, monospace;"><div><span style="color:#569cd6;">let</span> x = 1;</div></div>"#;
+        assert_eq!(html_to_markdown_if_rich(ide_html), None);
+
+        // 选字贴 URL 成链
+        assert_eq!(
+            detect_paste_url("  https://rust-lang.org/docs  "),
+            Some("https://rust-lang.org/docs")
+        );
+        assert_eq!(detect_paste_url("not a url"), None);
+        assert_eq!(detect_paste_url("https://a.com\nhttps://b.com"), None);
+
+        let mut doc = Document::new(1, "访问 官网 获取更多", None);
+        let start = doc.buffer.text().find("官网").unwrap();
+        doc.selection = Selection {
+            anchor: start,
+            head: start + "官网".len(),
+        };
+        assert!(doc.try_paste_url_on_selection("https://zeroview.dev"));
+        assert_eq!(
+            doc.buffer.text(),
+            "访问 [官网](https://zeroview.dev) 获取更多"
+        );
+
+        // 代码块内不触发 URL 成链
+        let mut code = Document::new(2, "```txt\n官网\n```", None);
+        let s = code.buffer.text().find("官网").unwrap();
+        code.selection = Selection {
+            anchor: s,
+            head: s + "官网".len(),
+        };
+        assert!(!code.try_paste_url_on_selection("https://zeroview.dev"));
     }
 }
