@@ -6,13 +6,16 @@ use crate::io_pool::{
 };
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
+#[cfg(not(target_os = "macos"))]
+use gpui::Action;
 use gpui::{
-    Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, Timer, UniformListScrollHandle, Window, div,
-    prelude::*, px,
+    AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
+    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    SharedString, Subscription, Timer, UniformListScrollHandle, Window, div, prelude::*, px,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(not(target_os = "macos"))]
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -34,6 +37,7 @@ use zeroview_workspace::{
     permanently_delete_entry, rename_entry, scan_visible_tree, trash_entry,
 };
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopMenuKind {
     File,
@@ -45,6 +49,7 @@ pub enum TopMenuKind {
     Help,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl TopMenuKind {
     pub const ALL: &'static [Self] = &[
         Self::File,
@@ -78,6 +83,7 @@ pub enum FontPickTarget {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
+    #[cfg(not(target_os = "macos"))]
     TopMenu(TopMenuKind),
     TreeContext {
         target: PathBuf,
@@ -127,11 +133,12 @@ pub struct ReloadConfirm {
     pub path: PathBuf,
 }
 
-/// 关闭范围：单个标签页、一组标签页或整个应用。
+/// 关闭范围：单个标签页、一组标签页、当前窗口或整个应用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseScope {
     Tab(usize),
     Tabs(Vec<usize>),
+    Window,
     Quit,
 }
 
@@ -148,6 +155,7 @@ enum SaveAfter {
     Nothing,
     CloseTab,
     CloseTabs(Vec<usize>),
+    CloseWindow,
     Quit,
 }
 
@@ -263,6 +271,7 @@ pub struct ZeroViewApp {
     /// 已缓存的内置+自定义主题列表（启动先用内置主题零 I/O 渲染，后台异步加载自定义主题目录）。
     pub available_themes: Vec<Theme>,
     pub active_popover: Option<ActivePopover>,
+    #[cfg(not(target_os = "macos"))]
     pub top_menu_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub toast: Option<ToastNotice>,
     pub is_resizing_sidebar: bool,
@@ -448,6 +457,7 @@ impl ZeroViewApp {
             font_families,
             available_themes,
             active_popover: None,
+            #[cfg(not(target_os = "macos"))]
             top_menu_bounds: Rc::new(RefCell::new(Vec::new())),
             toast: None,
             is_resizing_sidebar: false,
@@ -515,9 +525,10 @@ impl ZeroViewApp {
             None => true,
         });
 
-        // 窗口重新获得焦点时仅异步核对可见文件树（若侧栏文件面板开启）与当前激活文档的外部变更。
+        // 窗口重新获得焦点时同步原生菜单栏，并仅异步核对可见文件树与当前激活文档的外部变更。
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.sync_native_menus(cx);
                 if this.sidebar_open
                     && this.config.sidebar_tab == SidebarTab::Files
                     && this.workspace_tree.root.is_some()
@@ -528,6 +539,7 @@ impl ZeroViewApp {
             }
         });
         app._subs.push(activation_sub);
+        app.sync_native_menus(cx);
 
         app
     }
@@ -1328,6 +1340,51 @@ impl ZeroViewApp {
             .collect()
     }
 
+    /// 检查当前窗口是否存在未保存修改的标签页。
+    pub fn has_unsaved_tabs(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| tab.read(cx).doc.dirty)
+    }
+
+    /// 同步 macOS 原生顶栏菜单（主题选中状态与最近打开文件列表）。
+    pub fn sync_native_menus(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        cx.set_menus(build_app_menus(
+            &self.available_themes,
+            &self.theme.id,
+            &self.config.recent_files,
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
+    /// 检查除当前窗口外，是否还有其他 `ZeroViewApp` 窗口存在未保存修改。
+    fn has_other_dirty_windows(&self, window: &Window, cx: &App) -> bool {
+        let current_id = window.window_handle().window_id();
+        cx.windows().into_iter().any(|handle| {
+            if handle.window_id() == current_id {
+                return false;
+            }
+            handle
+                .downcast::<ZeroViewApp>()
+                .and_then(|zv_win| {
+                    zv_win
+                        .read_with(cx, |app, cx| app.has_unsaved_tabs(cx))
+                        .ok()
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// 多窗口安全退出收尾：若还有其他含未保存文档的窗口，关闭当前窗口并续派全局安全退出；否则直接退出。
+    fn finish_quit_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_other_dirty_windows(window, cx) {
+            window.remove_window();
+            cx.defer(|cx| crate::dispatch_safe_quit(cx));
+        } else {
+            cx.quit();
+        }
+    }
+
     fn build_close_confirm(&self, scope: CloseScope, cx: &App) -> CloseConfirm {
         let titles = self
             .tabs
@@ -1338,21 +1395,22 @@ impl ZeroViewApp {
         CloseConfirm { scope, titles }
     }
 
-    /// 退出整个应用（菜单 / Ctrl+Q）：有未保存修改时先询问。
+    /// 退出整个应用（菜单 / Cmd+Q / Ctrl+Q）：有未保存修改时先询问。
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.pending_close.is_some() {
             return;
         }
-        if self.dirty_tab_indices(cx).is_empty() {
-            cx.quit();
+        if !self.dirty_tab_indices(cx).is_empty() {
+            self.active_popover = None;
+            self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
+            cx.notify();
             return;
         }
-        self.active_popover = None;
-        self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
-        cx.notify();
+        // 当前窗口无未保存改动时，通过 defer 归还实体借用后再交由全局路由检查其余窗口。
+        cx.defer(|cx| crate::dispatch_safe_quit(cx));
     }
 
-    /// 由 `on_window_should_close` 调用：返回 false 可阻止窗口关闭。
+    /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
     pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.pending_close.is_some() {
             return false;
@@ -1361,7 +1419,7 @@ impl ZeroViewApp {
             return true;
         }
         self.active_popover = None;
-        self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
+        self.pending_close = Some(self.build_close_confirm(CloseScope::Window, cx));
         cx.notify();
         false
     }
@@ -1415,7 +1473,8 @@ impl ZeroViewApp {
             }
             CloseScope::Tab(_) => {}
             CloseScope::Tabs(targets) => self.save_dirty_then_close_tabs(targets, window, cx),
-            CloseScope::Quit => self.save_dirty_then_quit(window, cx),
+            CloseScope::Window => self.save_dirty_then_finish(false, window, cx),
+            CloseScope::Quit => self.save_dirty_then_finish(true, window, cx),
         }
     }
 
@@ -1428,7 +1487,8 @@ impl ZeroViewApp {
             CloseScope::Tab(ix) if ix < self.tabs.len() => self.close_tab_now(ix, window, cx),
             CloseScope::Tab(_) => {}
             CloseScope::Tabs(targets) => self.close_tabs_now(&targets, window, cx),
-            CloseScope::Quit => cx.quit(),
+            CloseScope::Window => window.remove_window(),
+            CloseScope::Quit => self.finish_quit_scope(window, cx),
         }
     }
 
@@ -1551,14 +1611,24 @@ impl ZeroViewApp {
         }
     }
 
-    /// 退出前异步保存所有已命名脏文档；未命名的文档逐个弹出另存为。
-    fn save_dirty_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 关闭窗口或退出前异步保存所有已命名脏文档；未命名的文档逐个弹出另存为。
+    fn save_dirty_then_finish(
+        &mut self,
+        is_quit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dirty_indices = self.dirty_tab_indices(cx);
-        if dirty_indices
-            .iter()
-            .any(|&ix| self.reloading_doc_ids.contains(&self.tabs[ix].read(cx).doc.id))
-        {
-            self.notify_toast("有文档正在从磁盘重新加载，请稍后再保存退出", cx);
+        if dirty_indices.iter().any(|&ix| {
+            self.reloading_doc_ids
+                .contains(&self.tabs[ix].read(cx).doc.id)
+        }) {
+            let msg = if is_quit {
+                "有文档正在从磁盘重新加载，请稍后再保存退出"
+            } else {
+                "有文档正在从磁盘重新加载，请稍后再保存关闭"
+            };
+            self.notify_toast(msg, cx);
             return;
         }
         let mut jobs = Vec::new();
@@ -1572,14 +1642,24 @@ impl ZeroViewApp {
                 jobs.push((doc.id, payload));
             }
         }
-        let finish = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+        let finish = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             let unnamed = this
                 .dirty_tab_indices(cx)
                 .into_iter()
                 .find(|ix| this.tabs[*ix].read(cx).doc.path.is_none());
             match unnamed {
-                Some(ix) => this.save_tab_as_then(ix, SaveAfter::Quit, window, cx),
-                None => cx.quit(),
+                Some(ix) => this.save_tab_as_then(
+                    ix,
+                    if is_quit {
+                        SaveAfter::Quit
+                    } else {
+                        SaveAfter::CloseWindow
+                    },
+                    window,
+                    cx,
+                ),
+                None if is_quit => this.finish_quit_scope(window, cx),
+                None => window.remove_window(),
             }
         };
         if jobs.is_empty() {
@@ -1657,6 +1737,7 @@ impl ZeroViewApp {
                     Ok(StagedOpenResult::Complete(doc)) => {
                         this.config.record_recent_file(&path);
                         this.schedule_config_save(cx);
+                        this.sync_native_menus(cx);
                         if focus_after {
                             this.pending_focus_editor = true;
                         }
@@ -1666,6 +1747,7 @@ impl ZeroViewApp {
                     Ok(StagedOpenResult::Preview { doc, total_bytes }) => {
                         this.config.record_recent_file(&path);
                         this.schedule_config_save(cx);
+                        this.sync_native_menus(cx);
                         if focus_after {
                             this.pending_focus_editor = true;
                         }
@@ -1877,12 +1959,18 @@ impl ZeroViewApp {
                 {
                     this.theme = matched;
                     this.sync_config_to_tabs(cx);
+                    this.sync_native_menus(cx);
                     return;
                 }
-                if matches!(
+                this.sync_native_menus(cx);
+                #[cfg(not(target_os = "macos"))]
+                let is_theme_popover = matches!(
                     this.active_popover,
                     Some(ActivePopover::Themes | ActivePopover::TopMenu(TopMenuKind::Theme))
-                ) {
+                );
+                #[cfg(target_os = "macos")]
+                let is_theme_popover = matches!(this.active_popover, Some(ActivePopover::Themes));
+                if is_theme_popover {
                     cx.notify();
                 }
             });
@@ -1901,6 +1989,7 @@ impl ZeroViewApp {
         self.theme = theme.clone();
         self.config.theme_id = theme.id.clone();
         self.sync_config_to_tabs(cx);
+        self.sync_native_menus(cx);
     }
 
     pub fn set_font_override(
@@ -1982,10 +2071,13 @@ impl ZeroViewApp {
         if self.active_popover.as_ref() == Some(&target) {
             self.active_popover = None;
         } else {
+            #[cfg(not(target_os = "macos"))]
             let needs_theme_refresh = matches!(
                 target,
                 ActivePopover::Themes | ActivePopover::TopMenu(TopMenuKind::Theme)
             );
+            #[cfg(target_os = "macos")]
+            let needs_theme_refresh = matches!(target, ActivePopover::Themes);
             self.active_popover = Some(target);
             if needs_theme_refresh {
                 self.refresh_themes_async(cx);
@@ -2044,6 +2136,7 @@ impl ZeroViewApp {
         .detach();
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn dispatch_editor_action<A: Action>(
         &mut self,
         action: A,
@@ -2454,6 +2547,7 @@ impl ZeroViewApp {
             }
         }
         self.schedule_config_save(cx);
+        self.sync_native_menus(cx);
     }
 
     pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
@@ -2598,6 +2692,7 @@ impl ZeroViewApp {
             }
         });
         self.schedule_config_save(cx);
+        self.sync_native_menus(cx);
         self.request_workspace_refresh_async(cx);
         self.sync_watcher_targets(cx);
         self.pending_focus_editor = true;
@@ -2849,6 +2944,7 @@ impl ZeroViewApp {
                                     this.doc_remote_flags.insert(doc_id, is_remote);
                                     this.config.record_recent_file(&dest);
                                     this.schedule_config_save(cx);
+                                    this.sync_native_menus(cx);
                                     this.request_workspace_refresh_async(cx);
                                     this.sync_watcher_targets(cx);
                                     this.notify_toast(format!("Saved {}", dest.display()), cx);
@@ -2882,7 +2978,8 @@ impl ZeroViewApp {
             SaveAfter::CloseTabs(targets) => {
                 self.save_dirty_then_close_tabs(targets, window, cx);
             }
-            SaveAfter::Quit => self.save_dirty_then_quit(window, cx),
+            SaveAfter::CloseWindow => self.save_dirty_then_finish(false, window, cx),
+            SaveAfter::Quit => self.save_dirty_then_finish(true, window, cx),
         }
     }
 
@@ -3692,10 +3789,58 @@ impl ZeroViewApp {
         .detach();
     }
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
         self.close_tab(self.active_tab, window, cx);
     }
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         self.request_quit(cx);
+    }
+    fn on_select_theme(&mut self, action: &SelectTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_popover = None;
+        self.apply_theme_by_id(&action.theme_id, cx);
+    }
+    fn on_open_recent_file(
+        &mut self,
+        action: &OpenRecentFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        self.open_path(action.path.clone(), window, cx);
+    }
+    fn on_clear_recent_files(
+        &mut self,
+        _: &ClearRecentFiles,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 空态占位菜单项也绑定了 ClearRecentFiles，列表为空时静默忽略以免误弹提示。
+        if self.config.recent_files.is_empty() {
+            return;
+        }
+        self.config.recent_files.clear();
+        self.schedule_config_save(cx);
+        self.sync_native_menus(cx);
+        self.notify_toast("已清空最近打开记录", cx);
+        cx.notify();
+    }
+    fn on_open_readme(&mut self, _: &OpenReadme, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_popover = None;
+        self.open_builtin_readme(window, cx);
+    }
+    fn on_minimize_window(
+        &mut self,
+        _: &MinimizeWindow,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.minimize_window();
+    }
+    fn on_zoom_window(&mut self, _: &ZoomWindow, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
     }
     fn on_export_docx(&mut self, _: &ExportDocx, window: &mut Window, cx: &mut Context<Self>) {
         self.export_pandoc_format(PandocFormat::Docx, window, cx);
@@ -4008,6 +4153,12 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_reload_from_disk))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_select_theme))
+            .on_action(cx.listener(Self::on_open_recent_file))
+            .on_action(cx.listener(Self::on_clear_recent_files))
+            .on_action(cx.listener(Self::on_open_readme))
+            .on_action(cx.listener(Self::on_minimize_window))
+            .on_action(cx.listener(Self::on_zoom_window))
             .on_action(cx.listener(Self::export_html_action))
             .on_action(cx.listener(Self::export_pdf_action))
             .on_action(cx.listener(Self::on_export_docx))

@@ -1,4 +1,4 @@
-use crate::actions::ToggleSidebar;
+use crate::actions::{ShortcutHint, ToggleSidebar, shortcut_label};
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
@@ -162,7 +162,10 @@ impl ZeroViewApp {
                         s.bg(c.border_subtle.gpui())
                             .text_color(c.text_primary.gpui())
                     })
-                    .tooltip(self.build_tooltip("收起侧边栏 (Ctrl+Shift+L)"))
+                    .tooltip(self.build_tooltip(format!(
+                        "收起侧边栏 ({})",
+                        shortcut_label(ShortcutHint::ToggleSidebar)
+                    )))
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.toggle_sidebar(&ToggleSidebar, w, cx);
                     }))
@@ -367,11 +370,9 @@ impl ZeroViewApp {
                                                 .px_1()
                                                 .flex()
                                                 .items_center()
-                                                .child(
-                                                    this.render_sidebar_inline_row(
-                                                        depth, is_dir, id, cx,
-                                                    ),
-                                                )
+                                                .child(this.render_sidebar_inline_row(
+                                                    depth, is_dir, id, cx,
+                                                ))
                                                 .into_any_element(),
                                         );
                                     }
@@ -882,7 +883,10 @@ impl ZeroViewApp {
                                         ))
                                         .child(footer_icon_btn(
                                             "sb-ft-file",
-                                            "打开单篇 Markdown 文档 (Ctrl+O)".to_string(),
+                                            format!(
+                                                "打开单篇 Markdown 文档 ({})",
+                                                shortcut_label(ShortcutHint::OpenFile)
+                                            ),
                                             UiIcon::FileOpen,
                                             Box::new(|this, _, window, cx| {
                                                 this.prompt_open_file(window, cx);
@@ -890,7 +894,10 @@ impl ZeroViewApp {
                                         ))
                                         .child(footer_icon_btn(
                                             "sb-ft-folder",
-                                            "打开工作区文件夹 (Ctrl+Shift+O)".to_string(),
+                                            format!(
+                                                "打开工作区文件夹 ({})",
+                                                shortcut_label(ShortcutHint::OpenFolder)
+                                            ),
                                             UiIcon::FolderOpen,
                                             Box::new(|this, _, window, cx| {
                                                 this.prompt_open_folder(window, cx);

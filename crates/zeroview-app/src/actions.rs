@@ -115,8 +115,6 @@ actions!(
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = zeroview, no_json)]
 pub struct SelectTheme {
-    // Task 8 将在应用层读取该字段完成主题切换
-    #[allow(dead_code)]
     pub theme_id: String,
 }
 
@@ -124,14 +122,10 @@ pub struct SelectTheme {
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = zeroview, no_json)]
 pub struct OpenRecentFile {
-    // Task 8 将在应用层读取该字段打开对应路径
-    #[allow(dead_code)]
     pub path: PathBuf,
 }
 
 /// 全应用界面展示用的强类型快捷键提示标识（统一消除硬编码 `"Ctrl+..."`）。
-// Task 8 将在面板与侧边栏中全面接入 `shortcut_label`
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutHint {
     // 文件与窗口
@@ -169,11 +163,17 @@ pub enum ShortcutHint {
     DeleteWordBackward,
     DeleteToLineStart,
     // 段落与格式
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading1,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading2,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading3,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading4,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading5,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading6,
     HeadingRange,
     Paragraph,
@@ -201,13 +201,11 @@ pub enum ShortcutHint {
 }
 
 /// 返回当前运行平台对应的快捷键展示文本。
-#[allow(dead_code)]
 pub const fn shortcut_label(hint: ShortcutHint) -> &'static str {
     shortcut_label_for_platform(hint, cfg!(target_os = "macos"))
 }
 
 /// 按指定平台（macOS vs Windows/Linux）格式化快捷键展示文本，便于跨平台单测验证。
-#[allow(dead_code)]
 pub const fn shortcut_label_for_platform(hint: ShortcutHint, is_macos: bool) -> &'static str {
     match (hint, is_macos) {
         // 文件与窗口
@@ -483,6 +481,7 @@ pub fn bind_keymaps(cx: &mut App) {
 }
 
 /// 构建「最近打开」动态子菜单（最多展示 10 条历史记录）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_recent_files_submenu(recent_files: &[PathBuf]) -> MenuItem {
     let mut items = Vec::new();
     if recent_files.is_empty() {
@@ -511,6 +510,7 @@ fn build_recent_files_submenu(recent_files: &[PathBuf]) -> MenuItem {
 }
 
 /// 按亮色/暗色分组构建「主题」菜单项，并为当前生效主题加上 `"✓ "` 前缀。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_theme_menu_items(themes: &[Theme], active_theme_id: &str) -> Vec<MenuItem> {
     let light: Vec<&Theme> = themes.iter().filter(|t| !t.is_dark).collect();
     let dark: Vec<&Theme> = themes.iter().filter(|t| t.is_dark).collect();
@@ -544,6 +544,7 @@ fn build_theme_menu_items(themes: &[Theme], active_theme_id: &str) -> Vec<MenuIt
 }
 
 /// 构建完整的 9 组中文应用菜单（供 macOS 原生顶栏动态同步与单测验证）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn build_app_menus(
     themes: &[Theme],
     active_theme_id: &str,

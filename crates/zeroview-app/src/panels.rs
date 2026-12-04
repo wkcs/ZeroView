@@ -1,22 +1,29 @@
 use crate::actions::*;
+#[cfg(not(target_os = "macos"))]
+use crate::app_state::TopMenuKind;
 use crate::app_state::{
     ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
-    ReloadConfirm, TopMenuKind, ZeroViewApp,
+    ReloadConfirm, ZeroViewApp,
 };
 use crate::editor_view::MarkdownEditor;
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
+#[cfg(not(target_os = "macos"))]
+use gpui::{Action, point};
 use gpui::{
-    Action, AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Window, anchored, div, point, prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, Window, anchored, div, prelude::*, px,
 };
 // 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
 #[cfg(target_os = "windows")]
 use gpui::WindowControlArea;
 use zeroview_core::ViewMode;
+#[cfg(not(target_os = "macos"))]
 use zeroview_export::PandocFormat;
-use zeroview_workspace::{AppConfig, SidebarTab};
+use zeroview_workspace::AppConfig;
+#[cfg(not(target_os = "macos"))]
+use zeroview_workspace::SidebarTab;
 
 impl ZeroViewApp {
     pub fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -51,12 +58,6 @@ impl ZeroViewApp {
             }
         };
 
-        let menu_bounds_ref = self.top_menu_bounds.clone();
-        let active_top_menu = match self.active_popover {
-            Some(ActivePopover::TopMenu(kind)) => Some(kind),
-            _ => None,
-        };
-
         let bar = div()
             .id("titlebar")
             .w_full()
@@ -68,64 +69,6 @@ impl ZeroViewApp {
             .flex()
             .flex_row()
             .items_center();
-
-        let menu_group = div()
-            // macOS 左侧让出红黄绿按钮的位置。
-            .ml(px(if cfg!(target_os = "macos") { 72.0 } else { 6.0 }))
-            .h_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .min_w_0()
-            .overflow_x_hidden()
-            .on_children_prepainted(move |bounds, _, _| {
-                *menu_bounds_ref.borrow_mut() = bounds;
-            })
-            .children(TopMenuKind::ALL.iter().enumerate().map(|(ix, &kind)| {
-                let is_open = active_top_menu == Some(kind);
-                div()
-                    .id(("tb-menu", ix))
-                    .px_2()
-                    .h(ui_scale::metric(23.0))
-                    .rounded(px(4.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(if is_open {
-                        c.accent_soft.gpui()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if is_open {
-                        c.accent.gpui()
-                    } else {
-                        c.text_secondary.gpui()
-                    })
-                    .hover(|s| {
-                        s.bg(c.border_subtle.gpui())
-                            .text_color(c.text_primary.gpui())
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_popover(ActivePopover::TopMenu(kind), cx);
-                    }))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered
-                            && matches!(
-                                this.active_popover,
-                                Some(ActivePopover::TopMenu(cur)) if cur != kind
-                            )
-                        {
-                            this.active_popover = Some(ActivePopover::TopMenu(kind));
-                            cx.notify();
-                        }
-                    }))
-                    .child(kind.label())
-            }));
 
         let title_text = div()
             .id("tb-title")
@@ -140,24 +83,92 @@ impl ZeroViewApp {
             .text_color(c.text_secondary.gpui())
             .child(div().truncate().child(doc_title));
 
-        // 标题绝对定位到整条标题栏的中线。若让它参与 flex 布局，居中基准会是
-        // 「菜单右边缘 → 右侧窗口按钮左边缘」这段剩余空间，左右两侧宽度不等
-        // （菜单比窗口按钮宽）时标题就会整体偏移。
-        // 它排在拖拽区之下绘制，拖动标题文字仍由下层拖拽区处理。
+        // 标题绝对定位到整条标题栏的中线，macOS 上为左侧红黄绿按钮保留对称安全内边距。
         let centered_title = div()
             .absolute()
             .inset_0()
+            .when(cfg!(target_os = "macos"), |d| d.px(px(72.0)))
             .flex()
             .items_center()
             .justify_center()
             .child(title_text);
 
-        // 标题移出布局后，菜单右侧到标题栏末尾合成一块拖拽区即可。
-        #[allow(unused_mut)]
-        let mut bar = bar
+        #[cfg(target_os = "macos")]
+        let bar = bar
             .child(centered_title)
-            .child(menu_group)
+            // macOS 使用原生系统顶栏菜单，窗口标题栏仅保留红黄绿灯安全留白与全宽拖拽区。
+            .child(div().w(px(72.0)).h_full().flex_shrink_0())
             .child(drag_region("drag"));
+
+        #[cfg(not(target_os = "macos"))]
+        let mut bar = {
+            let menu_bounds_ref = self.top_menu_bounds.clone();
+            let active_top_menu = match self.active_popover {
+                Some(ActivePopover::TopMenu(kind)) => Some(kind),
+                _ => None,
+            };
+            let menu_group = div()
+                .ml(px(6.0))
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .min_w_0()
+                .overflow_x_hidden()
+                .on_children_prepainted(move |bounds, _, _| {
+                    *menu_bounds_ref.borrow_mut() = bounds;
+                })
+                .children(TopMenuKind::ALL.iter().enumerate().map(|(ix, &kind)| {
+                    let is_open = active_top_menu == Some(kind);
+                    div()
+                        .id(("tb-menu", ix))
+                        .px_2()
+                        .h(ui_scale::metric(23.0))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if is_open {
+                            c.accent_soft.gpui()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_color(if is_open {
+                            c.accent.gpui()
+                        } else {
+                            c.text_secondary.gpui()
+                        })
+                        .hover(|s| {
+                            s.bg(c.border_subtle.gpui())
+                                .text_color(c.text_primary.gpui())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_popover(ActivePopover::TopMenu(kind), cx);
+                        }))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered
+                                && matches!(
+                                    this.active_popover,
+                                    Some(ActivePopover::TopMenu(cur)) if cur != kind
+                                )
+                            {
+                                this.active_popover = Some(ActivePopover::TopMenu(kind));
+                                cx.notify();
+                            }
+                        }))
+                        .child(kind.label())
+                }));
+
+            // 标题移出布局后，菜单右侧到标题栏末尾合成一块拖拽区即可。
+            bar.child(centered_title)
+                .child(menu_group)
+                .child(drag_region("drag"))
+        };
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -225,7 +236,11 @@ impl ZeroViewApp {
             #[cfg(target_os = "windows")]
             let close_btn = close_btn.window_control_area(WindowControlArea::Close);
             #[cfg(not(target_os = "windows"))]
-            let close_btn = close_btn.on_click(cx.listener(|this, _, _, cx| this.request_quit(cx)));
+            let close_btn = close_btn.on_click(cx.listener(|this, _, window, cx| {
+                if this.should_allow_window_close(cx) {
+                    window.remove_window();
+                }
+            }));
 
             bar = bar.child(
                 div()
@@ -525,12 +540,13 @@ impl ZeroViewApp {
                         } else {
                             c.text_muted.gpui()
                         };
+                        let sb_key = shortcut_label(ShortcutHint::ToggleSidebar);
                         self.status_pill(
                             "sb-toggle",
                             if self.sidebar_open {
-                                "隐藏侧边栏 (Ctrl+Shift+L)"
+                                format!("隐藏侧边栏 ({sb_key})")
                             } else {
-                                "显示侧边栏 (Ctrl+Shift+L)"
+                                format!("显示侧边栏 ({sb_key})")
                             },
                             sidebar_toggle_icon(self.sidebar_open, icon_col),
                             self.sidebar_open,
@@ -546,12 +562,13 @@ impl ZeroViewApp {
                         } else {
                             c.text_muted.gpui()
                         };
+                        let src_key = shortcut_label(ShortcutHint::ToggleSourceMode);
                         self.status_pill(
                             "src-toggle",
                             if is_source {
-                                "切换为实时预览模式 (Ctrl+/)"
+                                format!("切换为实时预览模式 ({src_key})")
                             } else {
-                                "切换为源代码模式 (Ctrl+/)"
+                                format!("切换为源代码模式 ({src_key})")
                             },
                             ui_icon(UiIcon::SourceCode, 14.0, src_col),
                             is_source,
@@ -565,7 +582,10 @@ impl ZeroViewApp {
                         d.child(
                             self.status_pill(
                                 "focus-ind",
-                                "点击退出专注模式 (F8)",
+                                format!(
+                                    "点击退出专注模式 ({})",
+                                    shortcut_label(ShortcutHint::ToggleFocusMode)
+                                ),
                                 div()
                                     .flex()
                                     .flex_row()
@@ -583,7 +603,10 @@ impl ZeroViewApp {
                         d.child(
                             self.status_pill(
                                 "tw-ind",
-                                "点击退出打字机模式 (F9)",
+                                format!(
+                                    "点击退出打字机模式 ({})",
+                                    shortcut_label(ShortcutHint::ToggleTypewriterMode)
+                                ),
                                 div()
                                     .flex()
                                     .flex_row()
@@ -897,7 +920,10 @@ impl ZeroViewApp {
     ) -> impl IntoElement {
         let c = &self.theme.colors;
         let popover = self.active_popover.clone();
+        #[cfg(not(target_os = "macos"))]
         let is_top_menu = matches!(popover, Some(ActivePopover::TopMenu(_)));
+        #[cfg(target_os = "macos")]
+        let is_top_menu = false;
 
         div()
             .absolute()
@@ -929,6 +955,7 @@ impl ZeroViewApp {
                 )
             })
             .children(match popover {
+                #[cfg(not(target_os = "macos"))]
                 Some(ActivePopover::TopMenu(kind)) => Some(self.render_top_menu_popover(kind, cx)),
                 Some(ActivePopover::TreeContext {
                     target,
@@ -1494,6 +1521,7 @@ impl ZeroViewApp {
             .bg(self.theme.colors.border_subtle.gpui())
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn editor_menu_entry<A: Action + Clone>(
         &self,
         id: &'static str,
@@ -1598,6 +1626,7 @@ impl ZeroViewApp {
             )
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn render_top_menu_popover(&self, kind: TopMenuKind, cx: &Context<Self>) -> gpui::AnyElement {
         let idx = TopMenuKind::ALL
             .iter()
@@ -1633,7 +1662,7 @@ impl ZeroViewApp {
                         "tm-new-tab",
                         Some(UiIcon::FilePlus),
                         "新建标签页",
-                        "Ctrl+N",
+                        shortcut_label(ShortcutHint::NewTab),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1641,10 +1670,21 @@ impl ZeroViewApp {
                         },
                     ))
                     .child(self.menu_entry(
+                        "tm-new-win",
+                        Some(UiIcon::FilePlus),
+                        "新建窗口",
+                        shortcut_label(ShortcutHint::NewWindow),
+                        false,
+                        cx,
+                        |_, _, cx| {
+                            cx.defer(|cx| crate::open_main_window(Vec::new(), cx));
+                        },
+                    ))
+                    .child(self.menu_entry(
                         "tm-open-file",
                         Some(UiIcon::FileOpen),
                         "打开文件...",
-                        "Ctrl+O",
+                        shortcut_label(ShortcutHint::OpenFile),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1655,7 +1695,7 @@ impl ZeroViewApp {
                         "tm-open-dir",
                         Some(UiIcon::FolderOpen),
                         "打开文件夹...",
-                        "Ctrl+Shift+O",
+                        shortcut_label(ShortcutHint::OpenFolder),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1700,7 +1740,7 @@ impl ZeroViewApp {
                             "tm-rename-cur",
                             Some(UiIcon::Edit),
                             "重命名当前文档...",
-                            "F2",
+                            shortcut_label(ShortcutHint::RenameDocument),
                             false,
                             cx,
                             |this, w, cx| {
@@ -1715,7 +1755,7 @@ impl ZeroViewApp {
                         .child(self.menu_entry_styled(
                             "tm-delete-cur",
                             Some(UiIcon::Trash),
-                            "删除当前文档...",
+                            "移至回收站...",
                             "",
                             false,
                             true,
@@ -1735,7 +1775,7 @@ impl ZeroViewApp {
                         "tm-save",
                         Some(UiIcon::Save),
                         "保存",
-                        "Ctrl+S",
+                        shortcut_label(ShortcutHint::Save),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1746,7 +1786,7 @@ impl ZeroViewApp {
                         "tm-saveas",
                         Some(UiIcon::Save),
                         "另存为...",
-                        "Ctrl+Shift+S",
+                        shortcut_label(ShortcutHint::SaveAs),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1768,7 +1808,7 @@ impl ZeroViewApp {
                         "tm-close-tab",
                         Some(UiIcon::Close),
                         "关闭当前标签页",
-                        "Ctrl+W",
+                        shortcut_label(ShortcutHint::CloseTab),
                         false,
                         cx,
                         |this, w, cx| {
@@ -1849,7 +1889,7 @@ impl ZeroViewApp {
                         "tm-prefs",
                         Some(UiIcon::Settings),
                         "偏好设置...",
-                        "Ctrl+,",
+                        shortcut_label(ShortcutHint::Preferences),
                         false,
                         cx,
                         |this, _, cx| {
@@ -1861,7 +1901,7 @@ impl ZeroViewApp {
                         "tm-quit",
                         Some(UiIcon::Close),
                         "退出 ZeroView",
-                        "Ctrl+Q",
+                        shortcut_label(ShortcutHint::Quit),
                         false,
                         cx,
                         |this, _, cx| {
@@ -1871,26 +1911,61 @@ impl ZeroViewApp {
             }
             TopMenuKind::Edit => self
                 .popup_menu_box("tm-edit-box", 218.0)
-                .child(self.editor_menu_entry("tm-undo", None, "撤销", "Ctrl+Z", Undo, cx))
-                .child(self.editor_menu_entry("tm-redo", None, "重做", "Ctrl+Y", Redo, cx))
+                .child(self.editor_menu_entry(
+                    "tm-undo",
+                    None,
+                    "撤销",
+                    shortcut_label(ShortcutHint::Undo),
+                    Undo,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-redo",
+                    None,
+                    "重做",
+                    shortcut_label(ShortcutHint::Redo),
+                    Redo,
+                    cx,
+                ))
                 .child(self.menu_sep())
-                .child(self.editor_menu_entry("tm-cut", None, "剪切", "Ctrl+X", Cut, cx))
+                .child(self.editor_menu_entry(
+                    "tm-cut",
+                    None,
+                    "剪切",
+                    shortcut_label(ShortcutHint::Cut),
+                    Cut,
+                    cx,
+                ))
                 .child(self.editor_menu_entry(
                     "tm-copy",
                     Some(UiIcon::Copy),
                     "复制",
-                    "Ctrl+C",
+                    shortcut_label(ShortcutHint::Copy),
                     Copy,
                     cx,
                 ))
-                .child(self.editor_menu_entry("tm-paste", None, "粘贴", "Ctrl+V", Paste, cx))
-                .child(self.editor_menu_entry("tm-selall", None, "全选", "Ctrl+A", SelectAll, cx))
+                .child(self.editor_menu_entry(
+                    "tm-paste",
+                    None,
+                    "粘贴",
+                    shortcut_label(ShortcutHint::Paste),
+                    Paste,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-selall",
+                    None,
+                    "全选",
+                    shortcut_label(ShortcutHint::SelectAll),
+                    SelectAll,
+                    cx,
+                ))
                 .child(self.menu_sep())
                 .child(self.menu_entry(
                     "tm-find",
                     Some(UiIcon::Search),
                     "查找...",
-                    "Ctrl+F",
+                    shortcut_label(ShortcutHint::Find),
                     false,
                     cx,
                     |this, w, cx| {
@@ -1901,7 +1976,7 @@ impl ZeroViewApp {
                     "tm-replace",
                     Some(UiIcon::Search),
                     "替换...",
-                    "Ctrl+H",
+                    shortcut_label(ShortcutHint::Replace),
                     false,
                     cx,
                     |this, w, cx| {
@@ -1912,7 +1987,7 @@ impl ZeroViewApp {
                     "tm-qo",
                     Some(UiIcon::FileOpen),
                     "快速打开...",
-                    "Ctrl+P",
+                    shortcut_label(ShortcutHint::QuickOpen),
                     false,
                     cx,
                     |this, w, cx| {
@@ -1921,17 +1996,68 @@ impl ZeroViewApp {
                 )),
             TopMenuKind::Paragraph => self
                 .popup_menu_box("tm-para-box", 224.0)
-                .child(self.editor_menu_entry("tm-h1", None, "一级标题", "Ctrl+1", Heading1, cx))
-                .child(self.editor_menu_entry("tm-h2", None, "二级标题", "Ctrl+2", Heading2, cx))
-                .child(self.editor_menu_entry("tm-h3", None, "三级标题", "Ctrl+3", Heading3, cx))
-                .child(self.editor_menu_entry("tm-h4", None, "四级标题", "Ctrl+4", Heading4, cx))
-                .child(self.editor_menu_entry("tm-p", None, "正文段落", "Ctrl+0", Paragraph, cx))
+                .child(self.editor_menu_entry(
+                    "tm-h1",
+                    None,
+                    "一级标题",
+                    shortcut_label(ShortcutHint::Heading1),
+                    Heading1,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-h2",
+                    None,
+                    "二级标题",
+                    shortcut_label(ShortcutHint::Heading2),
+                    Heading2,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-h3",
+                    None,
+                    "三级标题",
+                    shortcut_label(ShortcutHint::Heading3),
+                    Heading3,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-h4",
+                    None,
+                    "四级标题",
+                    shortcut_label(ShortcutHint::Heading4),
+                    Heading4,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-h5",
+                    None,
+                    "五级标题",
+                    shortcut_label(ShortcutHint::Heading5),
+                    Heading5,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-h6",
+                    None,
+                    "六级标题",
+                    shortcut_label(ShortcutHint::Heading6),
+                    Heading6,
+                    cx,
+                ))
+                .child(self.editor_menu_entry(
+                    "tm-p",
+                    None,
+                    "正文段落",
+                    shortcut_label(ShortcutHint::Paragraph),
+                    Paragraph,
+                    cx,
+                ))
                 .child(self.menu_sep())
                 .child(self.editor_menu_entry(
                     "tm-quote",
                     None,
                     "引用块",
-                    "Ctrl+Shift+Q",
+                    shortcut_label(ShortcutHint::Blockquote),
                     ToggleBlockquote,
                     cx,
                 ))
@@ -1939,7 +2065,7 @@ impl ZeroViewApp {
                     "tm-ul",
                     None,
                     "无序列表",
-                    "Ctrl+Shift+]",
+                    shortcut_label(ShortcutHint::BulletList),
                     ToggleBulletList,
                     cx,
                 ))
@@ -1947,7 +2073,7 @@ impl ZeroViewApp {
                     "tm-ol",
                     None,
                     "有序列表",
-                    "Ctrl+Shift+[",
+                    shortcut_label(ShortcutHint::OrderedList),
                     ToggleOrderedList,
                     cx,
                 ))
@@ -1955,7 +2081,7 @@ impl ZeroViewApp {
                     "tm-task",
                     Some(UiIcon::Check),
                     "任务列表",
-                    "Ctrl+Shift+X",
+                    shortcut_label(ShortcutHint::TaskList),
                     ToggleTaskList,
                     cx,
                 ))
@@ -1964,7 +2090,7 @@ impl ZeroViewApp {
                     "tm-codeblk",
                     Some(UiIcon::SourceCode),
                     "代码块",
-                    "Ctrl+Shift+K",
+                    shortcut_label(ShortcutHint::CodeBlock),
                     InsertCodeBlock,
                     cx,
                 ))
@@ -1972,7 +2098,7 @@ impl ZeroViewApp {
                     "tm-mathblk",
                     None,
                     "数学公式块",
-                    "Ctrl+Shift+M",
+                    shortcut_label(ShortcutHint::MathBlock),
                     InsertMathBlock,
                     cx,
                 ))
@@ -1980,19 +2106,26 @@ impl ZeroViewApp {
                     "tm-table",
                     None,
                     "插入表格",
-                    "Ctrl+T",
+                    shortcut_label(ShortcutHint::InsertTable),
                     InsertTable,
                     cx,
                 ))
                 .child(self.editor_menu_entry("tm-hr", None, "分割线", "", InsertHr, cx)),
             TopMenuKind::Format => self
                 .popup_menu_box("tm-fmt-box", 218.0)
-                .child(self.editor_menu_entry("tm-bold", None, "加粗", "Ctrl+B", FormatBold, cx))
+                .child(self.editor_menu_entry(
+                    "tm-bold",
+                    None,
+                    "加粗",
+                    shortcut_label(ShortcutHint::Bold),
+                    FormatBold,
+                    cx,
+                ))
                 .child(self.editor_menu_entry(
                     "tm-italic",
                     None,
                     "斜体",
-                    "Ctrl+I",
+                    shortcut_label(ShortcutHint::Italic),
                     FormatItalic,
                     cx,
                 ))
@@ -2000,7 +2133,7 @@ impl ZeroViewApp {
                     "tm-code",
                     Some(UiIcon::SourceCode),
                     "行内代码",
-                    "Ctrl+`",
+                    shortcut_label(ShortcutHint::InlineCode),
                     FormatInlineCode,
                     cx,
                 ))
@@ -2008,7 +2141,7 @@ impl ZeroViewApp {
                     "tm-strike",
                     None,
                     "删除线",
-                    "Alt+Shift+5",
+                    shortcut_label(ShortcutHint::Strikethrough),
                     FormatStrikethrough,
                     cx,
                 ))
@@ -2016,7 +2149,7 @@ impl ZeroViewApp {
                     "tm-hl",
                     None,
                     "高亮",
-                    "Ctrl+Shift+H",
+                    shortcut_label(ShortcutHint::Highlight),
                     FormatHighlight,
                     cx,
                 ))
@@ -2025,7 +2158,7 @@ impl ZeroViewApp {
                     "tm-link",
                     None,
                     "插入超链接",
-                    "Ctrl+K",
+                    shortcut_label(ShortcutHint::InsertLink),
                     InsertLink,
                     cx,
                 )),
@@ -2039,7 +2172,7 @@ impl ZeroViewApp {
                         UiIcon::SidebarOpen
                     }),
                     "侧栏 (文件/大纲)",
-                    "Ctrl+Shift+L",
+                    shortcut_label(ShortcutHint::ToggleSidebar),
                     self.sidebar_open,
                     cx,
                     |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
@@ -2084,7 +2217,7 @@ impl ZeroViewApp {
                     "tm-src",
                     Some(UiIcon::SourceCode),
                     "源代码模式",
-                    "Ctrl+/",
+                    shortcut_label(ShortcutHint::ToggleSourceMode),
                     is_source,
                     cx,
                     |this, w, cx| this.toggle_source_mode(&ToggleSourceMode, w, cx),
@@ -2093,7 +2226,7 @@ impl ZeroViewApp {
                     "tm-focus",
                     Some(UiIcon::Focus),
                     "专注模式",
-                    "F8",
+                    shortcut_label(ShortcutHint::ToggleFocusMode),
                     self.config.focus_mode,
                     cx,
                     |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
@@ -2102,7 +2235,7 @@ impl ZeroViewApp {
                     "tm-tw",
                     Some(UiIcon::Typewriter),
                     "打字机模式",
-                    "F9",
+                    shortcut_label(ShortcutHint::ToggleTypewriterMode),
                     self.config.typewriter_mode,
                     cx,
                     |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
@@ -2112,7 +2245,7 @@ impl ZeroViewApp {
                     "tm-zoomin",
                     Some(UiIcon::Plus),
                     "放大视图",
-                    "Ctrl+=",
+                    shortcut_label(ShortcutHint::ZoomIn),
                     false,
                     cx,
                     |this, w, cx| {
@@ -2123,7 +2256,7 @@ impl ZeroViewApp {
                     "tm-zoomout",
                     Some(UiIcon::Minus),
                     "缩小视图",
-                    "Ctrl+-",
+                    shortcut_label(ShortcutHint::ZoomOut),
                     false,
                     cx,
                     |this, w, cx| {
@@ -2134,7 +2267,7 @@ impl ZeroViewApp {
                     "tm-zoomreset",
                     None,
                     "实际大小",
-                    "Ctrl+Shift+0",
+                    shortcut_label(ShortcutHint::ZoomReset),
                     false,
                     cx,
                     |this, w, cx| {
@@ -2450,7 +2583,11 @@ impl ZeroViewApp {
                     } else {
                         "重命名文档..."
                     },
-                    if is_dir { "" } else { "F2" },
+                    if is_dir {
+                        ""
+                    } else {
+                        shortcut_label(ShortcutHint::RenameDocument)
+                    },
                     false,
                     cx,
                     move |this, w, cx| this.start_rename_entry(t_ren.clone(), is_dir, w, cx),
@@ -2874,20 +3011,8 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let is_quit = matches!(confirm.scope, CloseScope::Quit);
-        let action_label = if is_quit { "退出" } else { "关闭" };
         let count = confirm.titles.len();
-        let subtitle = if is_quit {
-            if count > 1 {
-                format!("退出前有 {count} 个文档尚未保存，选择“不保存”将丢失这些修改。")
-            } else {
-                "退出前该文档尚未保存，选择“不保存”将丢失修改。".to_string()
-            }
-        } else if count > 1 {
-            format!("关闭前有 {count} 个文档尚未保存，选择“不保存”将丢失这些修改。")
-        } else {
-            "关闭前该文档尚未保存，选择“不保存”将丢失修改。".to_string()
-        };
+        let (action_label, subtitle) = close_confirm_copy(&confirm.scope, count);
         let names: Vec<String> = confirm.titles.iter().take(4).cloned().collect();
         let rest = count.saturating_sub(names.len());
 
@@ -3088,15 +3213,49 @@ impl ZeroViewApp {
 
     fn render_about_modal(&self, cx: &Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let shortcuts = [
-            ("Ctrl+N / Ctrl+O", "新建标签页 / 打开文件"),
-            ("Ctrl+Shift+O / Ctrl+P", "打开文件夹 / 快速打开"),
-            ("Ctrl+S / F2", "保存文档 / 重命名当前文档"),
-            ("Ctrl+F / Ctrl+H", "查找 / 查找与替换"),
-            ("Ctrl+/ / F8 / F9", "源码模式 / 专注模式 / 打字机"),
-            ("Ctrl+1..6 / Ctrl+0", "标题层级 / 正文段落"),
-            ("Ctrl+Shift+L / Ctrl+,", "切换侧边栏 / 偏好设置"),
-        ];
+        let groups = about_shortcut_groups_for_platform(cfg!(target_os = "macos"));
+        let mut iter = groups.into_iter();
+        let g_file = iter.next().unwrap();
+        let g_edit = iter.next().unwrap();
+        let g_para = iter.next().unwrap();
+        let g_view = iter.next().unwrap();
+
+        let render_group = |(title, items): (&'static str, Vec<(&'static str, String)>)| {
+            div()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(c.editor_bg.gpui())
+                .border_1()
+                .border_color(c.border_subtle.gpui())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.accent.gpui())
+                        .child(title),
+                )
+                .children(items.into_iter().map(|(desc, keys)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().text_color(c.text_secondary.gpui()).child(desc))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_primary.gpui())
+                                .flex_shrink_0()
+                                .child(keys),
+                        )
+                }))
+        };
 
         div()
             .id("about-modal")
@@ -3120,7 +3279,8 @@ impl ZeroViewApp {
             )
             .child(
                 div()
-                    .w(px(440.0))
+                    .w(px(680.0))
+                    .max_w(px(740.0))
                     .p_5()
                     .rounded(px(8.0))
                     .bg(c.popup_bg.gpui())
@@ -3167,29 +3327,33 @@ impl ZeroViewApp {
                     )
                     .child(
                         div()
-                            .p_2p5()
-                            .rounded(px(6.0))
-                            .bg(c.editor_bg.gpui())
-                            .border_1()
-                            .border_color(c.border_subtle.gpui())
+                            .id("about-shortcuts-scroll")
+                            .max_h(px(480.0))
+                            .overflow_y_scroll()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .text_xs()
-                            .children(shortcuts.into_iter().map(|(keys, desc)| {
+                            .flex_row()
+                            .items_start()
+                            .gap_3()
+                            .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(div().text_color(c.text_secondary.gpui()).child(desc))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c.text_primary.gpui())
-                                            .child(keys),
-                                    )
-                            })),
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .child(render_group(g_file))
+                                    .child(render_group(g_view)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .child(render_group(g_edit))
+                                    .child(render_group(g_para)),
+                            ),
                     ),
             )
     }
@@ -3197,7 +3361,7 @@ impl ZeroViewApp {
     fn status_pill(
         &self,
         id: &'static str,
-        tooltip: &'static str,
+        tooltip: impl Into<gpui::SharedString>,
         content: impl IntoElement,
         active: bool,
         cx: &Context<Self>,
@@ -3693,6 +3857,163 @@ fn delete_confirm_copy_for_platform(
     }
 }
 
+/// 生成关闭/退出未保存文档确认弹窗的动作文案与副标题。
+fn close_confirm_copy(scope: &CloseScope, count: usize) -> (&'static str, String) {
+    let is_quit = matches!(scope, CloseScope::Quit);
+    let action_label = if is_quit { "退出" } else { "关闭" };
+    let subtitle = if count > 1 {
+        format!("{action_label}前有 {count} 个文档尚未保存，选择“不保存”将丢失这些修改。")
+    } else {
+        format!("{action_label}前该文档尚未保存，选择“不保存”将丢失修改。")
+    };
+    (action_label, subtitle)
+}
+
+/// 按「文件与窗口」「编辑与导航」「段落与格式」「视图与模式」四组生成当前平台的快捷键参考列表。
+fn about_shortcut_groups_for_platform(
+    is_macos: bool,
+) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    let k = |hint: ShortcutHint| shortcut_label_for_platform(hint, is_macos);
+    let pair = |a: ShortcutHint, b: ShortcutHint| {
+        [k(a), k(b)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let triple = |a: ShortcutHint, b: ShortcutHint, c: ShortcutHint| {
+        [k(a), k(b), k(c)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+
+    let mut groups = vec![
+        (
+            "文件与窗口",
+            vec![
+                ("新建标签页", k(ShortcutHint::NewTab).to_string()),
+                ("新建窗口", k(ShortcutHint::NewWindow).to_string()),
+                (
+                    "打开文件 / 文件夹",
+                    pair(ShortcutHint::OpenFile, ShortcutHint::OpenFolder),
+                ),
+                (
+                    "保存 / 另存为",
+                    pair(ShortcutHint::Save, ShortcutHint::SaveAs),
+                ),
+                ("关闭标签页", k(ShortcutHint::CloseTab).to_string()),
+                (
+                    "重命名当前文档",
+                    k(ShortcutHint::RenameDocument).to_string(),
+                ),
+                ("偏好设置", k(ShortcutHint::Preferences).to_string()),
+                ("最小化窗口", k(ShortcutHint::MinimizeWindow).to_string()),
+                (
+                    "隐藏应用 / 其他",
+                    pair(ShortcutHint::HideApp, ShortcutHint::HideOthers),
+                ),
+                ("退出 ZeroView", k(ShortcutHint::Quit).to_string()),
+            ],
+        ),
+        (
+            "编辑与导航",
+            vec![
+                ("撤销 / 重做", pair(ShortcutHint::Undo, ShortcutHint::Redo)),
+                (
+                    "剪切 / 复制 / 粘贴",
+                    triple(ShortcutHint::Cut, ShortcutHint::Copy, ShortcutHint::Paste),
+                ),
+                ("全选", k(ShortcutHint::SelectAll).to_string()),
+                (
+                    "查找 / 查找与替换",
+                    pair(ShortcutHint::Find, ShortcutHint::Replace),
+                ),
+                ("快速打开", k(ShortcutHint::QuickOpen).to_string()),
+                (
+                    "行首 / 行尾",
+                    pair(ShortcutHint::LineStart, ShortcutHint::LineEnd),
+                ),
+                (
+                    "按词左移 / 右移",
+                    pair(ShortcutHint::WordLeft, ShortcutHint::WordRight),
+                ),
+                (
+                    "文档开头 / 末尾",
+                    pair(ShortcutHint::DocumentStart, ShortcutHint::DocumentEnd),
+                ),
+                (
+                    "向上 / 向下翻页",
+                    pair(ShortcutHint::PageUp, ShortcutHint::PageDown),
+                ),
+                ("向左删词", k(ShortcutHint::DeleteWordBackward).to_string()),
+                ("删至行首", k(ShortcutHint::DeleteToLineStart).to_string()),
+            ],
+        ),
+        (
+            "段落与格式",
+            vec![
+                (
+                    "标题层级 / 正文",
+                    pair(ShortcutHint::HeadingRange, ShortcutHint::Paragraph),
+                ),
+                ("引用块", k(ShortcutHint::Blockquote).to_string()),
+                (
+                    "无序 / 有序列表",
+                    pair(ShortcutHint::BulletList, ShortcutHint::OrderedList),
+                ),
+                ("任务列表", k(ShortcutHint::TaskList).to_string()),
+                (
+                    "代码块 / 公式块",
+                    pair(ShortcutHint::CodeBlock, ShortcutHint::MathBlock),
+                ),
+                (
+                    "插入表格 / 超链接",
+                    pair(ShortcutHint::InsertTable, ShortcutHint::InsertLink),
+                ),
+                (
+                    "加粗 / 斜体",
+                    pair(ShortcutHint::Bold, ShortcutHint::Italic),
+                ),
+                ("行内代码", k(ShortcutHint::InlineCode).to_string()),
+                (
+                    "删除线 / 高亮",
+                    pair(ShortcutHint::Strikethrough, ShortcutHint::Highlight),
+                ),
+            ],
+        ),
+        (
+            "视图与模式",
+            vec![
+                (
+                    "显示 / 隐藏侧边栏",
+                    k(ShortcutHint::ToggleSidebar).to_string(),
+                ),
+                (
+                    "源代码模式切换",
+                    k(ShortcutHint::ToggleSourceMode).to_string(),
+                ),
+                ("专注模式", k(ShortcutHint::ToggleFocusMode).to_string()),
+                (
+                    "打字机模式",
+                    k(ShortcutHint::ToggleTypewriterMode).to_string(),
+                ),
+                (
+                    "放大 / 缩小视图",
+                    pair(ShortcutHint::ZoomIn, ShortcutHint::ZoomOut),
+                ),
+                ("实际大小", k(ShortcutHint::ZoomReset).to_string()),
+            ],
+        ),
+    ];
+
+    for (_, items) in &mut groups {
+        items.retain(|(_, key)| !key.is_empty());
+    }
+    groups
+}
+
 /// 生成标签页悬停提示文本：有磁盘路径时显示路径，外部删除或移动后追加警示说明。
 fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> String {
     path.map(|p| {
@@ -3708,9 +4029,10 @@ fn format_tab_tooltip(path: Option<&std::path::Path>, disk_missing: bool) -> Str
 #[cfg(test)]
 mod tests {
     use super::{
-        delete_confirm_copy_for_platform, format_tab_tooltip, should_show_conflict_banner,
+        about_shortcut_groups_for_platform, close_confirm_copy, delete_confirm_copy_for_platform,
+        format_tab_tooltip, should_show_conflict_banner,
     };
-    use crate::app_state::{DeleteConfirm, DeleteConfirmMode};
+    use crate::app_state::{CloseScope, DeleteConfirm, DeleteConfirmMode};
     use std::path::{Path, PathBuf};
     use zeroview_core::{
         CoalesceKind, DiskProbeResult, DiskStamp, Document, parse_disk_snapshot_bytes,
@@ -3821,5 +4143,50 @@ mod tests {
         assert!(sub_fb.contains("无法撤销"));
         assert_eq!(btn_fb, "确认永久删除");
         assert!(perm_fb);
+    }
+
+    #[test]
+    fn about_shortcut_groups_cover_four_sections_and_adapt_to_platform() {
+        let mac_groups = about_shortcut_groups_for_platform(true);
+        let win_groups = about_shortcut_groups_for_platform(false);
+
+        let mac_titles: Vec<&str> = mac_groups.iter().map(|(t, _)| *t).collect();
+        let win_titles: Vec<&str> = win_groups.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            mac_titles,
+            vec!["文件与窗口", "编辑与导航", "段落与格式", "视图与模式"]
+        );
+        assert_eq!(win_titles, mac_titles);
+
+        let mac_keys: Vec<&str> = mac_groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(_, k)| k.as_str()))
+            .collect();
+        assert!(!mac_keys.iter().any(|k| k.contains("Ctrl+")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘⌥F")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘⇧`")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘M")));
+        assert!(mac_keys.iter().any(|k| k.contains("⌘⌫")));
+
+        let win_keys: Vec<&str> = win_groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(_, k)| k.as_str()))
+            .collect();
+        assert!(!win_keys.iter().any(|k| k.contains('⌘')));
+        assert!(win_keys.iter().any(|k| k.contains("Ctrl+H")));
+        assert!(win_keys.iter().any(|k| k.contains("Ctrl+`")));
+        assert!(win_keys.iter().any(|k| k.contains("Ctrl+Y")));
+        assert!(!win_groups[0].1.iter().any(|(d, _)| *d == "最小化窗口"));
+    }
+
+    #[test]
+    fn close_confirm_copy_distinguishes_window_and_quit_scopes() {
+        let (lbl_win, sub_win) = close_confirm_copy(&CloseScope::Window, 1);
+        assert_eq!(lbl_win, "关闭");
+        assert!(sub_win.starts_with("关闭前"));
+
+        let (lbl_quit, sub_quit) = close_confirm_copy(&CloseScope::Quit, 2);
+        assert_eq!(lbl_quit, "退出");
+        assert!(sub_quit.starts_with("退出前有 2 个文档"));
     }
 }
