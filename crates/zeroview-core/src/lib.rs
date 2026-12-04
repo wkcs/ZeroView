@@ -1231,12 +1231,29 @@ mod tests {
         assert!(doc.external_conflict);
         assert!(!doc.conflict_banner_dismissed);
 
+        // 冲突态下撤销回原保存点，dirty 与 external_conflict 必须仍保持 true
+        doc.conflict_banner_dismissed = true;
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "base\n");
+        assert!(doc.external_conflict);
+        assert!(doc.dirty, "冲突态下撤销回原基线也不得误清 dirty");
+
+        // 存在本地未保存修改且已收起提示条时，二次外部改写再次触发 Conflict 应重新展开提示条
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("local2\n");
+        assert!(doc.conflict_banner_dismissed);
+        std::fs::write(&path, "external_v2\r\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.external_conflict);
+        assert!(!doc.conflict_banner_dismissed);
+
         // 强制重载磁盘版本后，清除冲突标记、恢复磁盘内容并同步新换行格式
         let (stamp, snap) = load_full_disk_snapshot(&path).unwrap();
         doc.force_replace_with_disk_snapshot(stamp, snap);
         assert!(!doc.external_conflict);
+        assert!(!doc.conflict_banner_dismissed);
         assert!(!doc.dirty);
-        assert_eq!(doc.buffer.text(), "external\n");
+        assert_eq!(doc.buffer.text(), "external_v2\n");
         assert_eq!(doc.file_format.line_ending, LineEnding::Crlf);
 
         // 再次制造冲突并通过手动保存清除冲突
@@ -1248,6 +1265,72 @@ mod tests {
         doc.save().unwrap();
         assert!(!doc.external_conflict);
         assert!(!doc.dirty);
+
+        // 再次制造冲突并通过异步写盘 finish_async_save 清除冲突标记
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("async_mine\n");
+        std::fs::write(&path, "external3\r\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.external_conflict);
+        doc.conflict_banner_dismissed = true;
+        let payload = doc.prepare_async_save().unwrap();
+        let async_stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format).unwrap();
+        doc.finish_async_save(
+            payload.revision,
+            payload.saved_len,
+            payload.saved_hash,
+            Some(async_stamp),
+        );
+        assert!(!doc.external_conflict);
+        assert!(!doc.conflict_banner_dismissed);
+        assert!(!doc.dirty);
+
+        // 冲突态异步写盘期间产生并发新编辑：finish_async_save 应清除旧冲突标记但保留 dirty
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.insert_text("inflight_base\n");
+        std::fs::write(&path, "external4\r\n").unwrap();
+        assert_eq!(doc.reload_if_changed(), ReloadOutcome::Conflict);
+        assert!(doc.external_conflict);
+        let payload2 = doc.prepare_async_save().unwrap();
+        doc.insert_text("inflight_extra\n");
+        let async_stamp2 =
+            save_rope_to_disk(&payload2.path, &payload2.rope, payload2.file_format).unwrap();
+        doc.finish_async_save(
+            payload2.revision,
+            payload2.saved_len,
+            payload2.saved_hash,
+            Some(async_stamp2),
+        );
+        assert!(!doc.external_conflict);
+        assert!(!doc.conflict_banner_dismissed);
+        assert!(doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_handles_long_multibyte_filename_without_nametoolong() {
+        let dir = std::env::temp_dir().join(format!("zeroview-longname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 覆盖接近 255 字符/字节上限的超长 ASCII 文件名（拼接临时后缀后将超出 255）及多字节中文文件名
+        for long_name in [
+            format!("{}.md", "a".repeat(240)),
+            format!("{}.md", "长".repeat(78)),
+        ] {
+            let path = dir.join(&long_name);
+            let rope = ropey::Rope::from_str("# 长文件名测试\n");
+            save_rope_to_disk(&path, &rope, FileFormat::default()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "# 长文件名测试\n");
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".zvtmp."))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

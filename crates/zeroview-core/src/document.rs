@@ -447,12 +447,24 @@ pub fn save_rope_to_disk(
 
     let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
     let seq = TMP_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let raw_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("doc");
+    // 按 UTF-8 字符边界截断原始文件名前缀（最多保留 64 字节），避免超长文件名拼接后缀触发 ENAMETOOLONG。
+    let safe_prefix = if raw_name.is_empty() {
+        "doc"
+    } else if raw_name.len() > 64 {
+        let mut end = 64;
+        while end > 0 && !raw_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 { "doc" } else { &raw_name[..end] }
+    } else {
+        raw_name
+    };
     let tmp_name = format!(
-        ".{}.zvtmp.{}.{}.{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("doc"),
+        ".{safe_prefix}.zvtmp.{}.{}.{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -912,14 +924,14 @@ impl Document {
     /// 内容变化后刷新未保存标记。
     /// 长度先回到保存点的长度时再比对哈希，能识别「全部改回原样」的情形
     /// （逐字删回、撤销/重做回到保存点都不再算未保存）。
-    /// 若磁盘文件当前缺失，则总体 `dirty` 仍保持为 true。
+    /// 若磁盘文件当前缺失或存在外部冲突，则总体 `dirty` 仍保持为 true。
     fn mark_modified(&mut self) {
         self.edit_revision = self.edit_revision.wrapping_add(1);
         let reverted = self.saved_len == self.buffer.len_bytes()
             && self.saved_len <= DIRTY_CHECK_MAX_BYTES
             && content_hash(&self.buffer) == self.saved_hash;
         self.local_dirty = !reverted;
-        self.dirty = self.local_dirty || self.disk_missing;
+        self.dirty = self.local_dirty || self.disk_missing || self.external_conflict;
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
@@ -1282,7 +1294,7 @@ impl Document {
                     self.selection_reversed = self.selection.head < self.selection.anchor;
                     if let Some((saved_local, saved_dirty)) = self.composition_saved_dirty.take() {
                         self.local_dirty = saved_local;
-                        self.dirty = saved_dirty;
+                        self.dirty = saved_dirty || self.disk_missing || self.external_conflict;
                     }
                     match region {
                         Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
@@ -1357,7 +1369,7 @@ impl Document {
         if committed == session.original_text {
             if let Some((ld, d)) = saved_dirty {
                 self.local_dirty = ld;
-                self.dirty = d;
+                self.dirty = d || self.disk_missing || self.external_conflict;
             }
             match region {
                 Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
