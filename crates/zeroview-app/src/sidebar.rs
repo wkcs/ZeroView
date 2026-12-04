@@ -1,13 +1,143 @@
 use crate::actions::{ShortcutHint, ToggleSidebar, shortcut_label};
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
 use crate::icons::{UiIcon, sidebar_collapse_icon, ui_icon};
+use crate::panels::build_highlighted_styled_text;
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, Stateful, Window, div, prelude::*, px, uniform_list,
 };
-use zeroview_workspace::{SidebarTab, can_move_entry};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use zeroview_core::{FindOptions, OutlineItem, filter_outline_indices};
+use zeroview_workspace::{SidebarTab, WorkspaceSearchOutcome, can_move_entry};
+
+/// 侧边栏大纲树在未过滤状态下的可视行索引条目。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleOutlineRow {
+    pub outline_index: usize,
+    pub is_collapsed: bool,
+    pub show_toggle: bool,
+}
+
+/// 侧边栏「搜索」页签虚拟列表的轻量行描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalSearchRow {
+    FileHeader { file_ix: usize, collapsed: bool },
+    MatchLine { file_ix: usize, hit_ix: usize },
+}
+
+/// 根据折叠集合构建未过滤大纲的可视行列表。
+pub(crate) fn build_visible_outline_rows(
+    outline: &[OutlineItem],
+    collapsed: &HashSet<usize>,
+) -> Vec<VisibleOutlineRow> {
+    let mut rows = Vec::with_capacity(outline.len());
+    let mut stack: Vec<(u8, bool)> = Vec::with_capacity(8);
+    for (ix, item) in outline.iter().enumerate() {
+        while stack.last().is_some_and(|(lvl, _)| *lvl >= item.level) {
+            stack.pop();
+        }
+        let hidden = stack.iter().any(|(_, is_collapsed)| *is_collapsed);
+        let is_collapsed = collapsed.contains(&item.byte_offset);
+        if !hidden {
+            let show_toggle = outline
+                .get(ix + 1)
+                .is_some_and(|next| next.level > item.level);
+            rows.push(VisibleOutlineRow {
+                outline_index: ix,
+                is_collapsed,
+                show_toggle,
+            });
+        }
+        stack.push((item.level, is_collapsed));
+    }
+    rows
+}
+
+/// 在当前展开的大纲可视行中查找指定原始标题下标对应的行号。
+pub(crate) fn visible_outline_row_for_index(
+    rows: &[VisibleOutlineRow],
+    target_idx: usize,
+) -> Option<usize> {
+    rows.iter().position(|r| r.outline_index == target_idx)
+}
+
+/// 将工作区全文检索结果按文件折叠状态扁平化为虚拟列表行描述。
+pub(crate) fn flatten_global_search_rows(
+    outcome: &WorkspaceSearchOutcome,
+    collapsed: &HashSet<PathBuf>,
+) -> Vec<GlobalSearchRow> {
+    let mut rows = Vec::with_capacity(outcome.files.len() + outcome.total_matches);
+    for (file_ix, file_res) in outcome.files.iter().enumerate() {
+        let is_collapsed = collapsed.contains(&file_res.path);
+        rows.push(GlobalSearchRow::FileHeader {
+            file_ix,
+            collapsed: is_collapsed,
+        });
+        if !is_collapsed {
+            for hit_ix in 0..file_res.matches.len() {
+                rows.push(GlobalSearchRow::MatchLine { file_ix, hit_ix });
+            }
+        }
+    }
+    rows
+}
+
+/// 将预览文本中的 UTF-8 字节高亮区间转换为字符下标集合，供 `build_highlighted_styled_text` 复用。
+pub(crate) fn char_indices_for_byte_range(text: &str, byte_range: Range<usize>) -> Vec<usize> {
+    let start = byte_range.start.min(text.len());
+    let end = byte_range.end.min(text.len());
+    if start >= end || text.is_empty() {
+        return Vec::new();
+    }
+    text.char_indices()
+        .enumerate()
+        .filter_map(|(char_ix, (byte_ix, ch))| {
+            let char_end = byte_ix + ch.len_utf8();
+            (char_end > start && byte_ix < end).then_some(char_ix)
+        })
+        .collect()
+}
+
+/// 格式化全局搜索状态摘要文案（含截断与超大文件跳过提示）。
+pub(crate) fn format_global_search_status(outcome: &WorkspaceSearchOutcome) -> String {
+    let base = if outcome.files.is_empty() {
+        format!("已扫描 {} 个文件，未找到匹配结果", outcome.scanned_files)
+    } else {
+        format!(
+            "{} 个文件 · {} 处命中",
+            outcome.files.len(),
+            outcome.total_matches
+        )
+    };
+    match (outcome.truncated, outcome.skipped_large_files > 0) {
+        (true, true) => format!(
+            "{base}（结果已达上限截断，已跳过 {} 个超大文件）",
+            outcome.skipped_large_files
+        ),
+        (true, false) => format!("{base}（结果已达上限截断）"),
+        (false, true) => format!("{base}（已跳过 {} 个超大文件）", outcome.skipped_large_files),
+        (false, false) => base,
+    }
+}
+
+/// 将相对路径拆分为 `(文件名, 可选父级目录)`。
+fn split_rel_path_name_and_dir(rel_path: &str) -> (&str, Option<&str>) {
+    let p = Path::new(rel_path);
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rel_path);
+    let dir = p
+        .parent()
+        .and_then(|d| d.to_str())
+        .filter(|s| !s.is_empty());
+    (name, dir)
+}
 
 /// 侧边栏文件树虚拟列表的轻量行描述，避免对未上屏节点构造 GPUI 元素或克隆路径。
 #[derive(Clone, Copy)]
@@ -75,8 +205,14 @@ impl ZeroViewApp {
         } else {
             c.text_muted.gpui()
         };
+        let search_active = self.config.sidebar_tab == SidebarTab::Search;
+        let search_fg = if search_active {
+            c.text_primary.gpui()
+        } else {
+            c.text_muted.gpui()
+        };
 
-        // Typora-style 50/50 Files & Outline tab bar with clean underline
+        // 三等分顶栏页签：文件 / 大纲 / 搜索 + 右侧收起按钮
         let header = div()
             .w_full()
             .h(ui_scale::metric(36.0))
@@ -89,6 +225,8 @@ impl ZeroViewApp {
                 div()
                     .id("sb-tab-files")
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .flex()
                     .flex_row()
@@ -120,6 +258,8 @@ impl ZeroViewApp {
                 div()
                     .id("sb-tab-outline")
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .flex()
                     .flex_row()
@@ -143,6 +283,45 @@ impl ZeroViewApp {
                         this.config.sidebar_tab = SidebarTab::Outline;
                         this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
+                        this.scroll_outline_to_active(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("sb-tab-search")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if search_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(search_active, |d| {
+                        d.border_b_2().border_color(c.text_primary.gpui())
+                    })
+                    .text_color(search_fg)
+                    .child(ui_icon(UiIcon::Search, 12.5, search_fg))
+                    .child("搜索")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.config.sidebar_tab = SidebarTab::Search;
+                        this.schedule_config_save(cx);
+                        this.sync_watcher_targets(cx);
+                        this.global_search_input
+                            .update(cx, |inp, cx| inp.select_all_text(cx));
+                        window.focus(&this.global_search_input.read(cx).focus_handle);
+                        if !this.global_search_input.read(cx).text().is_empty() {
+                            this.trigger_global_search(true, cx);
+                        }
                         cx.notify();
                     })),
             )
@@ -908,196 +1087,8 @@ impl ZeroViewApp {
                         .into_any_element()
                 }
             }
-            SidebarTab::Outline => {
-                // 仅在“大纲”页签激活时读取大纲与折叠集合，并只构建轻量行索引供 uniform_list 按需渲染。
-                let (rows, active_outline_idx) = if let Some(ed_handle) = self.active_editor() {
-                    let ed = ed_handle.read(cx);
-                    let outline = &ed.doc.outline;
-                    let mut rows: Vec<(usize, bool, bool)> = Vec::with_capacity(outline.len());
-                    let mut stack: Vec<(u8, bool)> = Vec::with_capacity(8);
-                    for (ix, item) in outline.iter().enumerate() {
-                        while stack.last().is_some_and(|(lvl, _)| *lvl >= item.level) {
-                            stack.pop();
-                        }
-                        let hidden = stack.iter().any(|(_, collapsed)| *collapsed);
-                        let is_collapsed = ed.doc.outline_collapsed.contains(&item.byte_offset);
-                        if !hidden {
-                            let show_toggle = outline
-                                .get(ix + 1)
-                                .is_some_and(|next| next.level > item.level);
-                            rows.push((ix, is_collapsed, show_toggle));
-                        }
-                        stack.push((item.level, is_collapsed));
-                    }
-                    (rows, ed.doc.active_outline())
-                } else {
-                    (Vec::new(), None)
-                };
-
-                if rows.is_empty() {
-                    div()
-                        .flex_1()
-                        .p_5()
-                        .text_xs()
-                        .text_color(c.text_muted.gpui())
-                        .child("当前文档暂无标题")
-                        .into_any_element()
-                } else {
-                    let row_count = rows.len();
-                    uniform_list(
-                        "sb-outline-scroll",
-                        row_count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let Some(ed_handle) = this.active_editor() else {
-                                return Vec::new();
-                            };
-                            let c = &this.theme.colors;
-                            let row_h = ui_scale::metric(25.0);
-                            let accent = c.accent.gpui();
-                            let text_primary = c.text_primary.gpui();
-                            let text_secondary = c.text_secondary.gpui();
-                            let text_muted = c.text_muted.gpui();
-                            let border_subtle = c.border_subtle.gpui();
-
-                            // 先只克隆可视窗口内（约 20~40 条）标题字段，避免整份大纲克隆。
-                            let visible_slice: Vec<(usize, bool, bool, u8, usize, String)> = {
-                                let ed = ed_handle.read(cx);
-                                range
-                                    .filter_map(|row_ix| {
-                                        let &(ix, is_collapsed, show_toggle) = rows.get(row_ix)?;
-                                        let item = ed.doc.outline.get(ix)?;
-                                        Some((
-                                            ix,
-                                            is_collapsed,
-                                            show_toggle,
-                                            item.level,
-                                            item.byte_offset,
-                                            item.title.clone(),
-                                        ))
-                                    })
-                                    .collect()
-                            };
-
-                            visible_slice
-                                .into_iter()
-                                .map(|(ix, is_collapsed, show_toggle, level, byte_offset, title)| {
-                                    let active = active_outline_idx == Some(ix);
-                                    let indent =
-                                        px((level.saturating_sub(1) as f32) * 12.0 + 6.0);
-                                    div()
-                                        .w_full()
-                                        .h(row_h)
-                                        .px_1p5()
-                                        .py(px(0.5))
-                                        .child(
-                                            div()
-                                                .id(("sb-outline-item", ix))
-                                                .w_full()
-                                                .h_full()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .pl(indent)
-                                                .pr_2()
-                                                .rounded(px(4.0))
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .font_weight(if active || level == 1 {
-                                                    FontWeight::MEDIUM
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .when(active, |d| {
-                                                    d.border_l_2().border_color(accent)
-                                                })
-                                                .text_color(if active {
-                                                    accent
-                                                } else {
-                                                    text_secondary
-                                                })
-                                                .hover(move |s| {
-                                                    s.bg(border_subtle).text_color(text_primary)
-                                                })
-                                                .child(
-                                                    div()
-                                                        .id(("sb-outline-toggle", ix))
-                                                        .w(px(14.0))
-                                                        .h(px(14.0))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(3.0))
-                                                        .when(show_toggle, |d| {
-                                                            d.cursor_pointer().hover(move |s| {
-                                                                s.bg(border_subtle)
-                                                            })
-                                                        })
-                                                        .child(if show_toggle {
-                                                            ui_icon(
-                                                                if is_collapsed {
-                                                                    UiIcon::ChevronRight
-                                                                } else {
-                                                                    UiIcon::ChevronDown
-                                                                },
-                                                                11.0,
-                                                                text_muted,
-                                                            )
-                                                            .into_any_element()
-                                                        } else {
-                                                            div().into_any_element()
-                                                        })
-                                                        .when(show_toggle, |d| {
-                                                            d.on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    if let Some(ed) =
-                                                                        this.active_editor()
-                                                                    {
-                                                                        ed.update(cx, |e, cx| {
-                                                                            e.toggle_outline_collapsed(
-                                                                                byte_offset,
-                                                                            );
-                                                                            cx.notify();
-                                                                        });
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(title),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if let Some(ed) = this.active_editor() {
-                                                            ed.update(cx, |e, cx| {
-                                                                e.jump_to_byte(byte_offset, cx)
-                                                            });
-                                                            this.focus_active_editor(window, cx);
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                )),
-                                        )
-                                        .into_any_element()
-                                })
-                                .collect()
-                        }),
-                    )
-                    .flex_1()
-                    .h_full()
-                    .py_2()
-                    .track_scroll(self.sidebar_outline_scroll.clone())
-                    .into_any_element()
-                }
-            }
-            SidebarTab::Search => div().into_any_element(),
+            SidebarTab::Outline => self.render_sidebar_outline_tab(cx),
+            SidebarTab::Search => self.render_sidebar_search_tab(cx),
         };
 
         div()
@@ -1109,6 +1100,845 @@ impl ZeroViewApp {
             .bg(c.sidebar_bg.gpui())
             .child(header)
             .child(body)
+    }
+
+    fn sidebar_toolbar_btn(
+        &self,
+        id: &'static str,
+        tip: &'static str,
+        icon: UiIcon,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let c = &self.theme.colors;
+        div()
+            .id(id)
+            .w(ui_scale::metric(22.0))
+            .h(ui_scale::metric(22.0))
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(c.border.gpui())
+            .bg(c.editor_bg.gpui())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c.border_subtle.gpui()))
+            .tooltip(self.build_tooltip(tip))
+            .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+            .child(ui_icon(icon, 11.5, c.text_secondary.gpui()))
+    }
+
+    fn sidebar_flag_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tip: &'static str,
+        active: bool,
+        cx: &Context<Self>,
+        mutate: impl Fn(&mut FindOptions) + 'static,
+    ) -> Stateful<Div> {
+        let c = &self.theme.colors;
+        div()
+            .id(id)
+            .px_1p5()
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .text_xs()
+            .bg(if active {
+                c.accent_soft.gpui()
+            } else {
+                c.editor_bg.gpui()
+            })
+            .text_color(if active {
+                c.accent.gpui()
+            } else {
+                c.text_muted.gpui()
+            })
+            .border_1()
+            .border_color(if active {
+                c.accent.gpui()
+            } else {
+                c.border.gpui()
+            })
+            .cursor_pointer()
+            .tooltip(self.build_tooltip(tip))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                mutate(&mut this.global_search_options);
+                this.trigger_global_search(true, cx);
+            }))
+            .child(label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_outline_row(
+        &self,
+        id_prefix: &'static str,
+        ix: usize,
+        level: u8,
+        byte_offset: usize,
+        active: bool,
+        is_direct: bool,
+        left_slot: AnyElement,
+        title_el: AnyElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let c = &self.theme.colors;
+        let row_h = ui_scale::metric(25.0);
+        let accent = c.accent.gpui();
+        let text_primary = c.text_primary.gpui();
+        let text_secondary = c.text_secondary.gpui();
+        let text_muted = c.text_muted.gpui();
+        let border_subtle = c.border_subtle.gpui();
+        let indent = px((level.saturating_sub(1) as f32) * 12.0 + 6.0);
+
+        div()
+            .w_full()
+            .h(row_h)
+            .px_1p5()
+            .py(px(0.5))
+            .child(
+                div()
+                    .id((id_prefix, ix))
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent)
+                    .pr_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if is_direct && (active || level == 1) {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(active, |d| d.border_l_2().border_color(accent))
+                    .text_color(if active {
+                        accent
+                    } else if is_direct {
+                        text_secondary
+                    } else {
+                        text_muted
+                    })
+                    .hover(move |s| s.bg(border_subtle).text_color(text_primary))
+                    .child(left_slot)
+                    .child(div().flex_1().min_w_0().truncate().child(title_el))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(ed) = this.active_editor() {
+                            ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
+                            this.focus_active_editor(window, cx);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar_outline_tab(&self, cx: &Context<Self>) -> AnyElement {
+        let c = &self.theme.colors;
+        let filter_raw = self.outline_filter_input.read(cx).text().to_string();
+        let filter_trimmed = filter_raw.trim().to_string();
+        let is_filtering = !filter_trimmed.is_empty();
+
+        let toolbar = div()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(c.border_subtle.gpui())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(ui_scale::metric(22.0))
+                    .px_1p5()
+                    .rounded(px(4.0))
+                    .bg(c.editor_bg.gpui())
+                    .border_1()
+                    .border_color(c.border.gpui())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(ui_icon(UiIcon::Search, 11.5, c.text_muted.gpui()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.outline_filter_input.clone()),
+                    )
+                    .when(!filter_raw.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("sb-outline-filter-clear")
+                                .w(ui_scale::metric(14.0))
+                                .h(ui_scale::metric(14.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .tooltip(self.build_tooltip("清空筛选"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.outline_filter_input
+                                        .update(cx, |inp, cx| inp.set_text("", cx));
+                                    this.sidebar_outline_scroll
+                                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                    this.scroll_outline_to_active(cx);
+                                    cx.notify();
+                                }))
+                                .child(ui_icon(UiIcon::Close, 10.0, c.text_muted.gpui())),
+                        )
+                    }),
+            )
+            .child(self.sidebar_toolbar_btn(
+                "sb-outline-expand-all",
+                "全部展开",
+                UiIcon::ChevronDown,
+                cx,
+                |this, cx| {
+                    if let Some(ed) = this.active_editor() {
+                        ed.update(cx, |e, cx| {
+                            e.doc.expand_all_outline();
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }
+                },
+            ))
+            .child(self.sidebar_toolbar_btn(
+                "sb-outline-collapse-all",
+                "全部折叠",
+                UiIcon::ChevronRight,
+                cx,
+                |this, cx| {
+                    if let Some(ed) = this.active_editor() {
+                        ed.update(cx, |e, cx| {
+                            e.doc.collapse_all_outline();
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }
+                },
+            ));
+
+        let (has_outline, active_outline_idx, normal_rows, filter_rows) =
+            if let Some(ed_handle) = self.active_editor() {
+                let ed = ed_handle.read(cx);
+                let active_idx = ed
+                    .viewport_active_outline_idx
+                    .or_else(|| ed.doc.active_outline());
+                if is_filtering {
+                    let frows = filter_outline_indices(&ed.doc.outline, &filter_trimmed);
+                    (!ed.doc.outline.is_empty(), active_idx, Vec::new(), frows)
+                } else {
+                    let vrows =
+                        build_visible_outline_rows(&ed.doc.outline, &ed.doc.outline_collapsed);
+                    (!ed.doc.outline.is_empty(), active_idx, vrows, Vec::new())
+                }
+            } else {
+                (false, None, Vec::new(), Vec::new())
+            };
+
+        let list_body: AnyElement = if !has_outline {
+            div()
+                .flex_1()
+                .p_5()
+                .text_xs()
+                .text_color(c.text_muted.gpui())
+                .child("当前文档暂无标题")
+                .into_any_element()
+        } else if is_filtering && filter_rows.is_empty() {
+            div()
+                .flex_1()
+                .p_5()
+                .text_xs()
+                .text_color(c.text_muted.gpui())
+                .child("未找到匹配的标题")
+                .into_any_element()
+        } else if is_filtering {
+            let row_count = filter_rows.len();
+            uniform_list(
+                "sb-outline-scroll",
+                row_count,
+                cx.processor(move |this, range: Range<usize>, window, cx| {
+                    let Some(ed_handle) = this.active_editor() else {
+                        return Vec::new();
+                    };
+                    let c = &this.theme.colors;
+                    let base_font = window.text_style().font();
+                    let accent = c.accent.gpui();
+                    let text_secondary = c.text_secondary.gpui();
+
+                    let slice: Vec<(usize, bool, Vec<usize>, u8, usize, String)> = {
+                        let ed = ed_handle.read(cx);
+                        range
+                            .filter_map(|row_ix| {
+                                let row = filter_rows.get(row_ix)?;
+                                let item = ed.doc.outline.get(row.outline_index)?;
+                                Some((
+                                    row.outline_index,
+                                    row.is_direct_match,
+                                    row.matched_char_indices.clone(),
+                                    item.level,
+                                    item.byte_offset,
+                                    item.title.clone(),
+                                ))
+                            })
+                            .collect()
+                    };
+
+                    slice
+                        .into_iter()
+                        .map(
+                            |(ix, is_direct, matched_chars, level, byte_offset, title)| {
+                                let active = active_outline_idx == Some(ix);
+                                let title_el: AnyElement = if is_direct {
+                                    let base_col = if active { accent } else { text_secondary };
+                                    let base_weight = if active || level == 1 {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    };
+                                    build_highlighted_styled_text(
+                                        &title,
+                                        &matched_chars,
+                                        &base_font,
+                                        base_col,
+                                        base_weight,
+                                        accent,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().child(title).into_any_element()
+                                };
+                                let left_slot =
+                                    div().w(px(14.0)).h(px(14.0)).flex_shrink_0().into_any_element();
+                                this.render_outline_row(
+                                    "sb-outline-filter-item",
+                                    ix,
+                                    level,
+                                    byte_offset,
+                                    active,
+                                    is_direct,
+                                    left_slot,
+                                    title_el,
+                                    cx,
+                                )
+                            },
+                        )
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .h_full()
+            .py_2()
+            .track_scroll(self.sidebar_outline_scroll.clone())
+            .into_any_element()
+        } else {
+            let row_count = normal_rows.len();
+            uniform_list(
+                "sb-outline-scroll",
+                row_count,
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let Some(ed_handle) = this.active_editor() else {
+                        return Vec::new();
+                    };
+                    let c = &this.theme.colors;
+                    let text_muted = c.text_muted.gpui();
+                    let border_subtle = c.border_subtle.gpui();
+
+                    // 先只克隆可视窗口内（约 20~40 条）标题字段，避免整份大纲克隆。
+                    let visible_slice: Vec<(usize, bool, bool, u8, usize, String)> = {
+                        let ed = ed_handle.read(cx);
+                        range
+                            .filter_map(|row_ix| {
+                                let row = normal_rows.get(row_ix)?;
+                                let item = ed.doc.outline.get(row.outline_index)?;
+                                Some((
+                                    row.outline_index,
+                                    row.is_collapsed,
+                                    row.show_toggle,
+                                    item.level,
+                                    item.byte_offset,
+                                    item.title.clone(),
+                                ))
+                            })
+                            .collect()
+                    };
+
+                    visible_slice
+                        .into_iter()
+                        .map(
+                            |(ix, is_collapsed, show_toggle, level, byte_offset, title)| {
+                                let active = active_outline_idx == Some(ix);
+                                let left_slot = div()
+                                    .id(("sb-outline-toggle", ix))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(3.0))
+                                    .when(show_toggle, |d| {
+                                        d.cursor_pointer().hover(move |s| s.bg(border_subtle))
+                                    })
+                                    .child(if show_toggle {
+                                        ui_icon(
+                                            if is_collapsed {
+                                                UiIcon::ChevronRight
+                                            } else {
+                                                UiIcon::ChevronDown
+                                            },
+                                            11.0,
+                                            text_muted,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .when(show_toggle, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ed) = this.active_editor() {
+                                                ed.update(cx, |e, cx| {
+                                                    e.toggle_outline_collapsed(byte_offset);
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .into_any_element();
+                                let title_el = div().child(title).into_any_element();
+                                this.render_outline_row(
+                                    "sb-outline-item",
+                                    ix,
+                                    level,
+                                    byte_offset,
+                                    active,
+                                    true,
+                                    left_slot,
+                                    title_el,
+                                    cx,
+                                )
+                            },
+                        )
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .h_full()
+            .py_2()
+            .track_scroll(self.sidebar_outline_scroll.clone())
+            .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(list_body)
+            .into_any_element()
+    }
+
+    fn render_sidebar_search_tab(&self, cx: &Context<Self>) -> AnyElement {
+        let c = &self.theme.colors;
+        let query_empty = self.global_search_input.read(cx).text().is_empty();
+        let has_error = self.global_search_error.is_some();
+
+        let status_el: Option<AnyElement> = if let Some(err) = &self.global_search_error {
+            Some(
+                div()
+                    .id("sb-search-error")
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(c.danger.gpui())
+                    .tooltip(self.build_tooltip(err.clone()))
+                    .child(err.clone())
+                    .into_any_element(),
+            )
+        } else if self.global_search_in_flight {
+            Some(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(c.text_muted.gpui())
+                    .child("正在搜索…")
+                    .into_any_element(),
+            )
+        } else if let Some(outcome) = &self.global_search_outcome {
+            let summary = format_global_search_status(outcome);
+            Some(
+                div()
+                    .id("sb-search-status")
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(c.text_muted.gpui())
+                    .tooltip(self.build_tooltip(summary.clone()))
+                    .child(summary)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let header_controls = div()
+            .w_full()
+            .px_2()
+            .py_2()
+            .border_b_1()
+            .border_color(c.border_subtle.gpui())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .w_full()
+                    .px_1p5()
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c.editor_bg.gpui())
+                    .border_1()
+                    .border_color(if has_error {
+                        c.danger.gpui()
+                    } else {
+                        c.border.gpui()
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(ui_icon(UiIcon::Search, 12.0, c.text_muted.gpui()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.global_search_input.clone()),
+                    )
+                    .when(!query_empty, |d| {
+                        d.child(
+                            div()
+                                .id("sb-search-clear")
+                                .w(ui_scale::metric(14.0))
+                                .h(ui_scale::metric(14.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .tooltip(self.build_tooltip("清空搜索"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_search_input
+                                        .update(cx, |inp, cx| inp.set_text("", cx));
+                                    this.trigger_global_search(true, cx);
+                                }))
+                                .child(ui_icon(UiIcon::Close, 10.0, c.text_muted.gpui())),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(self.sidebar_flag_btn(
+                        "sb-search-case",
+                        "Aa",
+                        "区分大小写",
+                        self.global_search_options.case_sensitive,
+                        cx,
+                        |o| o.case_sensitive = !o.case_sensitive,
+                    ))
+                    .child(self.sidebar_flag_btn(
+                        "sb-search-word",
+                        "\\b",
+                        "全词匹配",
+                        self.global_search_options.whole_word,
+                        cx,
+                        |o| o.whole_word = !o.whole_word,
+                    ))
+                    .child(self.sidebar_flag_btn(
+                        "sb-search-regex",
+                        ".*",
+                        "使用正则表达式",
+                        self.global_search_options.use_regex,
+                        cx,
+                        |o| o.use_regex = !o.use_regex,
+                    )),
+            )
+            .children(status_el);
+
+        let rows = self
+            .global_search_outcome
+            .as_ref()
+            .map(|o| flatten_global_search_rows(o, &self.global_search_collapsed_files))
+            .unwrap_or_default();
+
+        let results_body: AnyElement = if query_empty && self.global_search_error.is_none() {
+            let hint = if self.workspace_tree.root.is_some() {
+                "输入关键字搜索工作区 Markdown 文档"
+            } else {
+                "输入关键字搜索已打开文档（或打开文件夹检索整个工作区）"
+            };
+            div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(c.text_muted.gpui())
+                .child(hint)
+                .into_any_element()
+        } else if rows.is_empty() && !self.global_search_in_flight && self.global_search_error.is_none()
+        {
+            div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(c.text_muted.gpui())
+                .child("未找到匹配内容")
+                .into_any_element()
+        } else if rows.is_empty() {
+            div().flex_1().into_any_element()
+        } else {
+            let row_count = rows.len();
+            uniform_list(
+                "sb-search-scroll",
+                row_count,
+                cx.processor(move |this, range: Range<usize>, window, cx| {
+                    let Some(outcome) = this.global_search_outcome.as_ref() else {
+                        return Vec::new();
+                    };
+                    let c = &this.theme.colors;
+                    let base_font = window.text_style().font();
+                    let row_h = ui_scale::metric(25.0);
+                    let accent = c.accent.gpui();
+                    let text_primary = c.text_primary.gpui();
+                    let text_secondary = c.text_secondary.gpui();
+                    let text_muted = c.text_muted.gpui();
+                    let border_subtle = c.border_subtle.gpui();
+
+                    let mut items: Vec<AnyElement> =
+                        Vec::with_capacity(range.end.saturating_sub(range.start));
+                    for row_ix in range {
+                        let Some(row) = rows.get(row_ix).copied() else {
+                            continue;
+                        };
+                        match row {
+                            GlobalSearchRow::FileHeader { file_ix, collapsed } => {
+                                let Some(file_res) = outcome.files.get(file_ix) else {
+                                    continue;
+                                };
+                                let file_path = file_res.path.clone();
+                                let rel_path_tip = file_res.rel_path.clone();
+                                let (name_str, dir_opt) =
+                                    split_rel_path_name_and_dir(&file_res.rel_path);
+                                let file_name = name_str.to_string();
+                                let rel_dir = dir_opt.map(str::to_string);
+                                let has_dir = rel_dir.is_some();
+                                let count_label = file_res.total_in_file.to_string();
+
+                                items.push(
+                                    div()
+                                        .w_full()
+                                        .h(row_h)
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .child(
+                                            div()
+                                                .id(("sb-search-file", file_ix))
+                                                .w_full()
+                                                .h_full()
+                                                .px_1p5()
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(border_subtle))
+                                                .tooltip(this.build_tooltip(rel_path_tip))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this
+                                                        .global_search_collapsed_files
+                                                        .remove(&file_path)
+                                                    {
+                                                        this.global_search_collapsed_files
+                                                            .insert(file_path.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(ui_icon(
+                                                    if collapsed {
+                                                        UiIcon::ChevronRight
+                                                    } else {
+                                                        UiIcon::ChevronDown
+                                                    },
+                                                    11.0,
+                                                    text_muted,
+                                                ))
+                                                .child(ui_icon(UiIcon::FileText, 12.5, accent))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_baseline()
+                                                        .gap_1()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .when(has_dir, |d| {
+                                                                    d.max_w(px(132.0))
+                                                                })
+                                                                .flex_shrink_0()
+                                                                .truncate()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(text_primary)
+                                                                .child(file_name),
+                                                        )
+                                                        .when_some(rel_dir, |d, dir| {
+                                                            d.child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_color(text_muted)
+                                                                    .child(dir),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(0.5))
+                                                        .rounded_full()
+                                                        .bg(border_subtle)
+                                                        .text_xs()
+                                                        .text_color(text_secondary)
+                                                        .child(count_label),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                            GlobalSearchRow::MatchLine { file_ix, hit_ix } => {
+                                let Some(file_res) = outcome.files.get(file_ix) else {
+                                    continue;
+                                };
+                                let Some(hit) = file_res.matches.get(hit_ix) else {
+                                    continue;
+                                };
+                                let hit_path = file_res.path.clone();
+                                let hit_range = hit.byte_range.clone();
+                                let line_label = hit.line_number.to_string();
+                                let matched_chars = char_indices_for_byte_range(
+                                    &hit.preview_text,
+                                    hit.highlight_range.clone(),
+                                );
+                                let snippet_el = build_highlighted_styled_text(
+                                    &hit.preview_text,
+                                    &matched_chars,
+                                    &base_font,
+                                    text_secondary,
+                                    FontWeight::NORMAL,
+                                    accent,
+                                );
+
+                                items.push(
+                                    div()
+                                        .w_full()
+                                        .h(row_h)
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .child(
+                                            div()
+                                                .id(("sb-search-hit", row_ix))
+                                                .w_full()
+                                                .h_full()
+                                                .pl(px(22.0))
+                                                .pr_1p5()
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(border_subtle))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.jump_to_global_search_hit(
+                                                            hit_path.clone(),
+                                                            hit_range.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .min_w(px(22.0))
+                                                        .text_right()
+                                                        .text_color(text_muted)
+                                                        .child(line_label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(snippet_el),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                    items
+                }),
+            )
+            .flex_1()
+            .h_full()
+            .py_1p5()
+            .track_scroll(self.sidebar_search_scroll.clone())
+            .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header_controls)
+            .child(results_body)
+            .into_any_element()
     }
 
     fn tree_row_action_btn(
@@ -1240,5 +2070,170 @@ impl ZeroViewApp {
                             .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use zeroview_core::OutlineItem;
+    use zeroview_workspace::{SearchLineHit, WorkspaceSearchFileResult, WorkspaceSearchOutcome};
+
+    #[test]
+    fn flatten_global_search_rows_respects_collapsed_files() {
+        let p1 = PathBuf::from("/ws/a.md");
+        let p2 = PathBuf::from("/ws/b.md");
+        let outcome = WorkspaceSearchOutcome {
+            files: vec![
+                WorkspaceSearchFileResult {
+                    path: p1.clone(),
+                    rel_path: "a.md".into(),
+                    matches: vec![SearchLineHit {
+                        line_number: 3,
+                        byte_range: 10..15,
+                        preview_text: "hello world".into(),
+                        highlight_range: 0..5,
+                    }],
+                    total_in_file: 1,
+                },
+                WorkspaceSearchFileResult {
+                    path: p2.clone(),
+                    rel_path: "b.md".into(),
+                    matches: vec![SearchLineHit {
+                        line_number: 7,
+                        byte_range: 20..25,
+                        preview_text: "hello again".into(),
+                        highlight_range: 0..5,
+                    }],
+                    total_in_file: 1,
+                },
+            ],
+            total_matches: 2,
+            scanned_files: 2,
+            skipped_large_files: 0,
+            truncated: false,
+            cancelled: false,
+        };
+        let mut collapsed = HashSet::new();
+        collapsed.insert(p1.clone());
+        let rows = flatten_global_search_rows(&outcome, &collapsed);
+        // 文件 a 折叠（仅 1 行文件头），文件 b 展开（1 行文件头 + 1 行命中）
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            rows[0],
+            GlobalSearchRow::FileHeader {
+                file_ix: 0,
+                collapsed: true
+            }
+        ));
+        assert!(matches!(
+            rows[1],
+            GlobalSearchRow::FileHeader {
+                file_ix: 1,
+                collapsed: false
+            }
+        ));
+        assert!(matches!(
+            rows[2],
+            GlobalSearchRow::MatchLine {
+                file_ix: 1,
+                hit_ix: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn visible_outline_row_for_index_accounts_for_collapsed_headings() {
+        let outline = vec![
+            OutlineItem {
+                block_index: 0,
+                level: 1,
+                title: "第一章".into(),
+                byte_offset: 0,
+                line: 0,
+            },
+            OutlineItem {
+                block_index: 1,
+                level: 2,
+                title: "1.1 小节".into(),
+                byte_offset: 20,
+                line: 2,
+            },
+            OutlineItem {
+                block_index: 2,
+                level: 1,
+                title: "第二章".into(),
+                byte_offset: 50,
+                line: 4,
+            },
+        ];
+        let mut collapsed = HashSet::new();
+        let expanded_rows = build_visible_outline_rows(&outline, &collapsed);
+        assert_eq!(expanded_rows.len(), 3);
+        assert_eq!(visible_outline_row_for_index(&expanded_rows, 2), Some(2));
+
+        collapsed.insert(0);
+        let collapsed_rows = build_visible_outline_rows(&outline, &collapsed);
+        assert_eq!(collapsed_rows.len(), 2);
+        assert!(collapsed_rows[0].is_collapsed);
+        assert!(collapsed_rows[0].show_toggle);
+        // 1.1 小节被父级折叠隐藏，不应返回可视行号；第二章顺移至第 1 行
+        assert_eq!(visible_outline_row_for_index(&collapsed_rows, 1), None);
+        assert_eq!(visible_outline_row_for_index(&collapsed_rows, 2), Some(1));
+    }
+
+    #[test]
+    fn char_indices_for_byte_range_handles_multibyte_utf8() {
+        let text = "…测试hello世界";
+        // "…" (3 bytes, char 0), "测" (3 bytes, char 1), "试" (3 bytes, char 2),
+        // "hello" (5 bytes, chars 3..8)
+        let start = "…测试".len();
+        let end = start + "hello".len();
+        assert_eq!(
+            char_indices_for_byte_range(text, start..end),
+            vec![3, 4, 5, 6, 7]
+        );
+        // 空区间或越界字节区间安全处理
+        assert!(char_indices_for_byte_range(text, 5..5).is_empty());
+        assert_eq!(char_indices_for_byte_range("中文", 0..999), vec![0, 1]);
+    }
+
+    #[test]
+    fn format_global_search_status_reports_counts_and_limits() {
+        let empty = WorkspaceSearchOutcome {
+            scanned_files: 12,
+            ..Default::default()
+        };
+        assert!(format_global_search_status(&empty).contains("未找到匹配"));
+
+        let limited = WorkspaceSearchOutcome {
+            files: vec![WorkspaceSearchFileResult {
+                path: PathBuf::from("/ws/a.md"),
+                rel_path: "a.md".into(),
+                matches: Vec::new(),
+                total_in_file: 3,
+            }],
+            total_matches: 3,
+            scanned_files: 5,
+            skipped_large_files: 2,
+            truncated: true,
+            cancelled: false,
+        };
+        let status = format_global_search_status(&limited);
+        assert!(status.contains("1 个文件"));
+        assert!(status.contains("3 处命中"));
+        assert!(status.contains("2 个超大文件"));
+        assert!(status.contains("上限") || status.contains("截断"));
+    }
+
+    #[test]
+    fn split_rel_path_name_and_dir_handles_nested_and_root_files() {
+        assert_eq!(split_rel_path_name_and_dir("README.md"), ("README.md", None));
+        assert_eq!(
+            split_rel_path_name_and_dir("docs/guide/intro.md"),
+            ("intro.md", Some("docs/guide"))
+        );
     }
 }

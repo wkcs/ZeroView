@@ -303,7 +303,7 @@ pub enum EditorEvent {
     OpenExternalFile(PathBuf),
     Notify(String),
     /// 编辑器视口或光标对应的大纲标题索引变更（`None` 表示位于首个标题之前或文档无大纲）。
-    OutlineFocusChanged(#[allow(dead_code)] Option<usize>), // Task 7 接入后移除
+    OutlineFocusChanged(Option<usize>),
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}

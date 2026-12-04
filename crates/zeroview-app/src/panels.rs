@@ -2411,6 +2411,17 @@ impl ZeroViewApp {
                     },
                 ))
                 .child(self.menu_entry(
+                    "tm-search",
+                    Some(UiIcon::Search),
+                    "全局搜索",
+                    "",
+                    self.sidebar_open && self.config.sidebar_tab == SidebarTab::Search,
+                    cx,
+                    |this, w, cx| {
+                        this.on_show_search(&ShowSearchTab, w, cx);
+                    },
+                ))
+                .child(self.menu_entry(
                     "tm-refresh",
                     Some(UiIcon::Refresh),
                     "刷新目录树",
@@ -4282,7 +4293,7 @@ pub(crate) fn split_text_highlight_segments(
 }
 
 /// 基于 `split_text_highlight_segments` 生成单行高亮 `StyledText`，保证连贯字距与单行省略号截断。
-fn build_highlighted_styled_text(
+pub(crate) fn build_highlighted_styled_text(
     text: &str,
     matched_char_indices: &[usize],
     base_font: &Font,

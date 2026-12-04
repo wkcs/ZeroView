@@ -333,7 +333,6 @@ impl SimpleTextInput {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let s: SharedString = text.into();
         let len = s.len();
