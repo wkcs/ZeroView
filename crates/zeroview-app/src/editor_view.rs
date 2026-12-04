@@ -1108,8 +1108,24 @@ impl MarkdownEditor {
         probe: DiskProbeResult,
         cx: &mut Context<Self>,
     ) -> ReloadOutcome {
+        // 仅在磁盘文件确实发生变更时先提交未落盘的 IME 预编辑，
+        // 避免定期 Unchanged 探针打断正在输入的输入法组合态。
+        let committed_preedit = if matches!(probe, DiskProbeResult::Changed { .. }) {
+            self.commit_active_composition(false, cx)
+        } else {
+            false
+        };
         let outcome = self.doc.apply_disk_probe(probe);
-        self.handle_reload_outcome(outcome, cx)
+        let res = self.handle_reload_outcome(outcome, cx);
+        if committed_preedit
+            && !matches!(
+                res,
+                ReloadOutcome::Reloaded | ReloadOutcome::Missing | ReloadOutcome::Restored
+            )
+        {
+            cx.notify();
+        }
+        res
     }
 
     /// 应用大文件两阶段打开后台解析完成的完整快照（O(1) 切换并复位临时编辑态）。
@@ -1723,6 +1739,8 @@ impl MarkdownEditor {
     }
 
     fn emit_document_changed(&mut self, follow_cursor: bool, cx: &mut Context<Self>) {
+        // 任何文档编辑都与底层缓冲的组合态严格同步，避免残留过期下划线区间。
+        self.marked_range = self.doc.composition_range();
         self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
@@ -1732,8 +1750,25 @@ impl MarkdownEditor {
         cx.notify();
     }
 
+    /// 若当前存在活跃的 IME 预编辑，先提交当前预编辑并清除组合区间标记。
+    /// 返回此前是否处于组合态；`emit_event` 为 `true` 时在提交后广播 `DocumentChanged`。
+    fn commit_active_composition(&mut self, emit_event: bool, cx: &mut Context<Self>) -> bool {
+        let was_composing = self.doc.is_composing();
+        if was_composing {
+            self.doc.commit_current_preedit();
+            self.marked_range = self.doc.composition_range();
+            if emit_event {
+                cx.emit(EditorEvent::DocumentChanged);
+            }
+        } else {
+            self.marked_range = None;
+        }
+        was_composing
+    }
+
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.doc.buffer.range_from_utf16(range_utf16)
+        let r = self.doc.buffer.range_from_utf16(range_utf16);
+        r.start.min(r.end)..r.start.max(r.end)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -1833,7 +1868,15 @@ impl MarkdownEditor {
         px(120.0)
     }
 
+    /// 根据当前滚动视口高度与正文字号估算翻页动作跨越的行数（最少 10 行）。
+    fn page_line_step(&self) -> isize {
+        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
+        let line_h = self.base_font_size() * self.config.line_height;
+        compute_page_line_step(vp_h, line_h)
+    }
+
     fn move_vertical(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let cur_byte = self.doc.cursor_byte();
         let target_x = if let Some(x) = self.preferred_x {
             x
@@ -1844,8 +1887,67 @@ impl MarkdownEditor {
         };
 
         let cur_line = self.doc.cursor_line();
+
+        // 优先尝试在当前软换行逻辑行内部按视觉行偏移移动（含单步与超长段落内的翻页）。
+        if delta != 0 {
+            let within_line_offset = {
+                let records = self.line_records.borrow();
+                records
+                    .iter()
+                    .find(|r| r.line_index == cur_line)
+                    .and_then(|rec| {
+                        let wrapped = rec.wrapped_lines.first()?;
+                        let total_rows = wrapped.wrap_boundaries.len() + 1;
+                        if total_rows <= 1 {
+                            return None;
+                        }
+                        let lh = f32::from(rec.line_height).max(1.0);
+                        let disp = rec.projected.buffer_to_display(cur_byte);
+                        let pos = wrapped.position_for_index(disp, rec.line_height)?;
+                        let cur_row = (((f32::from(pos.y) + lh * 0.25) / lh).floor().max(0.0)
+                            as usize)
+                            .min(total_rows - 1);
+                        let target_row_isize = cur_row as isize + delta;
+                        if target_row_isize < 0 || target_row_isize >= total_rows as isize {
+                            return None;
+                        }
+                        let mut next_row = target_row_isize as usize;
+                        let local_x = (target_x - rec.bounds.left()).max(px(0.0));
+                        let mut next_disp = match wrapped.closest_index_for_position(
+                            point(local_x, px(lh * (next_row as f32 + 0.5))),
+                            rec.line_height,
+                        ) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        // 规避 GPUI 软换行边界索引归属上一行末尾导致的原地踏步
+                        if (delta > 0 && next_disp <= disp) || (delta < 0 && next_disp >= disp) {
+                            if delta > 0 && next_row + 1 < total_rows {
+                                next_row += 1;
+                            } else if delta < 0
+                                && let Some(prev) = next_row.checked_sub(1)
+                            {
+                                next_row = prev;
+                            } else {
+                                return None;
+                            }
+                            next_disp = match wrapped.closest_index_for_position(
+                                point(local_x, px(lh * (next_row as f32 + 0.5))),
+                                rec.line_height,
+                            ) {
+                                Ok(i) | Err(i) => i,
+                            };
+                        }
+                        Some(rec.projected.display_to_buffer(next_disp))
+                    })
+            };
+            if let Some(offset) = within_line_offset {
+                self.finish_cursor_move(offset, extend, false, cx);
+                return;
+            }
+        }
+
         let next_line = if delta < 0 {
-            cur_line.saturating_sub((-delta) as usize)
+            cur_line.saturating_sub(delta.unsigned_abs())
         } else {
             (cur_line + delta as usize).min(self.doc.buffer.len_lines().saturating_sub(1))
         };
@@ -1853,11 +1955,15 @@ impl MarkdownEditor {
         let target_offset = {
             let records = self.line_records.borrow();
             if let Some(rec) = records.iter().find(|r| r.line_index == next_line) {
-                let local = point(
-                    (target_x - rec.bounds.left()).max(px(0.0)),
-                    px(f32::from(rec.line_height) * 0.5),
-                );
                 if let Some(wrapped) = rec.wrapped_lines.first() {
+                    let lh = f32::from(rec.line_height).max(1.0);
+                    let total_rows = wrapped.wrap_boundaries.len() + 1;
+                    let entry_row =
+                        visual_row_entry_for_line_move(cur_line, next_line, delta, total_rows);
+                    let local = point(
+                        (target_x - rec.bounds.left()).max(px(0.0)),
+                        px(lh * (entry_row as f32 + 0.5)),
+                    );
                     let disp = match wrapped.closest_index_for_position(local, rec.line_height) {
                         Ok(i) | Err(i) => i,
                     };
@@ -1866,8 +1972,7 @@ impl MarkdownEditor {
                     rec.buffer_range.start
                 }
             } else {
-                let range = self.doc.buffer.line_byte_range(next_line);
-                range.start
+                self.doc.buffer.line_byte_range(next_line).start
             }
         };
 
@@ -1892,6 +1997,7 @@ impl MarkdownEditor {
     // --- Action handlers ---
 
     fn on_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let target = if self.doc.selection.is_collapsed() {
             self.doc.buffer.prev_grapheme(self.doc.cursor_byte())
         } else {
@@ -1901,6 +2007,7 @@ impl MarkdownEditor {
     }
 
     fn on_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let target = if self.doc.selection.is_collapsed() {
             self.doc.buffer.next_grapheme(self.doc.cursor_byte())
         } else {
@@ -1918,11 +2025,13 @@ impl MarkdownEditor {
     }
 
     fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let prev = self.doc.buffer.prev_grapheme(self.doc.cursor_byte());
         self.finish_cursor_move(prev, true, true, cx);
     }
 
     fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let next = self.doc.buffer.next_grapheme(self.doc.cursor_byte());
         self.finish_cursor_move(next, true, true, cx);
     }
@@ -1936,6 +2045,7 @@ impl MarkdownEditor {
     }
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let start = self
             .doc
             .buffer
@@ -1945,11 +2055,13 @@ impl MarkdownEditor {
     }
 
     fn on_end(&mut self, _: &MoveEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
         self.finish_cursor_move(end, false, true, cx);
     }
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let start = self
             .doc
             .buffer
@@ -1959,21 +2071,104 @@ impl MarkdownEditor {
     }
 
     fn on_select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
         self.finish_cursor_move(end, true, true, cx);
     }
 
     fn on_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let prev = self.doc.buffer.prev_word(self.doc.cursor_byte());
         self.finish_cursor_move(prev, false, true, cx);
     }
 
     fn on_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         let next = self.doc.buffer.next_word(self.doc.cursor_byte());
         self.finish_cursor_move(next, false, true, cx);
     }
 
+    fn on_select_word_left(
+        &mut self,
+        _: &SelectWordLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_composition(true, cx);
+        let prev = self.doc.buffer.prev_word(self.doc.cursor_byte());
+        self.finish_cursor_move(prev, true, true, cx);
+    }
+
+    fn on_select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_composition(true, cx);
+        let next = self.doc.buffer.next_word(self.doc.cursor_byte());
+        self.finish_cursor_move(next, true, true, cx);
+    }
+
+    fn on_doc_start(&mut self, _: &MoveDocumentStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
+        self.finish_cursor_move(0, false, true, cx);
+    }
+
+    fn on_doc_end(&mut self, _: &MoveDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
+        let end = self.doc.buffer.len_bytes();
+        self.finish_cursor_move(end, false, true, cx);
+    }
+
+    fn on_select_doc_start(
+        &mut self,
+        _: &SelectDocumentStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_composition(true, cx);
+        self.finish_cursor_move(0, true, true, cx);
+    }
+
+    fn on_select_doc_end(
+        &mut self,
+        _: &SelectDocumentEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_composition(true, cx);
+        let end = self.doc.buffer.len_bytes();
+        self.finish_cursor_move(end, true, true, cx);
+    }
+
+    fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let step = self.page_line_step();
+        self.move_vertical(-step, false, cx);
+    }
+
+    fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        let step = self.page_line_step();
+        self.move_vertical(step, false, cx);
+    }
+
+    fn on_select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let step = self.page_line_step();
+        self.move_vertical(-step, true, cx);
+    }
+
+    fn on_select_page_down(
+        &mut self,
+        _: &SelectPageDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = self.page_line_step();
+        self.move_vertical(step, true, cx);
+    }
+
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
         self.doc.select_all();
         cx.notify();
     }
@@ -1985,6 +2180,28 @@ impl MarkdownEditor {
 
     fn on_delete(&mut self, _: &DeleteForward, _: &mut Window, cx: &mut Context<Self>) {
         self.doc.delete_forward();
+        self.emit_changed(cx);
+    }
+
+    fn on_delete_word_backward(
+        &mut self,
+        _: &DeleteWordBackward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc.delete_word_backward();
+        self.marked_range = self.doc.composition_range();
+        self.emit_changed(cx);
+    }
+
+    fn on_delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc.delete_to_line_start();
+        self.marked_range = self.doc.composition_range();
         self.emit_changed(cx);
     }
 
@@ -2046,13 +2263,15 @@ impl MarkdownEditor {
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.undo() {
+        let was_composing = self.commit_active_composition(false, cx);
+        if self.doc.undo() || was_composing {
             self.emit_changed(cx);
         }
     }
 
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.redo() {
+        let was_composing = self.commit_active_composition(false, cx);
+        if self.doc.redo() || was_composing {
             self.emit_changed(cx);
         }
     }
@@ -2250,6 +2469,7 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_active_composition(true, cx);
         self.active_table_cell = None;
         self.table_drag = None;
         self.link_click_consumed = false;
@@ -2271,7 +2491,6 @@ impl MarkdownEditor {
             return;
         }
         self.link_press = None;
-        self.is_selecting = true;
         let click_line = self.doc.buffer.byte_to_line(offset);
         if let Some(src) = self.active_table_source {
             if click_line < src.start_line || click_line >= src.end_line {
@@ -2288,6 +2507,24 @@ impl MarkdownEditor {
                 self.active_source_block = None;
             }
         }
+        // 双击选词（含合并 `_` 标识符），三击选中当前逻辑行/段；均关闭拖选避免微动缩回选区。
+        if event.click_count == 2 {
+            let r = self.doc.buffer.word_range_at(offset);
+            self.doc.selection = zeroview_core::Selection::new(r.start, r.end);
+            self.doc.selection_reversed = false;
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
+        if event.click_count >= 3 {
+            let r = self.doc.buffer.line_select_range(offset);
+            self.doc.selection = zeroview_core::Selection::new(r.start, r.end);
+            self.doc.selection_reversed = false;
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
+        self.is_selecting = true;
         self.doc.set_cursor(offset, event.modifiers.shift);
         cx.notify();
     }
@@ -5269,8 +5506,15 @@ impl EntityInputHandler for MarkdownEditor {
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked_range = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let was_composing = self.doc.is_composing();
+        self.doc.commit_current_preedit();
+        self.marked_range = self.doc.composition_range();
+        if was_composing {
+            self.emit_changed(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -5280,19 +5524,21 @@ impl EntityInputHandler for MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
+        let target_empty = range
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.take())
-            .unwrap_or_else(|| self.doc.selection.range());
-
-        let coalesce =
-            if range.is_empty() && new_text.chars().count() == 1 && !new_text.contains('\n') {
-                CoalesceKind::InsertWord
-            } else {
-                CoalesceKind::None
-            };
-        self.doc.replace_range(range, new_text, coalesce);
+            .map_or_else(|| self.doc.selection.is_collapsed(), |r| r.is_empty());
+        let coalesce = if target_empty
+            && !self.doc.is_composing()
+            && new_text.chars().count() == 1
+            && !new_text.contains(['\n', '\r'])
+        {
+            CoalesceKind::InsertWord
+        } else {
+            CoalesceKind::None
+        };
+        self.doc.commit_composition(range, new_text, coalesce);
+        self.marked_range = self.doc.composition_range();
         self.emit_changed(cx);
     }
 
@@ -5304,24 +5550,15 @@ impl EntityInputHandler for MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.take())
-            .unwrap_or_else(|| self.doc.selection.range());
-
-        let start = range.start;
-        self.doc.replace_range(range, new_text, CoalesceKind::None);
-        if !new_text.is_empty() {
-            self.marked_range = Some(start..(start + new_text.len()));
-        } else {
-            self.marked_range = None;
-        }
-        if let Some(sel_u16) = new_selected_range_utf16 {
-            let rel = self.range_from_utf16(&sel_u16);
-            let s = (start + rel.start).min(self.doc.buffer.len_bytes());
-            let e = (start + rel.end).min(self.doc.buffer.len_bytes());
+        let range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
+        self.marked_range = self.doc.update_composition(range, new_text);
+        if let (Some(marked), Some(sel_u16)) = (&self.marked_range, new_selected_range_utf16) {
+            let (s, e, reversed) =
+                resolve_editor_ime_selection(marked.start, marked.end, new_text, sel_u16);
+            let s = self.doc.buffer.clamp_byte_to_char_boundary(s);
+            let e = self.doc.buffer.clamp_byte_to_char_boundary(e);
             self.doc.selection = zeroview_core::Selection::new(s, e);
+            self.doc.selection_reversed = reversed;
         }
         self.emit_changed(cx);
     }
@@ -6100,9 +6337,21 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_select_end))
             .on_action(cx.listener(Self::on_word_left))
             .on_action(cx.listener(Self::on_word_right))
+            .on_action(cx.listener(Self::on_select_word_left))
+            .on_action(cx.listener(Self::on_select_word_right))
+            .on_action(cx.listener(Self::on_doc_start))
+            .on_action(cx.listener(Self::on_doc_end))
+            .on_action(cx.listener(Self::on_select_doc_start))
+            .on_action(cx.listener(Self::on_select_doc_end))
+            .on_action(cx.listener(Self::on_page_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_action(cx.listener(Self::on_select_page_up))
+            .on_action(cx.listener(Self::on_select_page_down))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_delete_word_backward))
+            .on_action(cx.listener(Self::on_delete_to_line_start))
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_shift_tab))
@@ -6249,6 +6498,107 @@ fn hash_hsla(c: Hsla, h: &mut DefaultHasher) {
     c.a.to_bits().hash(h);
 }
 
+/// 根据相对 `new_text` 的 UTF-16 选区计算组合区间内的绝对缓冲选区端点与方向标记。
+fn resolve_editor_ime_selection(
+    marked_start: usize,
+    marked_end: usize,
+    new_text: &str,
+    sel_u16: Range<usize>,
+) -> (usize, usize, bool) {
+    let rel_start = zeroview_core::utf16_offset_in_str(new_text, sel_u16.start);
+    let rel_end = zeroview_core::utf16_offset_in_str(new_text, sel_u16.end);
+    let s = (marked_start + rel_start).min(marked_end);
+    let e = (marked_start + rel_end).min(marked_end);
+    (s, e, e < s)
+}
+
+/// 根据滚动视口高度与正文字号行高计算翻页导航跨越的行数（下限 10 行）。
+fn compute_page_line_step(viewport_height: f32, line_height: f32) -> isize {
+    if viewport_height <= 0.0 {
+        return 10;
+    }
+    let lh = line_height.max(1.0);
+    ((viewport_height / lh).floor() as isize).max(10)
+}
+
+/// 计算跨逻辑行上下导航落入目标逻辑行时应选中的视觉行索引，避免在首末行原地反向跳转。
+fn visual_row_entry_for_line_move(
+    cur_line: usize,
+    next_line: usize,
+    delta: isize,
+    total_rows: usize,
+) -> usize {
+    let last_row = total_rows.saturating_sub(1);
+    if next_line == cur_line {
+        if delta < 0 { 0 } else { last_row }
+    } else if delta < 0 {
+        last_row
+    } else {
+        0
+    }
+}
+
+/// 将代码块单行的语法高亮区间与可选 IME 组合区间（均为展示坐标 `0..text_len`）
+/// 归一化为不重叠、无缝覆盖 `0..text_len` 的 `(区间, 颜色, 是否施加 IME 下划线)` 列表。
+fn split_code_line_highlight_runs(
+    text_len: usize,
+    highlights: &[(Range<usize>, Hsla)],
+    base_color: Hsla,
+    marked_display_range: Option<Range<usize>>,
+) -> Vec<(Range<usize>, Hsla, bool)> {
+    if text_len == 0 {
+        return Vec::new();
+    }
+    let mut colored: Vec<(Range<usize>, Hsla)> = Vec::with_capacity(highlights.len() + 2);
+    let mut cursor = 0usize;
+    for (range, color) in highlights {
+        let s = range.start.clamp(cursor, text_len);
+        let e = range.end.clamp(s, text_len);
+        if s > cursor {
+            colored.push((cursor..s, base_color));
+        }
+        if e > s {
+            colored.push((s..e, *color));
+            cursor = e;
+        }
+    }
+    if cursor < text_len {
+        colored.push((cursor..text_len, base_color));
+    }
+
+    let Some(mr) = marked_display_range.and_then(|r| {
+        let s = r.start.min(text_len);
+        let e = r.end.min(text_len);
+        (s < e).then_some(s..e)
+    }) else {
+        return colored.into_iter().map(|(r, c)| (r, c, false)).collect();
+    };
+
+    let mut out = Vec::with_capacity(colored.len() + 2);
+    for (seg, color) in colored {
+        let mut cuts: SmallVec<[usize; 4]> = SmallVec::new();
+        cuts.push(seg.start);
+        cuts.push(seg.end);
+        if mr.start > seg.start && mr.start < seg.end {
+            cuts.push(mr.start);
+        }
+        if mr.end > seg.start && mr.end < seg.end {
+            cuts.push(mr.end);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for win in cuts.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            if s < e {
+                let is_marked = s >= mr.start && e <= mr.end;
+                out.push((s..e, color, is_marked));
+            }
+        }
+    }
+    out
+}
+
 fn runs_signature(runs: &[TextRun]) -> u64 {
     let mut h = DefaultHasher::new();
     runs.len().hash(&mut h);
@@ -6343,48 +6693,47 @@ impl LiveLineElement {
             return Vec::new();
         }
         if let Some(hl) = &self.code_syntax_highlights {
-            let mut runs = Vec::new();
-            let mut cursor = 0usize;
-            for (range, color) in hl {
-                let s = range.start.min(text.len());
-                let e = range.end.min(text.len());
-                if s > cursor {
-                    runs.push(TextRun {
-                        len: s - cursor,
-                        font: self.mono_font.clone(),
-                        color: self.base_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
+            let marked_disp = self.marked_range.as_ref().and_then(|mr| {
+                if mr.start < self.projected.buffer_range.end
+                    && mr.end > self.projected.buffer_range.start
+                {
+                    let b_start = mr.start.max(self.projected.buffer_range.start);
+                    let b_end = mr.end.min(self.projected.buffer_range.end);
+                    let d_start = self.projected.buffer_to_display(b_start);
+                    let d_end = self.projected.buffer_to_display(b_end);
+                    (d_start < d_end).then_some(d_start..d_end)
+                } else {
+                    None
                 }
-                if e > s {
-                    runs.push(TextRun {
-                        len: e - s,
-                        font: self.mono_font.clone(),
-                        color: *color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
-                    cursor = e;
-                }
-            }
-            if cursor < text.len() {
+            });
+            let segments = split_code_line_highlight_runs(
+                text.len(),
+                hl,
+                self.base_color,
+                marked_disp,
+            );
+            let mut runs = Vec::with_capacity(segments.len());
+            for (seg, color, is_marked) in segments {
                 runs.push(TextRun {
-                    len: text.len() - cursor,
+                    len: seg.len(),
                     font: self.mono_font.clone(),
-                    color: self.base_color,
+                    color,
                     background_color: None,
-                    underline: None,
+                    underline: is_marked.then(|| UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(self.caret_color),
+                        wavy: false,
+                    }),
                     strikethrough: None,
                 });
             }
             return runs;
         }
 
-        let mut runs = Vec::with_capacity(self.projected.runs.len().max(1));
-        for prun in &self.projected.runs {
+        let overlay: Vec<Range<usize>> = self.marked_range.iter().cloned().collect();
+        let split_runs = zeroview_core::split_styled_runs(&self.projected.runs, &overlay);
+        let mut runs = Vec::with_capacity(split_runs.len().max(1));
+        for prun in &split_runs {
             let len = prun.display_range.len();
             if len == 0 {
                 continue;
@@ -6431,7 +6780,9 @@ impl LiveLineElement {
                 None
             };
             let is_marked = self.marked_range.as_ref().is_some_and(|mr| {
-                prun.buffer_range.start < mr.end && prun.buffer_range.end > mr.start
+                prun.buffer_range.start >= mr.start
+                    && prun.buffer_range.end <= mr.end
+                    && !prun.buffer_range.is_empty()
             });
             let underline = if is_marked {
                 Some(UnderlineStyle {
@@ -7104,5 +7455,95 @@ mod tests {
         // 视口远超表格末尾时仍安全夹逼在合法范围
         let (s3, e3) = compute_inner_row_window(500, 0.0, 36.0, 32.0, 99999.0, 800.0, 12, None);
         assert!(s3 <= e3 && e3 <= 500);
+    }
+
+    #[test]
+    fn code_line_highlight_runs_split_only_underlines_ime_marked_substring() {
+        use super::split_code_line_highlight_runs;
+        use gpui::rgba;
+
+        let base = rgba(0x24292FFF).into();
+        let kw = rgba(0xCF222EFF).into();
+        let ident = rgba(0x0550AEFF).into();
+        // 模拟代码行 `let foo中文bar = 1;`（长度 18）：`let` 0..3，`foo中文bar` 4..14
+        let highlights = vec![(0..3, kw), (4..14, ident)];
+
+        // 组合区间仅覆盖 `中文`（6..12），跨入高亮标识符内部
+        let runs = split_code_line_highlight_runs(18, &highlights, base, Some(6..12));
+        assert_eq!(
+            runs,
+            vec![
+                (0..3, kw, false),
+                (3..4, base, false),
+                (4..6, ident, false),
+                (6..12, ident, true),
+                (12..14, ident, false),
+                (14..18, base, false),
+            ]
+        );
+
+        // 组合区间横跨普通间隔与高亮段（2..8）时分别切分且均仅命中组合区
+        let cross = split_code_line_highlight_runs(18, &highlights, base, Some(2..8));
+        assert_eq!(
+            cross,
+            vec![
+                (0..2, kw, false),
+                (2..3, kw, true),
+                (3..4, base, true),
+                (4..8, ident, true),
+                (8..14, ident, false),
+                (14..18, base, false),
+            ]
+        );
+
+        // 无语法高亮且存在组合区间时，仅组合区间带下划线，绝不整行下划线
+        let plain = split_code_line_highlight_runs(10, &[], base, Some(3..7));
+        assert_eq!(
+            plain,
+            vec![(0..3, base, false), (3..7, base, true), (7..10, base, false)]
+        );
+
+        // 空组合区间或 None 不触发下划线
+        let none_runs = split_code_line_highlight_runs(10, &[(0..4, kw)], base, Some(5..5));
+        assert_eq!(none_runs, vec![(0..4, kw, false), (4..10, base, false)]);
+    }
+
+    #[test]
+    fn editor_ime_selection_helper_handles_utf16_surrogates_and_reversed_clamping() {
+        use super::resolve_editor_ime_selection;
+
+        let new_text = "你😀好"; // 1 + 2 + 1 UTF-16 码元；3 + 4 + 3 = 10 UTF-8 字节
+        let marked_start = 12;
+        let marked_end = marked_start + new_text.len();
+
+        let (s, e, rev) = resolve_editor_ime_selection(marked_start, marked_end, new_text, 1..3);
+        assert!(!rev);
+        assert_eq!((s, e), (marked_start + 3, marked_start + 7));
+
+        // 越界与反向选区均被安全钳位到组合区末尾并正确标记 reversed
+        let (s2, e2, rev2) = resolve_editor_ime_selection(
+            marked_start,
+            marked_end,
+            new_text,
+            std::ops::Range { start: 99, end: 1 },
+        );
+        assert!(rev2);
+        assert_eq!((s2, e2), (marked_end, marked_start + 3));
+    }
+
+    #[test]
+    fn page_line_step_and_visual_row_entry_respect_bounds() {
+        use super::{compute_page_line_step, visual_row_entry_for_line_move};
+
+        assert_eq!(compute_page_line_step(0.0, 24.0), 10);
+        assert_eq!(compute_page_line_step(120.0, 24.0), 10);
+        assert_eq!(compute_page_line_step(800.0, 25.0), 32);
+
+        // 跨入上一逻辑行落在末条视觉行；跨入下一逻辑行落在首条视觉行
+        assert_eq!(visual_row_entry_for_line_move(3, 2, -1, 4), 3);
+        assert_eq!(visual_row_entry_for_line_move(2, 3, 1, 4), 0);
+        // 首行继续向上停在首视觉行；末行继续向下停在末视觉行，避免原地反转跳转
+        assert_eq!(visual_row_entry_for_line_move(0, 0, -1, 4), 0);
+        assert_eq!(visual_row_entry_for_line_move(5, 5, 1, 4), 3);
     }
 }
