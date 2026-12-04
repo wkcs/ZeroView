@@ -366,6 +366,16 @@ enum ModeSwitchAnchor {
     },
 }
 
+/// 将字节偏移钳位至合法 UTF-8 字符边界，并在 `LivePreview` 下避让标题/列表/引用的隐藏前缀区间
+/// `[line_start..content_start)`，防止光标落入 `# ` / `- ` / `> ` 内部造成“隐身”或输入错位；
+/// `ViewMode::Source` 下 `visible_line_content_start` 返回 `line_start`，保持原位不变。
+pub(crate) fn clamp_offset_out_of_hidden_prefix(doc: &Document, offset: usize) -> usize {
+    let clamped = doc.buffer.clamp_byte_to_char_boundary(offset);
+    let line_idx = doc.buffer.byte_to_line(clamped);
+    let content_start = visible_line_content_start(doc, line_idx);
+    clamped.max(content_start)
+}
+
 /// 计算画布非表格区域右键后的目标光标偏移：
 /// - 若当前已有非空选区且命中点位于选区范围内（含边界），返回 `None` 保留原选区；
 /// - 否则返回新光标偏移（`LivePreview` 下若落入隐藏前缀则归位至 `visible_line_content_start`）。
@@ -377,9 +387,7 @@ fn resolve_right_click_cursor_target(doc: &Document, hit_offset: usize) -> Optio
     if !cur_range.is_empty() && clamped >= cur_range.start && clamped <= cur_range.end {
         return None;
     }
-    let line_idx = doc.buffer.byte_to_line(clamped);
-    let content_start = visible_line_content_start(doc, line_idx);
-    Some(clamped.max(content_start))
+    Some(clamp_offset_out_of_hidden_prefix(doc, clamped))
 }
 
 /// 将文档块类型映射为右键菜单所需的块元数据 `(heading_level, in_blockquote, in_list, is_paragraph)`。
@@ -557,6 +565,47 @@ pub(crate) fn compute_typewriter_scroll_offset(
 /// 保证估算高度与渲染高度完全一致，消除光标经过空行时的垂直跳变。
 pub(crate) fn blank_line_height_px(base_font_size: f32, line_height_mult: f32) -> f32 {
     (base_font_size * line_height_mult).max(16.0)
+}
+
+/// 判断 `PendingScroll::EnsureBlockVisible` 在构建虚拟滚动窗口前是否需要跨屏预滚动，
+/// 并返回预滚动后的目标 `scrolled`（非负滚动量）。
+///
+/// - 目标块已完全落在当前视口内（或超高块已部分覆盖视口）时返回 `None`，保留常规同屏微调逻辑；
+/// - 目标块落在当前视口外时，在构建 `(win_first, win_last)` 前提前推进滚动偏移，
+///   确保目标块首帧即被挂载，防止旧窗口触发 `snap_viewport_to_blocks` 将视口拉回原处：
+///   - 打字机模式开启时预居中至 `(block_top + block_h * 0.5 - vp_h * 0.5)`；
+///   - 未开启打字机模式时预滚至 `block_top`；均钳位到 `[0.0, max_scroll.max(0.0)]`。
+pub(crate) fn compute_ensure_visible_prescroll(
+    scrolled: f32,
+    vp_h: f32,
+    block_top: f32,
+    block_h: f32,
+    max_scroll: f32,
+    typewriter_mode: bool,
+) -> Option<f32> {
+    if vp_h <= 1.0 {
+        return None;
+    }
+    let h = block_h.max(0.0);
+    let block_bot = block_top + h;
+    let vp_bot = scrolled + vp_h;
+    let fully_visible = block_top >= scrolled - 1.0 && block_bot <= vp_bot + 1.0;
+    let tall_block_partially_visible =
+        h > vp_h - 16.0 && block_bot > scrolled + 1.0 && block_top < vp_bot - 1.0;
+    if fully_visible || tall_block_partially_visible {
+        return None;
+    }
+    let raw_target = if typewriter_mode {
+        block_top + h * 0.5 - vp_h * 0.5
+    } else {
+        block_top
+    };
+    let target = raw_target.clamp(0.0, max_scroll.max(0.0));
+    if (target - scrolled).abs() > 0.5 {
+        Some(target)
+    } else {
+        None
+    }
 }
 
 /// 查找跳转落点所在块的自动展开策略。
@@ -1238,6 +1287,8 @@ pub struct MarkdownEditor {
     last_scroll_spy_y: Rc<Cell<f32>>,
     /// 打字机模式待在帧末布局就绪后居中当前光标视觉行的标记。
     pending_typewriter_center: Rc<Cell<bool>>,
+    /// 超大文档等待目标块挂载的重试计数上限守卫，防止极端情况下持续空转。
+    typewriter_mount_retries: Rc<Cell<u8>>,
     /// 是否已登记下一帧的滚动偏移检查，防止滚轮惯性事件堆积调度。
     scroll_spy_frame_pending: Cell<bool>,
     _sub: Subscription,
@@ -1314,6 +1365,7 @@ impl MarkdownEditor {
             viewport_active_outline_idx: initial_outline,
             last_scroll_spy_y: Rc::new(Cell::new(0.0)),
             pending_typewriter_center: Rc::new(Cell::new(false)),
+            typewriter_mount_retries: Rc::new(Cell::new(0)),
             scroll_spy_frame_pending: Cell::new(false),
             _sub: sub,
         }
@@ -1338,7 +1390,7 @@ impl MarkdownEditor {
         self.theme = theme.clone();
         self.config = config;
         if !self.config.typewriter_mode {
-            self.pending_typewriter_center.set(false);
+            self.set_pending_typewriter_center(false);
         }
         self.cached_body_font = resolve_body_font(&self.theme, &self.config);
         self.cached_italic_body_font =
@@ -1364,7 +1416,7 @@ impl MarkdownEditor {
         self.mermaid_pan = None;
         self.pending_scroll = None;
         self.pending_mode_anchor.set(None);
-        self.pending_typewriter_center.set(false);
+        self.set_pending_typewriter_center(false);
         self.vscroll_cover.set((0.0, 0.0));
         self.last_block_to_child.borrow_mut().reset(0, 0);
         self.line_records.borrow_mut().clear();
@@ -1629,8 +1681,9 @@ impl MarkdownEditor {
         self.active_table_cell = None;
         self.active_table_source = None;
         self.active_source_block = None;
-        self.pending_typewriter_center.set(false);
-        self.doc.set_cursor(byte_offset, false);
+        self.set_pending_typewriter_center(false);
+        let safe_offset = clamp_offset_out_of_hidden_prefix(&self.doc, byte_offset);
+        self.doc.set_cursor(safe_offset, false);
         let target_block = self.doc.active_block_index().unwrap_or(0);
         self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
         self.sync_viewport_outline_with_cursor(cx);
@@ -1844,12 +1897,18 @@ impl MarkdownEditor {
         true
     }
 
+    /// 统一设置或清空打字机居中待执行标记，并同步重置跨帧挂载重试计数。
+    fn set_pending_typewriter_center(&self, pending: bool) {
+        self.pending_typewriter_center.set(pending);
+        self.typewriter_mount_retries.set(0);
+    }
+
     /// 请求在下一帧布局完成后将当前光标所在视觉行居中（仅打字机模式开启时生效）。
     pub fn request_typewriter_center(&mut self, cx: &mut Context<Self>) {
         if !self.config.typewriter_mode {
             return;
         }
-        self.pending_typewriter_center.set(true);
+        self.set_pending_typewriter_center(true);
         self.scroll_to_cursor();
         cx.notify();
     }
@@ -1859,7 +1918,7 @@ impl MarkdownEditor {
             self.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
         }
         if self.config.typewriter_mode {
-            self.pending_typewriter_center.set(true);
+            self.set_pending_typewriter_center(true);
         }
     }
 
@@ -2077,7 +2136,7 @@ impl MarkdownEditor {
         self.active_source_block = None;
         self.doc.toggle_view_mode();
         self.pending_scroll = None;
-        self.pending_typewriter_center.set(false);
+        self.set_pending_typewriter_center(false);
         self.pending_mode_anchor.set(anchor);
         cx.notify();
     }
@@ -2114,7 +2173,7 @@ impl MarkdownEditor {
 
     fn apply_scrollbar_drag(&self, pointer_y: Pixels, geom: &ScrollbarGeometry, grab_offset: f32) {
         // 手动拖拽滚动条属于自由浏览，清空待执行的打字机居中标记避免画面回弹。
-        self.pending_typewriter_center.set(false);
+        self.set_pending_typewriter_center(false);
         let local_y = self.scrollbar_local_y(pointer_y, geom);
         let new_y = geom.scroll_offset_for_pointer_y(local_y, grab_offset);
         let cur_x = self.scroll_handle.offset().x;
@@ -2506,10 +2565,11 @@ impl MarkdownEditor {
                     };
                     rec.projected.display_to_buffer(disp)
                 } else {
-                    rec.buffer_range.start
+                    clamp_offset_out_of_hidden_prefix(&self.doc, rec.buffer_range.start)
                 }
             } else {
-                self.doc.buffer.line_byte_range(next_line).start
+                let raw = self.doc.buffer.line_byte_range(next_line).start;
+                clamp_offset_out_of_hidden_prefix(&self.doc, raw)
             }
         };
 
@@ -2634,7 +2694,8 @@ impl MarkdownEditor {
 
     fn on_doc_start(&mut self, _: &MoveDocumentStart, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        self.finish_cursor_move(0, false, true, cx);
+        let start = clamp_offset_out_of_hidden_prefix(&self.doc, 0);
+        self.finish_cursor_move(start, false, true, cx);
     }
 
     fn on_doc_end(&mut self, _: &MoveDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
@@ -2650,7 +2711,8 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         self.commit_active_composition(true, cx);
-        self.finish_cursor_move(0, true, true, cx);
+        let start = clamp_offset_out_of_hidden_prefix(&self.doc, 0);
+        self.finish_cursor_move(start, true, true, cx);
     }
 
     fn on_select_doc_end(
@@ -3437,7 +3499,7 @@ impl MarkdownEditor {
             && !self.link_click_consumed
             && self.active_table_cell.is_none()
         {
-            self.pending_typewriter_center.set(true);
+            self.set_pending_typewriter_center(true);
             cx.notify();
         }
     }
@@ -7013,17 +7075,43 @@ impl Render for MarkdownEditor {
             }
         }
         // 预取区：基础值 + 实测几何不足时自适应加大的补偿量（见窗口覆盖校验）。
-        // 大纲/跳转请求先按高度模型的估算值把滚动位置推到目标块，保证它本帧进入渲染窗口；
-        // 布局完成后由 PendingScroll 处理用真实几何精确贴顶。
-        if let Some(PendingScroll::TopOfBlock(block_ix)) = self.pending_scroll
-            && block_ix < self.doc.blocks.len()
-        {
-            let target = self.vlayout.borrow().top_of(block_ix).max(0.0);
-            if (target - scrolled).abs() > 0.5 {
-                self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
-                scrolled = target;
-                self.last_scroll_spy_y.set(target);
+        // 大纲/跳转与跨屏光标追踪请求先按高度模型的估算值把滚动位置推到目标块，
+        // 保证目标块本帧立刻进入渲染窗口，避免 `window_range` 滞后而被误拉回旧窗口。
+        let mut prescrolled_ensure_visible = false;
+        match self.pending_scroll {
+            Some(PendingScroll::TopOfBlock(block_ix)) if block_ix < self.doc.blocks.len() => {
+                let target = self.vlayout.borrow().top_of(block_ix).max(0.0);
+                if (target - scrolled).abs() > 0.5 {
+                    self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
+                    scrolled = target;
+                    self.last_scroll_spy_y.set(target);
+                }
             }
+            Some(PendingScroll::EnsureBlockVisible(block_ix))
+                if block_ix < self.doc.blocks.len() =>
+            {
+                let (block_top, block_h, model_max) = {
+                    let model = self.vlayout.borrow();
+                    let top = model.top_of(block_ix);
+                    let h = model.height_of(block_ix);
+                    let max_s = (model.content_height() + f32::from(bottom_pad) - vp_h).max(0.0);
+                    (top, h, max_s)
+                };
+                if let Some(target) = compute_ensure_visible_prescroll(
+                    scrolled,
+                    vp_h,
+                    block_top,
+                    block_h,
+                    model_max,
+                    self.config.typewriter_mode,
+                ) {
+                    self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
+                    scrolled = target;
+                    self.last_scroll_spy_y.set(target);
+                    prescrolled_ensure_visible = true;
+                }
+            }
+            _ => {}
         }
         // Scroll Spy：滚动偏移变化超过 1px 时根据视口顶部 24px 处所在块推算大纲焦点
         if (scrolled - self.last_scroll_spy_y.get()).abs() > 1.0 {
@@ -7119,6 +7207,7 @@ impl Render for MarkdownEditor {
             );
         }
 
+        let mut ensure_visible_jumped_out = false;
         if let Some(pending) = self.pending_scroll.take() {
             match pending {
                 PendingScroll::TopOfBlock(block_ix) => {
@@ -7132,7 +7221,17 @@ impl Render for MarkdownEditor {
                     }
                 }
                 PendingScroll::EnsureBlockVisible(block_ix) => {
-                    self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
+                    // 若前面已按高度模型跨屏预滚动，避免用上一帧残留的 `bounds_for_item` 覆盖新偏移。
+                    if !prescrolled_ensure_visible {
+                        let before_y = f32::from(self.scroll_handle.offset().y);
+                        self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
+                        let after_y = f32::from(self.scroll_handle.offset().y);
+                        if (after_y - before_y).abs() > 0.5
+                            && self.last_block_to_child.borrow().get(block_ix).is_none()
+                        {
+                            ensure_visible_jumped_out = true;
+                        }
+                    }
                 }
             }
         } else if let Some(anchor) = self.pending_mode_anchor.get() {
@@ -7163,6 +7262,7 @@ impl Render for MarkdownEditor {
         let mode_anchor_ref = self.pending_mode_anchor.clone();
         let typewriter_enabled = self.config.typewriter_mode;
         let pending_typewriter_center_ref = self.pending_typewriter_center.clone();
+        let typewriter_mount_retries_ref = self.typewriter_mount_retries.clone();
         let last_scroll_spy_y_ref = self.last_scroll_spy_y.clone();
         let cur_line = self.doc.cursor_line();
         let cur_byte = self.doc.cursor_byte();
@@ -7310,7 +7410,7 @@ impl Render for MarkdownEditor {
                             false
                         };
                         // 帧末布局就绪后执行打字机精准像素居中（优先取软换行后的视觉行边界，未命中行记录时回退块边界）。
-                        let typewriter_moved = if !anchor_moved
+                        let (typewriter_moved, awaiting_typewriter_mount) = if !anchor_moved
                             && typewriter_enabled
                             && pending_typewriter_center_ref.get()
                         {
@@ -7338,7 +7438,7 @@ impl Render for MarkdownEditor {
                                     })
                             }
                             .or_else(|| {
-                                // `bounds_for_item` 返回未叠加滚动偏移的内容坐标，需加上 `offset_y` 对齐屏幕坐标系。
+                                // `bounds_for_item` 返回未叠加滚动偏移的窗口坐标（已含 `vp.top()`），叠加 `offset_y` 即为屏幕坐标。
                                 let block_ix = cur_block_ix?;
                                 let child_ix = block_to_child_ref.borrow().get(block_ix)?;
                                 let item_b = sb_for_sync.bounds_for_item(child_ix)?;
@@ -7350,6 +7450,7 @@ impl Render for MarkdownEditor {
 
                             if let Some((line_top, line_bot)) = target_band {
                                 pending_typewriter_center_ref.set(false);
+                                typewriter_mount_retries_ref.set(0);
                                 let vp = sb_for_sync.bounds();
                                 let max_scroll = f32::from(sb_for_sync.max_offset().height);
                                 if let Some(next_y) = compute_typewriter_scroll_offset(
@@ -7362,24 +7463,31 @@ impl Render for MarkdownEditor {
                                 ) {
                                     sb_for_sync.set_offset(point(offset.x, px(next_y)));
                                     last_scroll_spy_y_ref.set((-next_y).max(0.0));
-                                    true
+                                    (true, false)
                                 } else {
-                                    false
+                                    (false, false)
                                 }
                             } else {
-                                // 若目标块已在本帧渲染窗口内仍无几何（或无有效块），清空标志防止死循环；
+                                // 若目标块已在本帧渲染窗口内仍无几何（或无有效块 / 超过重试上限），清空标志防止死循环；
                                 // 若超大文档跨屏跳转首帧块尚未挂载，则保留标志待下一帧挂载完毕再居中。
                                 let block_in_window = match cur_block_ix {
-                                    Some(ix) => ix >= window_range.0 && ix < window_range.1,
-                                    None => true,
+                                    Some(ix) if ix < blocks_total => {
+                                        ix >= window_range.0 && ix < window_range.1
+                                    }
+                                    _ => true,
                                 };
-                                if block_in_window {
+                                let retries = typewriter_mount_retries_ref.get();
+                                if block_in_window || retries >= 2 {
                                     pending_typewriter_center_ref.set(false);
+                                    typewriter_mount_retries_ref.set(0);
+                                    (false, false)
+                                } else {
+                                    typewriter_mount_retries_ref.set(retries + 1);
+                                    (false, true)
                                 }
-                                false
                             }
                         } else {
-                            false
+                            (false, false)
                         };
                         // 实测几何校验：预取区不够就下一帧拉宽，完全跑出视口则直接贴回。
                         let cov = if observe_heights {
@@ -7411,17 +7519,22 @@ impl Render for MarkdownEditor {
                         if cover_changed {
                             vscroll_cover_ref.set(cover);
                         }
-                        let snapped = if cov.outside {
-                            let btc = block_to_child_ref.borrow();
-                            snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
-                        } else {
-                            false
-                        };
+                        // 等待目标块跨屏挂载或本帧 EnsureBlockVisible 刚跳出旧窗口时，禁止把视口拉回旧窗口。
+                        let snapped =
+                            if cov.outside && !awaiting_typewriter_mount && !ensure_visible_jumped_out
+                            {
+                                let btc = block_to_child_ref.borrow();
+                                snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
+                            } else {
+                                false
+                            };
                         let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
                         let prev = metrics_ref.get();
                         let changed = anchor_moved
                             || heights_changed
                             || typewriter_moved
+                            || awaiting_typewriter_mount
+                            || ensure_visible_jumped_out
                             || cover_changed
                             || snapped
                             || (new_metrics.0 - prev.0).abs() > 0.5
@@ -7443,7 +7556,7 @@ impl Render for MarkdownEditor {
                     .track_scroll(&self.scroll_handle)
                     .on_scroll_wheel(cx.listener(|this, _, window, cx| {
                         // 滚轮自由阅读时立即取消待执行的打字机居中，确保画面绝不回弹。
-                        this.pending_typewriter_center.set(false);
+                        this.set_pending_typewriter_center(false);
                         this.schedule_scroll_spy_check(window, cx);
                     }))
                     .px(px(48.0))
@@ -9785,5 +9898,104 @@ mod tests {
             source_mode: false,
         };
         assert!((estimate_block_height(&blank, ctx) - blank_line_height_px(16.0, 1.6)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ensure_visible_prescroll_skips_in_view_and_targets_center_or_top_when_offscreen() {
+        use super::compute_ensure_visible_prescroll;
+
+        // 块已完全在当前视口 [1000, 1800] 内：常规模式与打字机模式均不触发跨屏预滚动
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, false),
+            None
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, true),
+            None
+        );
+
+        // 超高块已部分覆盖视口时不硬拉回块顶
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 600.0, 1500.0, 5000.0, false),
+            None
+        );
+
+        // 跨屏跳回上方离屏块（block=100..140, scrolled=3000）：常规模式预滚至 block_top
+        assert_eq!(
+            compute_ensure_visible_prescroll(3000.0, 800.0, 100.0, 40.0, 5000.0, false),
+            Some(100.0)
+        );
+        // 跨屏跳往下方离屏块（block=4200..4240, scrolled=1000）：
+        // 常规模式预滚至 block_top=4200；打字机模式直接预居中至 4200 + 20 - 400 = 3820
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, false),
+            Some(4200.0)
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, true),
+            Some(3820.0)
+        );
+
+        // 上下界钳位：靠文档顶部打字机预居中不小于 0，靠文档底部不超过 max_scroll
+        assert_eq!(
+            compute_ensure_visible_prescroll(2000.0, 800.0, 50.0, 40.0, 5000.0, true),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(0.0, 800.0, 5200.0, 40.0, 5000.0, false),
+            Some(5000.0)
+        );
+        // 无效视口高度直接返回 None
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 0.0, 4200.0, 40.0, 5000.0, true),
+            None
+        );
+    }
+
+    #[test]
+    fn hidden_prefix_clamp_protects_heading_list_quote_and_preserves_source_mode() {
+        use super::clamp_offset_out_of_hidden_prefix;
+        use zeroview_core::{Document, ViewMode};
+
+        let md = "## 二级标题\n- 列表项\n> 引用正文\n普通段落";
+        let mut doc = Document::new(1, md, None);
+        let heading_content = "## ".len();
+        let list_line_start = doc.buffer.line_byte_range(1).start;
+        let list_content = list_line_start + "- ".len();
+        let quote_line_start = doc.buffer.line_byte_range(2).start;
+        let quote_content = quote_line_start + "> ".len();
+        let para_line_start = doc.buffer.line_byte_range(3).start;
+
+        // LivePreview 下：文档首 / 大纲跳转 / 跨行落入标题、列表、引用隐藏前缀时均自动避让到可见正文起点
+        assert_eq!(clamp_offset_out_of_hidden_prefix(&doc, 0), heading_content);
+        assert_eq!(clamp_offset_out_of_hidden_prefix(&doc, 2), heading_content);
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, heading_content + "二".len()),
+            heading_content + "二".len()
+        );
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, list_line_start),
+            list_content
+        );
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, quote_line_start),
+            quote_content
+        );
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, para_line_start),
+            para_line_start
+        );
+
+        // Source 模式下必须保留原始偏移（包括 0 与各语法前缀首字节）
+        doc.view_mode = ViewMode::Source;
+        assert_eq!(clamp_offset_out_of_hidden_prefix(&doc, 0), 0);
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, list_line_start),
+            list_line_start
+        );
+        assert_eq!(
+            clamp_offset_out_of_hidden_prefix(&doc, quote_line_start),
+            quote_line_start
+        );
     }
 }
