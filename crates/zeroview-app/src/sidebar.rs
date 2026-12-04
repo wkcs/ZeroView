@@ -920,7 +920,7 @@ impl ZeroViewApp {
                             stack.pop();
                         }
                         let hidden = stack.iter().any(|(_, collapsed)| *collapsed);
-                        let is_collapsed = ed.outline_collapsed.contains(&item.byte_offset);
+                        let is_collapsed = ed.doc.outline_collapsed.contains(&item.byte_offset);
                         if !hidden {
                             let show_toggle = outline
                                 .get(ix + 1)

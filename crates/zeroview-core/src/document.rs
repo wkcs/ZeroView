@@ -1,6 +1,9 @@
 use crate::buffer::{CoalesceKind, Selection, TextBuffer};
 use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range};
-use crate::outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
+use crate::outline::{
+    OutlineItem, active_outline_index, extract_outline, remap_collapsed_offsets,
+    shift_collapsed_offsets, update_outline_incremental,
+};
 use crate::search::{
     FindMatch, FindOptions, expand_replacement_for_match, find_matches, next_match_index,
     prev_match_index, replace_all_with_options, try_expand_replacement_for_match,
@@ -9,6 +12,7 @@ use crate::search::{
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
@@ -623,6 +627,8 @@ pub struct Document {
     pub view_mode: ViewMode,
     pub blocks: Vec<MarkdownBlock>,
     pub outline: Vec<OutlineItem>,
+    /// 大纲中当前处于折叠状态的标题起始字节偏移集合（随增量/全量解析自动维护）。
+    pub outline_collapsed: HashSet<usize>,
     pub stats: DocumentStats,
     stats_stale: bool,
     stats_at: Option<Instant>,
@@ -664,6 +670,7 @@ impl Document {
             view_mode: ViewMode::LivePreview,
             blocks,
             outline,
+            outline_collapsed: HashSet::new(),
             stats,
             stats_stale: false,
             stats_at: Some(Instant::now()),
@@ -891,6 +898,7 @@ impl Document {
         self.selection_reversed = false;
         self.blocks = snapshot.blocks;
         self.outline = snapshot.outline;
+        self.outline_collapsed.clear();
         self.stats = snapshot.stats;
         self.stats_stale = false;
         self.stats_at = Some(Instant::now());
@@ -974,9 +982,40 @@ impl Document {
         active_outline_index(&self.outline, self.cursor_byte())
     }
 
+    /// 切换指定标题字节偏移的大纲折叠状态，返回切换后的状态（`true` 表示已折叠）。
+    pub fn toggle_outline_collapsed(&mut self, byte_offset: usize) -> bool {
+        if self.outline_collapsed.remove(&byte_offset) {
+            false
+        } else {
+            self.outline_collapsed.insert(byte_offset);
+            true
+        }
+    }
+
+    /// 折叠当前大纲中所有拥有子标题的父级标题。
+    pub fn collapse_all_outline(&mut self) {
+        self.outline_collapsed.clear();
+        for (ix, item) in self.outline.iter().enumerate() {
+            if self
+                .outline
+                .get(ix + 1)
+                .is_some_and(|next| next.level > item.level)
+            {
+                self.outline_collapsed.insert(item.byte_offset);
+            }
+        }
+    }
+
+    /// 展开全部已折叠的大纲标题。
+    pub fn expand_all_outline(&mut self) {
+        self.outline_collapsed.clear();
+    }
+
     pub fn reparse(&mut self) {
+        let old_outline = std::mem::take(&mut self.outline);
         self.blocks = parse_blocks(&self.buffer);
         self.outline = extract_outline(&self.blocks);
+        remap_collapsed_offsets(&mut self.outline_collapsed, &old_outline, &self.outline);
         self.last_block_edit = None;
         self.stats_stale = true;
         self.refresh_stats_if_due(false);
@@ -1032,7 +1071,13 @@ impl Document {
     }
 
     /// 只重解析受影响的块，其余块原地平移且增量维护大纲。凡是可能超出区间的情形都回退到全量解析。
-    fn reparse_incremental(&mut self, region: ReparseRegion, old_lines: usize, old_bytes: usize) {
+    fn reparse_incremental(
+        &mut self,
+        region: ReparseRegion,
+        edit_range: Range<usize>,
+        old_lines: usize,
+        old_bytes: usize,
+    ) {
         let line_delta = self.buffer.len_lines() as isize - old_lines as isize;
         let byte_delta = self.buffer.len_bytes() as isize - old_bytes as isize;
         let new_end_line = ((region.scan_end_line as isize + line_delta).max(0) as usize)
@@ -1064,6 +1109,12 @@ impl Document {
             line_delta,
             byte_delta,
         );
+        if !self.outline_collapsed.is_empty() {
+            shift_collapsed_offsets(&mut self.outline_collapsed, edit_range, byte_delta);
+            // 剔除已不存在于最新大纲中的陈旧偏移，防止后续新标题恰好落到该偏移时误折叠。
+            self.outline_collapsed
+                .retain(|off| self.outline.binary_search_by_key(off, |item| item.byte_offset).is_ok());
+        }
 
         let tail_start = region.first_block + fresh_len;
         if fresh_len == old_span {
@@ -1173,16 +1224,23 @@ impl Document {
         };
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
+        let edit_range = self.buffer.clamp_range_to_char_boundary(range.clone());
         let region = self.reparse_region_for(&range);
+        let did_change = self.buffer.slice_string(edit_range.clone()) != normalized.as_ref();
         let after =
             self.buffer
                 .apply_edit(range, normalized.as_ref(), self.selection.clone(), coalesce);
         self.selection = after;
         self.selection_reversed = false;
         self.mark_modified();
+        let shift_range = if did_change { edit_range.clone() } else { 0..0 };
+        let is_full_replace =
+            did_change && old_bytes > 0 && edit_range.start == 0 && edit_range.end == old_bytes;
         match region {
-            Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
-            None => self.reparse(),
+            Some(region) if !is_full_replace => {
+                self.reparse_incremental(region, shift_range, old_lines, old_bytes)
+            }
+            _ => self.reparse(),
         }
     }
 
@@ -1287,10 +1345,10 @@ impl Document {
             } else {
                 let old_lines = self.buffer.len_lines();
                 let old_bytes = self.buffer.len_bytes();
-                let region = self
-                    .buffer
-                    .composition_range()
-                    .and_then(|r| self.reparse_region_for(&r));
+                let comp_range = self.buffer.composition_range();
+                let region = comp_range
+                    .as_ref()
+                    .and_then(|r| self.reparse_region_for(r));
                 if let Some(session) = self.buffer.take_and_restore_composition() {
                     self.selection = session.before_selection;
                     self.selection_reversed = self.selection.head < self.selection.anchor;
@@ -1299,7 +1357,12 @@ impl Document {
                         self.dirty = saved_dirty || self.disk_missing || self.external_conflict;
                     }
                     match region {
-                        Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                        Some(region) => self.reparse_incremental(
+                            region,
+                            comp_range.unwrap_or(0..0),
+                            old_lines,
+                            old_bytes,
+                        ),
                         None => self.reparse(),
                     }
                 }
@@ -1321,13 +1384,13 @@ impl Document {
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let region = self.reparse_region_for(&range);
-        let (_, new_range) =
+        let (replaced_range, new_range) =
             self.buffer
                 .update_composition_raw(range, preedit_str, self.selection.clone());
         self.selection = Selection::collapsed(new_range.end);
         self.selection_reversed = false;
         match region {
-            Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+            Some(region) => self.reparse_incremental(region, replaced_range, old_lines, old_bytes),
             None => self.reparse(),
         }
         Some(new_range)
@@ -1374,7 +1437,7 @@ impl Document {
                 self.dirty = d || self.disk_missing || self.external_conflict;
             }
             match region {
-                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                Some(region) => self.reparse_incremental(region, cur_range, old_lines, old_bytes),
                 None => self.reparse(),
             }
             return;
@@ -1434,17 +1497,26 @@ impl Document {
         self.commit_current_preedit();
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
-        let region = self
-            .buffer
-            .peek_undo_range()
-            .and_then(|r| self.reparse_region_for(&r));
+        let undo_range = self.buffer.peek_undo_range();
+        let region = undo_range
+            .as_ref()
+            .and_then(|r| self.reparse_region_for(r));
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
             self.mark_modified();
+            let is_full_replace = old_bytes > 0
+                && undo_range
+                    .as_ref()
+                    .is_some_and(|r| r.start == 0 && r.end == old_bytes);
             match region {
-                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
-                None => self.reparse(),
+                Some(region) if !is_full_replace => self.reparse_incremental(
+                    region,
+                    undo_range.unwrap_or(0..0),
+                    old_lines,
+                    old_bytes,
+                ),
+                _ => self.reparse(),
             }
             true
         } else {
@@ -1456,17 +1528,26 @@ impl Document {
         self.commit_current_preedit();
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
-        let region = self
-            .buffer
-            .peek_redo_range()
-            .and_then(|r| self.reparse_region_for(&r));
+        let redo_range = self.buffer.peek_redo_range();
+        let region = redo_range
+            .as_ref()
+            .and_then(|r| self.reparse_region_for(r));
         if let Some(sel) = self.buffer.redo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
             self.mark_modified();
+            let is_full_replace = old_bytes > 0
+                && redo_range
+                    .as_ref()
+                    .is_some_and(|r| r.start == 0 && r.end == old_bytes);
             match region {
-                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
-                None => self.reparse(),
+                Some(region) if !is_full_replace => self.reparse_incremental(
+                    region,
+                    redo_range.unwrap_or(0..0),
+                    old_lines,
+                    old_bytes,
+                ),
+                _ => self.reparse(),
             }
             true
         } else {

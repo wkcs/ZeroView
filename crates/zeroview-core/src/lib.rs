@@ -30,7 +30,11 @@ pub use markdown::{
     parse_inline_spans,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
-pub use outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
+pub use outline::{
+    OutlineFilterRow, OutlineItem, active_outline_index, extract_outline, filter_outline_indices,
+    remap_collapsed_offsets, shift_collapsed_offsets, strip_inline_markdown,
+    update_outline_incremental,
+};
 pub use search::{
     FindMatch, FindOptions, FuzzyMatch, QuickOpenCandidate, compile_find_regex,
     expand_replacement_for_match, find_matches, find_matches_rope, fuzzy_match_subsequence,
@@ -1605,5 +1609,68 @@ mod tests {
         assert_eq!(empty_ranked.len(), 2);
         assert_eq!(empty_ranked[0].path, paths[0]); // zeta.md 在 recents 中排第一
         assert_eq!(empty_ranked[1].path, paths[2]); // alpha.md 字典序排在 docs/arch.md 之前
+    }
+
+    #[test]
+    fn outline_collapsed_offsets_stay_synced_across_edits_undo_and_full_reparse() {
+        let mut doc = Document::new(1, "intro\n# 第一章\n## 细节\n# 第二章\n正文\n", None);
+        let h1_off = doc.outline[0].byte_offset;
+        assert!(doc.toggle_outline_collapsed(h1_off));
+        assert!(doc.outline_collapsed.contains(&h1_off));
+
+        // 在折叠标题上方插入多行文字，增量解析应平移折叠偏移而不展开
+        doc.set_cursor(0, false);
+        doc.insert_text("前置段落第一行\n前置段落第二行\n");
+        let new_h1_off = doc.outline[0].byte_offset;
+        assert!(new_h1_off > h1_off);
+        assert!(doc.outline_collapsed.contains(&new_h1_off));
+        assert_eq!(doc.outline_collapsed.len(), 1);
+
+        // Undo 回去后偏移自动还原
+        assert!(doc.undo());
+        assert!(doc.outline_collapsed.contains(&h1_off));
+
+        // 全量替换触发全量重解析时按签名重映射保留折叠态
+        let opts = FindOptions {
+            query: "intro".into(),
+            case_sensitive: true,
+            ..FindOptions::default()
+        };
+        assert_eq!(doc.replace_all_matches(&opts, "longer_intro"), 1);
+        let mapped_off = doc.outline[0].byte_offset;
+        assert!(doc.outline_collapsed.contains(&mapped_off));
+
+        // 撤销全量替换后折叠偏移应还原为 `h1_off`
+        assert!(doc.undo());
+        assert!(doc.outline_collapsed.contains(&h1_off));
+        assert!(doc.redo());
+        assert!(doc.outline_collapsed.contains(&mapped_off));
+
+        // 全部折叠与全部展开
+        doc.expand_all_outline();
+        assert!(doc.outline_collapsed.is_empty());
+        doc.collapse_all_outline();
+        assert!(doc.outline_collapsed.contains(&mapped_off));
+
+        // 编辑折叠标题自身文本时应保持折叠；删除该标题时自动清理失效偏移
+        let h1_end = doc.blocks[doc.outline[0].block_index].range.end;
+        doc.set_cursor(h1_end, false);
+        doc.insert_text("（修订）");
+        assert!(doc.outline_collapsed.contains(&mapped_off));
+        let updated_end = doc.blocks[doc.outline[0].block_index].range.end;
+        doc.replace_range(mapped_off..updated_end, "普通段落", CoalesceKind::None);
+        assert!(!doc.outline_collapsed.contains(&mapped_off));
+    }
+
+    #[test]
+    fn document_outline_strips_inline_markdown_in_atx_headings() {
+        let doc = Document::new(
+            1,
+            "# **架构** 与 [设计文档](https://example.com) `v2`\n## <span>细节</span>\n",
+            None,
+        );
+        assert_eq!(doc.outline.len(), 2);
+        assert_eq!(doc.outline[0].title, "架构 与 设计文档 v2");
+        assert_eq!(doc.outline[1].title, "细节");
     }
 }

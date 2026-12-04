@@ -955,8 +955,6 @@ pub struct MarkdownEditor {
     pub active_source_block: Option<usize>,
     pub active_table_source: Option<ActiveTableSource>,
     pub toggled_html_details: HashSet<u64>,
-    /// 大纲折叠的标题（按标题字节偏移记录，随文档一并保存）。
-    pub outline_collapsed: HashSet<usize>,
     pending_scroll: Option<PendingScroll>,
     pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
     last_block_to_child: Rc<RefCell<WindowBlockMap>>,
@@ -1028,7 +1026,6 @@ impl MarkdownEditor {
             active_source_block: None,
             active_table_source: None,
             toggled_html_details: HashSet::new(),
-            outline_collapsed: HashSet::new(),
             pending_scroll: None,
             pending_mode_anchor: Rc::new(Cell::new(None)),
             last_block_to_child: Rc::new(RefCell::new(WindowBlockMap::default())),
@@ -1093,7 +1090,7 @@ impl MarkdownEditor {
         self.line_records.borrow_mut().clear();
         self.find_matches.clear();
         self.active_find_idx = None;
-        self.outline_collapsed.clear();
+        self.doc.outline_collapsed.clear();
         self.pending_link_click = None;
         self.link_press = None;
         self.link_click_consumed = false;
@@ -1337,12 +1334,7 @@ impl MarkdownEditor {
 
     /// 切换某个标题的大纲折叠状态，返回切换后的状态。
     pub fn toggle_outline_collapsed(&mut self, byte_offset: usize) -> bool {
-        if self.outline_collapsed.remove(&byte_offset) {
-            false
-        } else {
-            self.outline_collapsed.insert(byte_offset);
-            true
-        }
+        self.doc.toggle_outline_collapsed(byte_offset)
     }
 
     /// 激活链接：文档内锚点、外部 URL、相对路径文件各自处理。
