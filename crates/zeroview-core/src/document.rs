@@ -1263,25 +1263,12 @@ impl Document {
         if head == 0 {
             return;
         }
-        // In Live Preview WYSIWYG mode, Backspace right at the start of block content
-        // strips the hidden block prefix (`## `, `> `, `- `, `1. `, `- [ ] `) cleanly.
-        if self.view_mode == ViewMode::LivePreview {
-            if let Some(block_ix) = self.active_block_index() {
-                let block = &self.blocks[block_ix];
-                let line_start = self.buffer.line_byte_range(self.cursor_line()).start;
-                let prefix_end = match &block.kind {
-                    BlockKind::Heading { content_range, .. }
-                    | BlockKind::Blockquote { content_range, .. }
-                    | BlockKind::ListItem { content_range, .. } => Some(content_range.start),
-                    _ => None,
-                };
-                if let Some(pe) = prefix_end {
-                    if head == pe && line_start < pe {
-                        self.replace_range(line_start..pe, "", CoalesceKind::None);
-                        return;
-                    }
-                }
-            }
+        if self.try_smart_backspace_pair() {
+            return;
+        }
+        // 在实时预览模式下，位于块前缀末尾按退格将剥离任务复选框、降低缩进/引用层级或清空前缀。
+        if self.try_smart_backspace_prefix() {
+            return;
         }
         let prev = self.buffer.prev_grapheme(head);
         self.replace_range(prev..head, "", CoalesceKind::DeleteBackward);
@@ -1577,83 +1564,30 @@ impl Document {
         };
     }
 
-    /// Typora-style Smart Enter: continues bullet/ordered/task lists and blockquotes,
-    /// and exits the list when pressing Enter on an empty list item.
+    /// 智能回车：支持围栏自动闭合、代码块缩进继承、列表/引用续行以及空列表/空引用逐级退出。
     pub fn smart_enter(&mut self) {
-        if !self.selection.is_collapsed() {
-            self.insert_text("\n");
-            return;
-        }
-
-        let head = self.selection.head;
-        let line_idx = self.cursor_line();
-        let line_range = self.buffer.line_byte_range(line_idx);
-        let line_text = self.buffer.line_text(line_idx);
-
-        // Only apply smart continuation when pressing Enter at or after list/quote prefix
-        if let Some(block) = self.active_block_index().and_then(|ix| self.blocks.get(ix)).cloned() {
-            match block.kind {
-                BlockKind::ListItem {
-                    ordered,
-                    number,
-                    indent,
-                    task,
-                    content_range,
-                    ..
-                } if head >= content_range.start => {
-                    let content = self.buffer.slice_string(content_range.clone());
-                    if content.trim().is_empty() && head == line_range.end {
-                        // Empty list item: clear prefix to exit list cleanly (Typora behavior)
-                        self.replace_range(line_range, "", CoalesceKind::None);
-                        return;
-                    }
-                    let indent_str = "  ".repeat(indent);
-                    let next_prefix = if ordered {
-                        let next_num = number.unwrap_or(1) + 1;
-                        if task.is_some() {
-                            format!("\n{indent_str}{next_num}. [ ] ")
-                        } else {
-                            format!("\n{indent_str}{next_num}. ")
-                        }
-                    } else if task.is_some() {
-                        format!("\n{indent_str}- [ ] ")
-                    } else {
-                        let bullet = line_text.trim_start().chars().next().unwrap_or('-');
-                        format!("\n{indent_str}{bullet} ")
-                    };
-                    self.replace_range(head..head, &next_prefix, CoalesceKind::None);
-                    return;
-                }
-                BlockKind::Blockquote {
-                    depth,
-                    content_range,
-                    ..
-                } if head >= content_range.start => {
-                    let content = self.buffer.slice_string(content_range);
-                    if content.trim().is_empty() && head == line_range.end {
-                        self.replace_range(line_range, "", CoalesceKind::None);
-                        return;
-                    }
-                    let prefix = format!("\n{} ", ">".repeat(depth as usize));
-                    self.replace_range(head..head, &prefix, CoalesceKind::None);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        self.insert_text("\n");
+        crate::smart_edit::smart_enter_impl(self);
     }
 
     /// 替换指定范围并设置精确的目标选区，统一走增量重解析，避免大文档格式化操作退化为全量解析。
-    fn replace_range_with_selection(
+    pub(crate) fn replace_range_with_selection(
         &mut self,
         range: Range<usize>,
         new_text: &str,
         next_selection: Selection,
     ) {
+        if self.is_loading_full {
+            return;
+        }
         self.replace_range(range, new_text, CoalesceKind::None);
-        self.selection = next_selection;
+        let max_bytes = self.buffer.len_bytes();
+        let anchor = self
+            .buffer
+            .clamp_byte_to_char_boundary(next_selection.anchor.min(max_bytes));
+        let head = self
+            .buffer
+            .clamp_byte_to_char_boundary(next_selection.head.min(max_bytes));
+        self.selection = Selection::new(anchor, head);
         self.selection_reversed = self.selection.head < self.selection.anchor;
     }
 

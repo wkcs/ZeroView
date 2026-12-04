@@ -1,0 +1,1443 @@
+use crate::buffer::{CoalesceKind, Selection};
+use crate::document::{Document, ViewMode};
+use crate::markdown::{
+    BlockKind, MarkdownBlock, parse_atx_heading, parse_blockquote_prefix, parse_fence_open,
+};
+use crate::outline::strip_inline_markdown;
+use std::ops::Range;
+
+/// 围栏自动闭合时向前扫描的最大行数上限。
+const FENCE_LOOKAHEAD_LINES: usize = 64;
+
+/// `Shift+Enter` 列表对齐续行的最大前导空格数上限。
+const SOFT_BREAK_MAX_LIST_ALIGN: usize = 16;
+
+/// 根据是否处于代码块上下文返回字符对应的 `(左配对符, 右配对符)`。
+fn matching_pair(ch: char, in_code_block: bool) -> Option<(char, char)> {
+    match ch {
+        '(' => Some(('(', ')')),
+        '[' => Some(('[', ']')),
+        '{' => Some(('{', '}')),
+        '"' => Some(('"', '"')),
+        '`' => Some(('`', '`')),
+        '*' if !in_code_block => Some(('*', '*')),
+        '_' if !in_code_block => Some(('_', '_')),
+        '~' if !in_code_block => Some(('~', '~')),
+        '$' if !in_code_block => Some(('$', '$')),
+        _ => None,
+    }
+}
+
+/// 判断字符是否属于当前上下文允许跳过（skip-over）的闭合符或对称符。
+fn is_closing_char(ch: char, in_code_block: bool) -> bool {
+    match ch {
+        ')' | ']' | '}' | '"' | '`' => true,
+        '*' | '_' | '~' | '$' => !in_code_block,
+        _ => false,
+    }
+}
+
+/// 判断字符是否满足双标记升级（`*|*` -> `**|**` 等）的左侧开头边界条件。
+fn is_opening_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('(' | '[' | '{' | '<' | '>' | '（' | '【' | '《' | '“') => true,
+        _ => false,
+    }
+}
+
+/// 判断光标右侧字符是否允许触发空选区自动配对。
+fn is_auto_pair_right_ok(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some(
+            ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '、' | '；' | '：'
+            | '）' | '】' | '》',
+        ) => true,
+        _ => false,
+    }
+}
+
+/// 判断光标前文本末尾是否紧邻奇数个连续转义反斜杠 `\`。
+fn has_odd_leading_backslashes(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// 判断当前是否正在行首敲击第三个及以上的反引号以开启代码围栏（`0..=3` 空格 + `>= 2` 个 `` ` ``）。
+fn is_opening_backtick_fence_prefix(line_prefix: &str, line_suffix: &str) -> bool {
+    if !line_suffix.trim().is_empty() {
+        return false;
+    }
+    let bytes = line_prefix.as_bytes();
+    let mut leading_spaces = 0usize;
+    while leading_spaces < bytes.len() && bytes[leading_spaces] == b' ' {
+        leading_spaces += 1;
+    }
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line_prefix[leading_spaces..];
+    rest.len() >= 2 && rest.bytes().all(|b| b == b'`')
+}
+
+/// 按行号二分查找覆盖该行的块。
+fn block_for_line(doc: &Document, line_idx: usize) -> Option<&MarkdownBlock> {
+    let ix = doc.blocks.partition_point(|b| b.line_range.end <= line_idx);
+    doc.blocks
+        .get(ix)
+        .filter(|b| line_idx >= b.line_range.start)
+}
+
+/// 判断当前光标所在块是否为代码块。
+fn is_in_code_block(doc: &Document) -> bool {
+    matches!(
+        doc.active_block_index().and_then(|ix| doc.blocks.get(ix)),
+        Some(b) if matches!(b.kind, BlockKind::CodeBlock { .. })
+    )
+}
+
+/// 从 `line_start` 开始的前导缩进 `leading_ws` 中定位一级缩进（1 个 `\t` 或 2 个空格）的删除字节区间。
+fn find_one_indent_removal_range(leading_ws: &str, line_start: usize) -> Option<Range<usize>> {
+    if leading_ws.starts_with('\t') {
+        Some(line_start..(line_start + 1))
+    } else if leading_ws.starts_with("  ") {
+        Some(line_start..(line_start + 2))
+    } else if let Some(tab_pos) = leading_ws.rfind('\t') {
+        Some((line_start + tab_pos)..(line_start + tab_pos + 1))
+    } else if leading_ws.ends_with("  ") {
+        let end = line_start + leading_ws.len();
+        Some((end - 2)..end)
+    } else {
+        None
+    }
+}
+
+/// 计算单行反缩进时在行首需要移除的字节长度（1 个 `\t` 或最多 2 个空格）。
+fn outdent_remove_len(line_text: &str) -> usize {
+    if line_text.starts_with("  ") {
+        2
+    } else if line_text.starts_with('\t') || line_text.starts_with(' ') {
+        1
+    } else {
+        0
+    }
+}
+
+/// 围栏类型：反引号围栏、波浪线围栏或数学公式块 `$$`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpeningFenceKind {
+    Backtick(usize),
+    Tilde(usize),
+    Dollar,
+}
+
+/// 解析出的开围栏结构信息。
+struct OpeningFence<'a> {
+    indent: &'a str,
+    fence: &'a str,
+    kind: OpeningFenceKind,
+}
+
+/// 尝试将单行解析为开围栏（允许 `0..=3` 个前导空格）：```` ```<lang> ````、`~~~<lang>` 或 `$$`。
+fn try_parse_opening_fence(line: &str) -> Option<OpeningFence<'_>> {
+    let bytes = line.as_bytes();
+    let mut indent_len = 0usize;
+    while indent_len < bytes.len() && bytes[indent_len] == b' ' {
+        indent_len += 1;
+    }
+    if indent_len > 3 {
+        return None;
+    }
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+
+    if rest.starts_with("```") {
+        let count = rest.bytes().take_while(|&b| b == b'`').count();
+        let lang_part = &rest[count..];
+        if lang_part.contains('`') {
+            return None;
+        }
+        return Some(OpeningFence {
+            indent,
+            fence: &rest[..count],
+            kind: OpeningFenceKind::Backtick(count),
+        });
+    }
+
+    if rest.starts_with("~~~") {
+        let count = rest.bytes().take_while(|&b| b == b'~').count();
+        return Some(OpeningFence {
+            indent,
+            fence: &rest[..count],
+            kind: OpeningFenceKind::Tilde(count),
+        });
+    }
+
+    if rest.trim_end() == "$$" {
+        return Some(OpeningFence {
+            indent,
+            fence: "$$",
+            kind: OpeningFenceKind::Dollar,
+        });
+    }
+
+    None
+}
+
+/// 判断给定行是否为匹配 `(fence_char, min_len)` 的闭合围栏行。
+fn is_fence_close_line(line: &str, fence_char: char, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut leading = 0usize;
+    while leading < bytes.len() && bytes[leading] == b' ' {
+        leading += 1;
+    }
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    let count = rest.chars().take_while(|&c| c == fence_char).count();
+    count >= min_len && rest[count * fence_char.len_utf8()..].trim().is_empty()
+}
+
+/// 向前扫描最多 64 行（至文档尾），判断是否已存在对应的孤立闭合围栏。
+fn has_unmatched_closing_fence(
+    doc: &Document,
+    from_line_idx: usize,
+    kind: OpeningFenceKind,
+) -> bool {
+    let total = doc.buffer.len_lines();
+    let end = (from_line_idx + 1 + FENCE_LOOKAHEAD_LINES).min(total);
+    match kind {
+        OpeningFenceKind::Backtick(min_len) | OpeningFenceKind::Tilde(min_len) => {
+            let fence_char = match kind {
+                OpeningFenceKind::Backtick(_) => '`',
+                OpeningFenceKind::Tilde(_) => '~',
+                OpeningFenceKind::Dollar => unreachable!(),
+            };
+            for scan in (from_line_idx + 1)..end {
+                let candidate = doc.buffer.line_text(scan);
+                if is_fence_close_line(&candidate, fence_char, min_len) {
+                    return true;
+                }
+                // 若在找到纯闭合围栏前先遇到同符号且带语言标识的新开围栏，则说明下方属于独立代码块。
+                if let Some((fc, _, _, Some(_))) = parse_fence_open(&candidate)
+                    && fc == fence_char
+                {
+                    return false;
+                }
+            }
+            false
+        }
+        OpeningFenceKind::Dollar => {
+            // 统计后续 `$$` 独立围栏行数量：奇数个说明存在尚未配对的孤立闭合围栏。
+            let mut count = 0usize;
+            for scan in (from_line_idx + 1)..end {
+                let candidate = doc.buffer.line_text(scan);
+                if candidate.trim() == "$$" {
+                    count += 1;
+                }
+            }
+            count % 2 == 1
+        }
+    }
+}
+
+/// 提取 `line_text` 在光标列 `col_bytes` 以内的前导空白（空格或 Tab）。
+fn leading_ws_before_caret(line_text: &str, col_bytes: usize) -> &str {
+    let clamped = col_bytes.min(line_text.len());
+    let prefix = &line_text[..clamped];
+    let ws_len = prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &prefix[..ws_len]
+}
+
+/// 计算逻辑行在当前视图模式下的可见正文起始字节偏移：
+/// `LivePreview` 下对 `Heading` / `ListItem` / `Blockquote` 返回 `content_range.start`，其余返回 `line_start`。
+pub fn visible_line_content_start(doc: &Document, line_idx: usize) -> usize {
+    let line_range = doc.buffer.line_byte_range(line_idx);
+    if doc.view_mode != ViewMode::LivePreview {
+        return line_range.start;
+    }
+    match block_for_line(doc, line_idx).map(|b| &b.kind) {
+        Some(
+            BlockKind::Heading { content_range, .. }
+            | BlockKind::ListItem { content_range, .. }
+            | BlockKind::Blockquote { content_range, .. },
+        ) => content_range.start.clamp(line_range.start, line_range.end),
+        _ => line_range.start,
+    }
+}
+
+/// 剥离单行中的有序/无序/任务列表前缀，返回正文切片。
+fn strip_list_prefix(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && (bytes[idx] == b' ' || bytes[idx] == b'\t') {
+        idx += 1;
+    }
+    let rest = &line[idx..];
+    let marker_len = if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        2usize
+    } else {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let after_digits = &rest[digits..];
+        if !after_digits.starts_with(". ") && !after_digits.starts_with(") ") {
+            return None;
+        }
+        digits + 2
+    };
+
+    let marker_end = idx + marker_len;
+    let after_marker = &line[marker_end..];
+    let content_start = if after_marker.starts_with("[ ] ")
+        || after_marker.starts_with("[x] ")
+        || after_marker.starts_with("[X] ")
+    {
+        marker_end + 4
+    } else if after_marker == "[ ]" || after_marker == "[x]" || after_marker == "[X]" {
+        marker_end + 3
+    } else {
+        marker_end
+    };
+    Some(&line[content_start..])
+}
+
+/// 剥离 ATX 标题末尾仅由空白分隔的闭合 `#` 装饰符（保留如 `C#` 中的 `#`）。
+fn strip_optional_closing_hashes(s: &str) -> &str {
+    let trimmed = s.trim_end();
+    let without_hashes = trimmed.trim_end_matches('#');
+    if without_hashes.len() == trimmed.len() {
+        return s;
+    }
+    if without_hashes.is_empty() || without_hashes.ends_with(char::is_whitespace) {
+        without_hashes.trim_end()
+    } else {
+        s
+    }
+}
+
+/// 剥离非代码块单行的块级前缀（多级引用、ATX 标题、有序/无序/任务列表）。
+fn strip_block_prefixes(line: &str) -> &str {
+    let mut cur = line;
+    if let Some((_, marker_len)) = parse_blockquote_prefix(cur) {
+        cur = &cur[marker_len..];
+    }
+    if let Some((_, marker_len)) = parse_atx_heading(cur) {
+        return strip_optional_closing_hashes(&cur[marker_len..]);
+    }
+    if let Some(after_list) = strip_list_prefix(cur) {
+        return after_list;
+    }
+    cur
+}
+
+/// 将 Markdown 文本剥离为纯文本：跳过围栏行、去除块级前缀，并对非代码块正文剥离行内格式标记。
+pub fn strip_markdown_to_plain_text(md: &str) -> String {
+    if md.is_empty() {
+        return String::new();
+    }
+    let mut out_lines = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for raw_line in md.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((fence_char, min_len)) = active_fence {
+            if is_fence_close_line(line, fence_char, min_len) {
+                active_fence = None;
+            } else {
+                out_lines.push(line.to_string());
+            }
+            continue;
+        }
+
+        if let Some((fence_char, fence_len, _, _)) = parse_fence_open(line) {
+            active_fence = Some((fence_char, fence_len));
+            continue;
+        }
+
+        let stripped_block = strip_block_prefixes(line);
+        if stripped_block.trim().is_empty() {
+            out_lines.push(String::new());
+        } else {
+            out_lines.push(strip_inline_markdown(stripped_block));
+        }
+    }
+
+    out_lines.join("\n")
+}
+
+/// 尝试将折叠选区右侧或自身紧邻的闭合符做跳过或双标记升级处理。
+fn try_skip_or_upgrade_closing(
+    doc: &mut Document,
+    ch: char,
+    in_code_block: bool,
+    pos: usize,
+    line_start: usize,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+) -> bool {
+    if next_char != Some(ch) || !is_closing_char(ch, in_code_block) {
+        return false;
+    }
+
+    // 针对 `*` / `~` / `$`：若处于空对标记 `*|*` / `~|~` / `$|$` 且左标记前满足开头边界，则升级为双标记。
+    if matches!(ch, '*' | '~' | '$') && prev_char == Some(ch) {
+        let left_mark_start = pos.saturating_sub(ch.len_utf8());
+        let before_left = if left_mark_start > line_start {
+            doc.buffer
+                .slice_string(line_start..left_mark_start)
+                .chars()
+                .next_back()
+        } else {
+            None
+        };
+        if before_left != Some(ch) && is_opening_boundary(before_left) {
+            let mut pair = String::with_capacity(ch.len_utf8() * 2);
+            pair.push(ch);
+            pair.push(ch);
+            doc.replace_range_with_selection(
+                pos..pos,
+                &pair,
+                Selection::collapsed(pos + ch.len_utf8()),
+            );
+            return true;
+        }
+    }
+
+    // 其余情况一律跳过右侧闭合符。
+    doc.set_cursor(pos + ch.len_utf8(), false);
+    true
+}
+
+/// `Document::smart_enter` 的无头核心实现：围栏闭合、代码块缩进继承、嵌套列表/多级引用续行与逐级退出。
+pub(crate) fn smart_enter_impl(doc: &mut Document) {
+    if doc.is_loading_full {
+        return;
+    }
+    if doc.is_composing() {
+        doc.commit_current_preedit();
+    }
+    if !doc.selection.is_collapsed() {
+        doc.insert_text("\n");
+        return;
+    }
+
+    let head = doc.selection.head;
+    let line_idx = doc.cursor_line();
+    let line_range = doc.buffer.line_byte_range(line_idx);
+    let line_text = doc.buffer.line_text(line_idx);
+    let active_block = doc
+        .active_block_index()
+        .and_then(|ix| doc.blocks.get(ix))
+        .cloned();
+
+    // 1. 围栏自动闭合（仅在非块内部行、且光标位于行尾或右侧仅剩空白时触发）
+    let allow_fence_check = match active_block.as_ref().map(|b| (&b.kind, b.line_range.start)) {
+        Some((BlockKind::CodeBlock { .. } | BlockKind::MathBlock { .. }, start_line)) => {
+            line_idx == start_line
+        }
+        Some((BlockKind::Frontmatter { .. } | BlockKind::HtmlBlock { .. }, _)) => false,
+        _ => true,
+    };
+    if allow_fence_check && head >= line_range.start && head <= line_range.end {
+        let suffix = &line_text[(head - line_range.start)..];
+        if suffix.trim().is_empty()
+            && let Some(opening) = try_parse_opening_fence(&line_text)
+            && !has_unmatched_closing_fence(doc, line_idx, opening.kind)
+        {
+            let snippet = format!("\n{}\n{}{}", opening.indent, opening.indent, opening.fence);
+            let caret = head + 1 + opening.indent.len();
+            doc.replace_range_with_selection(
+                head..line_range.end,
+                &snippet,
+                Selection::collapsed(caret),
+            );
+            return;
+        }
+    }
+
+    if let Some(block) = active_block {
+        match block.kind {
+            // 2. 代码块内容行回车继承前导空白（截断到光标列以内）
+            BlockKind::CodeBlock {
+                fence_end_range, ..
+            } => {
+                let is_open_line = line_idx == block.line_range.start;
+                let is_close_line = fence_end_range.is_some()
+                    && line_idx + 1 == block.line_range.end
+                    && line_idx > block.line_range.start;
+                if !is_open_line && !is_close_line {
+                    let col_bytes = head.saturating_sub(line_range.start);
+                    let ws = leading_ws_before_caret(&line_text, col_bytes);
+                    let insert = format!("\n{ws}");
+                    doc.replace_range(head..head, &insert, CoalesceKind::None);
+                    return;
+                }
+            }
+            // 3. 嵌套列表与任务列表续行及空项逐级退出
+            BlockKind::ListItem {
+                ordered,
+                number,
+                task,
+                marker_range,
+                content_range,
+                ..
+            } if head >= content_range.start => {
+                let content = doc.buffer.slice_string(content_range.clone());
+                let suffix = if head <= line_range.end {
+                    &line_text[(head - line_range.start)..]
+                } else {
+                    ""
+                };
+                let leading_len = marker_range
+                    .start
+                    .saturating_sub(line_range.start)
+                    .min(line_text.len());
+                let leading_ws = &line_text[..leading_len];
+
+                if content.trim().is_empty() && suffix.trim().is_empty() {
+                    if let Some(remove_range) =
+                        find_one_indent_removal_range(leading_ws, line_range.start)
+                    {
+                        let next_caret = line_range.end.saturating_sub(remove_range.len());
+                        doc.replace_range_with_selection(
+                            remove_range,
+                            "",
+                            Selection::collapsed(next_caret),
+                        );
+                    } else {
+                        doc.replace_range(line_range, "", CoalesceKind::None);
+                    }
+                    return;
+                }
+
+                let next_prefix = if ordered {
+                    let next_num = number.unwrap_or(1) + 1;
+                    let marker_slice = doc.buffer.slice_string(marker_range);
+                    let sep = if marker_slice.trim_end().ends_with(')') {
+                        ')'
+                    } else {
+                        '.'
+                    };
+                    if task.is_some() {
+                        format!("\n{leading_ws}{next_num}{sep} [ ] ")
+                    } else {
+                        format!("\n{leading_ws}{next_num}{sep} ")
+                    }
+                } else if task.is_some() {
+                    let bullet = line_text[leading_len..].chars().next().unwrap_or('-');
+                    format!("\n{leading_ws}{bullet} [ ] ")
+                } else {
+                    let bullet = line_text[leading_len..].chars().next().unwrap_or('-');
+                    format!("\n{leading_ws}{bullet} ")
+                };
+                doc.replace_range(head..head, &next_prefix, CoalesceKind::None);
+                return;
+            }
+            // 4. 多级引用续行（修复 `> > ` 空格分隔）及空引用逐级退出
+            BlockKind::Blockquote {
+                depth,
+                content_range,
+                ..
+            } if head >= content_range.start => {
+                let content = doc.buffer.slice_string(content_range);
+                let suffix = if head <= line_range.end {
+                    &line_text[(head - line_range.start)..]
+                } else {
+                    ""
+                };
+                if content.trim().is_empty() && suffix.trim().is_empty() {
+                    if depth > 1 {
+                        let reduced = "> ".repeat(depth as usize - 1);
+                        let next_caret = line_range.start + reduced.len();
+                        doc.replace_range_with_selection(
+                            line_range,
+                            &reduced,
+                            Selection::collapsed(next_caret),
+                        );
+                    } else {
+                        doc.replace_range(line_range, "", CoalesceKind::None);
+                    }
+                    return;
+                }
+                let prefix = format!("\n{}", "> ".repeat(depth as usize));
+                doc.replace_range(head..head, &prefix, CoalesceKind::None);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    doc.insert_text("\n");
+}
+
+impl Document {
+    /// 智能单字符输入：处理非空选区包裹、闭合符跳过、双标记升级及自动配对。
+    /// 返回 `true` 表示事件已消费；返回 `false` 时由调用方回退普通 `insert_text`。
+    pub fn try_smart_type_char(&mut self, ch: char) -> bool {
+        if self.is_loading_full || self.is_composing() {
+            return false;
+        }
+        let in_code_block = is_in_code_block(self);
+
+        // 1. 非空选区包裹（右括号不触发包裹）
+        if !self.selection.is_collapsed() {
+            let Some((open, close)) = matching_pair(ch, in_code_block) else {
+                return false;
+            };
+            let range = self.selection.range();
+            let selected = self.buffer.slice_string(range.clone());
+            let mut wrapped =
+                String::with_capacity(open.len_utf8() + selected.len() + close.len_utf8());
+            wrapped.push(open);
+            wrapped.push_str(&selected);
+            wrapped.push(close);
+            let new_start = range.start + open.len_utf8();
+            let new_end = new_start + selected.len();
+            self.replace_range_with_selection(range, &wrapped, Selection::new(new_start, new_end));
+            return true;
+        }
+
+        let pos = self.selection.head;
+        let line_idx = self.cursor_line();
+        let line_range = self.buffer.line_byte_range(line_idx);
+        let pos_clamped = pos.clamp(line_range.start, line_range.end);
+        let line_prefix = self.buffer.slice_string(line_range.start..pos_clamped);
+        let line_suffix = self.buffer.slice_string(pos_clamped..line_range.end);
+        let prev_char = line_prefix.chars().next_back();
+        let next_char = line_suffix.chars().next();
+
+        // 2. 闭合符跳过与双标记升级
+        if try_skip_or_upgrade_closing(
+            self,
+            ch,
+            in_code_block,
+            pos_clamped,
+            line_range.start,
+            prev_char,
+            next_char,
+        ) {
+            return true;
+        }
+
+        // 3. 空选区自动配对前置守卫
+        let Some((open, close)) = matching_pair(ch, in_code_block) else {
+            return false;
+        };
+        if has_odd_leading_backslashes(&line_prefix) {
+            return false;
+        }
+        if !is_auto_pair_right_ok(next_char) {
+            return false;
+        }
+        if open == close && prev_char.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        if ch == '`' && is_opening_backtick_fence_prefix(&line_prefix, &line_suffix) {
+            return false;
+        }
+
+        let mut pair = String::with_capacity(open.len_utf8() + close.len_utf8());
+        pair.push(open);
+        pair.push(close);
+        self.replace_range_with_selection(
+            pos_clamped..pos_clamped,
+            &pair,
+            Selection::collapsed(pos_clamped + open.len_utf8()),
+        );
+        true
+    }
+
+    /// 折叠选区、非 IME 组合态下删除左右紧邻的成对符号。
+    pub(crate) fn try_smart_backspace_pair(&mut self) -> bool {
+        if self.is_loading_full || self.is_composing() || !self.selection.is_collapsed() {
+            return false;
+        }
+        let pos = self.selection.head;
+        let line_idx = self.cursor_line();
+        let line_range = self.buffer.line_byte_range(line_idx);
+        if pos <= line_range.start || pos >= line_range.end {
+            return false;
+        }
+        let left_str = self.buffer.slice_string(line_range.start..pos);
+        let right_str = self.buffer.slice_string(pos..line_range.end);
+        let Some(left_ch) = left_str.chars().next_back() else {
+            return false;
+        };
+        let Some(right_ch) = right_str.chars().next() else {
+            return false;
+        };
+        let in_code_block = is_in_code_block(self);
+        if matching_pair(left_ch, in_code_block) == Some((left_ch, right_ch)) {
+            let del_start = pos - left_ch.len_utf8();
+            let del_end = pos + right_ch.len_utf8();
+            self.replace_range_with_selection(
+                del_start..del_end,
+                "",
+                Selection::collapsed(del_start),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `ViewMode::LivePreview` 下在隐藏前缀末端按退格：剥离任务复选框、列表/引用逐级降层或清除块前缀。
+    pub(crate) fn try_smart_backspace_prefix(&mut self) -> bool {
+        if self.view_mode != ViewMode::LivePreview
+            || self.is_loading_full
+            || self.is_composing()
+            || !self.selection.is_collapsed()
+        {
+            return false;
+        }
+        let head = self.selection.head;
+        let line_idx = self.cursor_line();
+        let line_range = self.buffer.line_byte_range(line_idx);
+        let line_start = line_range.start;
+        let Some(block) = block_for_line(self, line_idx).cloned() else {
+            return false;
+        };
+
+        match block.kind {
+            BlockKind::Heading { content_range, .. }
+                if head == content_range.start && line_start < content_range.start =>
+            {
+                self.replace_range_with_selection(
+                    line_start..content_range.start,
+                    "",
+                    Selection::collapsed(line_start),
+                );
+                true
+            }
+            BlockKind::Blockquote {
+                depth,
+                content_range,
+                ..
+            } if head == content_range.start && line_start < content_range.start => {
+                if depth > 1 {
+                    let reduced = "> ".repeat(depth as usize - 1);
+                    let next_caret = line_start + reduced.len();
+                    self.replace_range_with_selection(
+                        line_start..content_range.start,
+                        &reduced,
+                        Selection::collapsed(next_caret),
+                    );
+                } else {
+                    self.replace_range_with_selection(
+                        line_start..content_range.start,
+                        "",
+                        Selection::collapsed(line_start),
+                    );
+                }
+                true
+            }
+            BlockKind::ListItem {
+                checkbox_range,
+                marker_range,
+                content_range,
+                ..
+            } if head == content_range.start && line_start < content_range.start => {
+                // 1. 任务列表优先剥离 `[ ] ` / `[x] ` 退化为普通列表项
+                if checkbox_range.is_some() {
+                    let next_caret = marker_range.end;
+                    self.replace_range_with_selection(
+                        marker_range.end..content_range.start,
+                        "",
+                        Selection::collapsed(next_caret),
+                    );
+                    return true;
+                }
+                // 2. 缩进列表项减少一级缩进
+                let line_text = self.buffer.line_text(line_idx);
+                let leading_len = marker_range
+                    .start
+                    .saturating_sub(line_start)
+                    .min(line_text.len());
+                let leading_ws = &line_text[..leading_len];
+                if let Some(remove_range) = find_one_indent_removal_range(leading_ws, line_start) {
+                    let removed_len = remove_range.len();
+                    let next_caret = content_range.start.saturating_sub(removed_len);
+                    self.replace_range_with_selection(
+                        remove_range,
+                        "",
+                        Selection::collapsed(next_caret),
+                    );
+                    return true;
+                }
+                // 3. 顶层普通列表项剥离标记退回普通段落
+                self.replace_range_with_selection(
+                    line_start..content_range.start,
+                    "",
+                    Selection::collapsed(line_start),
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `Shift+Enter` 结构化软换行：列表按正文列宽对齐续行，引用保持深度，代码块继承缩进，段落输出 `"  \n"`。
+    pub fn smart_soft_break(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
+        if self.is_composing() {
+            self.commit_current_preedit();
+        }
+        let range = self.selection.range();
+        let line_idx = self.buffer.byte_to_line(range.start);
+        let line_range = self.buffer.line_byte_range(line_idx);
+        let block = block_for_line(self, line_idx).cloned();
+
+        let break_text = match block.map(|b| b.kind) {
+            Some(BlockKind::ListItem { content_range, .. })
+                if range.start >= content_range.start =>
+            {
+                let align_spaces = content_range
+                    .start
+                    .saturating_sub(line_range.start)
+                    .min(SOFT_BREAK_MAX_LIST_ALIGN);
+                format!("\n{}", " ".repeat(align_spaces))
+            }
+            Some(BlockKind::Blockquote {
+                depth,
+                content_range,
+                ..
+            }) if range.start >= content_range.start => {
+                format!("\n{}", "> ".repeat(depth as usize))
+            }
+            Some(BlockKind::CodeBlock { .. }) => {
+                let line_text = self.buffer.line_text(line_idx);
+                let col_bytes = range.start.saturating_sub(line_range.start);
+                let ws = leading_ws_before_caret(&line_text, col_bytes);
+                format!("\n{ws}")
+            }
+            _ => "  \n".to_string(),
+        };
+
+        self.replace_range(range, &break_text, CoalesceKind::None);
+    }
+
+    /// `Tab` 缩进：跨行选区对覆盖的非空行行首批量加 `"  "`；单行列表项行首加 `"  "`；其余插 `"  "`。
+    pub fn indent_selection(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
+        if self.is_composing() {
+            self.commit_current_preedit();
+        }
+
+        let anchor = self.selection.anchor;
+        let head = self.selection.head;
+        let range = self.selection.range();
+        let start_line = self.buffer.byte_to_line(range.start);
+        let orig_end_line = self.buffer.byte_to_line(range.end);
+        let is_multiline = !self.selection.is_collapsed() && orig_end_line > start_line;
+
+        if !is_multiline {
+            if matches!(
+                self.active_block_index().and_then(|ix| self.blocks.get(ix)),
+                Some(b) if matches!(b.kind, BlockKind::ListItem { .. })
+            ) {
+                let line_start = self.buffer.line_byte_range(start_line).start;
+                self.replace_range_with_selection(
+                    line_start..line_start,
+                    "  ",
+                    Selection::new(anchor + 2, head + 2),
+                );
+            } else {
+                self.insert_text("  ");
+            }
+            return;
+        }
+
+        let mut end_line = orig_end_line;
+        if range.end > range.start
+            && end_line > start_line
+            && range.end == self.buffer.line_to_byte(end_line)
+        {
+            end_line -= 1;
+        }
+
+        let span_start = self.buffer.line_byte_range(start_line).start;
+        let span_end = self.buffer.line_byte_range(end_line).end;
+        let anchor_line = self.buffer.byte_to_line(anchor);
+        let head_line = self.buffer.byte_to_line(head);
+
+        let mut replacement = String::with_capacity((span_end - span_start) + (end_line - start_line + 1) * 2);
+        let mut cumulative_added = 0usize;
+        let mut next_anchor = anchor;
+        let mut next_head = head;
+
+        for line_idx in start_line..=end_line {
+            if line_idx > start_line {
+                replacement.push('\n');
+            }
+            let (line_range, line_text) = self.buffer.line_info(line_idx);
+            let added = if line_text.trim().is_empty() {
+                0
+            } else {
+                replacement.push_str("  ");
+                2
+            };
+            replacement.push_str(&line_text);
+
+            if anchor_line == line_idx {
+                let delta = cumulative_added + if anchor > line_range.start { added } else { 0 };
+                next_anchor = anchor + delta;
+            }
+            if head_line == line_idx {
+                let delta = cumulative_added + if head > line_range.start { added } else { 0 };
+                next_head = head + delta;
+            }
+            cumulative_added += added;
+        }
+
+        if cumulative_added == 0 {
+            return;
+        }
+        if anchor_line > end_line {
+            next_anchor = anchor + cumulative_added;
+        }
+        if head_line > end_line {
+            next_head = head + cumulative_added;
+        }
+
+        self.replace_range_with_selection(
+            span_start..span_end,
+            &replacement,
+            Selection::new(next_anchor, next_head),
+        );
+    }
+
+    /// `Shift+Tab` 反缩进：移除单行或跨行选区覆盖行行首的 `"\t"` 或最多 2 个 `" "`，并将选区钳位至新行首之后。
+    pub fn outdent_selection(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
+        if self.is_composing() {
+            self.commit_current_preedit();
+        }
+
+        let anchor = self.selection.anchor;
+        let head = self.selection.head;
+        let range = self.selection.range();
+        let start_line = self.buffer.byte_to_line(range.start);
+        let orig_end_line = self.buffer.byte_to_line(range.end);
+        let is_multiline = !self.selection.is_collapsed() && orig_end_line > start_line;
+
+        if !is_multiline {
+            let (line_range, line_text) = self.buffer.line_info(start_line);
+            let remove_len = outdent_remove_len(&line_text);
+            if remove_len == 0 {
+                return;
+            }
+            let new_anchor = anchor.saturating_sub(remove_len).max(line_range.start);
+            let new_head = head.saturating_sub(remove_len).max(line_range.start);
+            self.replace_range_with_selection(
+                line_range.start..(line_range.start + remove_len),
+                "",
+                Selection::new(new_anchor, new_head),
+            );
+            return;
+        }
+
+        let mut end_line = orig_end_line;
+        if range.end > range.start
+            && end_line > start_line
+            && range.end == self.buffer.line_to_byte(end_line)
+        {
+            end_line -= 1;
+        }
+
+        let span_start = self.buffer.line_byte_range(start_line).start;
+        let span_end = self.buffer.line_byte_range(end_line).end;
+        let anchor_line = self.buffer.byte_to_line(anchor);
+        let head_line = self.buffer.byte_to_line(head);
+
+        let mut replacement = String::with_capacity(span_end - span_start);
+        let mut cumulative_removed = 0usize;
+        let mut next_anchor = anchor;
+        let mut next_head = head;
+
+        for line_idx in start_line..=end_line {
+            if line_idx > start_line {
+                replacement.push('\n');
+            }
+            let (line_range, line_text) = self.buffer.line_info(line_idx);
+            let remove_len = outdent_remove_len(&line_text);
+            replacement.push_str(&line_text[remove_len..]);
+
+            let new_line_start = line_range.start.saturating_sub(cumulative_removed);
+            if anchor_line == line_idx {
+                next_anchor = anchor
+                    .saturating_sub(cumulative_removed)
+                    .saturating_sub(remove_len)
+                    .max(new_line_start);
+            }
+            if head_line == line_idx {
+                next_head = head
+                    .saturating_sub(cumulative_removed)
+                    .saturating_sub(remove_len)
+                    .max(new_line_start);
+            }
+            cumulative_removed += remove_len;
+        }
+
+        if cumulative_removed == 0 {
+            return;
+        }
+        if anchor_line > end_line {
+            next_anchor = anchor - cumulative_removed;
+        }
+        if head_line > end_line {
+            next_head = head - cumulative_removed;
+        }
+
+        self.replace_range_with_selection(
+            span_start..span_end,
+            &replacement,
+            Selection::new(next_anchor, next_head),
+        );
+    }
+
+    /// `Home` 键智能跳转偏移：返回当前行可见正文起始位置（`LivePreview` 下避让隐藏前缀）。
+    pub fn smart_home_offset(&self) -> usize {
+        visible_line_content_start(self, self.cursor_line())
+    }
+
+    /// `Left` 键智能移动目标偏移：`LivePreview` 下自动跨越隐藏块前缀。
+    pub fn smart_move_left_offset(&self, extend: bool) -> usize {
+        if !extend && !self.selection.is_collapsed() {
+            return self.selection.range().start;
+        }
+        let head = self.selection.head;
+        let cur_line = self.cursor_line();
+        let line_start = self.buffer.line_byte_range(cur_line).start;
+        let content_start = visible_line_content_start(self, cur_line);
+
+        if self.view_mode == ViewMode::LivePreview && head <= content_start {
+            return if cur_line > 0 {
+                self.buffer.line_byte_range(cur_line - 1).end
+            } else {
+                content_start
+            };
+        }
+
+        let prev = self.buffer.prev_grapheme(head);
+        if self.view_mode == ViewMode::LivePreview && prev >= line_start && prev < content_start {
+            return if head > content_start {
+                content_start
+            } else if cur_line > 0 {
+                self.buffer.line_byte_range(cur_line - 1).end
+            } else {
+                content_start
+            };
+        }
+        prev
+    }
+
+    /// `Right` 键智能移动目标偏移：`LivePreview` 下从行尾或前缀内部向右移动直接跳过隐藏前缀。
+    pub fn smart_move_right_offset(&self, extend: bool) -> usize {
+        if !extend && !self.selection.is_collapsed() {
+            return self.selection.range().end;
+        }
+        let head = self.selection.head;
+        let cur_line = self.cursor_line();
+        let cur_content_start = visible_line_content_start(self, cur_line);
+        if self.view_mode == ViewMode::LivePreview && head < cur_content_start {
+            return cur_content_start;
+        }
+
+        let next = self.buffer.next_grapheme(head);
+        if self.view_mode == ViewMode::LivePreview {
+            let next_line = self.buffer.byte_to_line(next);
+            let next_line_start = self.buffer.line_byte_range(next_line).start;
+            let next_content_start = visible_line_content_start(self, next_line);
+            if next >= next_line_start && next < next_content_start {
+                return next_content_start;
+            }
+        }
+        next
+    }
+
+    /// `Cmd+Backspace` 智能删至行首：`LivePreview` 下先删正文至可见起点，已在起点时调用退格降级/剥离前缀。
+    pub fn smart_delete_to_line_start(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
+        self.commit_current_preedit();
+        let range = self.selection.range();
+        if !range.is_empty() {
+            self.replace_range(range, "", CoalesceKind::None);
+            return;
+        }
+        let head = self.selection.head;
+        let cur_line = self.cursor_line();
+        let line_start = self.buffer.line_byte_range(cur_line).start;
+        let content_start = visible_line_content_start(self, cur_line);
+
+        if self.view_mode == ViewMode::LivePreview {
+            if head > content_start {
+                self.replace_range(content_start..head, "", CoalesceKind::None);
+            } else if head == content_start && content_start > line_start {
+                self.backspace();
+            } else if head > line_start {
+                self.replace_range(line_start..head, "", CoalesceKind::None);
+            }
+        } else if head > line_start {
+            self.replace_range(line_start..head, "", CoalesceKind::None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_pair_supports_all_delimiters_utf8_boundaries_and_single_undo() {
+        // 括号、引号、Markdown 行内标记全配对 + 中文右侧合法标点触发 + 单步 Undo
+        for (open, close) in [
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('"', '"'),
+            ('`', '`'),
+            ('*', '*'),
+            ('_', '_'),
+            ('~', '~'),
+            ('$', '$'),
+        ] {
+            let mut doc = Document::new(1, "你好，世界", None);
+            doc.set_cursor("你好".len(), false); // 右侧是中文逗号 '，'
+            assert!(doc.try_smart_type_char(open), "字符 {open} 应触发自动配对");
+            let expected = format!("你好{open}{close}，世界");
+            assert_eq!(doc.buffer.text(), expected);
+            assert_eq!(doc.cursor_byte(), "你好".len() + open.len_utf8());
+            assert!(doc.undo());
+            assert_eq!(doc.buffer.text(), "你好，世界");
+            assert_eq!(doc.cursor_byte(), "你好".len());
+        }
+
+        // 双标记升级边界：中文左引号/括号/大于号内支持升级，正文右侧不升级，且单步 Undo 可还原
+        let mut doc = Document::new(2, "“**”", None);
+        let mid = "“*".len();
+        doc.set_cursor(mid, false);
+        assert!(doc.try_smart_type_char('*'));
+        assert_eq!(doc.buffer.text(), "“****”");
+        assert_eq!(doc.cursor_byte(), "“**".len());
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "“**”");
+
+        let mut tilde = Document::new(3, "(~~)", None);
+        tilde.set_cursor(2, false);
+        assert!(tilde.try_smart_type_char('~'));
+        assert_eq!(tilde.buffer.text(), "(~~~~)");
+        assert_eq!(tilde.cursor_byte(), 3);
+
+        let mut dollar = Document::new(4, "> $$", None);
+        dollar.set_cursor(3, false);
+        assert!(dollar.try_smart_type_char('$'));
+        assert_eq!(dollar.buffer.text(), "> $$$$");
+        assert_eq!(dollar.cursor_byte(), 4);
+
+        // **中文*|* 必须跳过而不是误升
+        let mut cjk_close = Document::new(5, "**中文**", None);
+        let pos = "**中文*".len();
+        cjk_close.set_cursor(pos, false);
+        assert!(cjk_close.try_smart_type_char('*'));
+        assert_eq!(cjk_close.buffer.text(), "**中文**");
+        assert_eq!(cjk_close.cursor_byte(), cjk_close.buffer.len_bytes());
+    }
+
+    #[test]
+    fn auto_pair_guards_escapes_alnum_right_context_selection_and_ime() {
+        // 奇数转义保护，偶数转义不拦截
+        let mut doc = Document::new(1, "\\\\", None);
+        doc.set_cursor(2, false);
+        assert!(doc.try_smart_type_char('('));
+        assert_eq!(doc.buffer.text(), "\\\\()");
+
+        let mut doc_odd = Document::new(2, "\\\\\\", None);
+        doc_odd.set_cursor(3, false);
+        assert!(!doc_odd.try_smart_type_char('('));
+
+        // 左侧数字/字母时对称符不配对，但开括号可配对
+        let mut alnum = Document::new(3, "2", None);
+        alnum.set_cursor(1, false);
+        assert!(!alnum.try_smart_type_char('*'));
+        assert!(!alnum.try_smart_type_char('$'));
+        assert!(alnum.try_smart_type_char('('));
+        assert_eq!(alnum.buffer.text(), "2()");
+
+        // 右侧紧邻普通字母时不触发自动配对
+        let mut mid = Document::new(4, "abc", None);
+        mid.set_cursor(1, false);
+        assert!(!mid.try_smart_type_char('('));
+
+        // 非空选区按右括号不包裹，按左括号包裹中文并支持单步撤销
+        let mut sel = Document::new(5, "前置中文后置", None);
+        let start = "前置".len();
+        let end = "前置中文".len();
+        sel.selection = Selection::new(start, end);
+        assert!(!sel.try_smart_type_char(')'));
+        assert!(sel.try_smart_type_char('['));
+        assert_eq!(sel.buffer.text(), "前置[中文]后置");
+        assert_eq!(sel.selection.range(), (start + 1)..(end + 1));
+        assert!(sel.undo());
+        assert_eq!(sel.buffer.text(), "前置中文后置");
+        assert_eq!(sel.selection.range(), start..end);
+
+        // 连续输入 3 个反引号开启围栏时不产生第 4 个反引号
+        let mut fence_typing = Document::new(6, "", None);
+        assert!(fence_typing.try_smart_type_char('`'));
+        assert!(fence_typing.try_smart_type_char('`'));
+        assert_eq!(fence_typing.buffer.text(), "``");
+        assert_eq!(fence_typing.cursor_byte(), 2);
+        assert!(!fence_typing.try_smart_type_char('`'));
+        fence_typing.insert_text("`rust");
+        fence_typing.smart_enter();
+        assert_eq!(fence_typing.buffer.text(), "```rust\n\n```");
+
+        // IME 组合态严格不触发自动配对与成对退格
+        let mut ime = Document::new(7, "()", None);
+        ime.set_cursor(1, false);
+        ime.update_composition(None, "a");
+        assert!(!ime.try_smart_type_char('('));
+        assert!(!ime.try_smart_backspace_pair());
+    }
+
+    #[test]
+    fn backspace_pairs_respect_code_block_and_step_out_variants() {
+        // 代码块内允许删除 `(|)` 但不把 `*|*` 当作配对删除
+        let mut code = Document::new(1, "```rs\n*\n```", None);
+        code.set_cursor(7, false);
+        code.insert_text("*");
+        assert_eq!(code.buffer.text(), "```rs\n**\n```");
+        code.set_cursor(7, false);
+        code.backspace();
+        assert_eq!(code.buffer.text(), "```rs\n*\n```");
+
+        // Tab 缩进与大写 [X] 任务列表退格降级
+        let mut task = Document::new(2, "\t1. [X] 检查中文", None);
+        let content_pos = "\t1. [X] ".len();
+        task.set_cursor(content_pos, false);
+        task.backspace();
+        assert_eq!(task.buffer.text(), "\t1. 检查中文");
+        task.backspace();
+        assert_eq!(task.buffer.text(), "1. 检查中文");
+        task.backspace();
+        assert_eq!(task.buffer.text(), "检查中文");
+
+        // LivePreview 标题在 content_range.start 退格剥离前缀
+        let mut h = Document::new(3, "### 标题", None);
+        h.set_cursor(4, false);
+        h.backspace();
+        assert_eq!(h.buffer.text(), "标题");
+
+        // Source 模式下不会一次剥离整个前缀
+        let mut src = Document::new(4, "## 标题", None);
+        src.view_mode = ViewMode::Source;
+        src.set_cursor(3, false);
+        src.backspace();
+        assert_eq!(src.buffer.text(), "##标题");
+    }
+
+    #[test]
+    fn smart_enter_handles_tilde_indented_fences_and_nested_lists() {
+        // 波浪线带缩进围栏闭合（右侧仅剩空白时同样触发并清理尾随空白）
+        let mut tilde = Document::new(1, "  ~~~python  ", None);
+        tilde.set_cursor(11, false);
+        tilde.smart_enter();
+        assert_eq!(tilde.buffer.text(), "  ~~~python\n  \n  ~~~");
+        assert_eq!(tilde.cursor_byte(), "  ~~~python\n  ".len());
+        assert!(tilde.undo());
+        assert_eq!(tilde.buffer.text(), "  ~~~python  ");
+
+        // 下方已有另一个独立带语言代码块时仍能正确闭合当前新开围栏
+        let mut above_other = Document::new(2, "```rust\n\n```py\nx = 1\n```", None);
+        above_other.set_cursor(7, false);
+        above_other.smart_enter();
+        assert_eq!(
+            above_other.buffer.text(),
+            "```rust\n\n```\n\n```py\nx = 1\n```"
+        );
+
+        // 代码块闭合围栏行按回车开启普通新行，不把闭合围栏当作新开围栏
+        let mut close_line = Document::new(3, "```rust\nlet a = 1;\n```", None);
+        close_line.set_cursor(close_line.buffer.len_bytes(), false);
+        close_line.smart_enter();
+        assert_eq!(close_line.buffer.text(), "```rust\nlet a = 1;\n```\n");
+
+        // 嵌套奇空格列表保留原始缩进且空项逐级退出
+        let mut list = Document::new(4, "   * 中文", None);
+        list.set_cursor(list.buffer.len_bytes(), false);
+        list.smart_enter();
+        assert_eq!(list.buffer.text(), "   * 中文\n   * ");
+        list.smart_enter();
+        assert_eq!(list.buffer.text(), "   * 中文\n * ");
+        list.smart_enter();
+        assert_eq!(list.buffer.text(), "   * 中文\n");
+
+        // 有序 `)` 分隔符递增
+        let mut ord = Document::new(5, "  1) 第一项", None);
+        ord.set_cursor(ord.buffer.len_bytes(), false);
+        ord.smart_enter();
+        assert_eq!(ord.buffer.text(), "  1) 第一项\n  2) ");
+    }
+
+    #[test]
+    fn indent_outdent_and_navigation_preserve_utf8_trailing_empty_line_and_undo() {
+        // 尾行空选区（end 恰好落在下一行行首）不计入缩进
+        let mut doc = Document::new(1, "第一行\n第二行\n第三行", None);
+        let line1_start = doc.buffer.line_to_byte(1);
+        doc.selection = Selection::new(0, line1_start); // 仅选中 "第一行\n"
+        doc.indent_selection();
+        assert_eq!(doc.buffer.text(), "  第一行\n第二行\n第三行");
+        assert_eq!(doc.selection.range(), 0..(line1_start + 2));
+        doc.outdent_selection();
+        assert_eq!(doc.buffer.text(), "第一行\n第二行\n第三行");
+
+        // 逆向多行选区缩进/反缩进 + 单步撤销
+        let mut rev = Document::new(2, "甲\n乙", None);
+        let end = rev.buffer.len_bytes();
+        rev.selection = Selection::new(end, 0);
+        rev.indent_selection();
+        assert_eq!(rev.buffer.text(), "  甲\n  乙");
+        assert!(rev.undo());
+        assert_eq!(rev.buffer.text(), "甲\n乙");
+        assert_eq!(rev.selection, Selection::new(end, 0));
+
+        // 单行列表 Tab / Shift+Tab
+        let mut li = Document::new(3, "- 列表", None);
+        li.set_cursor(2, false);
+        li.indent_selection();
+        assert_eq!(li.buffer.text(), "  - 列表");
+        assert_eq!(li.cursor_byte(), 4);
+        li.outdent_selection();
+        assert_eq!(li.buffer.text(), "- 列表");
+        assert_eq!(li.cursor_byte(), 2);
+
+        // Shift+Enter 在列表、引用、代码块与普通段落下的表现
+        let mut q = Document::new(4, "> > 引用", None);
+        q.set_cursor(q.buffer.len_bytes(), false);
+        q.smart_soft_break();
+        assert_eq!(q.buffer.text(), "> > 引用\n> > ");
+
+        let mut code = Document::new(5, "```ts\n    const a = 1;\n```", None);
+        let pos = code.buffer.text().find("const").unwrap() + 5;
+        code.set_cursor(pos, false);
+        code.smart_soft_break();
+        assert_eq!(code.buffer.text(), "```ts\n    const\n     a = 1;\n```");
+
+        // 隐藏前缀避让：第 0 行防出界、扩展选区跨行避让、Source 模式不跳过、smart_delete_to_line_start
+        let mut nav = Document::new(6, "## 标题\n- [ ] 待办", None);
+        assert_eq!(visible_line_content_start(&nav, 0), 3);
+        assert_eq!(visible_line_content_start(&nav, 1), 16); // "## 标题\n- [ ] ".len()
+        nav.set_cursor(3, false);
+        assert_eq!(nav.smart_move_left_offset(false), 3);
+        nav.set_cursor(1, false); // 假设落入隐藏前缀内部
+        assert_eq!(nav.smart_move_right_offset(false), 3);
+        // 扩展选区从第 1 行正文起点向左应跳到第 0 行行尾
+        nav.set_cursor(16, false);
+        assert_eq!(nav.smart_move_left_offset(true), 9);
+
+        // smart_delete_to_line_start 逐级清空正文与前缀
+        nav.set_cursor(nav.buffer.len_bytes(), false);
+        nav.smart_delete_to_line_start();
+        assert_eq!(nav.buffer.text(), "## 标题\n- [ ] ");
+        assert_eq!(nav.cursor_byte(), 16);
+        nav.smart_delete_to_line_start();
+        assert_eq!(nav.buffer.text(), "## 标题\n- ");
+        nav.smart_delete_to_line_start();
+        assert_eq!(nav.buffer.text(), "## 标题\n");
+
+        // Source 模式下可见起始就是行首
+        nav.view_mode = ViewMode::Source;
+        assert_eq!(visible_line_content_start(&nav, 0), 0);
+    }
+
+    #[test]
+    fn strip_markdown_to_plain_text_preserves_code_blocks_and_strips_syntax() {
+        let md = "\
+# **主标题**
+> > - [X] 引用内的 *任务* 与 `行内代码`
+1. 第一项 ~~删除~~ ==高亮==
+
+```rust
+# 这不是标题
+let mul = a * b;
+let s = `keep_backticks`;
+```
+~~~bash
+> 不是引用
+~~~";
+        let plain = strip_markdown_to_plain_text(md);
+        assert_eq!(
+            plain,
+            "主标题\n引用内的 任务 与 行内代码\n第一项 删除 高亮\n\n# 这不是标题\nlet mul = a * b;\nlet s = `keep_backticks`;\n> 不是引用"
+        );
+        assert_eq!(strip_markdown_to_plain_text("## 标题 ##\n## C#"), "标题\nC#");
+    }
+
+    #[test]
+    fn smart_edit_covers_additional_edge_cases_and_clamp_bounds() {
+        // 1. 代码块内行首缩进中间回车，缩进截断到光标列以内
+        let mut code = Document::new(1, "```rs\n    let x = 1;\n```", None);
+        code.set_cursor(8, false); // "```rs\n  " 后，仅有 2 个空格在光标前
+        code.smart_enter();
+        assert_eq!(code.buffer.text(), "```rs\n  \n    let x = 1;\n```");
+
+        // 2. 已有闭合 $$ 数学块不重复插入闭合围栏
+        let mut math = Document::new(2, "$$\na+b\n$$", None);
+        math.set_cursor(2, false);
+        math.smart_enter();
+        assert_eq!(math.buffer.text(), "$$\n\na+b\n$$");
+
+        // 3. Shift+Enter 列表对齐空格受上限 16 钳位，且非空选区单步替换并撤销
+        let mut deep_list = Document::new(3, "              - [ ] deep", None);
+        deep_list.set_cursor(deep_list.buffer.len_bytes(), false);
+        deep_list.smart_soft_break();
+        let expected_align = " ".repeat(16);
+        assert_eq!(
+            deep_list.buffer.text(),
+            format!("              - [ ] deep\n{expected_align}")
+        );
+
+        let mut sel_break = Document::new(4, "hello world", None);
+        sel_break.selection = Selection::new(5, 11);
+        sel_break.smart_soft_break();
+        assert_eq!(sel_break.buffer.text(), "hello  \n");
+        assert!(sel_break.undo());
+        assert_eq!(sel_break.buffer.text(), "hello world");
+
+        // 4. 非空选区未按 extend 时 Left/Right 分别落回选区起点/终点
+        let mut sel_nav = Document::new(5, "## 标题", None);
+        sel_nav.selection = Selection::new(3, 9);
+        assert_eq!(sel_nav.smart_move_left_offset(false), 3);
+        assert_eq!(sel_nav.smart_move_right_offset(false), 9);
+
+        // 5. 列表内选区中单行 Tab 保持选区并整体右移
+        let mut li_sel = Document::new(6, "- hello", None);
+        li_sel.selection = Selection::new(2, 7);
+        li_sel.indent_selection();
+        assert_eq!(li_sel.buffer.text(), "  - hello");
+        assert_eq!(li_sel.selection, Selection::new(4, 9));
+
+        // 6. 混合空白前导缩进 `" \t- item"` 退格也能移除一级 Tab 缩进
+        let mut tab_mix = Document::new(7, " \t- item", None);
+        tab_mix.set_cursor(4, false);
+        tab_mix.backspace();
+        assert_eq!(tab_mix.buffer.text(), " - item");
+        assert_eq!(tab_mix.cursor_byte(), 3);
+    }
+}

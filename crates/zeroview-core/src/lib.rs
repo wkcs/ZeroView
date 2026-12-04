@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod math;
 pub mod outline;
 pub mod search;
+pub mod smart_edit;
 pub mod stats;
 pub mod table_edit;
 
@@ -41,6 +42,7 @@ pub use search::{
     rank_quick_open_paths, replace_all_in_rope, replace_all_in_text, replace_all_with_options,
     validate_find_options,
 };
+pub use smart_edit::{strip_markdown_to_plain_text, visible_line_content_start};
 pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
 pub use table_edit::{TableAlign, TableModel};
 
@@ -1779,5 +1781,160 @@ mod tests {
             Ok(None)
         );
         assert_eq!(doc_re.buffer.text(), "item-xx");
+    }
+
+    #[test]
+    fn smart_type_auto_pairs_wraps_skips_and_upgrades_correctly() {
+        // 1. 空行自动配对 + 升级 **|** + 跳过闭合 **bold**|
+        let mut doc = Document::new(1, "", None);
+        assert!(doc.try_smart_type_char('*'));
+        assert_eq!(doc.buffer.text(), "**");
+        assert_eq!(doc.cursor_byte(), 1);
+        assert!(doc.try_smart_type_char('*'));
+        assert_eq!(doc.buffer.text(), "****");
+        assert_eq!(doc.cursor_byte(), 2);
+        doc.insert_text("bold");
+        assert_eq!(doc.buffer.text(), "**bold**");
+        assert_eq!(doc.cursor_byte(), 6);
+        // 连续两次按 * 必须跳出，绝不能误触发升级
+        assert!(doc.try_smart_type_char('*'));
+        assert_eq!(doc.buffer.text(), "**bold**");
+        assert_eq!(doc.cursor_byte(), 7);
+        assert!(doc.try_smart_type_char('*'));
+        assert_eq!(doc.buffer.text(), "**bold**");
+        assert_eq!(doc.cursor_byte(), 8);
+
+        // 2. 选区包裹保留内文选区
+        let mut doc = Document::new(2, "hello world", None);
+        doc.selection = Selection { anchor: 0, head: 5 };
+        assert!(doc.try_smart_type_char('('));
+        assert_eq!(doc.buffer.text(), "(hello) world");
+        assert_eq!(doc.selection.range(), 1..6);
+
+        // 3. 英文词内与转义字符保护 + 代码块内禁用 Markdown 标记配对
+        let mut doc = Document::new(3, "foo", None);
+        doc.set_cursor(3, false);
+        assert!(!doc.try_smart_type_char('_'));
+        let mut doc = Document::new(4, "\\", None);
+        doc.set_cursor(1, false);
+        assert!(!doc.try_smart_type_char('('));
+        let mut code = Document::new(5, "```rust\nlet x = \n```", None);
+        let pos = code.buffer.text().find("= ").unwrap() + 2;
+        code.set_cursor(pos, false);
+        assert!(!code.try_smart_type_char('*'));
+        assert!(code.try_smart_type_char('('));
+        assert_eq!(code.buffer.text(), "```rust\nlet x = ()\n```");
+    }
+
+    #[test]
+    fn smart_backspace_deletes_pairs_and_steps_out_nested_list_and_quote() {
+        // 成对退格
+        let mut doc = Document::new(1, "()", None);
+        doc.set_cursor(1, false);
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "");
+
+        // 任务列表 -> 普通列表 -> 缩进降级 -> 正文
+        let mut doc = Document::new(2, "  - [ ] task", None);
+        doc.set_cursor(8, false);
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "  - task");
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "- task");
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "task");
+
+        // 多级引用逐级退层
+        let mut doc = Document::new(3, "> > nested", None);
+        doc.set_cursor(4, false);
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "> nested");
+        doc.backspace();
+        assert_eq!(doc.buffer.text(), "nested");
+    }
+
+    #[test]
+    fn smart_enter_closes_fences_indents_code_and_fixes_nested_quote() {
+        // 围栏自动闭合
+        let mut doc = Document::new(1, "```rust", None);
+        doc.set_cursor(7, false);
+        doc.smart_enter();
+        assert_eq!(doc.buffer.text(), "```rust\n\n```");
+        assert_eq!(doc.cursor_byte(), 8);
+
+        // 已有闭合围栏不重复插入
+        let mut doc = Document::new(2, "```rust\nlet a = 1;\n```", None);
+        doc.set_cursor(7, false);
+        doc.smart_enter();
+        assert_eq!(doc.buffer.text(), "```rust\n\nlet a = 1;\n```");
+
+        // 数学块围栏闭合
+        let mut math = Document::new(3, "$$", None);
+        math.set_cursor(2, false);
+        math.smart_enter();
+        assert_eq!(math.buffer.text(), "$$\n\n$$");
+        assert_eq!(math.cursor_byte(), 3);
+
+        // 代码块自动继承前导缩进
+        let mut code = Document::new(4, "```rust\n    let x = 1;\n```", None);
+        let end_of_line = code.buffer.text().find("1;").unwrap() + 2;
+        code.set_cursor(end_of_line, false);
+        code.smart_enter();
+        assert_eq!(code.buffer.text(), "```rust\n    let x = 1;\n    \n```");
+
+        // 多级引用回车生成 "> > " 且空行逐级退层
+        let mut q = Document::new(5, "> > hi", None);
+        q.set_cursor(6, false);
+        q.smart_enter();
+        assert_eq!(q.buffer.text(), "> > hi\n> > ");
+        q.smart_enter();
+        assert_eq!(q.buffer.text(), "> > hi\n> ");
+        q.smart_enter();
+        assert_eq!(q.buffer.text(), "> > hi\n");
+    }
+
+    #[test]
+    fn smart_soft_break_multiline_indent_prefix_navigation_and_plain_strip() {
+        // Shift+Enter
+        let mut p = Document::new(1, "hello", None);
+        p.set_cursor(5, false);
+        p.smart_soft_break();
+        assert_eq!(p.buffer.text(), "hello  \n");
+
+        let mut li = Document::new(2, "- item", None);
+        li.set_cursor(6, false);
+        li.smart_soft_break();
+        assert_eq!(li.buffer.text(), "- item\n  ");
+
+        // 多行 Tab / Shift+Tab 缩进与行首钳位
+        let mut m = Document::new(3, "aaa\n\nbbb", None);
+        m.selection = Selection { anchor: 0, head: 8 };
+        m.indent_selection();
+        assert_eq!(m.buffer.text(), "  aaa\n\n  bbb");
+        m.outdent_selection();
+        assert_eq!(m.buffer.text(), "aaa\n\nbbb");
+
+        // 单行行首 Shift+Tab 不退回上一行
+        let mut s = Document::new(4, "line1\n  line2", None);
+        s.set_cursor(6, false); // line2 的 line_start
+        s.outdent_selection();
+        assert_eq!(s.buffer.text(), "line1\nline2");
+        assert_eq!(s.cursor_byte(), 6);
+
+        // 隐藏前缀导航避让
+        let mut h = Document::new(5, "top\n## 标题", None);
+        let content_start = visible_line_content_start(&h, 1);
+        assert_eq!(content_start, 7); // "top\n## ".len()
+        h.set_cursor(h.buffer.len_bytes(), false);
+        assert_eq!(h.smart_home_offset(), 7);
+        h.set_cursor(7, false);
+        assert_eq!(h.smart_move_left_offset(false), 3); // 跳到 "top" 行尾
+        h.set_cursor(3, false);
+        assert_eq!(h.smart_move_right_offset(false), 7); // 跳过 "## " 直接进正文
+
+        // 纯文本剥离
+        let plain =
+            strip_markdown_to_plain_text("## **标题**\n- [x] 看 [文档](https://a.test)\n> `code`");
+        assert_eq!(plain, "标题\n看 文档\ncode");
     }
 }
