@@ -2024,4 +2024,50 @@ mod tests {
         };
         assert!(!code.try_paste_url_on_selection("https://zeroview.dev"));
     }
+
+    #[test]
+    fn loading_full_readonly_blocks_formatting_and_insert_without_corrupting_selection() {
+        let initial = "中文段落\n- [ ] 待办事项\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let mut doc = Document::new(1, initial, None);
+        let task_ix = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::ListItem { task: Some(_), .. }))
+            .expect("应存在任务列表块");
+        let table_ix = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .expect("应存在表格块");
+        let BlockKind::Table { mut model, .. } = doc.blocks[table_ix].kind.clone() else {
+            unreachable!();
+        };
+        model.insert_row(0);
+
+        // 在中文字符边界上设置初始选区后切入大文件首屏只读阶段
+        let expected_sel = Selection::new(0, "中文".len());
+        doc.selection = expected_sel.clone();
+        doc.is_loading_full = true;
+        let rev_before = doc.edit_revision;
+
+        doc.set_heading(2);
+        doc.set_heading(0);
+        doc.toggle_line_prefix("> ");
+        doc.insert_code_block("rust");
+        doc.insert_math_block();
+        doc.insert_table(3, 2);
+        doc.insert_hr();
+        doc.insert_link();
+        doc.toggle_inline_wrap("**");
+        assert!(!doc.toggle_task_block(task_ix));
+        assert!(!doc.update_table_block(table_ix, &model));
+
+        // 文本、选区（未越界且未破坏 UTF-8 字符边界）、修订号与脏状态必须保持严格不变
+        assert_eq!(doc.buffer.text(), initial);
+        assert_eq!(doc.selection, expected_sel);
+        assert!(initial.is_char_boundary(doc.selection.anchor));
+        assert!(initial.is_char_boundary(doc.selection.head));
+        assert_eq!(doc.edit_revision, rev_before);
+        assert!(!doc.dirty);
+    }
 }

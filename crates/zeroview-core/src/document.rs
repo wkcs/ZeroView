@@ -1593,6 +1593,9 @@ impl Document {
 
     /// Toggles `[ ]` <-> `[x]` at the task list item block index.
     pub fn toggle_task_block(&mut self, block_index: usize) -> bool {
+        if self.is_loading_full {
+            return false;
+        }
         let Some(block) = self.blocks.get(block_index).cloned() else {
             return false;
         };
@@ -1613,6 +1616,9 @@ impl Document {
 
     /// Wraps or unwraps the active selection (or inserts delimiters around caret) for Typora shortcuts.
     pub fn toggle_inline_wrap(&mut self, marker: &str) {
+        if self.is_loading_full {
+            return;
+        }
         let range = self.selection.range();
         let mlen = marker.len();
         if range.is_empty() {
@@ -1659,6 +1665,9 @@ impl Document {
     }
 
     pub fn insert_link(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
         let range = self.selection.range();
         let selected = self.buffer.slice_string(range.clone());
         let label = if selected.is_empty() {
@@ -1674,6 +1683,9 @@ impl Document {
 
     /// Sets current line heading level (`0` = paragraph, `1..=6` = H1..H6).
     pub fn set_heading(&mut self, level: u8) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_range = self.buffer.line_byte_range(line_idx);
         let line_text = self.buffer.line_text(line_idx);
@@ -1689,6 +1701,9 @@ impl Document {
     }
 
     pub fn toggle_line_prefix(&mut self, prefix: &str) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_range = self.buffer.line_byte_range(line_idx);
         let line_text = self.buffer.line_text(line_idx);
@@ -1703,6 +1718,9 @@ impl Document {
     }
 
     pub fn insert_code_block(&mut self, lang: &str) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_end = self.buffer.line_byte_range(line_idx).end;
         let snippet = format!("\n```{lang}\n\n```\n");
@@ -1712,6 +1730,9 @@ impl Document {
     }
 
     pub fn insert_math_block(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_end = self.buffer.line_byte_range(line_idx).end;
         let snippet = "\n$$\n\n$$\n";
@@ -1721,6 +1742,9 @@ impl Document {
     }
 
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_end = self.buffer.line_byte_range(line_idx).end;
         let model = TableModel::empty(cols, rows);
@@ -1729,12 +1753,18 @@ impl Document {
     }
 
     pub fn insert_hr(&mut self) {
+        if self.is_loading_full {
+            return;
+        }
         let line_idx = self.cursor_line();
         let line_end = self.buffer.line_byte_range(line_idx).end;
         self.replace_range(line_end..line_end, "\n---\n", CoalesceKind::None);
     }
 
     pub fn update_table_block(&mut self, block_index: usize, model: &TableModel) -> bool {
+        if self.is_loading_full {
+            return false;
+        }
         let Some(block) = self.blocks.get(block_index).cloned() else {
             return false;
         };

@@ -1691,6 +1691,7 @@ impl ZeroViewApp {
 
     fn menu_sep(&self) -> impl IntoElement {
         div()
+            .flex_shrink_0()
             .h(px(1.0))
             .my_1()
             .bg(self.theme.colors.border_subtle.gpui())
@@ -1746,6 +1747,7 @@ impl ZeroViewApp {
         let disabled_col = c.text_muted.gpui().opacity(0.55);
         div()
             .id(id)
+            .flex_shrink_0()
             .px_2p5()
             .py(px(5.0))
             .rounded(px(4.0))
@@ -1821,6 +1823,7 @@ impl ZeroViewApp {
         };
         div()
             .id(id)
+            .flex_shrink_0()
             .px_2p5()
             .py(px(5.0))
             .rounded(px(4.0))
@@ -2782,51 +2785,84 @@ impl ZeroViewApp {
                     )
                     .into_any_element()
                 })
-                .child(self.menu_entry(
-                    "ed-ctx-tbl-row-below",
-                    Some(UiIcon::ArrowDown),
-                    "在下方插入行",
-                    "",
-                    false,
-                    cx,
-                    move |this, w, cx| {
-                        if let Some(ed) = this.active_editor() {
-                            ed.update(cx, |e, cx| e.table_insert_row_relative(cell, true, cx));
-                        }
-                        this.focus_active_editor(w, cx);
-                        cx.notify();
-                    },
-                ))
-                .child(self.menu_entry(
-                    "ed-ctx-tbl-col-left",
-                    Some(UiIcon::Plus),
-                    "在左侧插入列",
-                    "",
-                    false,
-                    cx,
-                    move |this, w, cx| {
-                        if let Some(ed) = this.active_editor() {
-                            ed.update(cx, |e, cx| e.table_insert_col_relative(cell, false, cx));
-                        }
-                        this.focus_active_editor(w, cx);
-                        cx.notify();
-                    },
-                ))
-                .child(self.menu_entry(
-                    "ed-ctx-tbl-col-right",
-                    Some(UiIcon::Plus),
-                    "在右侧插入列",
-                    "",
-                    false,
-                    cx,
-                    move |this, w, cx| {
-                        if let Some(ed) = this.active_editor() {
-                            ed.update(cx, |e, cx| e.table_insert_col_relative(cell, true, cx));
-                        }
-                        this.focus_active_editor(w, cx);
-                        cx.notify();
-                    },
-                ))
+                .child(if sections.can_insert_table_row_below {
+                    self.menu_entry(
+                        "ed-ctx-tbl-row-below",
+                        Some(UiIcon::ArrowDown),
+                        "在下方插入行",
+                        "",
+                        false,
+                        cx,
+                        move |this, w, cx| {
+                            if let Some(ed) = this.active_editor() {
+                                ed.update(cx, |e, cx| e.table_insert_row_relative(cell, true, cx));
+                            }
+                            this.focus_active_editor(w, cx);
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    self.menu_entry_disabled(
+                        "ed-ctx-tbl-row-below",
+                        Some(UiIcon::ArrowDown),
+                        "在下方插入行",
+                        "",
+                    )
+                    .into_any_element()
+                })
+                .child(if sections.can_insert_table_col {
+                    self.menu_entry(
+                        "ed-ctx-tbl-col-left",
+                        Some(UiIcon::Plus),
+                        "在左侧插入列",
+                        "",
+                        false,
+                        cx,
+                        move |this, w, cx| {
+                            if let Some(ed) = this.active_editor() {
+                                ed.update(cx, |e, cx| e.table_insert_col_relative(cell, false, cx));
+                            }
+                            this.focus_active_editor(w, cx);
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    self.menu_entry_disabled(
+                        "ed-ctx-tbl-col-left",
+                        Some(UiIcon::Plus),
+                        "在左侧插入列",
+                        "",
+                    )
+                    .into_any_element()
+                })
+                .child(if sections.can_insert_table_col {
+                    self.menu_entry(
+                        "ed-ctx-tbl-col-right",
+                        Some(UiIcon::Plus),
+                        "在右侧插入列",
+                        "",
+                        false,
+                        cx,
+                        move |this, w, cx| {
+                            if let Some(ed) = this.active_editor() {
+                                ed.update(cx, |e, cx| e.table_insert_col_relative(cell, true, cx));
+                            }
+                            this.focus_active_editor(w, cx);
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    self.menu_entry_disabled(
+                        "ed-ctx-tbl-col-right",
+                        Some(UiIcon::Plus),
+                        "在右侧插入列",
+                        "",
+                    )
+                    .into_any_element()
+                })
                 .child(if sections.can_delete_table_row {
                     self.menu_entry_styled(
                         "ed-ctx-tbl-del-row",
@@ -2884,14 +2920,14 @@ impl ZeroViewApp {
                 .child(self.menu_sep());
         }
 
-        // 3. 剪贴板区（无选区或表格右键上下文下自动禁用无效/有破坏风险项）
+        // 3. 剪贴板区（无选区、表格右键或大文件只读加载态下自动禁用无效/写操作项）
         menu = menu
             .child(self.editor_menu_entry_toggleable(
                 "ed-ctx-cut",
                 None,
                 "剪切",
                 shortcut_label(ShortcutHint::Cut),
-                sections.can_copy_or_cut,
+                sections.can_cut,
                 false,
                 Cut,
                 cx,
@@ -2901,7 +2937,7 @@ impl ZeroViewApp {
                 Some(UiIcon::Copy),
                 "复制",
                 shortcut_label(ShortcutHint::Copy),
-                sections.can_copy_or_cut,
+                sections.can_copy,
                 false,
                 Copy,
                 cx,
@@ -2911,7 +2947,7 @@ impl ZeroViewApp {
                 None,
                 "复制为纯文本",
                 "",
-                sections.can_copy_or_cut,
+                sections.can_copy,
                 false,
                 CopyAsPlainText,
                 cx,
@@ -2921,7 +2957,7 @@ impl ZeroViewApp {
                 None,
                 "复制为 HTML",
                 "",
-                sections.can_copy_or_cut,
+                sections.can_copy,
                 false,
                 CopyAsHtml,
                 cx,
@@ -3009,12 +3045,13 @@ impl ZeroViewApp {
                 ));
         }
 
-        // 5. 段落与块级插入区（表格上下文自动隐藏）
+        // 5. 段落与块级插入区（表格与只读上下文自动隐藏）
         if sections.show_block_section {
-            let is_plain_paragraph = req.heading_level.is_none()
+            let is_plain_paragraph = req.is_paragraph
+                && !req.in_code_block
+                && req.heading_level.is_none()
                 && !req.in_blockquote
-                && !req.in_list
-                && !req.in_code_block;
+                && !req.in_list;
             menu = menu
                 .child(self.menu_sep())
                 .child(self.editor_menu_entry_toggleable(
@@ -4879,15 +4916,24 @@ pub(crate) struct EditorContextMenuSections {
     pub show_table_section: bool,
     pub show_format_section: bool,
     pub show_block_section: bool,
-    pub can_copy_or_cut: bool,
+    /// 只读复制能力（复制 / 复制为纯文本 / 复制为 HTML）。
+    pub can_copy: bool,
+    /// 剪切写操作能力（要求非只读、有选区且非表格右键）。
+    pub can_cut: bool,
+    /// 粘贴与粘贴为纯文本写操作能力（要求非只读且非表格右键）。
     pub can_paste: bool,
     pub can_insert_table_row_above: bool,
+    pub can_insert_table_row_below: bool,
+    pub can_insert_table_col: bool,
     pub can_delete_table_row: bool,
     pub can_delete_table_col: bool,
 }
 
 impl EditorContextMenuSections {
     /// 根据右键上下文标志计算动态分区与单项启用状态。
+    /// 当 `is_read_only == true`（大文件首屏只读加载态）时，禁用所有写操作，
+    /// 仅保留只读能力（打开/复制链接、复制系列及全选）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_flags(
         has_selection: bool,
         in_code_block: bool,
@@ -4895,18 +4941,24 @@ impl EditorContextMenuSections {
         has_table: bool,
         table_col_count: usize,
         is_table_header: bool,
+        is_read_only: bool,
     ) -> Self {
+        let can_edit_table = has_table && !is_read_only;
         Self {
             show_link_section: has_link,
-            show_table_section: has_table,
-            show_format_section: !in_code_block && !has_table,
-            show_block_section: !has_table,
-            // 表格右键退出内联编辑态，禁用可能静默失效或破坏表首行源码的正文剪贴板读写项
-            can_copy_or_cut: has_selection && !has_table,
-            can_paste: !has_table,
-            can_insert_table_row_above: has_table && !is_table_header,
-            can_delete_table_row: has_table && !is_table_header,
-            can_delete_table_col: has_table && table_col_count > 1,
+            show_table_section: can_edit_table,
+            show_format_section: !in_code_block && !has_table && !is_read_only,
+            show_block_section: !has_table && !is_read_only,
+            // 表格右键退出内联编辑态，禁用可能静默失效或破坏表首行源码的正文剪贴板项；
+            // 大文件只读加载态下允许只读复制但禁用剪切与粘贴。
+            can_copy: has_selection && !has_table,
+            can_cut: has_selection && !has_table && !is_read_only,
+            can_paste: !has_table && !is_read_only,
+            can_insert_table_row_above: can_edit_table && !is_table_header,
+            can_insert_table_row_below: can_edit_table,
+            can_insert_table_col: can_edit_table,
+            can_delete_table_row: can_edit_table && !is_table_header,
+            can_delete_table_col: can_edit_table && table_col_count > 1,
         }
     }
 
@@ -4919,6 +4971,7 @@ impl EditorContextMenuSections {
             req.table_cell.is_some(),
             req.table_col_count,
             req.table_cell.is_some_and(|cell| cell.is_header),
+            req.is_read_only,
         )
     }
 }
@@ -5129,56 +5182,98 @@ mod tests {
     #[test]
     fn editor_context_menu_sections_adapt_to_link_table_code_and_selection() {
         // 正文无选区：隐藏链接/表格区，显示格式/段落区，禁用复制剪切、允许粘贴
-        let normal = EditorContextMenuSections::from_flags(false, false, false, false, 0, false);
+        let normal =
+            EditorContextMenuSections::from_flags(false, false, false, false, 0, false, false);
         assert!(!normal.show_link_section);
         assert!(!normal.show_table_section);
         assert!(normal.show_format_section);
         assert!(normal.show_block_section);
-        assert!(!normal.can_copy_or_cut);
+        assert!(!normal.can_copy);
+        assert!(!normal.can_cut);
         assert!(normal.can_paste);
         assert!(!normal.can_insert_table_row_above);
+        assert!(!normal.can_insert_table_row_below);
+        assert!(!normal.can_insert_table_col);
         assert!(!normal.can_delete_table_row);
         assert!(!normal.can_delete_table_col);
 
         // 代码块内有选区：隐藏行内格式区，保留段落区与剪贴板读写
-        let in_code = EditorContextMenuSections::from_flags(true, true, false, false, 0, false);
+        let in_code =
+            EditorContextMenuSections::from_flags(true, true, false, false, 0, false, false);
         assert!(!in_code.show_link_section);
         assert!(!in_code.show_table_section);
         assert!(!in_code.show_format_section);
         assert!(in_code.show_block_section);
-        assert!(in_code.can_copy_or_cut);
+        assert!(in_code.can_copy);
+        assert!(in_code.can_cut);
         assert!(in_code.can_paste);
 
         // 表格表头且仅 1 列：不可上方插行、不可删表头、不可删唯一列，且不放行会误改整表的正文剪贴板写操作
         let table_header =
-            EditorContextMenuSections::from_flags(false, false, false, true, 1, true);
+            EditorContextMenuSections::from_flags(false, false, false, true, 1, true, false);
         assert!(!table_header.show_link_section);
         assert!(table_header.show_table_section);
         assert!(!table_header.can_insert_table_row_above);
+        assert!(table_header.can_insert_table_row_below);
+        assert!(table_header.can_insert_table_col);
         assert!(!table_header.can_delete_table_row);
         assert!(!table_header.can_delete_table_col);
         assert!(!table_header.show_format_section);
         assert!(!table_header.show_block_section);
-        assert!(!table_header.can_copy_or_cut);
+        assert!(!table_header.can_copy);
+        assert!(!table_header.can_cut);
         assert!(!table_header.can_paste);
 
         // 表格数据行 3 列 + 链接：同时显示链接区与表格区，全部表格增删操作可用
-        let table_body = EditorContextMenuSections::from_flags(true, false, true, true, 3, false);
+        let table_body =
+            EditorContextMenuSections::from_flags(true, false, true, true, 3, false, false);
         assert!(table_body.show_link_section);
         assert!(table_body.show_table_section);
         assert!(table_body.can_insert_table_row_above);
+        assert!(table_body.can_insert_table_row_below);
+        assert!(table_body.can_insert_table_col);
         assert!(table_body.can_delete_table_row);
         assert!(table_body.can_delete_table_col);
         assert!(!table_body.show_format_section);
         assert!(!table_body.show_block_section);
-        assert!(!table_body.can_copy_or_cut);
+        assert!(!table_body.can_copy);
+        assert!(!table_body.can_cut);
         assert!(!table_body.can_paste);
+
+        // 大文件只读加载态（正文有选区 + 链接）：仅保留链接操作与只读复制，禁用一切写操作
+        let readonly_text =
+            EditorContextMenuSections::from_flags(true, false, true, false, 0, false, true);
+        assert!(readonly_text.show_link_section);
+        assert!(!readonly_text.show_table_section);
+        assert!(!readonly_text.show_format_section);
+        assert!(!readonly_text.show_block_section);
+        assert!(readonly_text.can_copy);
+        assert!(!readonly_text.can_cut);
+        assert!(!readonly_text.can_paste);
+
+        // 大文件只读加载态（表格数据行 3 列 + 链接）：保留链接只读操作，隐藏并禁用全部表格写操作
+        let readonly_table =
+            EditorContextMenuSections::from_flags(false, false, true, true, 3, false, true);
+        assert!(readonly_table.show_link_section);
+        assert!(!readonly_table.show_table_section);
+        assert!(!readonly_table.can_insert_table_row_above);
+        assert!(!readonly_table.can_insert_table_row_below);
+        assert!(!readonly_table.can_insert_table_col);
+        assert!(!readonly_table.can_delete_table_row);
+        assert!(!readonly_table.can_delete_table_col);
+        assert!(!readonly_table.show_format_section);
+        assert!(!readonly_table.show_block_section);
+        assert!(!readonly_table.can_copy);
+        assert!(!readonly_table.can_cut);
+        assert!(!readonly_table.can_paste);
 
         // 验证 from_request 与 from_flags 完全一致
         let req_header = crate::editor_view::EditorContextMenuRequest {
             position: gpui::point(gpui::px(120.0), gpui::px(80.0)),
             has_selection: false,
             in_code_block: false,
+            is_read_only: false,
+            is_paragraph: false,
             link_url: None,
             table_cell: Some(crate::editor_view::ActiveTableCell {
                 block_ix: 0,
@@ -5200,6 +5295,8 @@ mod tests {
             position: gpui::point(gpui::px(160.0), gpui::px(140.0)),
             has_selection: true,
             in_code_block: false,
+            is_read_only: false,
+            is_paragraph: false,
             link_url: Some("https://zeroview.dev".to_string()),
             table_cell: Some(crate::editor_view::ActiveTableCell {
                 block_ix: 0,
@@ -5215,6 +5312,24 @@ mod tests {
         assert_eq!(
             EditorContextMenuSections::from_request(&req_body),
             table_body
+        );
+
+        let req_readonly = crate::editor_view::EditorContextMenuRequest {
+            position: gpui::point(gpui::px(90.0), gpui::px(60.0)),
+            has_selection: true,
+            in_code_block: false,
+            is_read_only: true,
+            is_paragraph: true,
+            link_url: Some("https://zeroview.dev".to_string()),
+            table_cell: None,
+            table_col_count: 0,
+            heading_level: None,
+            in_blockquote: false,
+            in_list: false,
+        };
+        assert_eq!(
+            EditorContextMenuSections::from_request(&req_readonly),
+            readonly_text
         );
     }
 }

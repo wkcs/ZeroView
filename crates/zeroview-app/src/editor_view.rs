@@ -36,9 +36,10 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
-    HtmlAlign, HtmlNode, InlineStyle, MarkdownBlock, ParsedDiskSnapshot, ProjectedLine,
-    ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex, html_to_markdown_if_rich,
-    parse_html_nodes, strip_markdown_to_plain_text, visible_line_content_start,
+    HtmlAlign, HtmlNode, InlineSpanKind, InlineStyle, MarkdownBlock, ParsedDiskSnapshot,
+    ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex,
+    html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans, strip_markdown_to_plain_text,
+    visible_line_content_start,
 };
 use zeroview_export::{
     import_image_file, is_image_path, markdown_to_html_fragment, resolve_image_path, save_rgba_png,
@@ -309,6 +310,8 @@ pub struct EditorContextMenuRequest {
     pub position: Point<Pixels>,
     pub has_selection: bool,
     pub in_code_block: bool,
+    pub is_read_only: bool,
+    pub is_paragraph: bool,
     pub link_url: Option<String>,
     pub table_cell: Option<ActiveTableCell>,
     pub table_col_count: usize,
@@ -379,20 +382,34 @@ fn resolve_right_click_cursor_target(doc: &Document, hit_offset: usize) -> Optio
     Some(clamped.max(content_start))
 }
 
-/// 提取表格单元格 Markdown 文本中的第一个可点击超链接地址（忽略行内代码中的伪链接）。
+/// 将文档块类型映射为右键菜单所需的块元数据 `(heading_level, in_blockquote, in_list, is_paragraph)`。
+/// 仅当当前块为普通段落或空行时将 `is_paragraph` 置为 `true`，避免在数学块/HTML 块/Frontmatter/图片块上误勾「正文」。
+fn classify_block_for_context_menu(kind: &BlockKind) -> (Option<u8>, bool, bool, bool) {
+    match kind {
+        BlockKind::Heading { level, .. } => (Some(*level), false, false, false),
+        BlockKind::Blockquote { .. } => (None, true, false, false),
+        BlockKind::ListItem { .. } => (None, false, true, false),
+        BlockKind::Paragraph { .. } | BlockKind::BlankLine => (None, false, false, true),
+        _ => (None, false, false, false),
+    }
+}
+
+/// 提取表格单元格 Markdown 文本中的第一个可点击超链接地址：
+/// 逐段按 `<br>` 拆分后复用 `parse_inline_spans`，仅匹配 `InlineSpanKind::Link` 且 `url` 非空的项，
+/// 避免误把图片 `![alt](pic.png)` 判为链接，并自动跳过行内代码同时支持 `[![](badge.png)](url)` 与 `[](url)`。
 fn first_link_in_markdown_cell(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
     }
-    let collapsed = zeroview_core::Selection::collapsed(0);
     for seg in split_table_cell_br_lines(raw) {
-        let projected =
-            ProjectedLine::project_with_mode(seg, 0, 0, true, &collapsed, false, 0, false);
-        for run in &projected.runs {
-            if let Some(url) = &run.style.link_url
-                && !url.trim().is_empty()
+        for span in parse_inline_spans(seg, 0) {
+            if span.kind == InlineSpanKind::Link
+                && let Some(url) = span.url
             {
-                return Some(url.clone());
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -2217,6 +2234,30 @@ impl MarkdownEditor {
         }
     }
 
+    /// 严格判断窗口坐标 `pos` 是否直接命中某行布局内真实链接字形范围：
+    /// 不回退 `hit_test(pos)` 兜底，也不吸附行右侧或文档底部空白区域。
+    fn link_at_point_strict(&self, pos: Point<Pixels>) -> Option<String> {
+        let records = self.line_records.borrow();
+        for rec in records.iter() {
+            if !rec.bounds.contains(&pos) {
+                continue;
+            }
+            let local = pos - rec.bounds.origin;
+            if f32::from(local.x) < 0.0 || f32::from(local.y) < 0.0 {
+                return None;
+            }
+            let wrapped = rec.wrapped_lines.first()?;
+            let disp = wrapped.index_for_position(local, rec.line_height).ok()?;
+            for run in &rec.projected.runs {
+                if disp >= run.display_range.start && disp < run.display_range.end {
+                    return run.style.link_url.clone();
+                }
+            }
+            return None;
+        }
+        None
+    }
+
     fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
         let hit = {
             let records = self.line_records.borrow();
@@ -2913,95 +2954,88 @@ impl MarkdownEditor {
 
     // --- Typora Formatting Actions ---
 
+    /// 在主文档可编辑状态下执行格式化或块级插入操作：
+    /// 拦截表格单元格编辑态与大文件只读阶段，先提交未完成 IME，仅在实际修改或提交预编辑时广播变更。
+    fn apply_main_doc_edit(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Document)) {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
+        edit(&mut self.doc);
+        if self.doc.edit_revision != rev_before || was_composing {
+            self.emit_changed(cx);
+        }
+    }
+
     fn on_bold(&mut self, _: &FormatBold, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_inline_wrap("**");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_inline_wrap("**"));
     }
 
     fn on_italic(&mut self, _: &FormatItalic, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_inline_wrap("*");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_inline_wrap("*"));
     }
 
     fn on_inline_code(&mut self, _: &FormatInlineCode, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_inline_wrap("`");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_inline_wrap("`"));
     }
 
     fn on_strike(&mut self, _: &FormatStrikethrough, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_inline_wrap("~~");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_inline_wrap("~~"));
     }
 
     fn on_highlight(&mut self, _: &FormatHighlight, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_inline_wrap("==");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_inline_wrap("=="));
     }
 
     fn on_insert_link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.insert_link();
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, Document::insert_link);
     }
 
     fn on_heading_1(&mut self, _: &Heading1, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(1);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(1));
     }
     fn on_heading_2(&mut self, _: &Heading2, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(2);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(2));
     }
     fn on_heading_3(&mut self, _: &Heading3, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(3);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(3));
     }
     fn on_heading_4(&mut self, _: &Heading4, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(4);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(4));
     }
     fn on_heading_5(&mut self, _: &Heading5, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(5);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(5));
     }
     fn on_heading_6(&mut self, _: &Heading6, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(6);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(6));
     }
     fn on_paragraph(&mut self, _: &Paragraph, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.set_heading(0);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.set_heading(0));
     }
     fn on_blockquote(&mut self, _: &ToggleBlockquote, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_line_prefix("> ");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_line_prefix("> "));
     }
     fn on_bullet_list(&mut self, _: &ToggleBulletList, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_line_prefix("- ");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_line_prefix("- "));
     }
     fn on_ordered_list(&mut self, _: &ToggleOrderedList, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_line_prefix("1. ");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_line_prefix("1. "));
     }
     fn on_task_list(&mut self, _: &ToggleTaskList, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.toggle_line_prefix("- [ ] ");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.toggle_line_prefix("- [ ] "));
     }
     fn on_code_block(&mut self, _: &InsertCodeBlock, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.insert_code_block("rust");
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.insert_code_block("rust"));
     }
     fn on_math_block(&mut self, _: &InsertMathBlock, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.insert_math_block();
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, Document::insert_math_block);
     }
     fn on_insert_table(&mut self, _: &InsertTable, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.insert_table(3, 2);
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, |doc| doc.insert_table(3, 2));
     }
     fn on_insert_hr(&mut self, _: &InsertHr, _: &mut Window, cx: &mut Context<Self>) {
-        self.doc.insert_hr();
-        self.emit_changed(cx);
+        self.apply_main_doc_edit(cx, Document::insert_hr);
     }
 
     fn on_char_palette(
@@ -3026,14 +3060,27 @@ impl MarkdownEditor {
         self.link_press = None;
         self.pending_link_click = None;
         self.preferred_x = None;
+        self.mermaid_active = None;
+        self.mermaid_pan = None;
+
+        let is_read_only = self.doc.is_loading_full;
 
         if let Some(cell) = table_cell
             && let Some(block) = self.doc.blocks.get(cell.block_ix).cloned()
             && let BlockKind::Table { model, .. } = block.kind
         {
-            // 退出表格单元格内联输入框（输入变更时已实时提交到主文档），
+            // 退出表格单元格内联输入框并清理其他块的源码展开态，
             // 避免右键菜单出现“看起来启用但静默无反应”的剪贴板陷阱，并将光标稳在表格块内。
             self.active_table_cell = None;
+            if self.active_source_block != Some(cell.block_ix) {
+                self.active_source_block = None;
+            }
+            if let Some(src) = self.active_table_source
+                && (src.start_line != block.line_range.start
+                    || src.end_line != block.line_range.end)
+            {
+                self.active_table_source = None;
+            }
             self.doc.set_cursor(block.range.start, false);
 
             let cell_raw = if cell.is_header {
@@ -3051,6 +3098,8 @@ impl MarkdownEditor {
                 position: pos,
                 has_selection: false,
                 in_code_block: false,
+                is_read_only,
+                is_paragraph: false,
                 link_url,
                 table_cell: Some(cell),
                 table_col_count: model.col_count(),
@@ -3088,23 +3137,20 @@ impl MarkdownEditor {
 
         let has_selection = !self.doc.selection.is_collapsed();
         let in_code_block = self.is_cursor_in_code_block();
-        let link_url = self.link_at_point(pos);
-        let (heading_level, in_blockquote, in_list) = self
+        let link_url = self.link_at_point_strict(pos);
+        let (heading_level, in_blockquote, in_list, is_paragraph) = self
             .doc
             .active_block_index()
             .and_then(|ix| self.doc.blocks.get(ix))
-            .map(|b| match &b.kind {
-                BlockKind::Heading { level, .. } => (Some(*level), false, false),
-                BlockKind::Blockquote { .. } => (None, true, false),
-                BlockKind::ListItem { .. } => (None, false, true),
-                _ => (None, false, false),
-            })
-            .unwrap_or((None, false, false));
+            .map(|b| classify_block_for_context_menu(&b.kind))
+            .unwrap_or((None, false, false, false));
 
         let req = EditorContextMenuRequest {
             position: pos,
             has_selection,
             in_code_block,
+            is_read_only,
+            is_paragraph,
             link_url,
             table_cell: None,
             table_col_count: 0,
@@ -9403,6 +9449,60 @@ mod tests {
             first_link_in_markdown_cell("行内代码 `[假链接](https://nope.test)`"),
             None
         );
+        // 图片不能被误判为超链接，且不得遮蔽后续真实超链接
+        assert_eq!(first_link_in_markdown_cell("![示例图](pic.png)"), None);
+        assert_eq!(
+            first_link_in_markdown_cell("![icon](icon.png) [官网](https://zeroview.dev)")
+                .as_deref(),
+            Some("https://zeroview.dev")
+        );
+        // 图片徽章链接与空标签链接应正确提取外层 URL
+        assert_eq!(
+            first_link_in_markdown_cell("[![](badge.png)](https://example.com)").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            first_link_in_markdown_cell("[](https://example.com)").as_deref(),
+            Some("https://example.com")
+        );
         assert_eq!(first_link_in_markdown_cell("纯文本单元格"), None);
+    }
+
+    #[test]
+    fn context_menu_block_classification_marks_paragraph_only_for_paragraph_and_blank_line() {
+        use super::classify_block_for_context_menu;
+        use zeroview_core::Document;
+
+        let md = "---\ntitle: demo\n---\n\n正文段落\n\n## 二级标题\n\n> 引用\n\n- 列表\n\n$$\nx^2\n$$\n\n<div>html</div>\n\n![img](a.png)\n\n---";
+        let doc = Document::new(1, md, None);
+        for block in &doc.blocks {
+            let (heading, quote, list, is_para) = classify_block_for_context_menu(&block.kind);
+            match &block.kind {
+                zeroview_core::BlockKind::Paragraph { .. }
+                | zeroview_core::BlockKind::BlankLine => {
+                    assert!(is_para);
+                    assert_eq!(heading, None);
+                    assert!(!quote && !list);
+                }
+                zeroview_core::BlockKind::Heading { level, .. } => {
+                    assert!(!is_para);
+                    assert_eq!(heading, Some(*level));
+                }
+                zeroview_core::BlockKind::Blockquote { .. } => {
+                    assert!(!is_para);
+                    assert!(quote);
+                }
+                zeroview_core::BlockKind::ListItem { .. } => {
+                    assert!(!is_para);
+                    assert!(list);
+                }
+                _ => {
+                    // Frontmatter / MathBlock / HtmlBlock / ImageBlock / ThematicBreak 等不得误判为正文
+                    assert!(!is_para, "特殊块 {:?} 不应被标为正文", block.kind);
+                    assert_eq!(heading, None);
+                    assert!(!quote && !list);
+                }
+            }
+        }
     }
 }
