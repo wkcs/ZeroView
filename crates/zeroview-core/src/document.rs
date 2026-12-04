@@ -2,7 +2,8 @@ use crate::buffer::{CoalesceKind, Selection, TextBuffer};
 use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range};
 use crate::outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
 use crate::search::{
-    FindMatch, FindOptions, find_matches, next_match_index, prev_match_index, replace_all_in_text,
+    FindMatch, FindOptions, expand_replacement_for_match, find_matches, next_match_index,
+    prev_match_index, replace_all_with_options, validate_find_options,
 };
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
@@ -1750,53 +1751,65 @@ impl Document {
         Some(idx)
     }
 
-    /// 基于已有排序匹配列表 O(log M) 替换当前或下一处匹配，彻底避免大文档单次替换重新全文检索。
-    /// 返回 `Some((被替换项下标, 字节长度变化量))` 供调用方原地平移剩余匹配区间。
+    /// 基于已有排序匹配列表 O(log M) 替换当前或下一处匹配，支持正则捕获组展开。
+    /// 返回 `Ok(Some((被替换项下标, 字节长度变化量)))` 供调用方原地平移剩余匹配区间。
     pub fn replace_current_in_matches(
         &mut self,
         matches: &[FindMatch],
+        options: &FindOptions,
         replacement: &str,
-    ) -> Option<(usize, isize)> {
-        if matches.is_empty() {
-            return None;
+    ) -> Result<Option<(usize, isize)>, String> {
+        validate_find_options(options)?;
+        if self.is_loading_full || matches.is_empty() {
+            return Ok(None);
         }
         let cur = self.selection.range();
         let idx = match matches.binary_search_by_key(&cur.start, |m| m.range.start) {
             Ok(i) if matches[i].range == cur => i,
-            _ => next_match_index(matches, cur.end)?,
+            _ => match next_match_index(matches, cur.end) {
+                Some(i) => i,
+                None => return Ok(None),
+            },
         };
         let target = matches[idx].range.clone();
         if target.end > self.buffer.len_bytes() {
-            return None;
+            return Ok(None);
         }
-        let normalized_len = if replacement.contains('\r') {
-            replacement.replace("\r\n", "\n").len()
+        let expanded = if options.use_regex {
+            let text = self.buffer.text();
+            expand_replacement_for_match(&text, target.clone(), options, replacement)?
         } else {
-            replacement.len()
+            replacement.to_string()
+        };
+        let normalized_len = if expanded.contains('\r') {
+            expanded.replace("\r\n", "\n").len()
+        } else {
+            expanded.len()
         };
         let delta = normalized_len as isize - target.len() as isize;
-        self.replace_range(target, replacement, CoalesceKind::None);
-        Some((idx, delta))
+        self.replace_range(target, &expanded, CoalesceKind::None);
+        Ok(Some((idx, delta)))
     }
 
     pub fn replace_current_match(&mut self, options: &FindOptions, replacement: &str) -> bool {
         let Ok(matches) = self.find_all(options) else {
             return false;
         };
-        self.replace_current_in_matches(&matches, replacement)
-            .is_some()
+        matches!(
+            self.replace_current_in_matches(&matches, options, replacement),
+            Ok(Some(_))
+        )
     }
 
     pub fn replace_all_matches(&mut self, options: &FindOptions, replacement: &str) -> usize {
-        let Ok(matches) = self.find_all(options) else {
-            return 0;
-        };
-        let count = matches.len();
-        if count == 0 {
+        if self.is_loading_full {
             return 0;
         }
         let text = self.buffer.text();
-        let replaced = replace_all_in_text(&text, &matches, replacement);
+        let Ok(Some((count, replaced))) = replace_all_with_options(&text, options, replacement)
+        else {
+            return 0;
+        };
         let full = 0..self.buffer.len_bytes();
         self.replace_range(full, &replaced, CoalesceKind::None);
         count

@@ -3331,48 +3331,57 @@ impl ZeroViewApp {
         };
         let rep = self.replace_input.read(cx).text().to_string();
         let doc_bytes = ed.read(cx).doc.buffer.len_bytes();
+        let opts = self.find_options.clone();
         if !self.find_matches.is_empty() {
             let matches_snapshot = self.find_matches.clone();
             let replaced = ed.update(cx, |e, cx| {
-                let res = e.doc.replace_current_in_matches(&matches_snapshot, &rep);
-                if res.is_some() {
+                let res = e
+                    .doc
+                    .replace_current_in_matches(&matches_snapshot, &opts, &rep);
+                if matches!(res, Ok(Some(_))) {
                     cx.notify();
                 }
                 res
             });
-            if let Some((removed_ix, delta)) = replaced {
-                if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
-                    self.refresh_find(cx);
-                    return;
-                }
-                // 大文档原地更新剩余匹配区间偏移量，零主线程全文搜索并瞬间跳到下一处匹配。
-                let mut updated = self.find_matches.clone();
-                if removed_ix < updated.len() {
-                    updated.remove(removed_ix);
-                    if delta != 0 {
-                        for m in &mut updated[removed_ix..] {
-                            m.range.start = (m.range.start as isize + delta).max(0) as usize;
-                            m.range.end = (m.range.end as isize + delta).max(0) as usize;
+            match replaced {
+                Ok(Some((removed_ix, delta))) => {
+                    if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
+                        self.refresh_find(cx);
+                        return;
+                    }
+                    // 大文档原地更新剩余匹配区间偏移量，零主线程全文搜索并瞬间跳到下一处匹配。
+                    let mut updated = self.find_matches.clone();
+                    if removed_ix < updated.len() {
+                        updated.remove(removed_ix);
+                        if delta != 0 {
+                            for m in &mut updated[removed_ix..] {
+                                m.range.start = (m.range.start as isize + delta).max(0) as usize;
+                                m.range.end = (m.range.end as isize + delta).max(0) as usize;
+                            }
                         }
                     }
-                }
-                self.find_matches = updated.clone();
-                let idx = ed.update(cx, |e, cx| {
-                    let idx = e.doc.jump_next_match(&updated);
-                    e.find_matches = updated;
-                    e.active_find_idx = idx;
-                    if idx.is_some() {
-                        e.scroll_to_cursor();
-                    }
+                    self.find_matches = updated.clone();
+                    let idx = ed.update(cx, |e, cx| {
+                        let idx = e.doc.jump_next_match(&updated);
+                        e.find_matches = updated;
+                        e.active_find_idx = idx;
+                        if idx.is_some() {
+                            e.scroll_to_cursor();
+                        }
+                        cx.notify();
+                        idx
+                    });
+                    self.current_match_idx = idx;
                     cx.notify();
-                    idx
-                });
-                self.current_match_idx = idx;
-                cx.notify();
-                return;
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.notify_error_toast(format!("替换失败: {err}"), cx);
+                    return;
+                }
             }
         }
-        let opts = self.find_options.clone();
         ed.update(cx, |e, cx| {
             e.doc.replace_current_match(&opts, &rep);
             cx.notify();

@@ -32,8 +32,10 @@ pub use markdown::{
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{OutlineItem, active_outline_index, extract_outline, update_outline_incremental};
 pub use search::{
-    FindMatch, FindOptions, find_matches, find_matches_rope, replace_all_in_rope,
-    replace_all_in_text,
+    FindMatch, FindOptions, FuzzyMatch, QuickOpenCandidate, compile_find_regex,
+    expand_replacement_for_match, find_matches, find_matches_rope, fuzzy_match_subsequence,
+    rank_quick_open_paths, replace_all_in_rope, replace_all_in_text, replace_all_with_options,
+    validate_find_options,
 };
 pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
 pub use table_edit::{TableAlign, TableModel};
@@ -786,7 +788,8 @@ mod tests {
         assert_eq!(matches.len(), 2);
         doc.selection = Selection::new(matches[0].range.start, matches[0].range.end);
         let (idx, delta) = doc
-            .replace_current_in_matches(&matches, "greetings")
+            .replace_current_in_matches(&matches, &opts, "greetings")
+            .unwrap()
             .unwrap();
         assert_eq!(idx, 0);
         assert_eq!(delta, "greetings".len() as isize - "hello".len() as isize);
@@ -1359,5 +1362,181 @@ mod tests {
         assert_eq!(decoded, large_text);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_word_search_handles_symbols_and_validates_regex() {
+        let text = "use C++ and myC++ and foo() and bar_foo()";
+        let cpp = FindOptions {
+            query: "C++".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+        };
+        let m = find_matches(text, &cpp).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].range.clone()], "C++");
+        assert_eq!(m[0].range.start, 4);
+
+        let call = FindOptions {
+            query: "foo()".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+        };
+        let m2 = find_matches(text, &call).unwrap();
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].range.start, 22);
+
+        let bad = FindOptions {
+            query: "[unclosed".into(),
+            use_regex: true,
+            ..FindOptions::default()
+        };
+        assert!(validate_find_options(&bad).is_err());
+    }
+
+    #[test]
+    fn regex_replacement_expands_capture_groups_for_single_and_all() {
+        let opts = FindOptions {
+            query: r"(\w+)-(\d+)".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        let text = "item-12 and box-34";
+        let (count, replaced) = replace_all_with_options(text, &opts, "$2:$1").unwrap().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(replaced, "12:item and 34:box");
+
+        let mut doc = Document::new(1, text, None);
+        let matches = doc.find_all(&opts).unwrap();
+        doc.jump_next_match(&matches);
+        let (ix, delta) = doc
+            .replace_current_in_matches(&matches, &opts, "$2:$1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ix, 0);
+        assert_eq!(delta, 0);
+        assert_eq!(doc.buffer.text(), "12:item and box-34");
+    }
+
+    #[test]
+    fn fuzzy_match_and_quick_open_ranking_prioritize_filename_and_recency() {
+        let m = fuzzy_match_subsequence("zvd", "ZeroViewDoc.md").unwrap();
+        assert_eq!(m.matched_char_indices, vec![0, 4, 8]);
+        assert!(fuzzy_match_subsequence("xyz", "ZeroViewDoc.md").is_none());
+
+        let cn = fuzzy_match_subsequence("笔记", "工作笔记摘要.md").unwrap();
+        assert_eq!(cn.matched_char_indices, vec![2, 3]);
+
+        let root = std::path::Path::new("/ws");
+        let paths = vec![
+            std::path::PathBuf::from("/ws/arch/notes.md"),
+            std::path::PathBuf::from("/ws/docs/architecture.md"),
+            std::path::PathBuf::from("/ws/docs/arch.md"),
+        ];
+        let recents = vec![std::path::PathBuf::from("/ws/docs/architecture.md")];
+        let ranked = rank_quick_open_paths("arch", &paths, Some(root), &recents, 10);
+        assert_eq!(ranked.len(), 3);
+        // 文件名命中（docs/arch.md、docs/architecture.md）必须排在仅目录命中（arch/notes.md）之前
+        assert_ne!(ranked[0].path, paths[0]);
+        assert_eq!(ranked[2].path, paths[0]);
+        assert!(!ranked[0].name_highlights.is_empty());
+    }
+
+    #[test]
+    fn find_and_replace_edge_cases_handle_symbols_named_groups_and_zero_width_regex() {
+        // 纯符号全词匹配 `->` 与正则非法校验
+        let arrow_opts = FindOptions {
+            query: "->".into(),
+            case_sensitive: true,
+            whole_word: true,
+            use_regex: false,
+        };
+        assert!(validate_find_options(&arrow_opts).is_ok());
+        let arrow_matches = find_matches("a->b and -> end", &arrow_opts).unwrap();
+        assert_eq!(arrow_matches.len(), 2);
+
+        let empty_opts = FindOptions::default();
+        assert!(validate_find_options(&empty_opts).is_ok());
+        assert!(compile_find_regex(&empty_opts).is_err());
+
+        // 非正则模式不得展开 `$1`
+        let literal_opts = FindOptions {
+            query: "foo".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: false,
+        };
+        assert_eq!(
+            expand_replacement_for_match("foo", 0..3, &literal_opts, "$1$$").unwrap(),
+            "$1$$"
+        );
+
+        // 命名捕获组 `${key}` 与 `$$` 字面美元符展开，以及 Rope 批量替换
+        let named_opts = FindOptions {
+            query: r"(?P<k>[a-z]+)=(?P<v>\d+)".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        let rope = ropey::Rope::from_str("x=10, y=20");
+        let (cnt, replaced) = replace_all_in_rope(&rope, &named_opts, "${v}->$$${k}")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cnt, 2);
+        assert_eq!(replaced, "10->$x, 20->$y");
+
+        // 零宽正则（如 `^`）不应死循环或产生空区间替换
+        let zero_opts = FindOptions {
+            query: "^".into(),
+            case_sensitive: true,
+            whole_word: false,
+            use_regex: true,
+        };
+        assert!(replace_all_with_options("abc", &zero_opts, "X").unwrap().is_none());
+
+        // 非法区间（反向或越界）报错，使用 Range { start, end } 避开 clippy::reversed_empty_ranges
+        let rev_range = std::ops::Range { start: 3, end: 1 };
+        assert!(expand_replacement_for_match("abcd", rev_range, &named_opts, "$1").is_err());
+    }
+
+    #[test]
+    fn fuzzy_match_and_quick_open_handle_consecutive_empty_cross_dir_and_long_paths() {
+        // 连续命中优先于分散词首命中
+        let m = fuzzy_match_subsequence("doc", "d_o_c_doc.md").unwrap();
+        assert_eq!(m.matched_char_indices, vec![6, 7, 8]);
+
+        // 空查询返回 0 分与空索引
+        let empty = fuzzy_match_subsequence("", "anything.md").unwrap();
+        assert_eq!(empty.score, 0);
+        assert!(empty.matched_char_indices.is_empty());
+
+        // 超长路径触发贪心退化路径 (> 512 字符)
+        let long_target = format!("{}ZeroView.md", "a/".repeat(270));
+        let long_hit = fuzzy_match_subsequence("zv", &long_target).unwrap();
+        assert_eq!(long_hit.matched_char_indices.len(), 2);
+
+        // 跨目录 + 文件名混合模糊命中："darch" 命中 "docs/arch.md"
+        let root = std::path::Path::new("/ws");
+        let paths = vec![
+            std::path::PathBuf::from("/ws/zeta.md"),
+            std::path::PathBuf::from("/ws/docs/arch.md"),
+            std::path::PathBuf::from("/ws/alpha.md"),
+        ];
+        let cross = rank_quick_open_paths("darch", &paths, Some(root), &[], 10);
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].display_name, "arch.md");
+        assert_eq!(cross[0].rel_dir, "docs");
+        assert_eq!(cross[0].dir_highlights, vec![0]);
+        assert_eq!(cross[0].name_highlights, vec![0, 1, 2, 3]);
+
+        // 空查询优先最近打开，再按相对路径字典序，并遵守 limit 截断
+        let recents = vec![std::path::PathBuf::from("/ws/zeta.md")];
+        let empty_ranked = rank_quick_open_paths("", &paths, Some(root), &recents, 2);
+        assert_eq!(empty_ranked.len(), 2);
+        assert_eq!(empty_ranked[0].path, paths[0]); // zeta.md 在 recents 中排第一
+        assert_eq!(empty_ranked[1].path, paths[2]); // alpha.md 字典序排在 docs/arch.md 之前
     }
 }
