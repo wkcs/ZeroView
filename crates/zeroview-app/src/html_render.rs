@@ -23,8 +23,103 @@ use zeroview_theme::Theme;
 /// 链接点击回调：由编辑器注入，统一处理锚点/相对路径/外链跳转。
 pub type LinkClickHandler = std::rc::Rc<dyn Fn(&str, &mut App)>;
 
-/// Renders a single-line or table-cell Markdown/HTML inline snippet cleanly using GPUI `StyledText`/`InteractiveText`.
-pub fn render_inline_markup_text(
+/// 若 `s` 开头为大小写不敏感的 `<br>` / `<br/>` / `<br />`（允许 `br` 与 `/`、`>` 间存在空白），
+/// 返回该标签占用的字节长度。
+fn match_br_tag(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'<' {
+        return None;
+    }
+    if !bytes[1].eq_ignore_ascii_case(&b'b') || !bytes[2].eq_ignore_ascii_case(&b'r') {
+        return None;
+    }
+    let mut i = 3;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'>' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+/// 查找与位置 `open_end` 处长为 `ticks` 的开反引号相匹配的闭合反引号结束偏移。
+/// 按 CommonMark 规范，仅当后续出现恰好 `ticks` 个连续反引号时才视为闭合。
+fn find_closing_code_span(bytes: &[u8], open_end: usize, ticks: usize) -> Option<usize> {
+    let mut i = open_end;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == ticks {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 按行内代码跨度外的 `<br>` / `<br/>` / `<br />`（大小写不敏感）拆分表格单元格内容。
+/// 若无任何可拆 `<br>` 返回 `vec![raw]`；若尾部为 `<br>` 则末尾包含 `""` 以展示尾随空行。
+pub(crate) fn split_table_cell_br_lines(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut lines = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            // 跳过行内代码外的反斜杠转义（如 \`、\\），避免转义反引号误开代码跨度
+            b'\\' => {
+                if i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - tick_start;
+                if let Some(close_end) = find_closing_code_span(bytes, i, ticks) {
+                    i = close_end;
+                }
+            }
+            b'<' => {
+                if let Some(tag_len) = match_br_tag(&raw[i..]) {
+                    lines.push(&raw[seg_start..i]);
+                    i += tag_len;
+                    seg_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += raw[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    lines.push(&raw[seg_start..]);
+    lines
+}
+
+/// 渲染单行 Markdown/HTML 行内片段，供 `render_inline_markup_text` 单行直通与多行 `<br>` 子行复用。
+#[allow(clippy::too_many_arguments)]
+fn render_single_inline_markup_line(
     id_base: (&'static str, usize),
     raw: &str,
     font: Font,
@@ -49,6 +144,8 @@ pub fn render_inline_markup_text(
     );
     if projected.display_text.is_empty() {
         return div()
+            .w_full()
+            .min_w_0()
             .min_h(px(font_size * line_height_mult))
             .into_any_element();
     }
@@ -173,6 +270,73 @@ pub fn render_inline_markup_text(
             d.text_align(TextAlign::Right)
         })
         .child(inner)
+        .into_any_element()
+}
+
+/// 渲染单行或包含 `<br>` 多行的表格单元格 / Markdown 行内片段。
+/// 无 `<br>` 时保持既有单行直通零额外开销；拆分出多行时垂直堆叠并隔离各子行元素 ID。
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_markup_text(
+    id_base: (&'static str, usize),
+    raw: &str,
+    font: Font,
+    italic_font: Font,
+    mono_font: Font,
+    font_size: f32,
+    line_height_mult: f32,
+    text_color: Hsla,
+    theme: &Theme,
+    align: HtmlAlign,
+    on_link: Option<LinkClickHandler>,
+) -> AnyElement {
+    let lines = split_table_cell_br_lines(raw);
+    if lines.len() <= 1 {
+        return render_single_inline_markup_line(
+            id_base,
+            lines.first().copied().unwrap_or(raw),
+            font,
+            italic_font,
+            mono_font,
+            font_size,
+            line_height_mult,
+            text_color,
+            theme,
+            align,
+            on_link,
+        );
+    }
+
+    // 置最高位以彻底隔离多行子行 ID 与单行单元格 ID 空间，防止 InteractiveText 碰撞
+    const MULTILINE_SUB_ID_BIT: usize = 1usize << (usize::BITS - 1);
+    let children: Vec<AnyElement> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(sub_ix, segment)| {
+            let mixed = id_base.1.wrapping_mul(131).wrapping_add(sub_ix);
+            let sub_id = (id_base.0, MULTILINE_SUB_ID_BIT | (mixed & !MULTILINE_SUB_ID_BIT));
+            render_single_inline_markup_line(
+                sub_id,
+                segment,
+                font.clone(),
+                italic_font.clone(),
+                mono_font.clone(),
+                font_size,
+                line_height_mult,
+                text_color,
+                theme,
+                align,
+                on_link.clone(),
+            )
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children(children)
         .into_any_element()
 }
 
@@ -2422,4 +2586,50 @@ fn normalize_html_whitespace(raw: &str, trim_leading: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_table_cell_br_lines;
+
+    #[test]
+    fn split_table_cell_br_lines_splits_case_insensitively_and_preserves_inline_code() {
+        assert_eq!(
+            split_table_cell_br_lines("第一行<br>第二行<BR />第三行<br/>第四行<Br  /  >第五行"),
+            vec!["第一行", "第二行", "第三行", "第四行", "第五行"]
+        );
+        assert_eq!(
+            split_table_cell_br_lines("代码 `<br>` 不拆<br>下一行"),
+            vec!["代码 `<br>` 不拆", "下一行"]
+        );
+        assert_eq!(
+            split_table_cell_br_lines("多反引号 ``a `<br>` b``<br>c"),
+            vec!["多反引号 ``a `<br>` b``", "c"]
+        );
+        assert_eq!(split_table_cell_br_lines("单行文本"), vec!["单行文本"]);
+        assert_eq!(split_table_cell_br_lines(""), vec![""]);
+    }
+
+    #[test]
+    fn split_table_cell_br_lines_handles_trailing_empty_unclosed_backtick_and_non_br_tags() {
+        // 尾随/前导/连续 <br> 保留空行片段
+        assert_eq!(split_table_cell_br_lines("末尾换行<br>"), vec!["末尾换行", ""]);
+        assert_eq!(split_table_cell_br_lines("<br>首行空"), vec!["", "首行空"]);
+        assert_eq!(split_table_cell_br_lines("a<br><br>b"), vec!["a", "", "b"]);
+        // 未闭合反引号视为普通文本，不应吞掉后续 <br>
+        assert_eq!(
+            split_table_cell_br_lines("未闭合 `foo<br>bar"),
+            vec!["未闭合 `foo", "bar"]
+        );
+        // 转义反引号不开启行内代码跨度
+        assert_eq!(
+            split_table_cell_br_lines("\\`a<br>b\\`"),
+            vec!["\\`a", "b\\`"]
+        );
+        // 非 <br> 标签不被误拆
+        assert_eq!(
+            split_table_cell_br_lines("保留 <break> 与 <br class=\"x\"> 文本"),
+            vec!["保留 <break> 与 <br class=\"x\"> 文本"]
+        );
+    }
 }

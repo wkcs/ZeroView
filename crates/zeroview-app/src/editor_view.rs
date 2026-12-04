@@ -1,5 +1,7 @@
 use crate::actions::*;
-use crate::html_render::{HtmlRenderer, LinkClickHandler, render_inline_markup_text};
+use crate::html_render::{
+    HtmlRenderer, LinkClickHandler, render_inline_markup_text, split_table_cell_br_lines,
+};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
     ImageProbeKey, LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
@@ -1038,6 +1040,7 @@ impl MarkdownEditor {
         let table_cell_input = cx.new(|cx| {
             let mut inp = SimpleTextInput::new("", cx);
             inp.set_multiline_wrap(true);
+            inp.set_allow_newlines(true);
             inp.apply_theme(&theme);
             inp
         });
@@ -1270,7 +1273,7 @@ impl MarkdownEditor {
             return;
         };
         if let BlockKind::Table { mut model, .. } = block.kind {
-            let sanitized = new_text.replace(['\r', '\n'], " ").replace('|', "\\|");
+            let sanitized = table_cell_edit_text_to_markdown(new_text);
             if cell.is_header {
                 if let Some(slot) = model.headers.get_mut(cell.col_ix) {
                     *slot = sanitized;
@@ -1310,7 +1313,7 @@ impl MarkdownEditor {
             self.active_table_cell = Some(cell);
             self.doc.set_cursor(block.range.start, false);
             self.table_cell_input.update(cx, |i, cx| {
-                i.set_text(text.replace("\\|", "|"), cx);
+                i.set_text(table_cell_markdown_to_edit_text(&text), cx);
             });
             window.focus(&self.table_cell_input.read(cx).focus_handle);
             cx.notify();
@@ -1346,8 +1349,9 @@ impl MarkdownEditor {
                 .cloned()
                 .unwrap_or_default();
             self.active_table_cell = Some(cell);
-            self.table_cell_input
-                .update(cx, |i, cx| i.set_text(text.replace("\\|", "|"), cx));
+            self.table_cell_input.update(cx, |i, cx| {
+                i.set_text(table_cell_markdown_to_edit_text(&text), cx)
+            });
             cx.emit(EditorEvent::DocumentChanged);
             cx.notify();
         }
@@ -7668,6 +7672,54 @@ impl Element for LiveLineElement {
     }
 }
 
+/// 将 Markdown 表格单元格文本转换为编辑框多行文本：
+/// 复用行内代码跨度跳过逻辑，仅将行内代码外的 `<br>` / `<br/>` / `<br />`（大小写不敏感）还原为 `\n`，
+/// 并将转义竖线 `\|` 反转义为 `|`。
+pub(crate) fn table_cell_markdown_to_edit_text(md: &str) -> String {
+    split_table_cell_br_lines(md)
+        .join("\n")
+        .replace("\\|", "|")
+}
+
+/// 将表格单元格多行编辑文本序列化回 Markdown 单元格语法：
+/// 将 `\r\n` / `\r` / `\n` 统一序列化为 `<br>`，并将未转义的 `|` 转义为 `\|`（避免对已有 `\|` 二次转义）。
+pub(crate) fn table_cell_edit_text_to_markdown(edit: &str) -> String {
+    let mut out = String::with_capacity(edit.len());
+    let mut chars = edit.chars().peekable();
+    let mut backslashes = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+                backslashes = 0;
+            }
+            '\n' => {
+                out.push_str("<br>");
+                backslashes = 0;
+            }
+            '\\' => {
+                out.push('\\');
+                backslashes += 1;
+            }
+            '|' => {
+                if backslashes.is_multiple_of(2) {
+                    out.push('\\');
+                }
+                out.push('|');
+                backslashes = 0;
+            }
+            other => {
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8338,5 +8390,39 @@ mod tests {
             .find(|r| r.background_color == Some(find_bg))
             .expect("collapsed replaced math run should highlight on intersecting find match");
         assert_eq!(math_run.len, "a²".len());
+    }
+
+    #[test]
+    fn table_cell_br_newline_roundtrip_preserves_code_and_pipes() {
+        use super::{table_cell_edit_text_to_markdown, table_cell_markdown_to_edit_text};
+
+        let md = "第一行<br>a\\|b<br />`c<br>d`";
+        let edit = table_cell_markdown_to_edit_text(md);
+        assert_eq!(edit, "第一行\na|b\n`c<br>d`");
+        let back = table_cell_edit_text_to_markdown(&edit);
+        assert_eq!(back, "第一行<br>a\\|b<br>`c<br>d`");
+    }
+
+    #[test]
+    fn table_cell_edit_text_to_markdown_avoids_double_escaping_and_normalizes_crlf() {
+        use super::{table_cell_edit_text_to_markdown, table_cell_markdown_to_edit_text};
+
+        // 已有 \| 不得二次转义为 \\|
+        assert_eq!(table_cell_edit_text_to_markdown("a\\|b"), "a\\|b");
+        // 未转义 | 转义为 \|，连续偶数反斜杠后的 | 也应转义并可往返
+        assert_eq!(table_cell_edit_text_to_markdown("a|b"), "a\\|b");
+        let escaped_double = table_cell_edit_text_to_markdown("a\\\\|b");
+        assert_eq!(escaped_double, "a\\\\\\|b");
+        assert_eq!(table_cell_markdown_to_edit_text(&escaped_double), "a\\\\|b");
+
+        // \r\n、\r、\n 统一序列化为 <br>，保留尾随空行
+        assert_eq!(
+            table_cell_edit_text_to_markdown("行1\r\n行2\r行3\n"),
+            "行1<br>行2<br>行3<br>"
+        );
+        assert_eq!(
+            table_cell_markdown_to_edit_text("行1<BR>行2<br/>行3<br />"),
+            "行1\n行2\n行3\n"
+        );
     }
 }

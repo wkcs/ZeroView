@@ -39,6 +39,7 @@ actions!(
         InputCut,
         InputSubmit,
         InputShiftSubmit,
+        InputInsertNewline,
         InputUp,
         InputDown,
         InputTab,
@@ -70,6 +71,8 @@ pub fn bind_simple_input_keys(cx: &mut App) {
         KeyBinding::new("enter", InputSubmit, Some("SimpleInput")),
         // 仅向显式启用 NavInput 上下文的输入框转发列表/面板导航键，避免影响表格单元格 Tab 跳格
         KeyBinding::new("shift-enter", InputShiftSubmit, Some("NavInput")),
+        // 仅向显式启用 MultilineInput 上下文的输入框绑定 Shift+Enter 插入换行，不污染单行/导航输入框
+        KeyBinding::new("shift-enter", InputInsertNewline, Some("MultilineInput")),
         KeyBinding::new("up", InputUp, Some("NavInput")),
         KeyBinding::new("down", InputDown, Some("NavInput")),
         KeyBinding::new("tab", InputTab, Some("NavInput")),
@@ -254,13 +257,219 @@ pub enum SimpleInputEvent {
 
 impl gpui::EventEmitter<SimpleInputEvent> for SimpleTextInput {}
 
-/// 根据是否开启导航键转发返回对应的 GPUI key_context 字符串。
-fn key_context_for_nav(emit_nav_keys: bool) -> &'static str {
+/// 根据导航键转发与多行换行开关返回对应的 GPUI key_context 字符串。
+/// 导航框（`emit_nav_keys == true`）优先保持 `NavInput` 上下文，确保查找框 `Shift+Enter` 行为不受影响。
+fn key_context_for_input(emit_nav_keys: bool, allow_newlines: bool) -> &'static str {
     if emit_nav_keys {
         "SimpleInput NavInput"
+    } else if allow_newlines {
+        "SimpleInput MultilineInput"
     } else {
         "SimpleInput"
     }
+}
+
+/// 规范化剪贴板粘贴文本：启用多行换行时将 `\r\n` 与 `\r` 统一为 `\n`，单行模式维持空格替换。
+fn normalize_pasted_text(text: &str, allow_newlines: bool) -> String {
+    if allow_newlines {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.replace(['\r', '\n'], " ")
+    }
+}
+
+/// 返回 `byte_idx` 所在逻辑行的起始字节偏移（UTF-8 字符边界安全）。
+fn line_start_at(text: &str, byte_idx: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte_idx);
+    text[..idx].rfind('\n').map_or(0, |pos| pos + 1)
+}
+
+/// 返回 `byte_idx` 所在逻辑行的结束字节偏移（不含 `\n`，UTF-8 字符边界安全）。
+fn line_end_at(text: &str, byte_idx: usize) -> usize {
+    let idx = clamp_char_boundary(text, byte_idx);
+    text[idx..]
+        .find('\n')
+        .map_or(text.len(), |rel| idx + rel)
+}
+
+/// 单个逻辑行（由 `shape_text` 按 `\n` 拆分出的一个 `WrappedLine`）的字节长度与总高度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LogicalLineMetrics {
+    byte_len: usize,
+    height: f32,
+}
+
+/// 全局字节偏移在多逻辑行列表中的定位结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LogicalLineLookup {
+    line_idx: usize,
+    local_byte_idx: usize,
+    y_offset: f32,
+}
+
+/// 局部 Y 坐标在多逻辑行列表中的命中结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LogicalLineHit {
+    BeforeStart,
+    Inside {
+        line_idx: usize,
+        line_start_byte: usize,
+        local_y: f32,
+    },
+    AfterEnd {
+        total_byte_len: usize,
+    },
+}
+
+/// 将全局 UTF-8 字节偏移映射到对应的逻辑行序号、行内局部字节偏移与累计 Y 坐标。
+fn locate_byte_in_logical_lines(
+    lines: &[LogicalLineMetrics],
+    byte_idx: usize,
+) -> Option<LogicalLineLookup> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut line_start = 0usize;
+    let mut y_offset = 0.0f32;
+    let mut last_y = 0.0f32;
+    for (line_idx, m) in lines.iter().enumerate() {
+        let line_end = line_start + m.byte_len;
+        if byte_idx <= line_end {
+            return Some(LogicalLineLookup {
+                line_idx,
+                local_byte_idx: byte_idx - line_start,
+                y_offset,
+            });
+        }
+        last_y = y_offset;
+        y_offset += m.height;
+        // 逻辑行之间间隔 1 字节的 '\n'
+        line_start = line_end + 1;
+    }
+    let last_idx = lines.len() - 1;
+    Some(LogicalLineLookup {
+        line_idx: last_idx,
+        local_byte_idx: lines[last_idx].byte_len,
+        y_offset: last_y,
+    })
+}
+
+/// 按局部 Y 坐标查找命中的逻辑行及行内局部 Y 坐标（钳位避免落在行底边触发 GPUI 越界 wrap 索引）。
+fn hit_test_logical_line_y(lines: &[LogicalLineMetrics], local_y: f32) -> LogicalLineHit {
+    if lines.is_empty() || local_y < 0.0 {
+        return LogicalLineHit::BeforeStart;
+    }
+    let mut line_start = 0usize;
+    let mut y_top = 0.0f32;
+    for (line_idx, m) in lines.iter().enumerate() {
+        let y_bot = y_top + m.height;
+        if local_y < y_bot {
+            let clamped_local_y = (local_y - y_top).clamp(0.0, (m.height - 0.001).max(0.0));
+            return LogicalLineHit::Inside {
+                line_idx,
+                line_start_byte: line_start,
+                local_y: clamped_local_y,
+            };
+        }
+        y_top = y_bot;
+        line_start += m.byte_len + 1;
+    }
+    LogicalLineHit::AfterEnd {
+        total_byte_len: line_start.saturating_sub(1),
+    }
+}
+
+/// 根据选区起止像素坐标计算多行高亮矩形列表（每项为局部 `(left, top, right, bottom)`）。
+fn compute_multiline_selection_rects(
+    mut p1: (f32, f32),
+    mut p2: (f32, f32),
+    width: f32,
+    line_height: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    if line_height <= 0.5 {
+        return Vec::new();
+    }
+    if (p1.1 - p2.1).abs() < 1.0 {
+        let left = p1.0.min(p2.0);
+        let right = p1.0.max(p2.0);
+        return vec![(left, p1.1, right, p1.1 + line_height)];
+    }
+    if p1.1 > p2.1 {
+        std::mem::swap(&mut p1, &mut p2);
+    }
+    let mut rects = Vec::new();
+    // 首行：从选区起点铺至右边界
+    rects.push((p1.0, p1.1, width.max(p1.0), p1.1 + line_height));
+    // 中间完整视觉行
+    let mut y = p1.1 + line_height;
+    while y + 1.0 < p2.1 {
+        rects.push((0.0, y, width.max(0.0), y + line_height));
+        y += line_height;
+    }
+    // 末行：从行首铺至选区终点（若终点在 x=0 则跳过零宽矩形）
+    if p2.0 > 0.0 {
+        rects.push((0.0, p2.1, p2.0, p2.1 + line_height));
+    }
+    rects
+}
+
+/// 从 `WrappedLine` 切片提取各逻辑行字节长度与高度元数据。
+fn wrapped_line_metrics(wrapped: &[WrappedLine], line_height: Pixels) -> Vec<LogicalLineMetrics> {
+    wrapped
+        .iter()
+        .map(|wl| LogicalLineMetrics {
+            byte_len: wl.len(),
+            height: f32::from(wl.size(line_height).height),
+        })
+        .collect()
+}
+
+/// 将全文 UTF-8 字节索引转换为多 `WrappedLine` 布局下的局部像素坐标。
+fn wrapped_position_for_index(
+    wrapped: &[WrappedLine],
+    text: &str,
+    idx: usize,
+    line_height: Pixels,
+) -> Option<Point<Pixels>> {
+    let clamped = clamp_char_boundary(text, idx);
+    let metrics = wrapped_line_metrics(wrapped, line_height);
+    let loc = locate_byte_in_logical_lines(&metrics, clamped)?;
+    let wl = wrapped.get(loc.line_idx)?;
+    let local_pos = wl
+        .position_for_index(loc.local_byte_idx, line_height)
+        .unwrap_or_default();
+    Some(point(local_pos.x, px(loc.y_offset) + local_pos.y))
+}
+
+/// 将多 `WrappedLine` 布局下的局部像素坐标命中转换为全文 UTF-8 字节索引。
+fn wrapped_index_for_position(
+    wrapped: &[WrappedLine],
+    text: &str,
+    local: Point<Pixels>,
+    line_height: Pixels,
+) -> usize {
+    if text.is_empty() || wrapped.is_empty() {
+        return 0;
+    }
+    let metrics = wrapped_line_metrics(wrapped, line_height);
+    let raw_idx = match hit_test_logical_line_y(&metrics, f32::from(local.y)) {
+        LogicalLineHit::BeforeStart => 0,
+        LogicalLineHit::AfterEnd { total_byte_len } => total_byte_len,
+        LogicalLineHit::Inside {
+            line_idx,
+            line_start_byte,
+            local_y,
+        } => {
+            let wl = &wrapped[line_idx];
+            let in_line = match wl
+                .closest_index_for_position(point(local.x, px(local_y)), line_height)
+            {
+                Ok(i) | Err(i) => i.min(wl.len()),
+            };
+            line_start_byte + in_line
+        }
+    };
+    clamp_char_boundary(text, raw_idx)
 }
 
 pub struct SimpleTextInput {
@@ -271,6 +480,8 @@ pub struct SimpleTextInput {
     pub selection_reversed: bool,
     pub marked_range: Option<Range<usize>>,
     pub multiline_wrap: bool,
+    /// 是否允许通过 `Shift+Enter` 与粘贴保留 `\n` 多行文本（默认关闭，仅表格单元格启用）。
+    pub allow_newlines: bool,
     /// 是否向宿主转发 `Up`/`Down`/`Tab`/`Shift+Tab`/`Shift+Enter` 导航事件（默认关闭）。
     pub emit_nav_keys: bool,
     last_layout: Option<ShapedLine>,
@@ -293,6 +504,7 @@ impl SimpleTextInput {
             selection_reversed: false,
             marked_range: None,
             multiline_wrap: false,
+            allow_newlines: false,
             emit_nav_keys: false,
             last_layout: None,
             last_wrapped: SmallVec::new(),
@@ -313,6 +525,15 @@ impl SimpleTextInput {
 
     pub fn set_multiline_wrap(&mut self, wrap: bool) {
         self.multiline_wrap = wrap;
+    }
+
+    /// 配置是否允许输入框内插入并保留 `\n` 换行符（默认 `false`，仅表格单元格启用）。
+    pub fn set_allow_newlines(&mut self, allow: bool) {
+        self.allow_newlines = allow;
+    }
+
+    fn is_multiline(&self) -> bool {
+        self.multiline_wrap || self.allow_newlines
     }
 
     pub fn apply_theme(&mut self, theme: &Theme) {
@@ -448,13 +669,14 @@ impl SimpleTextInput {
         let Some(bounds) = self.last_bounds.as_ref() else {
             return 0;
         };
-        if self.multiline_wrap {
-            if let Some(wl) = self.last_wrapped.first() {
-                let local = position - bounds.origin;
-                return match wl.closest_index_for_position(local, self.last_line_height) {
-                    Ok(i) | Err(i) => i.min(self.content.len()),
-                };
-            }
+        if self.is_multiline() && !self.last_wrapped.is_empty() {
+            let local = position - bounds.origin;
+            return wrapped_index_for_position(
+                &self.last_wrapped,
+                &self.content,
+                local,
+                self.last_line_height,
+            );
         }
         if let Some(line) = self.last_layout.as_ref() {
             line.closest_index_for_x(position.x - bounds.left())
@@ -531,22 +753,42 @@ impl SimpleTextInput {
 
     fn home(&mut self, _: &InputHome, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        self.move_to(0, cx);
+        let target = if self.allow_newlines {
+            line_start_at(&self.content, self.cursor_offset())
+        } else {
+            0
+        };
+        self.move_to(target, cx);
     }
 
     fn end(&mut self, _: &InputEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        self.move_to(self.content.len(), cx);
+        let target = if self.allow_newlines {
+            line_end_at(&self.content, self.cursor_offset())
+        } else {
+            self.content.len()
+        };
+        self.move_to(target, cx);
     }
 
     fn select_home(&mut self, _: &InputSelectHome, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        self.select_to(0, cx);
+        let target = if self.allow_newlines {
+            line_start_at(&self.content, self.cursor_offset())
+        } else {
+            0
+        };
+        self.select_to(target, cx);
     }
 
     fn select_end(&mut self, _: &InputSelectEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        self.select_to(self.content.len(), cx);
+        let target = if self.allow_newlines {
+            line_end_at(&self.content, self.cursor_offset())
+        } else {
+            self.content.len()
+        };
+        self.select_to(target, cx);
     }
 
     fn backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -593,7 +835,12 @@ impl SimpleTextInput {
     ) {
         self.marked_range = None;
         if self.selected_range.is_empty() {
-            self.select_to(0, cx);
+            let target = if self.allow_newlines {
+                line_start_at(&self.content, self.cursor_offset())
+            } else {
+                0
+            };
+            self.select_to(target, cx);
         }
         if !self.selected_range.is_empty() {
             self.replace_text_in_range(None, "", window, cx);
@@ -604,7 +851,8 @@ impl SimpleTextInput {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             // 先清除组合态，避免 replace_text_in_range(None, ...) 优先覆写 marked_range 而非 selected_range
             self.marked_range = None;
-            self.replace_text_in_range(None, &text.replace(['\r', '\n'], " "), window, cx);
+            let normalized = normalize_pasted_text(&text, self.allow_newlines);
+            self.replace_text_in_range(None, &normalized, window, cx);
         }
     }
 
@@ -635,6 +883,24 @@ impl SimpleTextInput {
         cx.emit(SimpleInputEvent::ShiftSubmitted(self.content.to_string()));
     }
 
+    fn on_insert_newline(
+        &mut self,
+        _: &InputInsertNewline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allow_newlines {
+            return;
+        }
+        // 若正处于 IME 预编辑态，先将预编辑保留并把光标落到预编辑末端，再插入换行
+        if let Some(marked) = self.marked_range.take() {
+            let end = clamp_char_boundary(&self.content, marked.end);
+            self.selected_range = end..end;
+            self.selection_reversed = false;
+        }
+        self.replace_text_in_range(None, "\n", window, cx);
+    }
+
     fn move_up(&mut self, _: &InputUp, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(SimpleInputEvent::MoveUp);
     }
@@ -655,10 +921,14 @@ impl SimpleTextInput {
         self.marked_range = None;
         let idx = self.index_for_mouse_position(event.position);
         if event.click_count >= 3 {
-            // 三击全选整个单行输入框内容，并关闭拖选避免松手微动缩回选区
+            // 多行输入框三击选中当前逻辑行，单行输入框全选整个内容，并关闭拖选避免松手微动缩回选区
             self.is_selecting = false;
             self.selection_reversed = false;
-            self.selected_range = 0..self.content.len();
+            self.selected_range = if self.allow_newlines {
+                line_start_at(&self.content, idx)..line_end_at(&self.content, idx)
+            } else {
+                0..self.content.len()
+            };
             cx.notify();
             return;
         }
@@ -783,14 +1053,23 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        if self.multiline_wrap {
-            let wl = self.last_wrapped.first()?;
+        if self.is_multiline() {
             let lh = self.last_line_height;
-            let p1 = wl.position_for_index(range.start, lh).unwrap_or_default();
-            let p2 = wl.position_for_index(range.end, lh).unwrap_or(p1);
+            if self.content.is_empty() || self.last_wrapped.is_empty() {
+                return Some(Bounds::new(bounds.origin, size(px(2.0), lh)));
+            }
+            let p1 = wrapped_position_for_index(&self.last_wrapped, &self.content, range.start, lh)
+                .unwrap_or_default();
+            let p2 = wrapped_position_for_index(&self.last_wrapped, &self.content, range.end, lh)
+                .unwrap_or(p1);
+            let end_pt = if f32::from(p1.y - p2.y).abs() < 1.0 {
+                point(p2.x.max(p1.x) + px(2.0), p1.y + lh)
+            } else {
+                point(bounds.size.width.max(p1.x + px(2.0)), p1.y + lh)
+            };
             return Some(Bounds::from_corners(
                 bounds.origin + p1,
-                bounds.origin + point(p2.x + px(2.0), p2.y + lh),
+                bounds.origin + end_pt,
             ));
         }
         let last_layout = self.last_layout.as_ref()?;
@@ -816,11 +1095,16 @@ impl EntityInputHandler for SimpleTextInput {
         if self.content.is_empty() {
             return Some(0);
         }
-        if self.multiline_wrap {
-            let wl = self.last_wrapped.first()?;
-            let utf8_idx = match wl.closest_index_for_position(line_pt, self.last_line_height) {
-                Ok(i) | Err(i) => i.min(self.content.len()),
-            };
+        if self.is_multiline() {
+            if self.last_wrapped.is_empty() {
+                return None;
+            }
+            let utf8_idx = wrapped_index_for_position(
+                &self.last_wrapped,
+                &self.content,
+                line_pt,
+                self.last_line_height,
+            );
             return Some(self.offset_to_utf16(utf8_idx));
         }
         let last_layout = self.last_layout.as_ref()?;
@@ -884,7 +1168,7 @@ impl Element for SimpleInputElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
-        let multiline = input.multiline_wrap;
+        let multiline = input.is_multiline();
         let content = input.content.clone();
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
@@ -906,13 +1190,15 @@ impl Element for SimpleInputElement {
         };
         let runs: Vec<TextRun> = if !is_empty {
             if let Some(marked) = marked_range.as_ref() {
+                let m_start = clamp_char_boundary(&display_text, marked.start);
+                let m_end = clamp_char_boundary(&display_text, marked.end).max(m_start);
                 vec![
                     TextRun {
-                        len: marked.start,
+                        len: m_start,
                         ..run.clone()
                     },
                     TextRun {
-                        len: marked.end - marked.start,
+                        len: m_end - m_start,
                         underline: Some(UnderlineStyle {
                             color: Some(run.color),
                             thickness: px(1.),
@@ -921,7 +1207,7 @@ impl Element for SimpleInputElement {
                         ..run.clone()
                     },
                     TextRun {
-                        len: display_text.len().saturating_sub(marked.end),
+                        len: display_text.len().saturating_sub(m_end),
                         ..run
                     },
                 ]
@@ -1043,10 +1329,13 @@ impl Element for SimpleInputElement {
 
             if selected_range.is_empty() || layout.is_empty {
                 let pos = if !layout.is_empty {
-                    wrapped
-                        .first()
-                        .and_then(|wl| wl.position_for_index(cursor, line_height))
-                        .unwrap_or_default()
+                    wrapped_position_for_index(
+                        &wrapped,
+                        &layout.display_text,
+                        cursor,
+                        line_height,
+                    )
+                    .unwrap_or_default()
                 } else {
                     Point::default()
                 };
@@ -1057,45 +1346,32 @@ impl Element for SimpleInputElement {
                     ),
                     accent_color,
                 ));
-            } else if let Some(wl) = wrapped.first() {
-                let p1 = wl
-                    .position_for_index(selected_range.start, line_height)
-                    .unwrap_or_default();
-                let p2 = wl
-                    .position_for_index(selected_range.end, line_height)
-                    .unwrap_or(p1);
+            } else if !wrapped.is_empty() {
+                let p1 = wrapped_position_for_index(
+                    &wrapped,
+                    &layout.display_text,
+                    selected_range.start,
+                    line_height,
+                )
+                .unwrap_or_default();
+                let p2 = wrapped_position_for_index(
+                    &wrapped,
+                    &layout.display_text,
+                    selected_range.end,
+                    line_height,
+                )
+                .unwrap_or(p1);
                 let sel_bg = accent_color.opacity(0.22);
-                if f32::from(p1.y - p2.y).abs() < 1.0 {
+                for (left, top, right, bottom) in compute_multiline_selection_rects(
+                    (f32::from(p1.x), f32::from(p1.y)),
+                    (f32::from(p2.x), f32::from(p2.y)),
+                    f32::from(bounds.size.width),
+                    f32::from(line_height),
+                ) {
                     selection_quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + p1.x, bounds.top() + p1.y),
-                            point(bounds.left() + p2.x, bounds.top() + p1.y + line_height),
-                        ),
-                        sel_bg,
-                    ));
-                } else {
-                    selection_quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p1.x, bounds.top() + p1.y),
-                            point(bounds.right(), bounds.top() + p1.y + line_height),
-                        ),
-                        sel_bg,
-                    ));
-                    let mut y = p1.y + line_height;
-                    while y + px(1.0) < p2.y {
-                        selection_quads.push(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), bounds.top() + y),
-                                point(bounds.right(), bounds.top() + y + line_height),
-                            ),
-                            sel_bg,
-                        ));
-                        y += line_height;
-                    }
-                    selection_quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left(), bounds.top() + p2.y),
-                            point(bounds.left() + p2.x, bounds.top() + p2.y + line_height),
+                            point(bounds.left() + px(left), bounds.top() + px(top)),
+                            point(bounds.left() + px(right), bounds.top() + px(bottom)),
                         ),
                         sel_bg,
                     ));
@@ -1228,7 +1504,10 @@ impl Element for SimpleInputElement {
 impl Render for SimpleTextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .key_context(key_context_for_nav(self.emit_nav_keys))
+            .key_context(key_context_for_input(
+                self.emit_nav_keys,
+                self.allow_newlines,
+            ))
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -1258,6 +1537,9 @@ impl Render for SimpleTextInput {
                     .on_action(cx.listener(Self::move_down))
                     .on_action(cx.listener(Self::tab))
                     .on_action(cx.listener(Self::shift_tab))
+            })
+            .when(self.allow_newlines && !self.emit_nav_keys, |d| {
+                d.on_action(cx.listener(Self::on_insert_newline))
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1406,8 +1688,8 @@ mod tests {
 
     #[test]
     fn nav_input_key_context_and_events_follow_opt_in_flag() {
-        assert_eq!(key_context_for_nav(false), "SimpleInput");
-        assert_eq!(key_context_for_nav(true), "SimpleInput NavInput");
+        assert_eq!(key_context_for_input(false, false), "SimpleInput");
+        assert_eq!(key_context_for_input(true, false), "SimpleInput NavInput");
 
         let events = [
             SimpleInputEvent::ShiftSubmitted("hello".into()),
@@ -1421,5 +1703,167 @@ mod tests {
         assert!(matches!(&events[2], SimpleInputEvent::MoveDown));
         assert!(matches!(&events[3], SimpleInputEvent::Tab));
         assert!(matches!(&events[4], SimpleInputEvent::ShiftTab));
+    }
+
+    #[test]
+    fn multiline_input_key_context_and_paste_normalization_stay_isolated() {
+        assert_eq!(key_context_for_input(false, false), "SimpleInput");
+        assert_eq!(key_context_for_input(true, false), "SimpleInput NavInput");
+        // 导航输入框优先保持 NavInput，不被 MultilineInput 劫持 Shift+Enter
+        assert_eq!(key_context_for_input(true, true), "SimpleInput NavInput");
+        assert_eq!(
+            key_context_for_input(false, true),
+            "SimpleInput MultilineInput"
+        );
+
+        assert_eq!(normalize_pasted_text("a\r\nb\rc\nd", true), "a\nb\nc\nd");
+        assert_eq!(normalize_pasted_text("a\r\nb\rc\nd", false), "a  b c d");
+    }
+
+    #[test]
+    fn logical_line_lookup_and_hit_test_cover_multiline_empty_lines_and_utf8() {
+        // 模拟 "中文\n\nabcdef\n"（行 0 占 1 视觉行，行 1 空行占 1 视觉行，行 2 软折为 2 视觉行，行 3 尾随空行占 1 视觉行）
+        let lines = [
+            LogicalLineMetrics {
+                byte_len: "中文".len(), // 6
+                height: 20.0,
+            },
+            LogicalLineMetrics {
+                byte_len: 0,
+                height: 20.0,
+            },
+            LogicalLineMetrics {
+                byte_len: 6,
+                height: 40.0,
+            },
+            LogicalLineMetrics {
+                byte_len: 0,
+                height: 20.0,
+            },
+        ];
+
+        // 行 0: [0, 6]
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 0),
+            Some(LogicalLineLookup {
+                line_idx: 0,
+                local_byte_idx: 0,
+                y_offset: 0.0,
+            })
+        );
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 6),
+            Some(LogicalLineLookup {
+                line_idx: 0,
+                local_byte_idx: 6,
+                y_offset: 0.0,
+            })
+        );
+        // 行 1（空行）: [7, 7]
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 7),
+            Some(LogicalLineLookup {
+                line_idx: 1,
+                local_byte_idx: 0,
+                y_offset: 20.0,
+            })
+        );
+        // 行 2: [8, 14]
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 10),
+            Some(LogicalLineLookup {
+                line_idx: 2,
+                local_byte_idx: 2,
+                y_offset: 40.0,
+            })
+        );
+        // 行 3（尾随空行）: [15, 15]
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 15),
+            Some(LogicalLineLookup {
+                line_idx: 3,
+                local_byte_idx: 0,
+                y_offset: 80.0,
+            })
+        );
+        // 越界安全钳位至末行尾
+        assert_eq!(
+            locate_byte_in_logical_lines(&lines, 999),
+            Some(LogicalLineLookup {
+                line_idx: 3,
+                local_byte_idx: 0,
+                y_offset: 80.0,
+            })
+        );
+
+        // Y 命中测试
+        assert_eq!(
+            hit_test_logical_line_y(&lines, -5.0),
+            LogicalLineHit::BeforeStart
+        );
+        assert_eq!(
+            hit_test_logical_line_y(&lines, 10.0),
+            LogicalLineHit::Inside {
+                line_idx: 0,
+                line_start_byte: 0,
+                local_y: 10.0,
+            }
+        );
+        // 恰好落在行边界 y = 20.0 应进入第 1 行而非第 0 行底边越界
+        assert_eq!(
+            hit_test_logical_line_y(&lines, 20.0),
+            LogicalLineHit::Inside {
+                line_idx: 1,
+                line_start_byte: 7,
+                local_y: 0.0,
+            }
+        );
+        // 落在软折 2 行逻辑行的第二视觉行 y = 65.0
+        assert_eq!(
+            hit_test_logical_line_y(&lines, 65.0),
+            LogicalLineHit::Inside {
+                line_idx: 2,
+                line_start_byte: 8,
+                local_y: 25.0,
+            }
+        );
+        // 超出末行底边 y = 120.0 返回总长度 15
+        assert_eq!(
+            hit_test_logical_line_y(&lines, 120.0),
+            LogicalLineHit::AfterEnd { total_byte_len: 15 }
+        );
+    }
+
+    #[test]
+    fn multiline_selection_rects_and_line_bounds_handle_cross_line_ranges() {
+        // 同一行选区
+        assert_eq!(
+            compute_multiline_selection_rects((10.0, 20.0), (80.0, 20.0), 200.0, 20.0),
+            vec![(10.0, 20.0, 80.0, 40.0)]
+        );
+        // 跨三行选区（首行残段 + 中间整行 + 末行前缀）
+        assert_eq!(
+            compute_multiline_selection_rects((30.0, 0.0), (50.0, 40.0), 200.0, 20.0),
+            vec![
+                (30.0, 0.0, 200.0, 20.0),
+                (0.0, 20.0, 200.0, 40.0),
+                (0.0, 40.0, 50.0, 60.0),
+            ]
+        );
+        // 跨行且末行终点在 x=0 时不产生零宽矩形
+        assert_eq!(
+            compute_multiline_selection_rects((30.0, 0.0), (0.0, 20.0), 200.0, 20.0),
+            vec![(30.0, 0.0, 200.0, 20.0)]
+        );
+
+        // 逻辑行首尾计算（含多字节 UTF-8 与越界保护）
+        let s = "第一行\n第二行\n第三行";
+        let line2_start = "第一行\n".len();
+        let line2_end = "第一行\n第二行".len();
+        assert_eq!(line_start_at(s, line2_start + 3), line2_start);
+        assert_eq!(line_end_at(s, line2_start + 3), line2_end);
+        // 非法多字节中间偏移不会 panic
+        assert_eq!(line_start_at(s, line2_start + 1), line2_start);
+        assert_eq!(line_end_at(s, 999), s.len());
     }
 }

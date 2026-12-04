@@ -36,7 +36,12 @@ actions!(
         Redo,
         Cut,
         Copy,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        CopyAsPlainText,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        CopyAsHtml,
         Paste,
+        PasteAsPlainText,
         SelectAll,
         Find,
         FindNext,
@@ -74,6 +79,7 @@ actions!(
         Backspace,
         DeleteForward,
         Enter,
+        InsertSoftBreak,
         Tab,
         ShiftTab,
         Escape,
@@ -392,6 +398,7 @@ pub fn bind_keymaps(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, Some("Editor")),
         KeyBinding::new("delete", DeleteForward, Some("Editor")),
         KeyBinding::new("enter", Enter, Some("Editor")),
+        KeyBinding::new("shift-enter", InsertSoftBreak, Some("Editor")),
         KeyBinding::new("tab", Tab, Some("Editor")),
         KeyBinding::new("shift-tab", ShiftTab, Some("Editor")),
         KeyBinding::new("escape", Escape, None),
@@ -452,6 +459,7 @@ pub fn bind_keymaps(cx: &mut App) {
     // macOS 专属快捷键（规避 Cmd+H 隐藏 / Cmd+Shift+Q 注销 / Cmd+` 切窗等系统热键冲突）
     #[cfg(target_os = "macos")]
     bindings.extend([
+        KeyBinding::new("cmd-shift-v", PasteAsPlainText, Some("Editor")),
         KeyBinding::new("cmd-g", FindNext, None),
         KeyBinding::new("cmd-shift-g", FindPrev, None),
         KeyBinding::new("cmd-alt-f", Replace, None),
@@ -480,6 +488,7 @@ pub fn bind_keymaps(cx: &mut App) {
     // Windows / Linux 专属快捷键
     #[cfg(not(target_os = "macos"))]
     bindings.extend([
+        KeyBinding::new("ctrl-shift-v", PasteAsPlainText, Some("Editor")),
         KeyBinding::new("ctrl-y", Redo, Some("Editor")),
         KeyBinding::new("ctrl-h", Replace, None),
         KeyBinding::new("ctrl-shift-q", ToggleBlockquote, Some("Editor")),
@@ -631,7 +640,10 @@ pub fn build_app_menus(
                 MenuItem::separator(),
                 MenuItem::os_action("剪切", Cut, OsAction::Cut),
                 MenuItem::os_action("复制", Copy, OsAction::Copy),
+                MenuItem::action("复制为纯文本", CopyAsPlainText),
+                MenuItem::action("复制为 HTML", CopyAsHtml),
                 MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+                MenuItem::action("粘贴为纯文本", PasteAsPlainText),
                 MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("查找...", Find),
@@ -1026,5 +1038,47 @@ mod tests {
             })
             .collect();
         assert!(view_labels.contains(&"全局搜索"));
+    }
+
+    #[test]
+    fn writing_and_clipboard_actions_and_edit_menu_entries_are_registered() {
+        // 确保新增的 4 个 Action 类型均已定义并可实例化
+        let _ = (
+            InsertSoftBreak,
+            PasteAsPlainText,
+            CopyAsPlainText,
+            CopyAsHtml,
+        );
+
+        let themes = builtin_themes();
+        let menus = build_app_menus(&themes, "github", &[]);
+        let edit = menus.iter().find(|m| m.name.as_ref() == "编辑").unwrap();
+        let labels: Vec<&str> = edit
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+
+        let copy_ix = labels.iter().position(|&l| l == "复制").expect("缺少复制");
+        let copy_plain_ix = labels
+            .iter()
+            .position(|&l| l == "复制为纯文本")
+            .expect("缺少复制为纯文本");
+        let copy_html_ix = labels
+            .iter()
+            .position(|&l| l == "复制为 HTML")
+            .expect("缺少复制为 HTML");
+        let paste_ix = labels.iter().position(|&l| l == "粘贴").expect("缺少粘贴");
+        let paste_plain_ix = labels
+            .iter()
+            .position(|&l| l == "粘贴为纯文本")
+            .expect("缺少粘贴为纯文本");
+
+        assert_eq!(copy_plain_ix, copy_ix + 1);
+        assert_eq!(copy_html_ix, copy_ix + 2);
+        assert_eq!(paste_plain_ix, paste_ix + 1);
     }
 }
