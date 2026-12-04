@@ -376,6 +376,32 @@ pub(crate) fn clamp_offset_out_of_hidden_prefix(doc: &Document, offset: usize) -
     clamped.max(content_start)
 }
 
+/// 切换视图模式后，若已回到 `LivePreview` 且当前选区处于折叠态，则将光标钳位出隐藏前缀，
+/// 避免在源码模式下光标位于 `#` / `-` / `>` 前切回实时预览后隐身。
+fn clamp_collapsed_cursor_after_mode_switch(doc: &mut Document) {
+    if doc.view_mode == ViewMode::LivePreview && doc.selection.is_collapsed() {
+        let cur = doc.cursor_byte();
+        let safe = clamp_offset_out_of_hidden_prefix(doc, cur);
+        if safe != cur {
+            doc.set_cursor(safe, false);
+        }
+    }
+}
+
+/// 在 `ProjectedLine` 样式段中严格查找覆盖 `disp` 的非空链接目标（过滤空目标或纯空白 URL）。
+fn strict_link_at_display_offset(projected: &ProjectedLine, disp: usize) -> Option<String> {
+    for run in &projected.runs {
+        if disp >= run.display_range.start && disp < run.display_range.end {
+            return run
+                .style
+                .link_url
+                .clone()
+                .filter(|u| !u.trim().is_empty());
+        }
+    }
+    None
+}
+
 /// 计算画布非表格区域右键后的目标光标偏移：
 /// - 若当前已有非空选区且命中点位于选区范围内（含边界），返回 `None` 保留原选区；
 /// - 否则返回新光标偏移（`LivePreview` 下若落入隐藏前缀则归位至 `visible_line_content_start`）。
@@ -1523,6 +1549,9 @@ impl MarkdownEditor {
     }
 
     fn commit_active_table_cell(&mut self, new_text: &str, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let Some(cell) = self.active_table_cell else {
             return;
         };
@@ -1553,6 +1582,9 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
             return;
         };
@@ -1578,6 +1610,9 @@ impl MarkdownEditor {
     }
 
     fn advance_table_cell_row(&mut self, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let Some(mut cell) = self.active_table_cell else {
             return;
         };
@@ -1585,10 +1620,14 @@ impl MarkdownEditor {
             return;
         };
         if let BlockKind::Table { mut model, .. } = block.kind {
+            let mut inserted_row = false;
             if cell.is_header {
                 if model.rows.is_empty() {
                     model.insert_row(0);
-                    let _ = self.doc.update_table_block(cell.block_ix, &model);
+                    if !self.doc.update_table_block(cell.block_ix, &model) {
+                        return;
+                    }
+                    inserted_row = true;
                 }
                 cell.is_header = false;
                 cell.row_ix = 0;
@@ -1596,7 +1635,10 @@ impl MarkdownEditor {
                 cell.row_ix += 1;
             } else {
                 model.insert_row(model.rows.len());
-                let _ = self.doc.update_table_block(cell.block_ix, &model);
+                if !self.doc.update_table_block(cell.block_ix, &model) {
+                    return;
+                }
+                inserted_row = true;
                 cell.row_ix = model.rows.len().saturating_sub(1);
             }
             let text = model
@@ -1609,12 +1651,17 @@ impl MarkdownEditor {
             self.table_cell_input.update(cx, |i, cx| {
                 i.set_text(table_cell_markdown_to_edit_text(&text), cx)
             });
-            cx.emit(EditorEvent::DocumentChanged);
+            if inserted_row {
+                cx.emit(EditorEvent::DocumentChanged);
+            }
             cx.notify();
         }
     }
 
     fn move_table_cell_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let Some(cell) = self.active_table_cell else {
             return;
         };
@@ -1632,7 +1679,9 @@ impl MarkdownEditor {
                     flat + 1
                 } else {
                     model.insert_row(model.rows.len());
-                    let _ = self.doc.update_table_block(cell.block_ix, &model);
+                    if !self.doc.update_table_block(cell.block_ix, &model) {
+                        return;
+                    }
                     cx.emit(EditorEvent::DocumentChanged);
                     flat + 1
                 }
@@ -2135,6 +2184,7 @@ impl MarkdownEditor {
         self.active_table_source = None;
         self.active_source_block = None;
         self.doc.toggle_view_mode();
+        clamp_collapsed_cursor_after_mode_switch(&mut self.doc);
         self.pending_scroll = None;
         self.set_pending_typewriter_center(false);
         self.pending_mode_anchor.set(anchor);
@@ -2349,33 +2399,7 @@ impl MarkdownEditor {
 
     fn hit_test(&self, pos: Point<Pixels>) -> usize {
         let records = self.line_records.borrow();
-        if records.is_empty() {
-            return self.doc.cursor_byte();
-        }
-        if pos.y < records[0].bounds.top() {
-            return records[0].buffer_range.start;
-        }
-        for rec in records.iter() {
-            if pos.y >= rec.bounds.top() && pos.y <= rec.bounds.bottom() {
-                return index_in_record(rec, pos);
-            }
-        }
-        // Fallback to nearest vertical record
-        let mut best: Option<&LineLayoutRecord> = None;
-        let mut best_dist = f32::MAX;
-        for rec in records.iter() {
-            let cy = (rec.bounds.top() + rec.bounds.bottom()) / 2.0;
-            let dist = f32::from(pos.y - cy).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best = Some(rec);
-            }
-        }
-        if let Some(rec) = best {
-            index_in_record(rec, pos)
-        } else {
-            self.doc.buffer.len_bytes()
-        }
+        hit_test_in_records(&self.doc, &records, pos)
     }
 
     /// 严格判断窗口坐标 `pos` 是否直接命中某行布局内真实链接字形范围：
@@ -2392,12 +2416,7 @@ impl MarkdownEditor {
             }
             let wrapped = rec.wrapped_lines.first()?;
             let disp = wrapped.index_for_position(local, rec.line_height).ok()?;
-            for run in &rec.projected.runs {
-                if disp >= run.display_range.start && disp < run.display_range.end {
-                    return run.style.link_url.clone();
-                }
-            }
-            return None;
+            return strict_link_at_display_offset(&rec.projected, disp);
         }
         None
     }
@@ -2595,78 +2614,120 @@ impl MarkdownEditor {
     // --- Action handlers ---
 
     fn on_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let target = self.doc.smart_move_left_offset(false);
         self.finish_cursor_move(target, false, true, cx);
     }
 
     fn on_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let target = self.doc.smart_move_right_offset(false);
         self.finish_cursor_move(target, false, true, cx);
     }
 
     fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.move_vertical(-1, false, cx);
     }
 
     fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.move_vertical(1, false, cx);
     }
 
     fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let prev = self.doc.smart_move_left_offset(true);
         self.finish_cursor_move(prev, true, true, cx);
     }
 
     fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let next = self.doc.smart_move_right_offset(true);
         self.finish_cursor_move(next, true, true, cx);
     }
 
     fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.move_vertical(-1, true, cx);
     }
 
     fn on_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.move_vertical(1, true, cx);
     }
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let start = self.doc.smart_home_offset();
         self.finish_cursor_move(start, false, true, cx);
     }
 
     fn on_end(&mut self, _: &MoveEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
         self.finish_cursor_move(end, false, true, cx);
     }
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let start = self.doc.smart_home_offset();
         self.finish_cursor_move(start, true, true, cx);
     }
 
     fn on_select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let end = self.doc.buffer.line_byte_range(self.doc.cursor_line()).end;
         self.finish_cursor_move(end, true, true, cx);
     }
 
     fn on_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
-        let prev = self.doc.buffer.prev_word(self.doc.cursor_byte());
+        let prev = self.doc.smart_move_word_left_offset(false);
         self.finish_cursor_move(prev, false, true, cx);
     }
 
     fn on_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
-        let next = self.doc.buffer.next_word(self.doc.cursor_byte());
+        let next = self.doc.smart_move_word_right_offset(false);
         self.finish_cursor_move(next, false, true, cx);
     }
 
@@ -2676,8 +2737,11 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
-        let prev = self.doc.buffer.prev_word(self.doc.cursor_byte());
+        let prev = self.doc.smart_move_word_left_offset(true);
         self.finish_cursor_move(prev, true, true, cx);
     }
 
@@ -2687,18 +2751,27 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
-        let next = self.doc.buffer.next_word(self.doc.cursor_byte());
+        let next = self.doc.smart_move_word_right_offset(true);
         self.finish_cursor_move(next, true, true, cx);
     }
 
     fn on_doc_start(&mut self, _: &MoveDocumentStart, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let start = clamp_offset_out_of_hidden_prefix(&self.doc, 0);
         self.finish_cursor_move(start, false, true, cx);
     }
 
     fn on_doc_end(&mut self, _: &MoveDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let end = self.doc.buffer.len_bytes();
         self.finish_cursor_move(end, false, true, cx);
@@ -2710,6 +2783,9 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let start = clamp_offset_out_of_hidden_prefix(&self.doc, 0);
         self.finish_cursor_move(start, true, true, cx);
@@ -2721,22 +2797,34 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         self.commit_active_composition(true, cx);
         let end = self.doc.buffer.len_bytes();
         self.finish_cursor_move(end, true, true, cx);
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         let step = self.page_line_step();
         self.move_vertical(-step, false, cx);
     }
 
     fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         let step = self.page_line_step();
         self.move_vertical(step, false, cx);
     }
 
     fn on_select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         let step = self.page_line_step();
         self.move_vertical(-step, true, cx);
     }
@@ -2747,6 +2835,9 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_table_cell.is_some() {
+            return;
+        }
         let step = self.page_line_step();
         self.move_vertical(step, true, cx);
     }
@@ -2758,7 +2849,7 @@ impl MarkdownEditor {
     }
 
     fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.backspace();
@@ -2766,7 +2857,7 @@ impl MarkdownEditor {
     }
 
     fn on_delete(&mut self, _: &DeleteForward, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.delete_forward();
@@ -2779,7 +2870,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_table_cell.is_some() {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.delete_word_backward();
@@ -2805,7 +2896,7 @@ impl MarkdownEditor {
     }
 
     fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.active_table_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.smart_enter();
@@ -2851,17 +2942,29 @@ impl MarkdownEditor {
         }
     }
 
-    fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        let exited_table_cell = self.active_table_cell.take().is_some();
+        if exited_table_cell {
+            window.focus(&self.focus_handle);
+        }
         let was_composing = self.commit_active_composition(false, cx);
         if self.doc.undo() || was_composing {
             self.emit_changed(cx);
+        } else if exited_table_cell {
+            cx.notify();
         }
     }
 
-    fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        let exited_table_cell = self.active_table_cell.take().is_some();
+        if exited_table_cell {
+            window.focus(&self.focus_handle);
+        }
         let was_composing = self.commit_active_composition(false, cx);
         if self.doc.redo() || was_composing {
             self.emit_changed(cx);
+        } else if exited_table_cell {
+            cx.notify();
         }
     }
 
@@ -6326,9 +6429,46 @@ impl MarkdownEditor {
     }
 }
 
-fn index_in_record(rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
+/// 根据当前已渲染的行布局记录命中坐标 `pos` 对应的缓冲区字节偏移，
+/// 并统一经 `clamp_offset_out_of_hidden_prefix` 钳位以防落入打字机顶部留白或空标题/列表/引用隐藏前缀。
+fn hit_test_in_records(
+    doc: &Document,
+    records: &[LineLayoutRecord],
+    pos: Point<Pixels>,
+) -> usize {
+    let raw = if records.is_empty() {
+        doc.cursor_byte()
+    } else if pos.y < records[0].bounds.top() {
+        records[0].buffer_range.start
+    } else if let Some(rec) = records
+        .iter()
+        .find(|rec| pos.y >= rec.bounds.top() && pos.y <= rec.bounds.bottom())
+    {
+        index_in_record(doc, rec, pos)
+    } else {
+        // Fallback to nearest vertical record
+        let mut best: Option<&LineLayoutRecord> = None;
+        let mut best_dist = f32::MAX;
+        for rec in records.iter() {
+            let cy = (rec.bounds.top() + rec.bounds.bottom()) / 2.0;
+            let dist = f32::from(pos.y - cy).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = Some(rec);
+            }
+        }
+        if let Some(rec) = best {
+            index_in_record(doc, rec, pos)
+        } else {
+            doc.buffer.len_bytes()
+        }
+    };
+    clamp_offset_out_of_hidden_prefix(doc, raw)
+}
+
+fn index_in_record(doc: &Document, rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
     let mut local = pos - rec.bounds.origin;
-    if let Some(wrapped) = rec.wrapped_lines.first() {
+    let raw = if let Some(wrapped) = rec.wrapped_lines.first() {
         let max_y = (wrapped.wrap_boundaries.len() as f32 * f32::from(rec.line_height))
             + (f32::from(rec.line_height) * 0.5);
         local.y = px(f32::from(local.y).clamp(1.0, max_y.max(1.0)));
@@ -6339,7 +6479,8 @@ fn index_in_record(rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
         rec.projected.display_to_buffer(disp)
     } else {
         rec.buffer_range.start
-    }
+    };
+    clamp_offset_out_of_hidden_prefix(doc, raw)
 }
 
 /// 是否带 URL 协议头（http/https/mailto 等），这类链接直接交给系统打开。
@@ -6450,6 +6591,9 @@ impl EntityInputHandler for MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.doc.is_loading_full {
+            return;
+        }
         // 仅在非 IME 组合态且未指定显式替换范围的单字符输入时尝试自动配对/包裹/跳过。
         if let Some(ch) =
             should_trigger_smart_type(self.doc.is_composing(), range_utf16.is_none(), new_text)
@@ -6494,6 +6638,9 @@ impl EntityInputHandler for MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
         self.marked_range = self.doc.update_composition(range, new_text);
         if let (Some(marked), Some(sel_u16)) = (&self.marked_range, new_selected_range_utf16) {
@@ -9997,5 +10144,119 @@ mod tests {
             clamp_offset_out_of_hidden_prefix(&doc, quote_line_start),
             quote_line_start
         );
+    }
+
+    #[test]
+    fn hit_test_and_mode_switch_clamp_top_padding_and_empty_prefix_lines() {
+        use super::{
+            LineLayoutRecord, clamp_collapsed_cursor_after_mode_switch, hit_test_in_records,
+            index_in_record,
+        };
+        use gpui::{Bounds, point, px, size};
+        use smallvec::SmallVec;
+        use zeroview_core::{Document, ProjectedLine, Selection, ViewMode};
+
+        // 首行为空标题，后续为空列表与空引用（wrapped_lines 均为空）
+        let md = "## \n- \n> ";
+        let mut doc = Document::new(1, md, None);
+        let r0 = doc.buffer.line_byte_range(0);
+        let r1 = doc.buffer.line_byte_range(1);
+        let r2 = doc.buffer.line_byte_range(2);
+        let make_empty_record = |line_index: usize, range: std::ops::Range<usize>, y: f32| {
+            LineLayoutRecord {
+                line_index,
+                buffer_range: range.clone(),
+                projected: ProjectedLine::project(
+                    "",
+                    range.start,
+                    0,
+                    false,
+                    &Selection::collapsed(range.end),
+                    false,
+                    0,
+                ),
+                bounds: Bounds::new(point(px(40.0), px(y)), size(px(600.0), px(28.0))),
+                line_height: px(28.0),
+                wrapped_lines: SmallVec::new(),
+            }
+        };
+        let records = vec![
+            make_empty_record(0, r0.clone(), 380.0),
+            make_empty_record(1, r1.clone(), 412.0),
+            make_empty_record(2, r2.clone(), 444.0),
+        ];
+
+        // 1. LivePreview 下点击打字机顶部留白（y < records[0].top）应落至首行 `## ` 后的 content_start
+        assert_eq!(
+            hit_test_in_records(&doc, &records, point(px(100.0), px(20.0))),
+            r0.end
+        );
+        // 2. 点击空标题 `## ` / 空列表 `- ` / 空引用 `> ` 均落至各自 content_start 而非 line_start
+        assert_eq!(
+            index_in_record(&doc, &records[0], point(px(50.0), px(390.0))),
+            r0.end
+        );
+        assert_eq!(
+            index_in_record(&doc, &records[1], point(px(50.0), px(420.0))),
+            r1.end
+        );
+        assert_eq!(
+            index_in_record(&doc, &records[2], point(px(50.0), px(450.0))),
+            r2.end
+        );
+
+        // 3. Source 模式下点击顶部留白与空标题行保留原生 line_start
+        doc.view_mode = ViewMode::Source;
+        assert_eq!(
+            hit_test_in_records(&doc, &records, point(px(100.0), px(20.0))),
+            0
+        );
+        assert_eq!(
+            index_in_record(&doc, &records[1], point(px(50.0), px(420.0))),
+            r1.start
+        );
+
+        // 4. 从 Source 模式光标停在 `#` 前切回 LivePreview：折叠选区自动归位，非空选区保留原选区
+        let mut switch_doc = Document::new(2, "# 标题\n正文", None);
+        switch_doc.view_mode = ViewMode::Source;
+        switch_doc.set_cursor(0, false);
+        switch_doc.toggle_view_mode();
+        clamp_collapsed_cursor_after_mode_switch(&mut switch_doc);
+        assert_eq!(switch_doc.cursor_byte(), "# ".len());
+
+        switch_doc.view_mode = ViewMode::Source;
+        switch_doc.selection = Selection::new(0, 4);
+        switch_doc.toggle_view_mode();
+        clamp_collapsed_cursor_after_mode_switch(&mut switch_doc);
+        assert_eq!(switch_doc.selection, Selection::new(0, 4));
+    }
+
+    #[test]
+    fn strict_link_at_display_offset_filters_empty_and_whitespace_targets() {
+        use super::strict_link_at_display_offset;
+        use zeroview_core::{ProjectedLine, Selection};
+
+        // 空目标 `[文本]()` 与空白目标 `[文本](   )` 必须被过滤返回 None
+        for line in ["前缀 [文本]() 后缀", "前缀 [文本](   ) 后缀"] {
+            let proj = ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(0), false, 0);
+            let label_start = proj.display_text.find("文本").unwrap();
+            assert_eq!(
+                strict_link_at_display_offset(&proj, label_start),
+                None,
+                "空链接目标 {line:?} 不应暴露有效 link_url"
+            );
+        }
+
+        // 合法链接精确命中链接文字内部返回 URL，紧邻右侧边界外返回 None
+        let valid = "前缀 [官网](https://zeroview.dev) 后缀";
+        let proj = ProjectedLine::project(valid, 0, 0, false, &Selection::collapsed(0), false, 0);
+        let start = proj.display_text.find("官网").unwrap();
+        let end = start + "官网".len();
+        assert_eq!(
+            strict_link_at_display_offset(&proj, start).as_deref(),
+            Some("https://zeroview.dev")
+        );
+        assert_eq!(strict_link_at_display_offset(&proj, end), None);
+        assert_eq!(strict_link_at_display_offset(&proj, 0), None);
     }
 }

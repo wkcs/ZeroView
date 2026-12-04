@@ -4687,6 +4687,7 @@ impl ZeroViewApp {
             self.focus_active_editor(window, cx);
         } else if self.active_popover.is_some() {
             self.active_popover = None;
+            self.focus_active_editor(window, cx);
         } else if self.sidebar_inline_edit.is_some() {
             self.cancel_sidebar_inline_edit(Some(window), cx);
         } else if self.show_find_bar {

@@ -1101,6 +1101,68 @@ impl Document {
         next
     }
 
+    /// `Option+Left` / `Ctrl+Left` 智能按词左移目标偏移：
+    /// `LivePreview` 下避让隐藏块前缀，已在可见正文起点时跨越前缀进入上一行行尾（首行则停在可见起点）；
+    /// `Source` 模式下保持原生 `prev_word` 行为。
+    pub fn smart_move_word_left_offset(&self, extend: bool) -> usize {
+        let _ = extend;
+        let head = self.selection.head;
+        if self.view_mode != ViewMode::LivePreview {
+            return self.buffer.prev_word(head);
+        }
+        let cur_line = self.cursor_line();
+        let content_start = visible_line_content_start(self, cur_line);
+
+        if head <= content_start {
+            return if cur_line > 0 {
+                self.clamp_out_of_hidden_prefix(self.buffer.line_byte_range(cur_line - 1).end)
+            } else {
+                content_start
+            };
+        }
+
+        let prev = self.buffer.prev_word(head);
+        let prev_line = self.buffer.byte_to_line(prev);
+        let prev_line_start = self.buffer.line_byte_range(prev_line).start;
+        let prev_content_start = visible_line_content_start(self, prev_line);
+        if prev >= prev_line_start && prev < prev_content_start {
+            if prev_line == cur_line && head > content_start {
+                return content_start;
+            }
+            return if prev_line > 0 {
+                self.clamp_out_of_hidden_prefix(self.buffer.line_byte_range(prev_line - 1).end)
+            } else {
+                prev_content_start
+            };
+        }
+        prev
+    }
+
+    /// `Option+Right` / `Ctrl+Right` 智能按词右移目标偏移：
+    /// `LivePreview` 下若当前位于隐藏前缀内则先归位到可见起点，跨越换行或落入隐藏前缀时自动跳至目标行可见起点；
+    /// `Source` 模式下保持原生 `next_word` 行为。
+    pub fn smart_move_word_right_offset(&self, extend: bool) -> usize {
+        let _ = extend;
+        let head = self.selection.head;
+        if self.view_mode != ViewMode::LivePreview {
+            return self.buffer.next_word(head);
+        }
+        let cur_line = self.cursor_line();
+        let cur_content_start = visible_line_content_start(self, cur_line);
+        if head < cur_content_start {
+            return cur_content_start;
+        }
+
+        let next = self.buffer.next_word(head);
+        let next_line = self.buffer.byte_to_line(next);
+        let next_line_start = self.buffer.line_byte_range(next_line).start;
+        let next_content_start = visible_line_content_start(self, next_line);
+        if next >= next_line_start && next < next_content_start {
+            return next_content_start;
+        }
+        next
+    }
+
     /// `Cmd+Backspace` 智能删至行首：`LivePreview` 下先删正文至可见起点，已在起点时调用退格降级/剥离前缀。
     pub fn smart_delete_to_line_start(&mut self) {
         if self.is_loading_full {
@@ -1566,5 +1628,86 @@ let s = `keep_backticks`;
         doc.view_mode = ViewMode::Source;
         doc.select_all();
         assert_eq!(doc.smart_move_left_offset(false), 0);
+    }
+
+    #[test]
+    fn smart_word_navigation_skips_hidden_prefixes_and_preserves_source_mode() {
+        // 1. `top\n## 标题`：正反向按词移动与 extend = true/false 均不得落入 `## ` 内部
+        let mut doc = Document::new(1, "top\n## 标题", None);
+        let top_end = "top".len(); // 3
+        let heading_content = "top\n## ".len(); // 7
+        let after_first_char = "top\n## 标".len(); // 10
+        let doc_end = doc.buffer.len_bytes(); // 13
+
+        // 正向从第 0 行行尾跨越换行直接落至第 1 行可见起点，不进入 `## `
+        doc.set_cursor(top_end, false);
+        assert_eq!(doc.smart_move_word_right_offset(false), heading_content);
+        assert_eq!(doc.smart_move_word_right_offset(true), heading_content);
+        // 若光标意外处于隐藏前缀内，向右按词先归位到可见起点
+        doc.set_cursor(top_end + 2, false);
+        assert_eq!(doc.smart_move_word_right_offset(false), heading_content);
+        assert_eq!(doc.smart_move_word_right_offset(true), heading_content);
+
+        // 反向从行尾逐词回退，至可见起点后再左移直接跨过隐藏前缀进入上一行行尾
+        doc.set_cursor(doc_end, false);
+        assert_eq!(doc.smart_move_word_left_offset(false), after_first_char);
+        doc.set_cursor(after_first_char, false);
+        assert_eq!(doc.smart_move_word_left_offset(false), heading_content);
+        doc.set_cursor(heading_content, false);
+        assert_eq!(doc.smart_move_word_left_offset(false), top_end);
+        assert_eq!(doc.smart_move_word_left_offset(true), top_end);
+
+        // 2. 正文前存在额外空格时（如 `top\n-   item`），从空格处向左按词应先停在可见起点而非回退到 `-`
+        let mut padded = Document::new(2, "top\n-   item", None);
+        let list_content = "top\n- ".len();
+        padded.set_cursor("top\n-   ".len(), false);
+        assert_eq!(padded.smart_move_word_left_offset(false), list_content);
+        assert_eq!(padded.smart_move_word_left_offset(true), list_content);
+        padded.set_cursor(list_content, false);
+        assert_eq!(padded.smart_move_word_left_offset(false), "top".len());
+
+        // 3. 首行空标题 `## ` 与 `## 空标题`：绝不向左越入 `## ` 内部
+        let mut empty_heading = Document::new(3, "## ", None);
+        empty_heading.set_cursor(3, false);
+        assert_eq!(empty_heading.smart_move_word_left_offset(false), 3);
+        assert_eq!(empty_heading.smart_move_word_left_offset(true), 3);
+        assert_eq!(empty_heading.smart_move_word_right_offset(false), 3);
+        empty_heading.set_cursor(1, false);
+        assert_eq!(empty_heading.smart_move_word_left_offset(false), 3);
+        assert_eq!(empty_heading.smart_move_word_right_offset(false), 3);
+
+        let mut heading_only = Document::new(4, "## 空标题", None);
+        let h_start = "## ".len();
+        heading_only.set_cursor(h_start, false);
+        assert_eq!(heading_only.smart_move_word_left_offset(false), h_start);
+        assert_eq!(heading_only.smart_move_word_left_offset(true), h_start);
+
+        // 4. `top\n## ` 非首行空标题：正反向跨越隐藏前缀对称落点
+        let mut empty_second = Document::new(5, "top\n## ", None);
+        empty_second.set_cursor(3, false);
+        assert_eq!(empty_second.smart_move_word_right_offset(false), 7);
+        empty_second.set_cursor(7, false);
+        assert_eq!(empty_second.smart_move_word_left_offset(false), 3);
+
+        // 5. `ViewMode::Source` 完整保留原生 `prev_word` / `next_word` 行为
+        doc.view_mode = ViewMode::Source;
+        doc.set_cursor(heading_content, false);
+        assert_eq!(
+            doc.smart_move_word_left_offset(false),
+            doc.buffer.prev_word(heading_content)
+        );
+        assert_eq!(
+            doc.smart_move_word_left_offset(true),
+            doc.buffer.prev_word(heading_content)
+        );
+        doc.set_cursor(top_end, false);
+        assert_eq!(
+            doc.smart_move_word_right_offset(false),
+            doc.buffer.next_word(top_end)
+        );
+        assert_eq!(
+            doc.smart_move_word_right_offset(true),
+            doc.buffer.next_word(top_end)
+        );
     }
 }
