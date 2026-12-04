@@ -772,7 +772,38 @@ pub fn rename_entry(from: &Path, to_name: &str) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
-pub fn delete_entry(path: &Path) -> std::io::Result<()> {
+/// 删除文件或目录时的细粒度错误分类。
+#[derive(Debug)]
+pub enum DeleteError {
+    /// 目标所在磁盘（如 SMB/NFS 网络共享或无回收站服务）不支持系统回收站。
+    TrashUnsupported(String),
+    /// 常规文件系统或参数校验错误。
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TrashUnsupported(msg) => write!(f, "{msg}"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for DeleteError {}
+
+/// 将 `trash` crate 返回的错误分类为不支持回收站或普通 I/O 错误。
+pub(crate) fn classify_trash_error(err: trash::Error) -> DeleteError {
+    match err {
+        trash::Error::CouldNotAccess { .. }
+        | trash::Error::Unknown { .. }
+        | trash::Error::Os { .. } => DeleteError::TrashUnsupported(err.to_string()),
+        other => DeleteError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+/// 校验待删除路径：禁止删除根目录，并要求目标必须存在。
+fn validate_deletable_path(path: &Path) -> std::io::Result<()> {
     if path.parent().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -785,11 +816,33 @@ pub fn delete_entry(path: &Path) -> std::io::Result<()> {
             "目标文件或文件夹不存在",
         ));
     }
+    Ok(())
+}
+
+/// 优先将文件或目录移入系统废纸篓/回收站；网络盘直接返回 `TrashUnsupported` 以便前端二次确认。
+pub fn trash_entry(path: &Path) -> Result<(), DeleteError> {
+    validate_deletable_path(path).map_err(DeleteError::Io)?;
+    if is_remote_filesystem(path) {
+        return Err(DeleteError::TrashUnsupported(
+            "网络磁盘不支持系统回收站".to_string(),
+        ));
+    }
+    trash::delete(path).map_err(classify_trash_error)
+}
+
+/// 永久删除文件或目录（不可撤销，仅在用户二次确认后调用）。
+pub fn permanently_delete_entry(path: &Path) -> std::io::Result<()> {
+    validate_deletable_path(path)?;
     if path.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
     }
+}
+
+/// 兼容旧名：转发至 `permanently_delete_entry`。
+pub fn delete_entry(path: &Path) -> std::io::Result<()> {
+    permanently_delete_entry(path)
 }
 
 /// 纯路径层面校验拖拽移动是否合法（不执行磁盘 syscall，避免在渲染/悬停热路径阻塞）。

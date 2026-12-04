@@ -6,12 +6,13 @@ pub use config::{AppConfig, SidebarTab};
 #[cfg(windows)]
 pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
-    FileTreeNode, WorkspaceScanSnapshot, WorkspaceTree, can_move_entry,
+    DeleteError, FileTreeNode, WorkspaceScanSnapshot, WorkspaceTree, can_move_entry,
     collect_markdown_files_bounded, collect_markdown_files_cancellable, create_folder,
     create_markdown_file, delete_entry, is_cloud_placeholder, is_markdown_file,
     is_remote_filesystem, is_unc_path_str, move_entry, next_available_folder_name,
-    next_available_markdown_name, normalize_workspace_root, rename_entry, scan_visible_tree,
-    search_markdown_files, should_ignore_entry, validate_entry_name,
+    next_available_markdown_name, normalize_workspace_root, permanently_delete_entry, rename_entry,
+    scan_visible_tree, search_markdown_files, should_ignore_entry, trash_entry,
+    validate_entry_name,
 };
 pub use watcher::{WatchMode, WatchSignal, WorkspaceWatcher};
 
@@ -611,5 +612,40 @@ mod tests {
         assert_eq!(found.len(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trash_entry_rejects_missing_and_root_paths_and_classifies_errors() {
+        let missing = std::env::temp_dir().join("zeroview-definitely-missing-file.md");
+        let _ = std::fs::remove_file(&missing);
+        match trash_entry(&missing) {
+            Err(DeleteError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected Io(NotFound), got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        match trash_entry(Path::new("/")) {
+            Err(DeleteError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("expected Io(InvalidInput) for root, got {other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("zeroview-perm-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("temp.md");
+        std::fs::write(&file, "x").unwrap();
+        permanently_delete_entry(&file).unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unc_path_trash_error_maps_to_unsupported() {
+        assert!(matches!(
+            file_tree::classify_trash_error(trash::Error::CouldNotAccess {
+                target: "smb://share".into()
+            }),
+            DeleteError::TrashUnsupported(_)
+        ));
     }
 }

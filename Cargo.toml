@@ -34,6 +34,7 @@ smol = "2"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 thiserror = "2"
 toml = "0.8"
+trash = "5"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 usvg = "0.45"
