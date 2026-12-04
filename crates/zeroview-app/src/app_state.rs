@@ -1127,6 +1127,7 @@ impl ZeroViewApp {
             EditorEvent::Notify(msg) => {
                 this.notify_toast(msg.clone(), cx);
             }
+            EditorEvent::OutlineFocusChanged(_) => {}
         });
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);

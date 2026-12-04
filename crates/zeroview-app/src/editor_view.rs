@@ -302,6 +302,8 @@ pub enum EditorEvent {
     DocumentChanged,
     OpenExternalFile(PathBuf),
     Notify(String),
+    /// 编辑器视口或光标对应的大纲标题索引变更（`None` 表示位于首个标题之前或文档无大纲）。
+    OutlineFocusChanged(#[allow(dead_code)] Option<usize>), // Task 7 接入后移除
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -348,6 +350,59 @@ fn resolve_anchor_scroll_offset(
 ) -> f32 {
     let desired_scrolled = (target_unscrolled_y - vp_top - rel_y).clamp(0.0, max_scroll.max(0.0));
     -desired_scrolled
+}
+
+/// 查找跳转落点所在块的自动展开策略。
+#[allow(dead_code)] // Task 6 接入后移除
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockRevealTarget {
+    SourceBlock(usize),
+    TableSource { start_line: usize, end_line: usize },
+    None,
+}
+
+/// 根据行号在有序块列表中二分定位应切换为源码展示的块目标。
+#[allow(dead_code)] // Task 6 接入后移除
+fn resolve_block_reveal_target(blocks: &[MarkdownBlock], line: usize) -> BlockRevealTarget {
+    let ix = blocks.partition_point(|b| b.line_range.end <= line);
+    let Some(block) = blocks.get(ix).filter(|b| line >= b.line_range.start) else {
+        return BlockRevealTarget::None;
+    };
+    match &block.kind {
+        BlockKind::Frontmatter { .. } | BlockKind::HtmlBlock { .. } => {
+            BlockRevealTarget::SourceBlock(ix)
+        }
+        BlockKind::CodeBlock { lang, .. }
+            if lang
+                .as_deref()
+                .is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid")) =>
+        {
+            BlockRevealTarget::SourceBlock(ix)
+        }
+        BlockKind::Table { .. } => BlockRevealTarget::TableSource {
+            start_line: block.line_range.start,
+            end_line: block.line_range.end,
+        },
+        _ => BlockRevealTarget::None,
+    }
+}
+
+/// 结合视口顶部标题与光标所在标题计算 Scroll Spy 大纲焦点：
+/// 已滚到底部且光标落在更靠后标题时保留光标标题，否则跟随视口顶部标题。
+fn resolve_scroll_spy_outline_idx(
+    top_idx: Option<usize>,
+    cursor_idx: Option<usize>,
+    at_bottom: bool,
+) -> Option<usize> {
+    if at_bottom {
+        match (top_idx, cursor_idx) {
+            (Some(t), Some(c)) => Some(t.max(c)),
+            (None, c) => c,
+            (t, None) => t,
+        }
+    } else {
+        top_idx
+    }
 }
 
 fn table_row_line_index(block: &MarkdownBlock, cell: ActiveTableCell) -> usize {
@@ -971,6 +1026,12 @@ pub struct MarkdownEditor {
     cached_body_font: Font,
     cached_italic_body_font: Font,
     cached_mono_font: Font,
+    /// 当前视口（含文档末尾光标修正）对应的大纲标题索引。
+    pub viewport_active_outline_idx: Option<usize>,
+    /// 上次执行 Scroll Spy 判定时的垂直滚动偏移，用于防抖跳过静止帧。
+    last_scroll_spy_y: Cell<f32>,
+    /// 是否已登记下一帧的滚动偏移检查，防止滚轮惯性事件堆积调度。
+    scroll_spy_frame_pending: Cell<bool>,
     _sub: Subscription,
 }
 
@@ -995,6 +1056,7 @@ impl MarkdownEditor {
         let cached_italic_body_font =
             crate::fonts::italic_font(&cx.text_system(), &cached_body_font);
         let cached_mono_font = resolve_mono_font(&theme, &config);
+        let initial_outline = doc.active_outline();
         Self {
             doc,
             focus_handle: cx.focus_handle(),
@@ -1040,6 +1102,9 @@ impl MarkdownEditor {
             cached_body_font,
             cached_italic_body_font,
             cached_mono_font,
+            viewport_active_outline_idx: initial_outline,
+            last_scroll_spy_y: Cell::new(0.0),
+            scroll_spy_frame_pending: Cell::new(false),
             _sub: sub,
         }
     }
@@ -1129,6 +1194,10 @@ impl MarkdownEditor {
             self.scroll_handle
                 .set_offset(point(cur_off.x, px(-max_scroll)));
         }
+        self.viewport_active_outline_idx = self.doc.active_outline();
+        self.last_scroll_spy_y
+            .set((-f32::from(self.scroll_handle.offset().y)).max(0.0));
+        self.scroll_spy_frame_pending.set(false);
     }
 
     /// 根据重载结果复位临时编辑态并请求重绘。
@@ -1323,6 +1392,32 @@ impl MarkdownEditor {
         }
     }
 
+    /// 按当前光标位置同步视口大纲焦点及记录的滚动基线，避免光标移动后误被视口反推覆盖。
+    fn sync_viewport_outline_with_cursor(&mut self, cx: &mut Context<Self>) {
+        let next_idx = self.doc.active_outline();
+        if next_idx != self.viewport_active_outline_idx {
+            self.viewport_active_outline_idx = next_idx;
+            cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
+        }
+        self.last_scroll_spy_y
+            .set((-f32::from(self.scroll_handle.offset().y)).max(0.0));
+    }
+
+    /// 登记下一帧的滚动偏移检查，确保轻滚或惯性滚动末帧也能实时刷新 Scroll Spy。
+    fn schedule_scroll_spy_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_spy_frame_pending.get() {
+            return;
+        }
+        self.scroll_spy_frame_pending.set(true);
+        cx.on_next_frame(window, |this, _window, cx| {
+            this.scroll_spy_frame_pending.set(false);
+            let scrolled = (-f32::from(this.scroll_handle.offset().y)).max(0.0);
+            if (scrolled - this.last_scroll_spy_y.get()).abs() > 1.0 {
+                cx.notify();
+            }
+        });
+    }
+
     pub fn jump_to_byte(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
         self.active_table_cell = None;
         self.active_table_source = None;
@@ -1330,6 +1425,54 @@ impl MarkdownEditor {
         self.doc.set_cursor(byte_offset, false);
         let target_block = self.doc.active_block_index().unwrap_or(0);
         self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
+        self.sync_viewport_outline_with_cursor(cx);
+        cx.notify();
+    }
+
+    /// 查找跳转落入可折叠或可视化块（Frontmatter、HTML、Mermaid、表格）时自动切换至源码展开态。
+    #[allow(dead_code)] // Task 6 接入后移除
+    pub fn reveal_block_for_offset(&mut self, offset: usize) {
+        let clamped = self.doc.buffer.clamp_byte_to_char_boundary(offset);
+        let line = self.doc.buffer.byte_to_line(clamped);
+        self.active_table_cell = None;
+        self.active_table_source = None;
+        self.active_source_block = None;
+        match resolve_block_reveal_target(&self.doc.blocks, line) {
+            BlockRevealTarget::SourceBlock(block_ix) => {
+                self.active_source_block = Some(block_ix);
+            }
+            BlockRevealTarget::TableSource {
+                start_line,
+                end_line,
+            } => {
+                self.active_table_source = Some(ActiveTableSource {
+                    start_line,
+                    end_line,
+                    known_total_lines: self.doc.buffer.len_lines(),
+                });
+            }
+            BlockRevealTarget::None => {}
+        }
+    }
+
+    /// 跳转到指定缓冲区间：安全钳位至字符边界、提交 IME 组合、设置选区、展开宿主块并滚动入视口。
+    #[allow(dead_code)] // Task 6 接入后移除
+    pub fn jump_to_match_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.commit_active_composition(true, cx);
+        let s = self
+            .doc
+            .buffer
+            .clamp_byte_to_char_boundary(range.start.min(range.end));
+        let e = self
+            .doc
+            .buffer
+            .clamp_byte_to_char_boundary(range.start.max(range.end));
+        self.preferred_x = None;
+        self.doc.selection = zeroview_core::Selection::new(s, e);
+        self.doc.selection_reversed = false;
+        self.reveal_block_for_offset(s);
+        self.sync_viewport_outline_with_cursor(cx);
+        self.scroll_to_cursor();
         cx.notify();
     }
 
@@ -1795,6 +1938,7 @@ impl MarkdownEditor {
         self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
+        self.sync_viewport_outline_with_cursor(cx);
         if follow_cursor {
             self.scroll_to_cursor();
         }
@@ -2041,6 +2185,7 @@ impl MarkdownEditor {
             self.preferred_x = None;
         }
         self.doc.set_cursor(offset, extend);
+        self.sync_viewport_outline_with_cursor(cx);
         self.scroll_to_cursor();
         cx.notify();
     }
@@ -2857,6 +3002,14 @@ impl MarkdownEditor {
             }
             hits
         };
+        let active_find_range = self
+            .active_find_idx
+            .and_then(|i| self.find_matches.get(i))
+            .and_then(|m| {
+                let s = m.range.start.max(line_range.start);
+                let e = m.range.end.min(line_range.end);
+                (s < e).then_some(s..e)
+            });
         let italic_font = self.italic_for_font(&font, cx);
 
         LiveLineElement {
@@ -2881,8 +3034,10 @@ impl MarkdownEditor {
             caret_color: self.theme.colors.accent.gpui(),
             muted_color: self.theme.colors.text_muted.gpui(),
             find_highlight_bg: self.theme.colors.highlight_bg.gpui(),
+            active_find_highlight_bg: self.theme.colors.accent.gpui().opacity(0.36),
             code_syntax_highlights: code_hl,
             find_highlights,
+            active_find_range,
             placeholder,
             records: self.line_records.clone(),
             shape_cache: self.live_shape_cache.clone(),
@@ -6200,6 +6355,26 @@ impl Render for MarkdownEditor {
                 }
             }
         }
+        // Scroll Spy：滚动偏移变化超过 1px 时根据视口顶部 24px 处所在块推算大纲焦点
+        if (scrolled - self.last_scroll_spy_y.get()).abs() > 1.0 {
+            self.last_scroll_spy_y.set(scrolled);
+            let probe_y = scrolled + 24.0;
+            let top_block_ix = self.vlayout.borrow().block_window(probe_y, probe_y).0;
+            let top_idx = self.doc.blocks.get(top_block_ix).and_then(|block| {
+                zeroview_core::active_outline_index(&self.doc.outline, block.range.start)
+            });
+            let gpui_max = f32::from(self.scroll_handle.max_offset().height);
+            let model_max =
+                (self.vlayout.borrow().content_height() + f32::from(bottom_pad) - vp_h).max(0.0);
+            let effective_max = if gpui_max > 1.0 { gpui_max } else { model_max };
+            let at_bottom = effective_max > 1.0 && scrolled >= effective_max - 2.0;
+            let next_idx =
+                resolve_scroll_spy_outline_idx(top_idx, self.doc.active_outline(), at_bottom);
+            if next_idx != self.viewport_active_outline_idx {
+                self.viewport_active_outline_idx = next_idx;
+                cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
+            }
+        }
         let cover = self.vscroll_cover.get();
         let base_overscan = (vp_h * 0.75).max(360.0);
         let overscan_top = base_overscan + cover.0;
@@ -6512,6 +6687,9 @@ impl Render for MarkdownEditor {
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .track_scroll(&self.scroll_handle)
+                    .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                        this.schedule_scroll_spy_check(window, cx);
+                    }))
                     .px(px(48.0))
                     .flex()
                     .flex_col()
@@ -6589,14 +6767,33 @@ fn visual_row_entry_for_line_move(
     }
 }
 
-/// 将代码块单行的语法高亮区间与可选 IME 组合区间（均为展示坐标 `0..text_len`）
-/// 归一化为不重叠、无缝覆盖 `0..text_len` 的 `(区间, 颜色, 是否施加 IME 下划线)` 列表。
+/// 代码块单行在叠加查找命中后的背景层级类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodeFindHighlight {
+    None,
+    Match,
+    Active,
+}
+
+/// 代码块单行经语法高亮、查找命中与 IME 组合切分后的归一化渲染片段。
+#[derive(Clone, Debug, PartialEq)]
+struct CodeLineRun {
+    range: Range<usize>,
+    color: Hsla,
+    find_kind: CodeFindHighlight,
+    is_marked: bool,
+}
+
+/// 将代码块单行的语法高亮区间、查找命中区间与可选 IME 组合区间（均为展示坐标 `0..text_len`）
+/// 归一化为不重叠、无缝覆盖 `0..text_len` 的 `CodeLineRun` 列表。
 fn split_code_line_highlight_runs(
     text_len: usize,
     highlights: &[(Range<usize>, Hsla)],
     base_color: Hsla,
+    find_disp_ranges: &[Range<usize>],
+    active_find_disp: Option<Range<usize>>,
     marked_display_range: Option<Range<usize>>,
-) -> Vec<(Range<usize>, Hsla, bool)> {
+) -> Vec<CodeLineRun> {
     if text_len == 0 {
         return Vec::new();
     }
@@ -6617,37 +6814,275 @@ fn split_code_line_highlight_runs(
         colored.push((cursor..text_len, base_color));
     }
 
-    let Some(mr) = marked_display_range.and_then(|r| {
+    let active_r = active_find_disp.and_then(|r| {
         let s = r.start.min(text_len);
         let e = r.end.min(text_len);
         (s < e).then_some(s..e)
-    }) else {
-        return colored.into_iter().map(|(r, c)| (r, c, false)).collect();
-    };
+    });
+    let marked_r = marked_display_range.and_then(|r| {
+        let s = r.start.min(text_len);
+        let e = r.end.min(text_len);
+        (s < e).then_some(s..e)
+    });
+    let has_find_overlay = find_disp_ranges
+        .iter()
+        .any(|r| r.start.min(text_len) < r.end.min(text_len));
 
-    let mut out = Vec::with_capacity(colored.len() + 2);
+    if !has_find_overlay && active_r.is_none() && marked_r.is_none() {
+        return colored
+            .into_iter()
+            .map(|(range, color)| CodeLineRun {
+                range,
+                color,
+                find_kind: CodeFindHighlight::None,
+                is_marked: false,
+            })
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(colored.len() + 4);
     for (seg, color) in colored {
-        let mut cuts: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut cuts: SmallVec<[usize; 8]> = SmallVec::new();
         cuts.push(seg.start);
         cuts.push(seg.end);
-        if mr.start > seg.start && mr.start < seg.end {
-            cuts.push(mr.start);
+        for fr in find_disp_ranges {
+            let fs = fr.start.min(text_len);
+            let fe = fr.end.min(text_len);
+            if fs < fe {
+                if fs > seg.start && fs < seg.end {
+                    cuts.push(fs);
+                }
+                if fe > seg.start && fe < seg.end {
+                    cuts.push(fe);
+                }
+            }
         }
-        if mr.end > seg.start && mr.end < seg.end {
-            cuts.push(mr.end);
+        if let Some(ar) = &active_r {
+            if ar.start > seg.start && ar.start < seg.end {
+                cuts.push(ar.start);
+            }
+            if ar.end > seg.start && ar.end < seg.end {
+                cuts.push(ar.end);
+            }
+        }
+        if let Some(mr) = &marked_r {
+            if mr.start > seg.start && mr.start < seg.end {
+                cuts.push(mr.start);
+            }
+            if mr.end > seg.start && mr.end < seg.end {
+                cuts.push(mr.end);
+            }
         }
         cuts.sort_unstable();
         cuts.dedup();
         for win in cuts.windows(2) {
             let s = win[0];
             let e = win[1];
-            if s < e {
-                let is_marked = s >= mr.start && e <= mr.end;
-                out.push((s..e, color, is_marked));
+            if s >= e {
+                continue;
             }
+            // 优先级：当前激活命中 > 普通命中 > 无查找高亮
+            let find_kind = if active_r
+                .as_ref()
+                .is_some_and(|ar| s >= ar.start && e <= ar.end)
+            {
+                CodeFindHighlight::Active
+            } else if find_disp_ranges.iter().any(|fr| {
+                let fs = fr.start.min(text_len);
+                let fe = fr.end.min(text_len);
+                fs < fe && s >= fs && e <= fe
+            }) {
+                CodeFindHighlight::Match
+            } else {
+                CodeFindHighlight::None
+            };
+            let is_marked = marked_r
+                .as_ref()
+                .is_some_and(|mr| s >= mr.start && e <= mr.end);
+            out.push(CodeLineRun {
+                range: s..e,
+                color,
+                find_kind,
+                is_marked,
+            });
         }
     }
     out
+}
+
+/// 将全局缓冲字节区间按当前行的投影映射转换为行内展示字节区间。
+fn map_buf_range_to_display(projected: &ProjectedLine, r: &Range<usize>) -> Option<Range<usize>> {
+    if r.start < projected.buffer_range.end && r.end > projected.buffer_range.start {
+        let b_start = r.start.max(projected.buffer_range.start);
+        let b_end = r.end.min(projected.buffer_range.end);
+        let d_start = projected.buffer_to_display(b_start);
+        let d_end = projected.buffer_to_display(b_end);
+        (d_start < d_end).then_some(d_start..d_end)
+    } else {
+        None
+    }
+}
+
+/// 普通行 `TextRun` 构建所需的字体与四层配色参数。
+struct LiveLineRunStyle<'a> {
+    font: &'a Font,
+    italic_font: &'a Font,
+    mono_font: &'a Font,
+    base_color: Hsla,
+    marker_color: Hsla,
+    link_color: Hsla,
+    inline_code_bg: Hsla,
+    highlight_bg: Hsla,
+    caret_color: Hsla,
+    find_highlight_bg: Hsla,
+    active_find_highlight_bg: Hsla,
+}
+
+/// 将实时预览投影行按查找命中、当前激活查找与 IME 组合区间精确切分为 `TextRun`。
+fn build_projected_line_runs(
+    projected: &ProjectedLine,
+    find_highlights: &[Range<usize>],
+    active_find_range: Option<&Range<usize>>,
+    marked_range: Option<&Range<usize>>,
+    style: &LiveLineRunStyle<'_>,
+) -> Vec<TextRun> {
+    let text_len = projected.display_text.len();
+    if text_len == 0 {
+        return Vec::new();
+    }
+    let line_buf = &projected.buffer_range;
+    let marked_on_line = marked_range
+        .filter(|mr| !mr.is_empty() && mr.start < line_buf.end && mr.end > line_buf.start);
+
+    // 无任何查找命中且当前行无 IME 组合区间时直接复用原生切片，零堆分配。
+    let split_runs_owned: Vec<zeroview_core::StyledRun>;
+    let split_runs: &[zeroview_core::StyledRun] =
+        if find_highlights.is_empty() && active_find_range.is_none() && marked_on_line.is_none() {
+            &projected.runs
+        } else {
+            let mut overlays: SmallVec<[Range<usize>; 8]> =
+                SmallVec::with_capacity(find_highlights.len() + 2);
+            overlays.extend(find_highlights.iter().cloned());
+            if let Some(ar) = active_find_range {
+                overlays.push(ar.clone());
+            }
+            if let Some(mr) = marked_on_line {
+                overlays.push(mr.clone());
+            }
+            split_runs_owned = zeroview_core::split_styled_runs(&projected.runs, &overlays);
+            &split_runs_owned
+        };
+
+    let mut runs = Vec::with_capacity(split_runs.len().max(1));
+    for prun in split_runs {
+        let len = prun.display_range.len();
+        if len == 0 {
+            continue;
+        }
+        let st: &InlineStyle = &prun.style;
+        let mut font = if st.code {
+            style.mono_font.clone()
+        } else if st.math {
+            let mut mf = math_serif_font();
+            mf.style = FontStyle::Italic;
+            mf
+        } else {
+            style.font.clone()
+        };
+        if st.bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if st.italic && !st.code && !st.math {
+            font = style.italic_font.clone();
+            if st.bold {
+                font.weight = FontWeight::BOLD;
+            }
+        } else if st.italic {
+            font.style = FontStyle::Italic;
+        }
+        let color = if st.is_marker {
+            style.marker_color
+        } else if st.link_url.is_some() {
+            style.link_color
+        } else {
+            style.base_color
+        };
+        let non_empty_buf = !prun.buffer_range.is_empty();
+        // 已按所有叠加区间边界切分，子 Run 均按严格包含判定各层高亮，优先级：
+        // 当前激活查找 > 普通查找 > 行内高亮 > 行内代码
+        let is_active_find = non_empty_buf
+            && active_find_range.is_some_and(|ar| {
+                prun.buffer_range.start >= ar.start && prun.buffer_range.end <= ar.end
+            });
+        let has_find = non_empty_buf
+            && find_highlights.iter().any(|fr| {
+                prun.buffer_range.start >= fr.start && prun.buffer_range.end <= fr.end
+            });
+        let bg = if is_active_find {
+            Some(style.active_find_highlight_bg)
+        } else if has_find {
+            Some(style.find_highlight_bg)
+        } else if st.highlight {
+            Some(style.highlight_bg)
+        } else if st.code {
+            Some(style.inline_code_bg)
+        } else {
+            None
+        };
+        let is_marked = non_empty_buf
+            && marked_on_line.is_some_and(|mr| {
+                prun.buffer_range.start >= mr.start && prun.buffer_range.end <= mr.end
+            });
+        let underline = if is_marked {
+            Some(UnderlineStyle {
+                thickness: px(1.5),
+                color: Some(style.caret_color),
+                wavy: false,
+            })
+        } else if st.link_url.is_some() {
+            Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(style.link_color),
+                wavy: false,
+            })
+        } else if st.underline {
+            Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(color),
+                wavy: false,
+            })
+        } else {
+            None
+        };
+        let strikethrough = if st.strikethrough {
+            Some(StrikethroughStyle {
+                thickness: px(1.2),
+                color: None,
+            })
+        } else {
+            None
+        };
+        runs.push(TextRun {
+            len,
+            font,
+            color,
+            background_color: bg,
+            underline,
+            strikethrough,
+        });
+    }
+
+    if runs.is_empty() {
+        runs.push(TextRun {
+            len: text_len,
+            font: style.font.clone(),
+            color: style.base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
 }
 
 fn runs_signature(runs: &[TextRun]) -> u64 {
@@ -6713,8 +7148,10 @@ struct LiveLineElement {
     caret_color: Hsla,
     muted_color: Hsla,
     find_highlight_bg: Hsla,
+    active_find_highlight_bg: Hsla,
     code_syntax_highlights: Option<Vec<(Range<usize>, Hsla)>>,
     find_highlights: Vec<Range<usize>>,
+    active_find_range: Option<Range<usize>>,
     placeholder: Option<SharedString>,
     records: Rc<RefCell<Vec<LineLayoutRecord>>>,
     shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
@@ -6744,33 +7181,41 @@ impl LiveLineElement {
             return Vec::new();
         }
         if let Some(hl) = &self.code_syntax_highlights {
-            let marked_disp = self.marked_range.as_ref().and_then(|mr| {
-                if mr.start < self.projected.buffer_range.end
-                    && mr.end > self.projected.buffer_range.start
-                {
-                    let b_start = mr.start.max(self.projected.buffer_range.start);
-                    let b_end = mr.end.min(self.projected.buffer_range.end);
-                    let d_start = self.projected.buffer_to_display(b_start);
-                    let d_end = self.projected.buffer_to_display(b_end);
-                    (d_start < d_end).then_some(d_start..d_end)
-                } else {
-                    None
+            let marked_disp = self
+                .marked_range
+                .as_ref()
+                .and_then(|mr| map_buf_range_to_display(&self.projected, mr));
+            let active_find_disp = self
+                .active_find_range
+                .as_ref()
+                .and_then(|ar| map_buf_range_to_display(&self.projected, ar));
+            let mut find_disp: SmallVec<[Range<usize>; 8]> = SmallVec::new();
+            for fr in &self.find_highlights {
+                if let Some(dr) = map_buf_range_to_display(&self.projected, fr) {
+                    find_disp.push(dr);
                 }
-            });
+            }
             let segments = split_code_line_highlight_runs(
                 text.len(),
                 hl,
                 self.base_color,
+                &find_disp,
+                active_find_disp,
                 marked_disp,
             );
             let mut runs = Vec::with_capacity(segments.len());
-            for (seg, color, is_marked) in segments {
+            for seg in segments {
+                let bg = match seg.find_kind {
+                    CodeFindHighlight::Active => Some(self.active_find_highlight_bg),
+                    CodeFindHighlight::Match => Some(self.find_highlight_bg),
+                    CodeFindHighlight::None => None,
+                };
                 runs.push(TextRun {
-                    len: seg.len(),
+                    len: seg.range.len(),
                     font: self.mono_font.clone(),
-                    color,
-                    background_color: None,
-                    underline: is_marked.then(|| UnderlineStyle {
+                    color: seg.color,
+                    background_color: bg,
+                    underline: seg.is_marked.then(|| UnderlineStyle {
                         thickness: px(1.5),
                         color: Some(self.caret_color),
                         wavy: false,
@@ -6781,110 +7226,26 @@ impl LiveLineElement {
             return runs;
         }
 
-        let overlay: Vec<Range<usize>> = self.marked_range.iter().cloned().collect();
-        let split_runs = zeroview_core::split_styled_runs(&self.projected.runs, &overlay);
-        let mut runs = Vec::with_capacity(split_runs.len().max(1));
-        for prun in &split_runs {
-            let len = prun.display_range.len();
-            if len == 0 {
-                continue;
-            }
-            let st: &InlineStyle = &prun.style;
-            let mut font = if st.code {
-                self.mono_font.clone()
-            } else if st.math {
-                let mut mf = math_serif_font();
-                mf.style = FontStyle::Italic;
-                mf
-            } else {
-                self.font.clone()
-            };
-            if st.bold {
-                font.weight = FontWeight::BOLD;
-            }
-            if st.italic && !st.code && !st.math {
-                font = self.italic_font.clone();
-                if st.bold {
-                    font.weight = FontWeight::BOLD;
-                }
-            } else if st.italic {
-                font.style = FontStyle::Italic;
-            }
-            let color = if st.is_marker {
-                self.marker_color
-            } else if st.link_url.is_some() {
-                self.link_color
-            } else {
-                self.base_color
-            };
-            let has_find = self
-                .find_highlights
-                .iter()
-                .any(|fr| prun.buffer_range.start < fr.end && prun.buffer_range.end > fr.start);
-            let bg = if has_find {
-                Some(self.find_highlight_bg)
-            } else if st.highlight {
-                Some(self.highlight_bg)
-            } else if st.code {
-                Some(self.inline_code_bg)
-            } else {
-                None
-            };
-            let is_marked = self.marked_range.as_ref().is_some_and(|mr| {
-                prun.buffer_range.start >= mr.start
-                    && prun.buffer_range.end <= mr.end
-                    && !prun.buffer_range.is_empty()
-            });
-            let underline = if is_marked {
-                Some(UnderlineStyle {
-                    thickness: px(1.5),
-                    color: Some(self.caret_color),
-                    wavy: false,
-                })
-            } else if st.link_url.is_some() {
-                Some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(self.link_color),
-                    wavy: false,
-                })
-            } else if st.underline {
-                Some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(color),
-                    wavy: false,
-                })
-            } else {
-                None
-            };
-            let strikethrough = if st.strikethrough {
-                Some(StrikethroughStyle {
-                    thickness: px(1.2),
-                    color: None,
-                })
-            } else {
-                None
-            };
-            runs.push(TextRun {
-                len,
-                font,
-                color,
-                background_color: bg,
-                underline,
-                strikethrough,
-            });
-        }
-
-        if runs.is_empty() {
-            runs.push(TextRun {
-                len: text.len(),
-                font: self.font.clone(),
-                color: self.base_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-        runs
+        let style = LiveLineRunStyle {
+            font: &self.font,
+            italic_font: &self.italic_font,
+            mono_font: &self.mono_font,
+            base_color: self.base_color,
+            marker_color: self.marker_color,
+            link_color: self.link_color,
+            inline_code_bg: self.inline_code_bg,
+            highlight_bg: self.highlight_bg,
+            caret_color: self.caret_color,
+            find_highlight_bg: self.find_highlight_bg,
+            active_find_highlight_bg: self.active_find_highlight_bg,
+        };
+        build_projected_line_runs(
+            &self.projected,
+            &self.find_highlights,
+            self.active_find_range.as_ref(),
+            self.marked_range.as_ref(),
+            &style,
+        )
     }
 }
 
@@ -7510,7 +7871,7 @@ mod tests {
 
     #[test]
     fn code_line_highlight_runs_split_only_underlines_ime_marked_substring() {
-        use super::split_code_line_highlight_runs;
+        use super::{CodeFindHighlight, CodeLineRun, split_code_line_highlight_runs};
         use gpui::rgba;
 
         let base = rgba(0x24292FFF).into();
@@ -7518,45 +7879,56 @@ mod tests {
         let ident = rgba(0x0550AEFF).into();
         // 模拟代码行 `let foo中文bar = 1;`（长度 18）：`let` 0..3，`foo中文bar` 4..14
         let highlights = vec![(0..3, kw), (4..14, ident)];
+        let run = |range, color, is_marked| CodeLineRun {
+            range,
+            color,
+            find_kind: CodeFindHighlight::None,
+            is_marked,
+        };
 
         // 组合区间仅覆盖 `中文`（6..12），跨入高亮标识符内部
-        let runs = split_code_line_highlight_runs(18, &highlights, base, Some(6..12));
+        let runs = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(6..12));
         assert_eq!(
             runs,
             vec![
-                (0..3, kw, false),
-                (3..4, base, false),
-                (4..6, ident, false),
-                (6..12, ident, true),
-                (12..14, ident, false),
-                (14..18, base, false),
+                run(0..3, kw, false),
+                run(3..4, base, false),
+                run(4..6, ident, false),
+                run(6..12, ident, true),
+                run(12..14, ident, false),
+                run(14..18, base, false),
             ]
         );
 
         // 组合区间横跨普通间隔与高亮段（2..8）时分别切分且均仅命中组合区
-        let cross = split_code_line_highlight_runs(18, &highlights, base, Some(2..8));
+        let cross = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(2..8));
         assert_eq!(
             cross,
             vec![
-                (0..2, kw, false),
-                (2..3, kw, true),
-                (3..4, base, true),
-                (4..8, ident, true),
-                (8..14, ident, false),
-                (14..18, base, false),
+                run(0..2, kw, false),
+                run(2..3, kw, true),
+                run(3..4, base, true),
+                run(4..8, ident, true),
+                run(8..14, ident, false),
+                run(14..18, base, false),
             ]
         );
 
         // 无语法高亮且存在组合区间时，仅组合区间带下划线，绝不整行下划线
-        let plain = split_code_line_highlight_runs(10, &[], base, Some(3..7));
+        let plain = split_code_line_highlight_runs(10, &[], base, &[], None, Some(3..7));
         assert_eq!(
             plain,
-            vec![(0..3, base, false), (3..7, base, true), (7..10, base, false)]
+            vec![
+                run(0..3, base, false),
+                run(3..7, base, true),
+                run(7..10, base, false),
+            ]
         );
 
         // 空组合区间或 None 不触发下划线
-        let none_runs = split_code_line_highlight_runs(10, &[(0..4, kw)], base, Some(5..5));
-        assert_eq!(none_runs, vec![(0..4, kw, false), (4..10, base, false)]);
+        let none_runs =
+            split_code_line_highlight_runs(10, &[(0..4, kw)], base, &[], None, Some(5..5));
+        assert_eq!(none_runs, vec![run(0..4, kw, false), run(4..10, base, false)]);
     }
 
     #[test]
@@ -7596,5 +7968,195 @@ mod tests {
         // 首行继续向上停在首视觉行；末行继续向下停在末视觉行，避免原地反转跳转
         assert_eq!(visual_row_entry_for_line_move(0, 0, -1, 4), 0);
         assert_eq!(visual_row_entry_for_line_move(5, 5, 1, 4), 3);
+    }
+
+    #[test]
+    fn code_line_runs_layer_syntax_find_active_find_and_ime_underline() {
+        use super::{CodeFindHighlight, split_code_line_highlight_runs};
+
+        let base = gpui::hsla(0.0, 0.0, 0.9, 1.0);
+        let kw = gpui::hsla(0.6, 0.8, 0.6, 1.0);
+        // "let foo_bar = 1;" (16 bytes): "let" (0..3) 为关键字
+        // 普通查找命中 4..7 ("foo")，当前激活查找命中 8..11 ("bar")，IME 组合 6..9 ("o_b")
+        let runs = split_code_line_highlight_runs(
+            16,
+            &[(0..3, kw)],
+            base,
+            &[4..7, 8..11],
+            Some(8..11),
+            Some(6..9),
+        );
+        assert_eq!(runs.iter().map(|r| r.range.len()).sum::<usize>(), 16);
+        assert!(runs.iter().any(|r| {
+            r.range == (4..6) && r.find_kind == CodeFindHighlight::Match && !r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (6..7) && r.find_kind == CodeFindHighlight::Match && r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (8..9) && r.find_kind == CodeFindHighlight::Active && r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (9..11) && r.find_kind == CodeFindHighlight::Active && !r.is_marked
+        }));
+    }
+
+    #[test]
+    fn scroll_spy_keeps_bottom_heading_when_cursor_is_further_at_doc_bottom() {
+        use super::resolve_scroll_spy_outline_idx;
+
+        // 顶部块在第 1 个标题（idx=0），但已滚到底部且光标在第 2 个标题（idx=1）时保留 idx=1
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(0), Some(1), true),
+            Some(1)
+        );
+        // 未滚到底部时纯滚轮浏览优先跟随视口顶部标题
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(0), Some(1), false),
+            Some(0)
+        );
+        // 已滚到底部且视口顶部标题本身更靠后时，不被上方旧光标拉回
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(2), Some(0), true),
+            Some(2)
+        );
+        // 未滚到底部且视口滚到首个标题之前时返回 None
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(None, Some(1), false),
+            None
+        );
+    }
+
+    #[test]
+    fn normal_line_runs_layer_active_find_over_find_highlight_and_inline_code() {
+        use super::{LiveLineRunStyle, build_projected_line_runs};
+        use zeroview_core::{ProjectedLine, Selection};
+
+        // 构造包含普通文本、行内高亮 `==mark==`、行内代码 `` `code` `` 的行，光标在 0 保持折叠
+        let line = "ab ==mark== `code` xy";
+        let sel = Selection::collapsed(0);
+        let projected = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
+        // 展示文本为 "ab mark code xy"（去掉了 `==` 与 `` ` ``）
+        // "ab " -> 0..3; "mark" -> 5..9; " " -> 11..12; "code" -> 13..17; " xy" -> 18..21
+        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
+        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
+        let hl_bg = gpui::hsla(0.2, 0.7, 0.7, 0.2);
+        let code_bg = gpui::hsla(0.0, 0.0, 0.2, 1.0);
+        let style_font = gpui::font("Inter");
+        let style_mono = gpui::font("Menlo");
+        let style = LiveLineRunStyle {
+            font: &style_font,
+            italic_font: &style_font,
+            mono_font: &style_mono,
+            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
+            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            inline_code_bg: code_bg,
+            highlight_bg: hl_bg,
+            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
+            find_highlight_bg: find_bg,
+            active_find_highlight_bg: active_bg,
+        };
+
+        // 普通命中覆盖 "ma" (5..7)，激活命中覆盖 "od" (14..16)，IME 组合覆盖 "ar" (6..8)
+        let runs = build_projected_line_runs(
+            &projected,
+            &[5..7, 14..16],
+            Some(&(14..16)),
+            Some(&(6..8)),
+            &style,
+        );
+        let total_len: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, projected.display_text.len());
+
+        // 查找每段展示偏移对应的背景与下划线：
+        // "m" (disp 3..4): 普通命中 > 行内高亮
+        // "a" (disp 4..5): 普通命中 + IME 下划线
+        // "r" (disp 5..6): 行内高亮 + IME 下划线
+        // "k" (disp 6..7): 行内高亮
+        // "c" (disp 8..9): 行内代码
+        // "od" (disp 9..11): 激活命中 > 行内代码
+        // "e" (disp 11..12): 行内代码
+        let find_at = |pos: usize| -> &gpui::TextRun {
+            let mut off = 0usize;
+            for r in &runs {
+                if pos >= off && pos < off + r.len {
+                    return r;
+                }
+                off += r.len;
+            }
+            panic!("missing run at {pos}");
+        };
+        assert_eq!(find_at(3).background_color, Some(find_bg));
+        assert!(find_at(3).underline.is_none());
+        assert_eq!(find_at(4).background_color, Some(find_bg));
+        assert!(find_at(4).underline.is_some());
+        assert_eq!(find_at(5).background_color, Some(hl_bg));
+        assert!(find_at(5).underline.is_some());
+        assert_eq!(find_at(6).background_color, Some(hl_bg));
+        assert!(find_at(6).underline.is_none());
+        assert_eq!(find_at(8).background_color, Some(code_bg));
+        assert_eq!(find_at(9).background_color, Some(active_bg));
+        assert_eq!(find_at(11).background_color, Some(code_bg));
+    }
+
+    #[test]
+    fn reveal_block_target_expands_frontmatter_html_mermaid_and_table() {
+        use super::{BlockRevealTarget, resolve_block_reveal_target};
+        use zeroview_core::Document;
+
+        let md = concat!(
+            "---\n",
+            "title: demo\n",
+            "---\n",
+            "normal paragraph\n",
+            "\n",
+            "<div>\n",
+            "hello html\n",
+            "</div>\n",
+            "\n",
+            "```mermaid\n",
+            "graph TD;\n",
+            "  A-->B;\n",
+            "```\n",
+            "\n",
+            "```rust\n",
+            "let x = 1;\n",
+            "```\n",
+            "\n",
+            "| A | B |\n",
+            "| - | - |\n",
+            "| 1 | 2 |\n",
+        );
+        let doc = Document::new(1, md, None);
+        let line_of = |needle: &str| {
+            let off = md.find(needle).expect("needle exists");
+            doc.buffer.byte_to_line(off)
+        };
+
+        assert!(matches!(
+            resolve_block_reveal_target(&doc.blocks, line_of("title: demo")),
+            BlockRevealTarget::SourceBlock(0)
+        ));
+        assert_eq!(
+            resolve_block_reveal_target(&doc.blocks, line_of("normal paragraph")),
+            BlockRevealTarget::None
+        );
+        assert!(matches!(
+            resolve_block_reveal_target(&doc.blocks, line_of("hello html")),
+            BlockRevealTarget::SourceBlock(_)
+        ));
+        assert!(matches!(
+            resolve_block_reveal_target(&doc.blocks, line_of("A-->B")),
+            BlockRevealTarget::SourceBlock(_)
+        ));
+        assert_eq!(
+            resolve_block_reveal_target(&doc.blocks, line_of("let x = 1;")),
+            BlockRevealTarget::None
+        );
+        assert!(matches!(
+            resolve_block_reveal_target(&doc.blocks, line_of("| 1 | 2 |")),
+            BlockRevealTarget::TableSource { .. }
+        ));
     }
 }
