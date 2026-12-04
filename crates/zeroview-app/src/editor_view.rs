@@ -2553,14 +2553,22 @@ impl MarkdownEditor {
         let was_composing = self.commit_active_composition(false, cx);
         let rev_before = self.doc.edit_revision;
 
-        // 1. 检查 GPUI 剪贴板：若存在图片且纯文本为空，沿用既有异步 PNG 落盘并插入图片流程
+        // 1. 提取纯文本（优先 GPUI 剪贴板，缺失时回退共享系统剪贴板）
+        // 在 Linux X11 / Windows 下 GPUI 仅返回单一剪贴板条目（X11 甚至图片优先于文本），
+        // 先探测系统纯文本再决定是否走纯图片落盘，避免图文混合粘贴被图片分支误截胡。
         let gpui_item = cx.read_from_clipboard();
         let gpui_plain = gpui_item
             .as_ref()
             .and_then(|item| item.text())
             .filter(|s| !s.is_empty());
+        let plain = gpui_plain.or_else(|| {
+            with_system_clipboard(arboard::Clipboard::get_text)
+                .and_then(Result::ok)
+                .filter(|s| !s.is_empty())
+        });
 
-        if gpui_plain.is_none()
+        // 2. 纯文本为空且 GPUI 剪贴板包含图片时，沿用既有异步 PNG 落盘并插入图片流程
+        if plain.is_none()
             && let Some(item) = gpui_item.as_ref()
         {
             for entry in item.entries() {
@@ -2586,7 +2594,7 @@ impl MarkdownEditor {
                                 let rev = this.doc.edit_revision;
                                 this.doc.insert_text(&md_ref);
                                 if this.doc.edit_revision != rev {
-                                    cx.emit(EditorEvent::Notify(format!("Image saved: {md_ref}")));
+                                    cx.emit(EditorEvent::Notify(format!("图片已保存：{md_ref}")));
                                     this.emit_changed(cx);
                                 }
                             });
@@ -2597,13 +2605,6 @@ impl MarkdownEditor {
                 }
             }
         }
-
-        // 2. 提取纯文本（优先 GPUI 剪贴板，缺失时回退共享系统剪贴板）
-        let plain = gpui_plain.or_else(|| {
-            with_system_clipboard(|cb| cb.get_text().ok())
-                .flatten()
-                .filter(|s| !s.is_empty())
-        });
 
         let in_code_block = self.is_cursor_in_code_block();
 
@@ -2622,8 +2623,8 @@ impl MarkdownEditor {
         let html = if in_code_block {
             None
         } else {
-            with_system_clipboard(|cb| cb.get().html().ok())
-                .flatten()
+            with_system_clipboard(|cb| cb.get().html())
+                .and_then(Result::ok)
                 .filter(|s| !s.is_empty())
         };
 
@@ -2639,7 +2640,9 @@ impl MarkdownEditor {
         }
 
         // 5. 纯截图兜底：通过共享系统剪贴板读取原生 RGBA 图片，后台编码写盘
-        if let Some(img_data) = with_system_clipboard(|cb| cb.get_image().ok()).flatten() {
+        if let Some(img_data) =
+            with_system_clipboard(arboard::Clipboard::get_image).and_then(Result::ok)
+        {
             if was_composing {
                 self.emit_changed(cx);
             }
@@ -2660,7 +2663,7 @@ impl MarkdownEditor {
                         let rev = this.doc.edit_revision;
                         this.doc.insert_text(&md_ref);
                         if this.doc.edit_revision != rev {
-                            cx.emit(EditorEvent::Notify(format!("Screenshot saved: {md_ref}")));
+                            cx.emit(EditorEvent::Notify(format!("截图已保存：{md_ref}")));
                             this.emit_changed(cx);
                         }
                     });
@@ -2688,8 +2691,8 @@ impl MarkdownEditor {
             .and_then(|item| item.text())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                with_system_clipboard(|cb| cb.get_text().ok())
-                    .flatten()
+                with_system_clipboard(arboard::Clipboard::get_text)
+                    .and_then(Result::ok)
                     .filter(|s| !s.is_empty())
             });
 
@@ -6939,15 +6942,43 @@ fn should_trigger_smart_type(
 /// 按需懒初始化并长期保活，避免频繁开关剪贴板会话，同时在 Linux X11/Wayland 下维持富文本剪贴板所有权。
 static SHARED_CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
 
-/// 通过共享 `arboard::Clipboard` 执行剪贴板操作；锁中毒时安全恢复，初始化失败时返回 `None` 平滑降级。
-fn with_system_clipboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
+/// 判断系统剪贴板错误是否属于连接/句柄级故障（需要丢弃并重建句柄）。
+///
+/// 对 `ContentNotAvailable` / `ConversionFailure` / `ClipboardOccupied` 保留现有句柄，
+/// 避免破坏 Linux X11 下已持有的剪贴板所有权。
+fn should_reset_clipboard_on_error(err: &arboard::Error) -> bool {
+    matches!(
+        err,
+        arboard::Error::ClipboardNotSupported | arboard::Error::Unknown { .. }
+    )
+}
+
+/// 通过共享 `arboard::Clipboard` 执行剪贴板操作；锁中毒恢复或遇到连接级错误时主动重置句柄，初始化失败返回 `None` 平滑降级。
+fn with_system_clipboard<R>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
+) -> Option<Result<R, arboard::Error>> {
     let mutex = SHARED_CLIPBOARD.get_or_init(|| Mutex::new(None));
-    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut recovered = poisoned.into_inner();
+            *recovered = None;
+            recovered
+        }
+    };
     if guard.is_none() {
         *guard = arboard::Clipboard::new().ok();
     }
-    let cb = guard.as_mut()?;
-    Some(f(cb))
+    let res = {
+        let cb = guard.as_mut()?;
+        f(cb)
+    };
+    if let Err(ref err) = res
+        && should_reset_clipboard_on_error(err)
+    {
+        *guard = None;
+    }
+    Some(res)
 }
 
 /// 根据光标是否位于代码块内以及剪贴板纯文本/HTML 内容，决策智能粘贴应插入的最终文本。
@@ -6972,7 +7003,11 @@ fn resolve_smart_paste_text(
     plain.map(ToOwned::to_owned)
 }
 
-/// 判断文档当前光标或非空选区起点所在块是否为代码块。
+/// 判断文档当前光标或非空选区两端是否落入代码块内。
+///
+/// - 折叠选区检查 `selection.head` 所在行；
+/// - 非空选区先钳位至字符边界，同时检查选区起点 `range.start` 与最后一个被选中字节 `range.end.saturating_sub(1).max(range.start)`
+///   所在行，确保正反向跨区拖选对称且不误伤代码块前一行末尾换行边界。
 fn is_selection_in_code_block(doc: &Document) -> bool {
     let line_is_code_block = |line: usize| -> bool {
         let ix = doc.blocks.partition_point(|b| b.line_range.end <= line);
@@ -6982,17 +7017,23 @@ fn is_selection_in_code_block(doc: &Document) -> bool {
         )
     };
 
-    if matches!(
-        doc.active_block_index().and_then(|ix| doc.blocks.get(ix)),
-        Some(b) if matches!(b.kind, BlockKind::CodeBlock { .. })
-    ) {
-        return true;
+    if doc.selection.is_collapsed() {
+        let line = doc.buffer.byte_to_line(doc.selection.head);
+        return line_is_code_block(line);
     }
-    if !doc.selection.is_collapsed() {
-        let start_line = doc.buffer.byte_to_line(doc.selection.range().start);
-        return line_is_code_block(start_line);
+
+    let range = doc
+        .buffer
+        .clamp_range_to_char_boundary(doc.selection.range());
+    if range.is_empty() {
+        let line = doc.buffer.byte_to_line(range.start);
+        return line_is_code_block(line);
     }
-    false
+    let start_line = doc.buffer.byte_to_line(range.start);
+    let end_line = doc
+        .buffer
+        .byte_to_line(range.end.saturating_sub(1).max(range.start));
+    line_is_code_block(start_line) || line_is_code_block(end_line)
 }
 
 /// 根据滚动视口高度与正文字号行高计算翻页导航跨越的行数（下限 10 行）。
@@ -8779,6 +8820,7 @@ mod tests {
 
         let text = "顶部段落\n```rust\nlet x = 1;\n```\n底部段落";
         let mut doc = Document::new(1, text, None);
+        let fence_start = text.find("```rust").unwrap();
         let code_pos = text.find("let x").unwrap();
         let tail_pos = text.find("底部").unwrap();
 
@@ -8790,7 +8832,7 @@ mod tests {
         doc.set_cursor(code_pos, false);
         assert!(is_selection_in_code_block(&doc));
 
-        // 选区从代码块起点拖到正文（head 在正文，range.start 在代码块）-> true
+        // 选区从代码块起点正向拖到正文（head 在正文，range.start 在代码块）-> true
         doc.selection = Selection {
             anchor: code_pos,
             head: tail_pos + "底部".len(),
@@ -8804,11 +8846,66 @@ mod tests {
         };
         assert!(is_selection_in_code_block(&doc));
 
+        // 选区从代码块反向拖到顶部普通段落（head 在 0，range.end 落在代码块内）-> true
+        doc.selection = Selection {
+            anchor: code_pos,
+            head: 0,
+        };
+        assert!(is_selection_in_code_block(&doc));
+
+        // 选区从顶部普通段落正向拖到代码块内部 -> true
+        doc.selection = Selection {
+            anchor: 0,
+            head: code_pos + 3,
+        };
+        assert!(is_selection_in_code_block(&doc));
+
+        // 仅选中代码块前一行及末尾换行符、光标停在开围栏行首 -> 不误判为代码块内
+        doc.selection = Selection {
+            anchor: 0,
+            head: fence_start,
+        };
+        assert!(!is_selection_in_code_block(&doc));
+        doc.selection = Selection {
+            anchor: fence_start - 1,
+            head: fence_start,
+        };
+        assert!(!is_selection_in_code_block(&doc));
+        doc.selection = Selection {
+            anchor: fence_start,
+            head: 0,
+        };
+        assert!(!is_selection_in_code_block(&doc));
+
         // 选区完全在底部普通段落 -> false
         doc.selection = Selection {
             anchor: tail_pos,
             head: tail_pos + "底部".len(),
         };
         assert!(!is_selection_in_code_block(&doc));
+    }
+
+    #[test]
+    fn clipboard_error_reset_policy_distinguishes_fatal_and_transient_errors() {
+        use super::should_reset_clipboard_on_error;
+
+        // 连接级/未知错误必须重置句柄，防止永久持有坏连接
+        assert!(should_reset_clipboard_on_error(
+            &arboard::Error::ClipboardNotSupported
+        ));
+        assert!(should_reset_clipboard_on_error(&arboard::Error::Unknown {
+            description: "x11 disconnected".into(),
+        }));
+
+        // 常规无匹配格式、转换失败或瞬态占用必须保留句柄以保活剪贴板所有权
+        assert!(!should_reset_clipboard_on_error(
+            &arboard::Error::ContentNotAvailable
+        ));
+        assert!(!should_reset_clipboard_on_error(
+            &arboard::Error::ConversionFailure
+        ));
+        assert!(!should_reset_clipboard_on_error(
+            &arboard::Error::ClipboardOccupied
+        ));
     }
 }
