@@ -432,7 +432,10 @@ fn decode_single_entity(entity: &str) -> Option<String> {
     }
 }
 
-/// Resilient tree builder for HTML blocks in Markdown documents.
+/// HTML DOM 解析器允许的最大元素嵌套深度，防止极端深嵌套输入触发遍历或 `Drop` 栈溢出。
+pub const MAX_HTML_NESTING_DEPTH: usize = 256;
+
+/// 容错 HTML 节点树解析器，供 Markdown HTML 块渲染与富文本粘贴转换共同使用。
 pub fn parse_html_nodes(input: &str) -> Vec<HtmlNode> {
     struct Frame {
         tag: String,
@@ -445,6 +448,8 @@ pub fn parse_html_nodes(input: &str) -> Vec<HtmlNode> {
         attrs: Vec::new(),
         children: Vec::new(),
     }];
+    // 超过最大嵌套深度后未压栈的开标签计数，用于按序吸收对应的超深闭标签。
+    let mut overflow_depth = 0usize;
 
     let mut i = 0usize;
     let bytes = input.as_bytes();
@@ -472,7 +477,9 @@ pub fn parse_html_nodes(input: &str) -> Vec<HtmlNode> {
                 if let Some(gt_rel) = find_tag_close(&input[i..]) {
                     let close_pos = i + gt_rel;
                     if is_closing {
-                        if let Some(match_ix) = stack.iter().rposition(|f| f.tag == tag) {
+                        if overflow_depth > 0 {
+                            overflow_depth -= 1;
+                        } else if let Some(match_ix) = stack.iter().rposition(|f| f.tag == tag) {
                             if match_ix > 0 {
                                 while stack.len() > match_ix {
                                     let frame = stack.pop().unwrap();
@@ -512,12 +519,15 @@ pub fn parse_html_nodes(input: &str) -> Vec<HtmlNode> {
                                 attrs,
                                 children: Vec::new(),
                             });
-                        } else {
+                        } else if stack.len() <= MAX_HTML_NESTING_DEPTH {
                             stack.push(Frame {
                                 tag,
                                 attrs,
                                 children: Vec::new(),
                             });
+                        } else {
+                            // 达到最大嵌套深度上限后不再压新栈帧，避免构出超深树。
+                            overflow_depth += 1;
                         }
                         continue;
                     }
