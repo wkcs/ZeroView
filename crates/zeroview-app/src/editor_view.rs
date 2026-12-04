@@ -2200,21 +2200,13 @@ impl MarkdownEditor {
 
     fn on_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let target = if self.doc.selection.is_collapsed() {
-            self.doc.buffer.prev_grapheme(self.doc.cursor_byte())
-        } else {
-            self.doc.selection.range().start
-        };
+        let target = self.doc.smart_move_left_offset(false);
         self.finish_cursor_move(target, false, true, cx);
     }
 
     fn on_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let target = if self.doc.selection.is_collapsed() {
-            self.doc.buffer.next_grapheme(self.doc.cursor_byte())
-        } else {
-            self.doc.selection.range().end
-        };
+        let target = self.doc.smart_move_right_offset(false);
         self.finish_cursor_move(target, false, true, cx);
     }
 
@@ -2228,13 +2220,13 @@ impl MarkdownEditor {
 
     fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let prev = self.doc.buffer.prev_grapheme(self.doc.cursor_byte());
+        let prev = self.doc.smart_move_left_offset(true);
         self.finish_cursor_move(prev, true, true, cx);
     }
 
     fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let next = self.doc.buffer.next_grapheme(self.doc.cursor_byte());
+        let next = self.doc.smart_move_right_offset(true);
         self.finish_cursor_move(next, true, true, cx);
     }
 
@@ -2248,11 +2240,7 @@ impl MarkdownEditor {
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let start = self
-            .doc
-            .buffer
-            .line_byte_range(self.doc.cursor_line())
-            .start;
+        let start = self.doc.smart_home_offset();
         self.finish_cursor_move(start, false, true, cx);
     }
 
@@ -2264,11 +2252,7 @@ impl MarkdownEditor {
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_composition(true, cx);
-        let start = self
-            .doc
-            .buffer
-            .line_byte_range(self.doc.cursor_line())
-            .start;
+        let start = self.doc.smart_home_offset();
         self.finish_cursor_move(start, true, true, cx);
     }
 
@@ -2402,8 +2386,8 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.doc.delete_to_line_start();
-        self.marked_range = self.doc.composition_range();
+        self.commit_active_composition(true, cx);
+        self.doc.smart_delete_to_line_start();
         self.emit_changed(cx);
     }
 
@@ -2412,28 +2396,23 @@ impl MarkdownEditor {
         self.emit_changed(cx);
     }
 
+    fn on_soft_break(&mut self, _: &InsertSoftBreak, _: &mut Window, cx: &mut Context<Self>) {
+        // 表格单元格激活时由 table_cell_input 的 MultilineInput 处理 Shift+Enter，避免误改主文档。
+        if self.active_table_cell.is_some() {
+            return;
+        }
+        self.commit_active_composition(true, cx);
+        self.doc.smart_soft_break();
+        self.emit_changed(cx);
+    }
+
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_table_cell.is_some() {
             self.move_table_cell_tab(true, window, cx);
             return;
         }
-        let line_idx = self.doc.cursor_line();
-        if let Some(block) = self
-            .doc
-            .active_block_index()
-            .and_then(|i| self.doc.blocks.get(i))
-        {
-            if matches!(block.kind, BlockKind::ListItem { .. }) {
-                let line_start = self.doc.buffer.line_byte_range(line_idx).start;
-                let saved = self.doc.cursor_byte();
-                self.doc
-                    .replace_range(line_start..line_start, "  ", CoalesceKind::None);
-                self.doc.set_cursor(saved + 2, false);
-                self.emit_changed(cx);
-                return;
-            }
-        }
-        self.doc.insert_text("  ");
+        self.commit_active_composition(true, cx);
+        self.doc.indent_selection();
         self.emit_changed(cx);
     }
 
@@ -2442,26 +2421,9 @@ impl MarkdownEditor {
             self.move_table_cell_tab(false, window, cx);
             return;
         }
-        let line_idx = self.doc.cursor_line();
-        let line_start = self.doc.buffer.line_byte_range(line_idx).start;
-        let text = self.doc.buffer.line_text(line_idx);
-        let remove_len = if text.starts_with("  ") {
-            2
-        } else if text.starts_with('\t') || text.starts_with(' ') {
-            1
-        } else {
-            0
-        };
-        if remove_len > 0 {
-            let saved = self.doc.cursor_byte();
-            self.doc.replace_range(
-                line_start..(line_start + remove_len),
-                "",
-                CoalesceKind::None,
-            );
-            self.doc.set_cursor(saved.saturating_sub(remove_len), false);
-            self.emit_changed(cx);
-        }
+        self.commit_active_composition(true, cx);
+        self.doc.outdent_selection();
+        self.emit_changed(cx);
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -5742,6 +5704,14 @@ impl EntityInputHandler for MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 仅在非 IME 组合态且未指定显式替换范围的单字符输入时尝试自动配对/包裹/跳过。
+        if let Some(ch) =
+            should_trigger_smart_type(self.doc.is_composing(), range_utf16.is_none(), new_text)
+            && self.doc.try_smart_type_char(ch)
+        {
+            self.emit_changed(cx);
+            return;
+        }
         let range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
         let target_empty = range
             .as_ref()
@@ -6592,6 +6562,7 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::on_delete_word_backward))
             .on_action(cx.listener(Self::on_delete_to_line_start))
             .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_soft_break))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_shift_tab))
             .on_action(cx.listener(Self::on_undo))
@@ -6752,6 +6723,23 @@ fn resolve_editor_ime_selection(
     let s = (marked_start + rel_start).min(marked_end);
     let e = (marked_start + rel_end).min(marked_end);
     (s, e, e < s)
+}
+
+/// 仅在非 IME 组合态、未显式指定 UTF-16 替换范围且输入为单个 Unicode 字符时允许触发自动配对。
+fn should_trigger_smart_type(
+    is_composing: bool,
+    range_utf16_is_none: bool,
+    new_text: &str,
+) -> Option<char> {
+    if is_composing || !range_utf16_is_none {
+        return None;
+    }
+    let mut chars = new_text.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(ch)
 }
 
 /// 根据滚动视口高度与正文字号行高计算翻页导航跨越的行数（下限 10 行）。
@@ -8464,5 +8452,23 @@ mod tests {
         let win_edit = table_cell_markdown_to_edit_text(win_md);
         assert_eq!(win_edit, "C:\\Users\\\ndocs");
         assert_eq!(table_cell_edit_text_to_markdown(&win_edit), win_md);
+    }
+
+    #[test]
+    fn smart_type_guard_blocks_composing_and_explicit_utf16_ranges() {
+        use super::should_trigger_smart_type;
+
+        // 普通单字符与中文单字在非组合态且未显式指定 UTF-16 范围时放行
+        assert_eq!(should_trigger_smart_type(false, true, "("), Some('('));
+        assert_eq!(should_trigger_smart_type(false, true, "中"), Some('中'));
+        // IME 组合态禁止触发自动配对
+        assert_eq!(should_trigger_smart_type(true, true, "("), None);
+        assert_eq!(should_trigger_smart_type(true, true, "中"), None);
+        // 显式指定 range_utf16 替换时禁止触发自动配对
+        assert_eq!(should_trigger_smart_type(false, false, "("), None);
+        // 多字符上屏/粘贴与空串禁止触发自动配对
+        assert_eq!(should_trigger_smart_type(false, true, "ab"), None);
+        assert_eq!(should_trigger_smart_type(false, true, "中文"), None);
+        assert_eq!(should_trigger_smart_type(false, true, ""), None);
     }
 }
