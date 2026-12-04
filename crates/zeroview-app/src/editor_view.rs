@@ -989,6 +989,7 @@ impl MarkdownEditor {
             SimpleInputEvent::Submitted(_) => {
                 this.advance_table_cell_row(cx);
             }
+            _ => {}
         });
         let cached_body_font = resolve_body_font(&theme, &config);
         let cached_italic_body_font =

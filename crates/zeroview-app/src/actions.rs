@@ -39,7 +39,10 @@ actions!(
         Paste,
         SelectAll,
         Find,
+        FindNext,
+        FindPrev,
         Replace,
+        GlobalSearch,
         QuickOpen,
         // 光标与选区
         MoveLeft,
@@ -105,6 +108,7 @@ actions!(
         TogglePreferences,
         ShowFilesTab,
         ShowOutlineTab,
+        ShowSearchTab,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -150,7 +154,13 @@ pub enum ShortcutHint {
     Paste,
     SelectAll,
     Find,
+    #[allow(dead_code)] // Task 6/7 接入后移除
+    FindNext,
+    #[allow(dead_code)] // Task 6/7 接入后移除
+    FindPrev,
     Replace,
+    #[allow(dead_code)] // Task 6/7 接入后移除
+    GlobalSearch,
     QuickOpen,
     LineStart,
     LineEnd,
@@ -249,8 +259,14 @@ pub const fn shortcut_label_for_platform(hint: ShortcutHint, is_macos: bool) -> 
         (ShortcutHint::SelectAll, false) => "Ctrl+A",
         (ShortcutHint::Find, true) => "⌘F",
         (ShortcutHint::Find, false) => "Ctrl+F",
+        (ShortcutHint::FindNext, true) => "⌘G",
+        (ShortcutHint::FindNext, false) => "F3",
+        (ShortcutHint::FindPrev, true) => "⌘⇧G",
+        (ShortcutHint::FindPrev, false) => "Shift+F3",
         (ShortcutHint::Replace, true) => "⌘⌥F",
         (ShortcutHint::Replace, false) => "Ctrl+H",
+        (ShortcutHint::GlobalSearch, true) => "⌘⇧F",
+        (ShortcutHint::GlobalSearch, false) => "Ctrl+Shift+F",
         (ShortcutHint::QuickOpen, true) => "⌘P",
         (ShortcutHint::QuickOpen, false) => "Ctrl+P",
         (ShortcutHint::LineStart, true) => "⌘←",
@@ -355,6 +371,9 @@ pub fn bind_keymaps(cx: &mut App) {
         KeyBinding::new(&format!("{mod_key}-v"), Paste, Some("Editor")),
         KeyBinding::new(&format!("{mod_key}-a"), SelectAll, Some("Editor")),
         KeyBinding::new(&format!("{mod_key}-f"), Find, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrev, None),
+        KeyBinding::new(&format!("{mod_key}-shift-f"), GlobalSearch, None),
         KeyBinding::new(&format!("{mod_key}-p"), QuickOpen, None),
         // 编辑器光标与选区（通用）
         KeyBinding::new("left", MoveLeft, Some("Editor")),
@@ -436,6 +455,8 @@ pub fn bind_keymaps(cx: &mut App) {
     // macOS 专属快捷键（规避 Cmd+H 隐藏 / Cmd+Shift+Q 注销 / Cmd+` 切窗等系统热键冲突）
     #[cfg(target_os = "macos")]
     bindings.extend([
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrev, None),
         KeyBinding::new("cmd-alt-f", Replace, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
@@ -617,7 +638,11 @@ pub fn build_app_menus(
                 MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("查找...", Find),
+                MenuItem::action("查找下一个", FindNext),
+                MenuItem::action("查找上一个", FindPrev),
                 MenuItem::action("替换...", Replace),
+                MenuItem::separator(),
+                MenuItem::action("全局搜索...", GlobalSearch),
                 MenuItem::action("快速打开...", QuickOpen),
             ],
         },
@@ -661,6 +686,7 @@ pub fn build_app_menus(
                 MenuItem::action("显示/隐藏侧边栏", ToggleSidebar),
                 MenuItem::action("文件目录面板", ShowFilesTab),
                 MenuItem::action("文档大纲面板", ShowOutlineTab),
+                MenuItem::action("全局搜索", ShowSearchTab),
                 MenuItem::separator(),
                 MenuItem::action("源代码模式", ToggleSourceMode),
                 MenuItem::action("专注模式", ToggleFocusMode),
@@ -949,5 +975,59 @@ mod tests {
         assert_eq!(shortcut_label(ShortcutHint::ToggleFocusMode), "F8");
         assert_eq!(shortcut_label(ShortcutHint::ToggleTypewriterMode), "F9");
         assert_eq!(shortcut_label(ShortcutHint::RenameDocument), "F2");
+    }
+
+    #[test]
+    fn search_and_global_search_shortcuts_and_menus_are_registered() {
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::GlobalSearch, true),
+            "⌘⇧F"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::GlobalSearch, false),
+            "Ctrl+Shift+F"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::FindNext, true),
+            "⌘G"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::FindNext, false),
+            "F3"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::FindPrev, true),
+            "⌘⇧G"
+        );
+        assert_eq!(
+            shortcut_label_for_platform(ShortcutHint::FindPrev, false),
+            "Shift+F3"
+        );
+
+        let themes = builtin_themes();
+        let menus = build_app_menus(&themes, "github", &[]);
+        let edit = menus.iter().find(|m| m.name.as_ref() == "编辑").unwrap();
+        let labels: Vec<&str> = edit
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"查找下一个"));
+        assert!(labels.contains(&"查找上一个"));
+        assert!(labels.contains(&"全局搜索..."));
+
+        let view = menus.iter().find(|m| m.name.as_ref() == "视图").unwrap();
+        let view_labels: Vec<&str> = view
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(view_labels.contains(&"全局搜索"));
     }
 }

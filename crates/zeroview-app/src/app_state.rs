@@ -365,6 +365,7 @@ impl ZeroViewApp {
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
             SimpleInputEvent::Changed(_) => this.refresh_find(cx),
             SimpleInputEvent::Submitted(_) => this.find_next(cx),
+            _ => {}
         });
         let s2 = cx.subscribe(&replace_input, |this, _, event, cx| {
             if let SimpleInputEvent::Submitted(_) = event {

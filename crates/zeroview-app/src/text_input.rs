@@ -38,6 +38,11 @@ actions!(
         InputCopy,
         InputCut,
         InputSubmit,
+        InputShiftSubmit,
+        InputUp,
+        InputDown,
+        InputTab,
+        InputShiftTab,
     ]
 );
 
@@ -63,6 +68,12 @@ pub fn bind_simple_input_keys(cx: &mut App) {
         KeyBinding::new("shift-home", InputSelectHome, Some("SimpleInput")),
         KeyBinding::new("shift-end", InputSelectEnd, Some("SimpleInput")),
         KeyBinding::new("enter", InputSubmit, Some("SimpleInput")),
+        // 仅向显式启用 NavInput 上下文的输入框转发列表/面板导航键，避免影响表格单元格 Tab 跳格
+        KeyBinding::new("shift-enter", InputShiftSubmit, Some("NavInput")),
+        KeyBinding::new("up", InputUp, Some("NavInput")),
+        KeyBinding::new("down", InputDown, Some("NavInput")),
+        KeyBinding::new("tab", InputTab, Some("NavInput")),
+        KeyBinding::new("shift-tab", InputShiftTab, Some("NavInput")),
     ];
 
     // macOS 输入框遵循系统原生行首尾与按词导航/删除习惯
@@ -231,13 +242,27 @@ fn apply_text_replacement(
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
+#[allow(dead_code)] // Task 6/7 接入后移除
 pub enum SimpleInputEvent {
     Changed(String),
     Submitted(String),
+    ShiftSubmitted(String),
+    MoveUp,
+    MoveDown,
+    Tab,
+    ShiftTab,
 }
 
 impl gpui::EventEmitter<SimpleInputEvent> for SimpleTextInput {}
+
+/// 根据是否开启导航键转发返回对应的 GPUI key_context 字符串。
+fn key_context_for_nav(emit_nav_keys: bool) -> &'static str {
+    if emit_nav_keys {
+        "SimpleInput NavInput"
+    } else {
+        "SimpleInput"
+    }
+}
 
 pub struct SimpleTextInput {
     pub focus_handle: FocusHandle,
@@ -247,6 +272,8 @@ pub struct SimpleTextInput {
     pub selection_reversed: bool,
     pub marked_range: Option<Range<usize>>,
     pub multiline_wrap: bool,
+    /// 是否向宿主转发 `Up`/`Down`/`Tab`/`Shift+Tab`/`Shift+Enter` 导航事件（默认关闭）。
+    pub emit_nav_keys: bool,
     last_layout: Option<ShapedLine>,
     last_wrapped: SmallVec<[WrappedLine; 1]>,
     last_line_height: Pixels,
@@ -267,6 +294,7 @@ impl SimpleTextInput {
             selection_reversed: false,
             marked_range: None,
             multiline_wrap: false,
+            emit_nav_keys: false,
             last_layout: None,
             last_wrapped: SmallVec::new(),
             last_line_height: px(20.0),
@@ -276,6 +304,13 @@ impl SimpleTextInput {
             text_color: rgba(0x24292FFF).into(),
             muted_color: rgba(0x6E7781FF).into(),
         }
+    }
+
+    /// 配置是否启用 `NavInput` 导航键事件转发。
+    #[allow(dead_code)] // Task 6/7 接入后移除
+    pub fn with_nav_keys(mut self, enabled: bool) -> Self {
+        self.emit_nav_keys = enabled;
+        self
     }
 
     pub fn set_multiline_wrap(&mut self, wrap: bool) {
@@ -290,6 +325,14 @@ impl SimpleTextInput {
 
     pub fn text(&self) -> &str {
         self.content.as_ref()
+    }
+
+    /// 全选当前输入文本，重置反向选区与 IME 组合态。
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     #[allow(dead_code)]
@@ -486,9 +529,7 @@ impl SimpleTextInput {
     }
 
     fn select_all(&mut self, _: &InputSelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
-        self.move_to(0, cx);
-        self.select_to(self.content.len(), cx);
+        self.select_all_text(cx);
     }
 
     fn home(&mut self, _: &InputHome, _: &mut Window, cx: &mut Context<Self>) {
@@ -591,6 +632,26 @@ impl SimpleTextInput {
 
     fn submit(&mut self, _: &InputSubmit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(SimpleInputEvent::Submitted(self.content.to_string()));
+    }
+
+    fn shift_submit(&mut self, _: &InputShiftSubmit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SimpleInputEvent::ShiftSubmitted(self.content.to_string()));
+    }
+
+    fn move_up(&mut self, _: &InputUp, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SimpleInputEvent::MoveUp);
+    }
+
+    fn move_down(&mut self, _: &InputDown, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SimpleInputEvent::MoveDown);
+    }
+
+    fn tab(&mut self, _: &InputTab, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SimpleInputEvent::Tab);
+    }
+
+    fn shift_tab(&mut self, _: &InputShiftTab, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SimpleInputEvent::ShiftTab);
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1170,7 +1231,7 @@ impl Element for SimpleInputElement {
 impl Render for SimpleTextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .key_context("SimpleInput")
+            .key_context(key_context_for_nav(self.emit_nav_keys))
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -1194,6 +1255,13 @@ impl Render for SimpleTextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .when(self.emit_nav_keys, |d| {
+                d.on_action(cx.listener(Self::shift_submit))
+                    .on_action(cx.listener(Self::move_up))
+                    .on_action(cx.listener(Self::move_down))
+                    .on_action(cx.listener(Self::tab))
+                    .on_action(cx.listener(Self::shift_tab))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1337,5 +1405,24 @@ mod tests {
         assert_eq!(word_range_at_str("_leading_trail_", 100), 0..15);
         assert_eq!(prev_word_offset("", 0), 0);
         assert_eq!(next_word_offset("abc", 99), 3);
+    }
+
+    #[test]
+    fn nav_input_key_context_and_events_follow_opt_in_flag() {
+        assert_eq!(key_context_for_nav(false), "SimpleInput");
+        assert_eq!(key_context_for_nav(true), "SimpleInput NavInput");
+
+        let events = [
+            SimpleInputEvent::ShiftSubmitted("hello".into()),
+            SimpleInputEvent::MoveUp,
+            SimpleInputEvent::MoveDown,
+            SimpleInputEvent::Tab,
+            SimpleInputEvent::ShiftTab,
+        ];
+        assert!(matches!(&events[0], SimpleInputEvent::ShiftSubmitted(s) if s == "hello"));
+        assert!(matches!(&events[1], SimpleInputEvent::MoveUp));
+        assert!(matches!(&events[2], SimpleInputEvent::MoveDown));
+        assert!(matches!(&events[3], SimpleInputEvent::Tab));
+        assert!(matches!(&events[4], SimpleInputEvent::ShiftTab));
     }
 }
