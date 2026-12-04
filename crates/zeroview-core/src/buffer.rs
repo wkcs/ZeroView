@@ -52,12 +52,38 @@ pub enum CoalesceKind {
     DeleteBackward,
 }
 
+/// 事务式 IME 组合会话状态：预编辑期间不进入撤销栈，仅在提交时合并为单条编辑记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositionSession {
+    /// 组合区间在缓冲中的起始字节偏移。
+    pub start: usize,
+    /// 当前预编辑文本占用的字节长度。
+    pub preedit_len: usize,
+    /// 进入组合时被替换的原选区文本（若进入时为折叠光标则为空串）。
+    pub original_text: String,
+    /// 进入组合前的原始选区（用于提交时记录 `before_selection`）。
+    pub before_selection: Selection,
+}
+
+/// 将相对字符串 `text` 的 UTF-16 码元偏移换算为 UTF-8 字节偏移（超长安全钳位至末尾）。
+pub fn utf16_offset_in_str(text: &str, utf16_units: usize) -> usize {
+    let mut acc = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if acc >= utf16_units {
+            return byte_idx;
+        }
+        acc += ch.len_utf16();
+    }
+    text.len()
+}
+
 /// Rope-backed UTF-8 text buffer with lossless byte/char/UTF-16/line indexing and undo/redo.
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
     rope: Rope,
     undo_stack: Vec<EditOperation>,
     redo_stack: Vec<EditOperation>,
+    composition: Option<CompositionSession>,
 }
 
 impl Default for TextBuffer {
@@ -72,6 +98,7 @@ impl TextBuffer {
             rope: Rope::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            composition: None,
         }
     }
 
@@ -80,6 +107,7 @@ impl TextBuffer {
             rope: Rope::from_str(text),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            composition: None,
         }
     }
 
@@ -448,6 +476,110 @@ impl TextBuffer {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    pub fn composition(&self) -> Option<&CompositionSession> {
+        self.composition.as_ref()
+    }
+
+    pub fn composition_range(&self) -> Option<Range<usize>> {
+        self.composition
+            .as_ref()
+            .map(|c| c.start..(c.start + c.preedit_len))
+    }
+
+    /// 开始或更新预编辑区间（纯原始写盘，不修改 undo/redo 栈）。
+    /// 返回 `(被替换的旧字节区间, 新预编辑字节区间)`。
+    pub(crate) fn update_composition_raw(
+        &mut self,
+        range: Range<usize>,
+        preedit: &str,
+        before_selection: Selection,
+    ) -> (Range<usize>, Range<usize>) {
+        let clamped = self.clamp_range_to_char_boundary(range);
+        let cur_range = self
+            .composition
+            .as_ref()
+            .map(|session| session.start..(session.start + session.preedit_len));
+        if let Some(cur_range) = cur_range
+            && clamped == cur_range
+        {
+            self.replace_raw(cur_range.clone(), preedit);
+            if let Some(session) = self.composition.as_mut() {
+                session.preedit_len = preedit.len();
+            }
+            let new_range = clamped.start..(clamped.start + preedit.len());
+            return (cur_range, new_range);
+        }
+        let original_text = self.slice_string(clamped.clone());
+        self.replace_raw(clamped.clone(), preedit);
+        let new_range = clamped.start..(clamped.start + preedit.len());
+        self.composition = Some(CompositionSession {
+            start: clamped.start,
+            preedit_len: preedit.len(),
+            original_text,
+            before_selection,
+        });
+        (clamped, new_range)
+    }
+
+    /// 结束当前组合会话并把缓冲还原回组合前的 `original_text`，返回会话快照供调用方决定是否执行单次 `apply_edit`。
+    pub(crate) fn take_and_restore_composition(&mut self) -> Option<CompositionSession> {
+        let session = self.composition.take()?;
+        let cur_end = (session.start + session.preedit_len).min(self.len_bytes());
+        let cur_range = self.clamp_range_to_char_boundary(session.start..cur_end);
+        self.replace_raw(cur_range, &session.original_text);
+        Some(session)
+    }
+
+    /// 计算双击 `byte_idx` 时应选中的词区间：
+    /// 基于 UAX#29 词边界，同时合并标识符内相邻的 `_`（如 `foo_bar`）。
+    pub fn word_range_at(&self, byte_idx: usize) -> Range<usize> {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        let line_idx = self.byte_to_line(idx);
+        let line_range = self.line_byte_range(line_idx);
+        let line_start = line_range.start;
+        let line_end = line_range.end;
+        if line_start >= line_end {
+            return line_start..line_start;
+        }
+        let line_text = self.slice_string(line_start..line_end);
+        let rel = idx.saturating_sub(line_start).min(line_text.len());
+
+        // 先按 UAX#29 分段，再合并由字母/数字/下划线组成的连续标识符段。
+        let mut raw_tokens: Vec<(usize, usize, bool)> = Vec::new();
+        for (off, tok) in line_text.split_word_bound_indices() {
+            let end = off + tok.len();
+            let is_ident = tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if is_ident
+                && let Some(last) = raw_tokens.last_mut()
+                && last.2
+                && last.1 == off
+            {
+                last.1 = end;
+                continue;
+            }
+            raw_tokens.push((off, end, is_ident));
+        }
+        if raw_tokens.is_empty() {
+            return line_start..line_end;
+        }
+
+        // 优先匹配包含 `rel` 的段；点击落在末尾时回退到最后一段。
+        for &(s, e, _) in &raw_tokens {
+            if rel >= s && rel < e {
+                return (line_start + s)..(line_start + e);
+            }
+        }
+        let (s, e, _) = raw_tokens[raw_tokens.len() - 1];
+        (line_start + s)..(line_start + e)
+    }
+
+    /// 返回当前逻辑行（不含行尾换行符）的字节范围，供三击选行/段使用。
+    pub fn line_select_range(&self, byte_idx: usize) -> Range<usize> {
+        let idx = self.clamp_byte_to_char_boundary(byte_idx);
+        let line_idx = self.byte_to_line(idx);
+        self.line_byte_range(line_idx)
     }
 
     fn replace_raw(&mut self, range: Range<usize>, new_text: &str) {

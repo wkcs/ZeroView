@@ -406,6 +406,8 @@ pub struct Document {
     pub loading_total_bytes: Option<u64>,
     /// 本地正文相对上次保存点是否存在未保存修改。
     local_dirty: bool,
+    /// 进入 IME 组合前记录的 `(local_dirty, dirty)`，供取消空组合时还原脏标。
+    composition_saved_dirty: Option<(bool, bool)>,
     /// 上次保存（或打开）时的内容快照：长度 + 哈希，用来判断是否已完全回退。
     saved_len: usize,
     saved_hash: u64,
@@ -445,6 +447,7 @@ impl Document {
             is_loading_full: false,
             loading_total_bytes: None,
             local_dirty: false,
+            composition_saved_dirty: None,
             saved_len,
             saved_hash,
             disk_stamp: None,
@@ -676,6 +679,7 @@ impl Document {
         self.saved_len = snapshot.saved_len;
         self.saved_hash = snapshot.saved_hash;
         self.local_dirty = false;
+        self.composition_saved_dirty = None;
         self.disk_missing = false;
         self.dirty = false;
         self.last_block_edit = None;
@@ -691,6 +695,7 @@ impl Document {
             0
         };
         self.local_dirty = false;
+        self.composition_saved_dirty = None;
         self.disk_missing = false;
         self.dirty = false;
     }
@@ -1012,7 +1017,194 @@ impl Document {
         self.replace_range(head..next, "", CoalesceKind::None);
     }
 
+    pub fn is_composing(&self) -> bool {
+        self.buffer.composition().is_some()
+    }
+
+    pub fn composition_range(&self) -> Option<Range<usize>> {
+        self.buffer.composition_range()
+    }
+
+    /// 更新 IME 预编辑文本（不压入 Undo 栈、不清空 Redo 栈、不污染 dirty 标志）。
+    /// 返回当前活跃的组合字节区间；若组合已结束/取消则返回 `None`。
+    pub fn update_composition(
+        &mut self,
+        target_range: Option<Range<usize>>,
+        preedit: &str,
+    ) -> Option<Range<usize>> {
+        if self.is_loading_full {
+            return None;
+        }
+        let normalized = if preedit.contains('\r') {
+            Cow::Owned(preedit.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(preedit)
+        };
+        let preedit_str = normalized.as_ref();
+
+        // 若已在组合中但 OS 传入了组合区之外的新目标区间，先提交旧组合。
+        if let (Some(req), Some(cur)) = (target_range.as_ref(), self.buffer.composition_range())
+            && *req != cur
+        {
+            self.commit_current_preedit();
+        }
+
+        // 已在组合中且新预编辑为空：视原选区是否为空决定无痕回滚还是单次删除入栈。
+        if preedit_str.is_empty() && self.buffer.composition().is_some() {
+            let orig_non_empty = self
+                .buffer
+                .composition()
+                .is_some_and(|c| !c.original_text.is_empty());
+            if orig_non_empty {
+                self.commit_composition(None, "", CoalesceKind::None);
+            } else {
+                let old_lines = self.buffer.len_lines();
+                let old_bytes = self.buffer.len_bytes();
+                let region = self
+                    .buffer
+                    .composition_range()
+                    .and_then(|r| self.reparse_region_for(&r));
+                if let Some(session) = self.buffer.take_and_restore_composition() {
+                    self.selection = session.before_selection;
+                    self.selection_reversed = self.selection.head < self.selection.anchor;
+                    if let Some((saved_local, saved_dirty)) = self.composition_saved_dirty.take() {
+                        self.local_dirty = saved_local;
+                        self.dirty = saved_dirty;
+                    }
+                    match region {
+                        Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                        None => self.reparse(),
+                    }
+                }
+            }
+            return None;
+        }
+
+        let range = target_range
+            .or_else(|| self.buffer.composition_range())
+            .unwrap_or_else(|| self.selection.range());
+        if preedit_str.is_empty() && range.is_empty() {
+            return None;
+        }
+
+        if !self.is_composing() {
+            self.composition_saved_dirty = Some((self.local_dirty, self.dirty));
+        }
+
+        let old_lines = self.buffer.len_lines();
+        let old_bytes = self.buffer.len_bytes();
+        let region = self.reparse_region_for(&range);
+        let (_, new_range) =
+            self.buffer
+                .update_composition_raw(range, preedit_str, self.selection.clone());
+        self.selection = Selection::collapsed(new_range.end);
+        self.selection_reversed = false;
+        match region {
+            Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+            None => self.reparse(),
+        }
+        Some(new_range)
+    }
+
+    /// 上屏提交 IME 组合文本：先还原组合前文本，再一次性写入单条纯净 Undo 记录。
+    pub fn commit_composition(
+        &mut self,
+        target_range: Option<Range<usize>>,
+        committed: &str,
+        coalesce: CoalesceKind,
+    ) {
+        if self.is_loading_full {
+            return;
+        }
+        let matches_active = match (target_range.as_ref(), self.buffer.composition_range()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(req), Some(cur)) => *req == cur,
+        };
+        if !matches_active {
+            if self.is_composing() {
+                self.commit_current_preedit();
+            }
+            let range = target_range.unwrap_or_else(|| self.selection.range());
+            self.replace_range(range, committed, coalesce);
+            return;
+        }
+
+        let old_lines = self.buffer.len_lines();
+        let old_bytes = self.buffer.len_bytes();
+        let cur_range = self.buffer.composition_range().unwrap_or(0..0);
+        let region = self.reparse_region_for(&cur_range);
+        let saved_dirty = self.composition_saved_dirty.take();
+        let Some(session) = self.buffer.take_and_restore_composition() else {
+            return;
+        };
+        self.selection = session.before_selection.clone();
+        self.selection_reversed = self.selection.head < self.selection.anchor;
+
+        if committed == session.original_text {
+            if let Some((ld, d)) = saved_dirty {
+                self.local_dirty = ld;
+                self.dirty = d;
+            }
+            match region {
+                Some(region) => self.reparse_incremental(region, old_lines, old_bytes),
+                None => self.reparse(),
+            }
+            return;
+        }
+
+        let orig_range = session.start..(session.start + session.original_text.len());
+        self.replace_range(orig_range, committed, coalesce);
+    }
+
+    /// 若当前处于 IME 组合态，将当前可见预编辑内容作为单次编辑提交并结束组合。
+    pub fn commit_current_preedit(&mut self) {
+        let Some(cur_range) = self.buffer.composition_range() else {
+            return;
+        };
+        let preedit = self.buffer.slice_string(cur_range);
+        if preedit.is_empty() {
+            let _ = self.update_composition(None, "");
+        } else {
+            self.commit_composition(None, &preedit, CoalesceKind::None);
+        }
+    }
+
+    /// 向左删除一个词（`Alt+Backspace` / `Ctrl+Backspace`）。
+    pub fn delete_word_backward(&mut self) {
+        self.commit_current_preedit();
+        let range = self.selection.range();
+        if !range.is_empty() {
+            self.replace_range(range, "", CoalesceKind::None);
+            return;
+        }
+        let head = self.selection.head;
+        if head == 0 {
+            return;
+        }
+        let prev = self.buffer.prev_word(head);
+        if prev < head {
+            self.replace_range(prev..head, "", CoalesceKind::None);
+        }
+    }
+
+    /// 删除光标至当前逻辑行首的全部内容（macOS `Cmd+Backspace`）。
+    pub fn delete_to_line_start(&mut self) {
+        self.commit_current_preedit();
+        let range = self.selection.range();
+        if !range.is_empty() {
+            self.replace_range(range, "", CoalesceKind::None);
+            return;
+        }
+        let head = self.selection.head;
+        let line_start = self.buffer.line_byte_range(self.cursor_line()).start;
+        if head > line_start {
+            self.replace_range(line_start..head, "", CoalesceKind::None);
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
+        self.commit_current_preedit();
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let region = self
@@ -1034,6 +1226,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.commit_current_preedit();
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let region = self

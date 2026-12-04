@@ -10,7 +10,7 @@ pub mod search;
 pub mod stats;
 pub mod table_edit;
 
-pub use buffer::{CoalesceKind, Selection, TextBuffer};
+pub use buffer::{CoalesceKind, CompositionSession, Selection, TextBuffer, utf16_offset_in_str};
 pub use document::{
     AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, ParsedDiskSnapshot,
     ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES, STAGED_OPEN_THRESHOLD_BYTES,
@@ -888,5 +888,95 @@ mod tests {
         assert!(doc.buffer.text().starts_with("OK "));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ime_composition_does_not_pollute_undo_or_redo_and_commits_atomically() {
+        let mut doc = Document::new(1, "hello ", None);
+        doc.set_cursor(6, false);
+        // 先制造一条可重做历史，验证组合态不会清空 redo_stack
+        doc.insert_text("world");
+        assert!(doc.undo());
+        assert!(doc.buffer.can_redo());
+        assert!(!doc.dirty);
+
+        // 模拟拼音逐步预编辑：n -> ni -> nih -> nihao
+        for pre in ["n", "ni", "nih", "nihao"] {
+            let marked = doc.update_composition(None, pre);
+            assert_eq!(marked, Some(6..(6 + pre.len())));
+            assert!(doc.is_composing());
+            assert!(doc.buffer.can_redo(), "组合态不应清空 redo_stack");
+            assert!(!doc.dirty, "组合未上屏前不应污染 dirty 标志");
+        }
+
+        // 取消组合（预编辑清零且原选区为空）：完全恢复且不入 Undo
+        assert_eq!(doc.update_composition(None, ""), None);
+        assert!(!doc.is_composing());
+        assert_eq!(doc.buffer.text(), "hello ");
+        assert!(!doc.dirty);
+        assert!(doc.buffer.can_redo());
+        assert!(!doc.buffer.can_undo());
+
+        // 再次组合并上屏提交：仅产生 1 条 Undo 记录
+        doc.update_composition(None, "ni");
+        doc.update_composition(None, "nihao");
+        doc.commit_composition(None, "你好", CoalesceKind::None);
+        assert!(!doc.is_composing());
+        assert_eq!(doc.buffer.text(), "hello 你好");
+        assert!(doc.dirty);
+
+        // 仅需一次 Undo 即整词回退，不出现拼音残留
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "hello ");
+        assert!(!doc.buffer.can_undo());
+    }
+
+    #[test]
+    fn ime_composition_replacing_selection_and_clearing_records_single_delete() {
+        let mut doc = Document::new(1, "abc def", None);
+        doc.selection = Selection::new(0, 3); // 选中 "abc"
+        doc.update_composition(None, "n");
+        assert_eq!(doc.buffer.text(), "n def");
+        // 用户退格删空预编辑：原选中文本已被删，应压入 1 条单次删除记录以便 Undo 找回 "abc"
+        assert_eq!(doc.update_composition(None, ""), None);
+        assert!(!doc.is_composing());
+        assert_eq!(doc.buffer.text(), " def");
+        assert!(doc.dirty);
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "abc def");
+    }
+
+    #[test]
+    fn utf16_offset_in_str_handles_ascii_cjk_and_surrogate_pairs() {
+        let s = "A你😀B";
+        assert_eq!(utf16_offset_in_str(s, 0), 0);
+        assert_eq!(utf16_offset_in_str(s, 1), 1); // 'A' (1 utf16, 1 byte)
+        assert_eq!(utf16_offset_in_str(s, 2), 4); // '你' (1 utf16, 3 bytes)
+        assert_eq!(utf16_offset_in_str(s, 4), 8); // '😀' (2 utf16, 4 bytes)
+        assert_eq!(utf16_offset_in_str(s, 5), 9); // 'B' (1 utf16, 1 byte)
+        assert_eq!(utf16_offset_in_str(s, 99), s.len()); // 越界钳位
+    }
+
+    #[test]
+    fn word_range_and_line_select_and_delete_helpers_work() {
+        let buf = TextBuffer::from_str("hello foo_bar  中文!\nsecond");
+        // 选中英文与下划线标识符
+        let r_hello = buf.word_range_at(2);
+        assert_eq!(buf.slice_string(r_hello), "hello");
+        let r_ident = buf.word_range_at(9); // 'o' in foo_bar
+        assert_eq!(buf.slice_string(r_ident), "foo_bar");
+        let r_ws = buf.word_range_at(14); // 连续空白
+        assert_eq!(buf.slice_string(r_ws), "  ");
+        let r_line = buf.line_select_range(2);
+        assert_eq!(buf.slice_string(r_line), "hello foo_bar  中文!");
+
+        let mut doc = Document::new(1, "alpha beta gamma", None);
+        doc.set_cursor(doc.buffer.len_bytes(), false);
+        doc.delete_word_backward();
+        assert_eq!(doc.buffer.text(), "alpha beta ");
+        doc.delete_to_line_start();
+        assert_eq!(doc.buffer.text(), "");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "alpha beta ");
     }
 }
