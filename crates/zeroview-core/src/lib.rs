@@ -2561,4 +2561,121 @@ mod tests {
             "中文变量"
         );
     }
+
+    #[test]
+    fn set_heading_at_line_updates_in_place_preserves_selection_and_guards_boundaries() {
+        let src = "## Hello **C#** 世界\n\n普通正文\n\n```py\n# comment\n```\n\n### 远端标题\n";
+        let mut doc = Document::new(1, src, None);
+        let rev0 = doc.edit_revision;
+
+        // 1. 同级幂等：H2 -> H2 不标脏、不递增 revision、不写入撤销栈
+        assert!(!doc.set_heading_at_line(0, 2));
+        assert!(!doc.dirty);
+        assert_eq!(doc.edit_revision, rev0);
+        assert!(!doc.buffer.can_undo());
+
+        // 2. 光标在当前标题正文中间时修改级别：保持正文内相对位置不变
+        let world_pos = doc.buffer.text().find("世界").unwrap();
+        doc.selection = Selection::new(world_pos, world_pos + "世".len());
+        assert!(doc.set_heading_at_line(0, 4));
+        assert_eq!(doc.buffer.line_text(0), "#### Hello **C#** 世界");
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "世");
+        assert!(doc.dirty);
+        assert_eq!(doc.outline[0].level, 4);
+
+        // 3. 单步撤销完整还原原文与选区
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(0), "## Hello **C#** 世界");
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "世");
+        assert_eq!(doc.outline[0].level, 2);
+
+        // 4. 光标位于「普通正文」时修改前后远端标题：原光标相对正文位置完全不动
+        let body_pos = doc.buffer.text().find("正文").unwrap();
+        doc.selection = Selection::collapsed(body_pos);
+        // 修改光标之后的远端标题（第 8 行：### 远端标题 -> # 远端标题）
+        assert!(doc.set_heading_at_line(8, 1));
+        assert_eq!(doc.buffer.line_text(8), "# 远端标题");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
+        // 修改光标之前的远端标题（第 0 行：## -> ######）
+        assert!(doc.set_heading_at_line(0, 6));
+        assert_eq!(doc.buffer.line_text(0), "###### Hello **C#** 世界");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
+
+        // 5. 转为普通正文（level == 0）保留 C# 与行内格式，且支持越界钳位（9 -> H6）
+        assert!(doc.set_heading_at_line(0, 0));
+        assert_eq!(doc.buffer.line_text(0), "Hello **C#** 世界");
+        assert_eq!(doc.outline.len(), 1);
+        // 已成普通段落后再次调用 set_heading_at_line 应安全拒绝
+        assert!(!doc.set_heading_at_line(0, 2));
+        // 越界级别 9 钳位到 6
+        assert!(doc.set_heading_at_line(8, 9));
+        assert_eq!(doc.buffer.line_text(8), "###### 远端标题");
+        assert_eq!(doc.outline[0].level, 6);
+
+        // 6. 非标题行守卫：普通段落、代码块内 `# comment`、越界行号均返回 false
+        assert!(!doc.set_heading_at_line(2, 1));
+        assert!(!doc.set_heading_at_line(5, 2));
+        assert!(!doc.set_heading_at_line(999, 1));
+
+        // 7. 光标位于 marker_range 内部时修改后钳位至新正文起始处
+        let h8_start = doc.buffer.line_byte_range(8).start;
+        doc.selection = Selection::collapsed(h8_start + 2);
+        assert!(doc.set_heading_at_line(8, 2));
+        assert_eq!(doc.buffer.line_text(8), "## 远端标题");
+        assert_eq!(doc.selection, Selection::collapsed(h8_start + "## ".len()));
+
+        // 8. 大文件只读首屏加载态严格拒绝修改
+        doc.is_loading_full = true;
+        let snapshot = doc.buffer.text();
+        let sel_snapshot = doc.selection.clone();
+        let rev_before = doc.edit_revision;
+        assert!(!doc.set_heading_at_line(8, 3));
+        assert!(!doc.set_heading_at_line(8, 0));
+        assert_eq!(doc.buffer.text(), snapshot);
+        assert_eq!(doc.selection, sel_snapshot);
+        assert_eq!(doc.edit_revision, rev_before);
+    }
+
+    #[test]
+    fn set_heading_at_line_handles_reversed_selection_utf8_empty_and_indented_headings() {
+        // 1. 反向选区（anchor > head）跨越与位于正文内均保持方向和 UTF-8 边界
+        let mut doc = Document::new(2, "## 🚀 中文标题\n\n  ### 缩进标题\n\n##\n", None);
+        let cn_start = doc.buffer.text().find("中文").unwrap();
+        let cn_end = cn_start + "中文".len();
+        doc.selection = Selection::new(cn_end, cn_start);
+        doc.selection_reversed = true;
+
+        assert!(doc.set_heading_at_line(0, 5));
+        assert_eq!(doc.buffer.line_text(0), "##### 🚀 中文标题");
+        assert!(doc.selection_reversed);
+        assert!(doc.selection.anchor > doc.selection.head);
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "中文");
+
+        // 2. 光标在行首（marker_range.start）时改级，光标保持在行首
+        doc.selection = Selection::collapsed(0);
+        doc.selection_reversed = false;
+        assert!(doc.set_heading_at_line(0, 1));
+        assert_eq!(doc.buffer.line_text(0), "# 🚀 中文标题");
+        assert_eq!(doc.selection, Selection::collapsed(0));
+
+        // 3. 缩进 ATX 标题（`  ### 缩进标题`）：同级幂等，改级后正常替换 marker_range
+        assert!(!doc.set_heading_at_line(2, 3));
+        assert!(doc.set_heading_at_line(2, 2));
+        assert_eq!(doc.buffer.line_text(2), "## 缩进标题");
+
+        // 4. 空内容标题（仅 `##`）：同级幂等，改级补齐规范空格，降级为正文变空行
+        assert!(!doc.set_heading_at_line(4, 2));
+        assert!(doc.set_heading_at_line(4, 3));
+        assert_eq!(doc.buffer.line_text(4), "### ");
+        assert!(doc.set_heading_at_line(4, 0));
+        assert_eq!(doc.buffer.line_text(4), "");
+    }
 }

@@ -1700,6 +1700,75 @@ impl Document {
         self.selection = Selection::collapsed(end);
     }
 
+    /// 原位修改指定标题行的级别（`0` = 转为普通正文，`1..=6` = 设为 H1..H6，支持单步撤销）。
+    ///
+    /// 仅替换行首 `marker_range` 并按字节差同步修正当前选区，因此修改当前标题时保留光标在正文内的
+    /// 相对位置，修改非光标所在悬停标题时不跳走原光标。
+    /// 若处于大文件首屏只读态、行号越界、目标行不是 `BlockKind::Heading` 或级别未变化则返回 `false`。
+    pub fn set_heading_at_line(&mut self, line_idx: usize, level: u8) -> bool {
+        if self.is_loading_full || line_idx >= self.buffer.len_lines() {
+            return false;
+        }
+        let target_level = level.min(6);
+        let block_ix = self
+            .blocks
+            .partition_point(|block| block.line_range.end <= line_idx);
+        let Some(block) = self.blocks.get(block_ix) else {
+            return false;
+        };
+        if block.line_range.start != line_idx || block.line_range.end != line_idx + 1 {
+            return false;
+        }
+        let BlockKind::Heading {
+            level: orig_level,
+            marker_range,
+            ..
+        } = &block.kind
+        else {
+            return false;
+        };
+        let orig_level = *orig_level;
+        let marker_range = marker_range.clone();
+
+        // 同级不标脏、不写入无意义的撤销记录
+        if target_level != 0 && target_level == orig_level {
+            return false;
+        }
+
+        let line_range = self.buffer.line_byte_range(line_idx);
+        if marker_range.start < line_range.start
+            || marker_range.start > marker_range.end
+            || marker_range.end > line_range.end
+            || !self.buffer.is_char_boundary(marker_range.start)
+            || !self.buffer.is_char_boundary(marker_range.end)
+        {
+            return false;
+        }
+
+        let replacement = if target_level == 0 {
+            String::new()
+        } else {
+            format!("{} ", "#".repeat(target_level as usize))
+        };
+
+        let delta = replacement.len() as isize - marker_range.len() as isize;
+        let adjust_pos = |pos: usize| -> usize {
+            if pos <= marker_range.start {
+                pos
+            } else if pos >= marker_range.end {
+                (pos as isize + delta).max(0) as usize
+            } else {
+                marker_range.start + replacement.len()
+            }
+        };
+        let adjusted_selection = Selection::new(
+            adjust_pos(self.selection.anchor),
+            adjust_pos(self.selection.head),
+        );
+        self.replace_range_with_selection(marker_range, &replacement, adjusted_selection);
+        true
+    }
+
     pub fn toggle_line_prefix(&mut self, prefix: &str) {
         if self.is_loading_full {
             return;
