@@ -326,6 +326,20 @@ pub struct EditorContextMenuRequest {
     pub in_list: bool,
 }
 
+/// 请求在代码块卡片头语言按钮位置弹出顶层可搜索语言选择器。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeLangPickerRequest {
+    // Task 7 接线后移除 allow(dead_code)
+    #[allow(dead_code)]
+    pub block_index: usize,
+    // Task 7 接线后移除 allow(dead_code)
+    #[allow(dead_code)]
+    pub current_lang: String,
+    // Task 7 接线后移除 allow(dead_code)
+    #[allow(dead_code)]
+    pub position: Point<Pixels>,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     DocumentChanged,
@@ -335,6 +349,10 @@ pub enum EditorEvent {
     OutlineFocusChanged(Option<usize>),
     /// 请求在编辑器画布指定窗口坐标弹出动态右键上下文菜单。
     OpenContextMenu(EditorContextMenuRequest),
+    /// 请求在代码块卡片头语言按钮处弹出顶层语言下拉选择器。
+    // Task 7 接线后移除 allow(dead_code)
+    #[allow(dead_code)]
+    OpenCodeLangPicker(CodeLangPickerRequest),
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -902,6 +920,17 @@ fn block_sig(block: &MarkdownBlock) -> BlockSig {
     )
 }
 
+/// 计算代码块左侧行号列宽度（像素）：按总行数位数自适应，至少保留 2 位宽度与 34px 下限。
+pub fn compute_code_gutter_width(total_lines: usize, mono_char_w: f32) -> f32 {
+    let digits = total_lines.max(1).to_string().len().max(2);
+    let char_w = if mono_char_w.is_finite() && mono_char_w > 0.0 {
+        mono_char_w
+    } else {
+        0.0
+    };
+    (digits as f32 * char_w + 18.0).max(34.0)
+}
+
 /// 估算块高度所需的版面参数。
 #[derive(Clone, Copy)]
 struct HeightEstimateCtx {
@@ -910,6 +939,7 @@ struct HeightEstimateCtx {
     line_height_mult: f32,
     line_h: f32,
     source_mode: bool,
+    show_line_numbers_in_code: bool,
 }
 
 /// 在字节切片内探测是否含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
@@ -1060,7 +1090,7 @@ fn estimate_block_height(
         return (lines * lh * 0.92).max(lh * 0.92);
     }
     let body_cpr = (ctx.content_w / (ctx.base_sz * 0.52)).max(8.0);
-    let mono_cpr = (ctx.content_w / (ctx.base_sz * 0.60)).max(8.0);
+    let mono_char_w = ctx.base_sz * 0.60;
     // 按平均每行字节数估算换行行数（UTF-8 下 ASCII≈1 列/字节，CJK≈2/3 列/字节）。
     let rows = |bytes: usize, count: usize, cpr: f32| -> f32 {
         let count = count.max(1) as f32;
@@ -1114,8 +1144,18 @@ fn estimate_block_height(
             (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
                 + inline_img_extra(prefix_len)
         }
-        BlockKind::CodeBlock { .. } => {
-            let inner = line_count.saturating_sub(2).max(1);
+        BlockKind::CodeBlock { closed, .. } => {
+            let inner = if *closed {
+                line_count.saturating_sub(2).max(1)
+            } else {
+                line_count.saturating_sub(1).max(1)
+            };
+            let code_w = if ctx.show_line_numbers_in_code {
+                (ctx.content_w - compute_code_gutter_width(inner, mono_char_w)).max(80.0)
+            } else {
+                ctx.content_w
+            };
+            let mono_cpr = (code_w / mono_char_w).max(8.0);
             rows(block.range.len(), inner, mono_cpr) * lh * 0.92 + 84.0
         }
         BlockKind::MathBlock { .. } => lines * lh * 1.35 + 48.0,
@@ -1149,6 +1189,7 @@ struct VirtualKey {
     line_h_bits: u32,
     width_q: u32,
     source_mode: bool,
+    show_line_numbers_in_code: bool,
 }
 
 /// 定容 FIFO 缓存：达到上限时仅按插入顺序淘汰最旧条目，
@@ -2159,6 +2200,7 @@ impl MarkdownEditor {
             line_height_mult: self.config.line_height,
             line_h: base_sz * self.config.line_height,
             source_mode: self.doc.view_mode == ViewMode::Source,
+            show_line_numbers_in_code: self.config.show_line_numbers_in_code,
         }
     }
 
@@ -2170,6 +2212,7 @@ impl MarkdownEditor {
             line_h_bits: ctx.line_h.to_bits(),
             width_q: (content_w * 4.0).round() as u32,
             source_mode: ctx.source_mode,
+            show_line_numbers_in_code: ctx.show_line_numbers_in_code,
         };
         self.vlayout.borrow_mut().ensure(
             key,
@@ -3605,6 +3648,79 @@ impl MarkdownEditor {
         self.open_context_menu_at(event.position, None, cx);
     }
 
+    /// 触发指定围栏代码块的顶层语言下拉选择器（大文件只读加载态下忽略）。
+    fn open_code_lang_picker(
+        &mut self,
+        block_index: usize,
+        current_lang: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let was_composing = self.commit_active_composition(true, cx);
+        let had_table_cell = self.active_table_cell.take().is_some();
+        self.is_selecting = false;
+        self.table_drag = None;
+        self.link_press = None;
+        self.pending_link_click = None;
+        self.mermaid_active = None;
+        self.mermaid_pan = None;
+        // 若提交 IME 预编辑导致文档微调，重新核对目标块仍是代码块并读取最新语言。
+        let effective_lang = match self.doc.blocks.get(block_index).map(|b| &b.kind) {
+            Some(BlockKind::CodeBlock { lang, .. }) => lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string(),
+            _ if was_composing => {
+                cx.notify();
+                return;
+            }
+            _ => current_lang,
+        };
+        cx.emit(EditorEvent::OpenCodeLangPicker(CodeLangPickerRequest {
+            block_index,
+            current_lang: effective_lang,
+            position,
+        }));
+        if was_composing || had_table_cell {
+            cx.notify();
+        }
+    }
+
+    /// 原位更新指定围栏代码块的语言标识（供顶层语言下拉选择器调用）。
+    // Task 7 接线后移除 allow(dead_code)
+    #[allow(dead_code)]
+    pub fn set_code_block_language(
+        &mut self,
+        block_index: usize,
+        new_lang: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let had_table_cell = self.active_table_cell.take().is_some();
+        let was_composing = self.commit_active_composition(false, cx);
+        let changed = self.doc.set_code_block_language(block_index, new_lang);
+        if changed {
+            if self.mermaid_active == Some(block_index) {
+                self.mermaid_active = None;
+            }
+            if self.mermaid_pan.is_some_and(|p| p.block_ix == block_index) {
+                self.mermaid_pan = None;
+            }
+        }
+        if changed || was_composing {
+            self.emit_changed(cx);
+        } else if had_table_cell {
+            cx.notify();
+        }
+    }
+
     // --- Mouse Handlers ---
 
     fn on_mouse_down(
@@ -4833,11 +4949,54 @@ impl MarkdownEditor {
                 };
 
                 let copy_range = code_range.clone();
-                let lang_label = lang
+                let current_lang = lang
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("code")
+                    .unwrap_or("")
                     .to_string();
+                let lang_display = if current_lang.is_empty() {
+                    "纯文本".to_string()
+                } else {
+                    current_lang.clone()
+                };
+                let lang_hover_bg = self.theme.colors.border_subtle.gpui();
+                let chevron_color = self.theme.colors.syntax_marker.gpui();
+                let lang_control = if self.doc.is_loading_full {
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .text_color(self.theme.colors.syntax_marker.gpui())
+                        .child(lang_display)
+                        .into_any_element()
+                } else {
+                    let lang_for_click = current_lang;
+                    div()
+                        .id(("code-lang-btn", block_ix))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(lang_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(
+                            move |this, ev: &gpui::ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_code_lang_picker(
+                                    block_ix,
+                                    lang_for_click.clone(),
+                                    ev.position(),
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(lang_display)
+                        .child(div().text_color(chevron_color).child(" ▾"))
+                        .into_any_element()
+                };
 
                 let mut card = div()
                     .w_full()
@@ -4865,9 +5024,10 @@ impl MarkdownEditor {
                             .justify_between()
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
-                            .child(lang_label)
+                            .child(lang_control)
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -5175,6 +5335,43 @@ impl MarkdownEditor {
                     body = body.child(zone);
                 }
 
+                let show_line_numbers = self.config.show_line_numbers_in_code;
+                let code_sz = base_sz * 0.90;
+                // 左侧行号字号为 code_sz * 0.9，将相对行高放大为 line_height / 0.9，使像素行高与右侧代码首行精确对齐。
+                let code_lh = self.config.line_height / 0.9;
+                let gutter_w = compute_code_gutter_width(inner_line_count.max(1), base_sz * 0.60);
+                let gutter_color = self.theme.colors.syntax_marker.gpui();
+                let wrap_code_line = |line_num: Option<usize>, live_line: LiveLineElement| {
+                    if !show_line_numbers {
+                        return live_line.into_any_element();
+                    }
+                    let gutter = if let Some(num) = line_num {
+                        div()
+                            .w(px(gutter_w))
+                            .flex_shrink_0()
+                            .pr(px(12.0))
+                            .text_right()
+                            .font(mono_font.clone())
+                            .text_size(px(code_sz * 0.9))
+                            .line_height(relative(code_lh))
+                            .text_color(gutter_color)
+                            .child(format!("{num}"))
+                    } else {
+                        // 开/闭围栏行与空代码块占位：左侧保留同宽空白占位，不计入代码行号。
+                        div().w(px(gutter_w)).flex_shrink_0()
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .child(gutter)
+                        .child(div().flex_1().min_w_0().child(live_line))
+                        .into_any_element()
+                };
+
                 if mermaid.is_some() {
                     // 图表已渲染：不再铺逐行源码（语言/围栏与复制按钮保留在卡片头）
                 } else if mermaid_pending {
@@ -5190,32 +5387,38 @@ impl MarkdownEditor {
                             .child("正在渲染 Mermaid 图表..."),
                     );
                 } else if show_fences {
-                    body = body.child(self.make_raw_line(
-                        start_line,
-                        mono_font.clone(),
-                        base_sz * 0.86,
-                        self.theme.colors.syntax_marker.gpui(),
+                    body = body.child(wrap_code_line(
                         None,
-                        None,
-                        cx,
+                        self.make_raw_line(
+                            start_line,
+                            mono_font.clone(),
+                            base_sz * 0.86,
+                            self.theme.colors.syntax_marker.gpui(),
+                            None,
+                            None,
+                            cx,
+                        ),
                     ));
                 }
 
                 if mermaid.is_none() && !mermaid_pending {
                     if inner_start >= inner_end && !show_fences {
                         let placeholder = Some(SharedString::from(" "));
-                        body = body.child(self.make_raw_line(
-                            start_line,
-                            mono_font.clone(),
-                            base_sz * 0.90,
-                            text_primary,
+                        body = body.child(wrap_code_line(
                             None,
-                            placeholder,
-                            cx,
+                            self.make_raw_line(
+                                start_line,
+                                mono_font.clone(),
+                                code_sz,
+                                text_primary,
+                                None,
+                                placeholder,
+                                cx,
+                            ),
                         ));
                     } else if inner_line_count > CODE_BLOCK_VIRTUAL_THRESHOLD {
                         // 超巨型围栏代码块块内虚拟化：按视口裁剪仅构建可见行元素，上下以精确高度占位。
-                        let code_row_h = (base_sz * 0.90 * self.config.line_height + 1.0).max(16.0);
+                        let code_row_h = (code_sz * self.config.line_height + 1.0).max(16.0);
                         let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
                         let vp_h = f32::from(self.scroll_handle.bounds().size.height);
                         let block_top = self.vlayout.borrow().top_of(block_ix);
@@ -5242,14 +5445,17 @@ impl MarkdownEditor {
                         for offset in vis_start..vis_end {
                             let li = inner_start + offset;
                             let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
-                            body = body.child(self.make_raw_line(
-                                li,
-                                mono_font.clone(),
-                                base_sz * 0.90,
-                                text_primary,
-                                hl,
-                                None,
-                                cx,
+                            body = body.child(wrap_code_line(
+                                Some(offset + 1),
+                                self.make_raw_line(
+                                    li,
+                                    mono_font.clone(),
+                                    code_sz,
+                                    text_primary,
+                                    hl,
+                                    None,
+                                    cx,
+                                ),
                             ));
                         }
                         let tail_lines = inner_line_count.saturating_sub(vis_end);
@@ -5264,28 +5470,34 @@ impl MarkdownEditor {
                     } else {
                         for (offset, li) in (inner_start..inner_end).enumerate() {
                             let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
-                            body = body.child(self.make_raw_line(
-                                li,
-                                mono_font.clone(),
-                                base_sz * 0.90,
-                                text_primary,
-                                hl,
-                                None,
-                                cx,
+                            body = body.child(wrap_code_line(
+                                Some(offset + 1),
+                                self.make_raw_line(
+                                    li,
+                                    mono_font.clone(),
+                                    code_sz,
+                                    text_primary,
+                                    hl,
+                                    None,
+                                    cx,
+                                ),
                             ));
                         }
                     }
                 }
 
                 if show_fences && *closed && end_line > inner_start {
-                    body = body.child(self.make_raw_line(
-                        end_line - 1,
-                        mono_font,
-                        base_sz * 0.86,
-                        self.theme.colors.syntax_marker.gpui(),
+                    body = body.child(wrap_code_line(
                         None,
-                        None,
-                        cx,
+                        self.make_raw_line(
+                            end_line - 1,
+                            mono_font.clone(),
+                            base_sz * 0.86,
+                            self.theme.colors.syntax_marker.gpui(),
+                            None,
+                            None,
+                            cx,
+                        ),
                     ));
                 }
 
@@ -11265,6 +11477,7 @@ mod tests {
             line_height_mult: 1.6,
             line_h: 16.0 * 1.6,
             source_mode: false,
+            show_line_numbers_in_code: true,
         };
         assert!(
             (estimate_block_height(&blank, None, ctx) - blank_line_height_px(16.0, 1.6)).abs()
@@ -11738,6 +11951,7 @@ mod tests {
             line_height_mult: 1.6,
             line_h: 25.6,
             source_mode: false,
+            show_line_numbers_in_code: true,
         };
         let src_ctx = HeightEstimateCtx {
             source_mode: true,
@@ -11784,6 +11998,7 @@ mod tests {
             line_height_mult: 1.6,
             line_h: 25.6,
             source_mode: false,
+            show_line_numbers_in_code: true,
         };
         let h_long_img =
             estimate_block_height(&doc_long_img.blocks[0], Some(&doc_long_img.buffer), ctx);
@@ -11811,5 +12026,90 @@ mod tests {
         let prefixed: [&[u8]; 2] = [b"> ", b"![ok](x.png)"];
         let pref_len: usize = prefixed.iter().map(|c| c.len()).sum();
         assert!(chunks_have_inline_image_hint(prefixed, pref_len, 2));
+    }
+
+    #[test]
+    fn code_gutter_width_scales_with_line_digits_and_has_min_floor() {
+        use super::{
+            HeightEstimateCtx, VirtualKey, VirtualScrollModel, compute_code_gutter_width,
+            estimate_block_height,
+        };
+        use zeroview_core::Document;
+
+        // 1. 1/2/3/4 位行数宽度验证与 34px 最小下限
+        let w_zero = compute_code_gutter_width(0, 8.0);
+        let w_one_digit = compute_code_gutter_width(5, 8.0);
+        let w_two_digits = compute_code_gutter_width(99, 8.0);
+        let w_three_digits = compute_code_gutter_width(150, 8.0);
+        let w_four_digits = compute_code_gutter_width(1200, 8.0);
+        assert!(w_zero >= 34.0);
+        assert!((w_one_digit - 34.0).abs() < 1e-4);
+        assert!((w_two_digits - w_one_digit).abs() < 1e-4);
+        assert!(w_three_digits > w_two_digits);
+        assert!(w_four_digits > w_three_digits);
+        // 极小等宽字宽下仍受 34px 最小下限保护
+        assert!((compute_code_gutter_width(5, 4.0) - 34.0).abs() < 1e-4);
+
+        // 2. 开启/关闭 show_line_numbers_in_code 时，宽代码行因扣除行号列宽度触发额外折行估算
+        let wide_code = format!("```rust\n{}\n```\n", "a".repeat(60));
+        let doc = Document::new(1, &wide_code, None);
+        let ctx_no_ln = HeightEstimateCtx {
+            content_w: 500.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+            show_line_numbers_in_code: false,
+        };
+        let ctx_with_ln = HeightEstimateCtx {
+            show_line_numbers_in_code: true,
+            ..ctx_no_ln
+        };
+        let h_no_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_no_ln);
+        let h_with_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_with_ln);
+        assert!(
+            h_with_ln > h_no_ln,
+            "开启行号扣除行号列宽度后，临界宽代码行应估算更高（with_ln={h_with_ln}, no_ln={h_no_ln}）"
+        );
+
+        // 3. VirtualScrollModel::ensure 在切换 show_line_numbers_in_code 时必须使旧高度缓存失效并重算
+        let mut vmodel = VirtualScrollModel::default();
+        let key_no_ln = VirtualKey {
+            font_bits: ctx_no_ln.base_sz.to_bits(),
+            line_h_bits: ctx_no_ln.line_h.to_bits(),
+            width_q: (ctx_no_ln.content_w * 4.0).round() as u32,
+            source_mode: false,
+            show_line_numbers_in_code: false,
+        };
+        let key_with_ln = VirtualKey {
+            show_line_numbers_in_code: true,
+            ..key_no_ln
+        };
+        vmodel.ensure(
+            key_no_ln,
+            doc.edit_revision,
+            doc.last_block_edit,
+            &doc.blocks,
+            &doc.buffer,
+            ctx_no_ln,
+            0.0,
+        );
+        let cached_no_ln = vmodel.height_of(0);
+        assert!((cached_no_ln - h_no_ln).abs() < 0.01);
+
+        vmodel.ensure(
+            key_with_ln,
+            doc.edit_revision,
+            doc.last_block_edit,
+            &doc.blocks,
+            &doc.buffer,
+            ctx_with_ln,
+            0.0,
+        );
+        let cached_with_ln = vmodel.height_of(0);
+        assert!(
+            (cached_with_ln - h_with_ln).abs() < 0.01 && cached_with_ln > cached_no_ln,
+            "切换代码块行号开关后虚拟滚动模型必须重算高度（cached_with_ln={cached_with_ln}, cached_no_ln={cached_no_ln}）"
+        );
     }
 }

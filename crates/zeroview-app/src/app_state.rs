@@ -1327,6 +1327,9 @@ impl ZeroViewApp {
                     cx.notify();
                 }
             }
+            EditorEvent::OpenCodeLangPicker(_) => {
+                // 过渡占位分支，完整顶层可搜索语言下拉选择器在 Task 7 接线。
+            }
         });
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
