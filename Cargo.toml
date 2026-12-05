@@ -16,6 +16,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 arboard = "3"
+base64 = "0.22"
 directories = "6"
 encoding_rs = "0.8"
 futures = "0.3"
@@ -35,8 +36,10 @@ syntect = { version = "5.3", default-features = false, features = ["default-fanc
 thiserror = "2"
 toml = "0.8"
 trash = "5"
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+ureq = "3"
 usvg = "0.45"
 
 [profile.dev.package."*"]

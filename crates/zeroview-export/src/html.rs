@@ -1,24 +1,9 @@
+use crate::syntax_bundle::{find_syntax_for_lang, shared_syntax_set, shared_theme_set};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
-use syntect::highlighting::ThemeSet;
 use syntect::html::highlighted_html_for_string;
-use syntect::parsing::SyntaxSet;
 use zeroview_theme::Theme;
-
-/// 进程级静态缓存语法定义集，避免每次复制或导出 HTML 重复反序列化 syntect 内置资源。
-static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-/// 进程级静态缓存代码高亮主题集。
-static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
-
-fn cached_syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
-}
-
-fn cached_theme_set() -> &'static ThemeSet {
-    THEME_SET.get_or_init(ThemeSet::load_defaults)
-}
 
 /// 将 Markdown 源码渲染为干净的 HTML 正文片段（不含 `<!DOCTYPE>`、`<html>` 与 `<body>` 壳）。
 ///
@@ -31,8 +16,8 @@ pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> Str
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
-    let ss = cached_syntax_set();
-    let ts = cached_theme_set();
+    let ss = shared_syntax_set();
+    let ts = shared_theme_set();
     let syn_theme = ts
         .themes
         .get(syntax_theme_name)
@@ -63,7 +48,7 @@ pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> Str
                 let lang = in_code_lang.take().unwrap_or_default();
                 let rendered = if lang.eq_ignore_ascii_case("mermaid") {
                     format!("<pre class=\"mermaid\">{}</pre>\n", escape_html(&code_buf))
-                } else if let Some(syntax) = ss.find_syntax_by_token(&lang)
+                } else if let Some(syntax) = find_syntax_for_lang(ss, &lang)
                     && let Ok(html_block) =
                         highlighted_html_for_string(&code_buf, ss, syntax, syn_theme)
                 {

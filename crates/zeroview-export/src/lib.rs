@@ -2,14 +2,20 @@ pub mod assets;
 pub mod html;
 pub mod pandoc;
 pub mod pdf;
+pub mod syntax_bundle;
 
 pub use assets::{
-    import_image_file, is_image_file, is_image_file as is_image_path, resolve_assets_dir,
-    resolve_image_path, resolve_image_path_candidates, save_rgba_png,
+    ImageSourceKind, classify_image_source, format_image_ref, import_image_file, is_image_file,
+    is_image_file as is_image_path, percent_decode_path, resolve_assets_dir, resolve_image_path,
+    resolve_image_path_candidates, save_rgba_png,
 };
 pub use html::{export_html_file, export_html_string, markdown_to_html_fragment};
 pub use pandoc::{PandocFormat, export_with_pandoc, pandoc_available};
 pub use pdf::{PdfBackend, PdfExportResult, export_pdf_file};
+pub use syntax_bundle::{
+    POPULAR_CODE_LANGUAGES, find_syntax_for_lang, normalize_syntax_lang, shared_syntax_set,
+    shared_theme_set,
+};
 
 #[cfg(test)]
 mod tests {
@@ -85,5 +91,311 @@ mod tests {
         assert_eq!(expected_frag, expected_frag_repeat);
         let full = export_html_string("Doc", sample, theme);
         assert!(full.contains(&expected_frag));
+    }
+
+    #[test]
+    fn two_face_shared_syntax_set_supports_modern_languages_and_aliases() {
+        let ss = shared_syntax_set();
+        let plain = ss.find_syntax_plain_text();
+        for lang in [
+            "ts",
+            "typescript",
+            "tsx",
+            "jsx",
+            "js",
+            "mjs",
+            "cjs",
+            "javascript",
+            "py",
+            "python",
+            "python3",
+            "rs",
+            "rust",
+            "go",
+            "golang",
+            "java",
+            "kt",
+            "kts",
+            "kotlin",
+            "swift",
+            "dart",
+            "zig",
+            "c",
+            "cpp",
+            "c++",
+            "cc",
+            "cxx",
+            "cs",
+            "csharp",
+            "c#",
+            "objc",
+            "objective-c",
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "shell",
+            "ps1",
+            "pwsh",
+            "powershell",
+            "sql",
+            "postgres",
+            "mysql",
+            "sqlite",
+            "json",
+            "jsonc",
+            "json5",
+            "yml",
+            "yaml",
+            "toml",
+            "xml",
+            "html",
+            "css",
+            "scss",
+            "sass",
+            "vue",
+            "svelte",
+            "md",
+            "markdown",
+            "dockerfile",
+            "docker",
+            "proto",
+            "protobuf",
+            "graphql",
+            "gql",
+            "nix",
+            "diff",
+            "patch",
+            "ini",
+            "conf",
+            "cfg",
+            "tex",
+            "latex",
+            "makefile",
+            "make",
+            "cmake",
+            "lua",
+            "ruby",
+            "rb",
+            "php",
+            "r",
+            "scala",
+            "haskell",
+            "hs",
+            "elixir",
+            "ex",
+            "erlang",
+            "  TSX  ",
+            "TypeScript",
+        ] {
+            let syn = find_syntax_for_lang(ss, lang)
+                .unwrap_or_else(|| panic!("现代语言 `{lang}` 应命中 two-face 语法高亮"));
+            assert_ne!(
+                syn.name, plain.name,
+                "语言 `{lang}` 不应降级命中 Plain Text"
+            );
+        }
+
+        // 验证容易发生扩展名冲突的语言精准命中目标语法
+        assert_eq!(find_syntax_for_lang(ss, "sass").unwrap().name, "Sass");
+        assert_eq!(find_syntax_for_lang(ss, "c").unwrap().name, "C");
+        assert_eq!(find_syntax_for_lang(ss, "cpp").unwrap().name, "C++");
+        assert_eq!(find_syntax_for_lang(ss, "objc").unwrap().name, "Objective-C");
+        assert_eq!(find_syntax_for_lang(ss, "tsx").unwrap().name, "TypeScriptReact");
+        assert_eq!(find_syntax_for_lang(ss, "typescript").unwrap().name, "TypeScript");
+        assert_eq!(find_syntax_for_lang(ss, "toml").unwrap().name, "TOML");
+        assert_eq!(find_syntax_for_lang(ss, "dockerfile").unwrap().name, "Dockerfile");
+
+        // 校验共享主题集合非空且包含默认内置主题
+        let ts = shared_theme_set();
+        assert!(ts.themes.contains_key("InspiredGitHub"));
+
+        // 自定义未列入别名表的语言应清洗后透传并支持查找
+        assert_eq!(normalize_syntax_lang("wgsl").as_deref(), Some("wgsl"));
+        assert_eq!(normalize_syntax_lang("  WGSL ").as_deref(), Some("wgsl"));
+        assert_eq!(
+            find_syntax_for_lang(ss, "wgsl").map(|s| s.name.as_str()),
+            Some("WGSL")
+        );
+
+        // 纯文本与空语言必须返回 None
+        for plain_lang in ["plain", "text", "txt", "plaintext", "Plain Text", "", "   "] {
+            assert!(
+                find_syntax_for_lang(ss, plain_lang).is_none(),
+                "纯文本标识 `{plain_lang}` 不应着色"
+            );
+            assert!(
+                normalize_syntax_lang(plain_lang).is_none(),
+                "normalize_syntax_lang(`{plain_lang}`) 应返回 None"
+            );
+        }
+
+        // 常用语言列表应有 36+ 项，且除 mermaid 外每项都能命中真实语法
+        assert!(POPULAR_CODE_LANGUAGES.len() >= 36);
+        assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "mermaid"));
+        assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "typescript"));
+        assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "tsx"));
+        for &(lang_id, label) in POPULAR_CODE_LANGUAGES {
+            assert!(!lang_id.is_empty() && !label.is_empty());
+            if lang_id != "mermaid" {
+                let syn = find_syntax_for_lang(ss, lang_id).unwrap_or_else(|| {
+                    panic!("POPULAR_CODE_LANGUAGES 中的 `{lang_id}` 应命中真实语法")
+                });
+                assert_ne!(syn.name, plain.name);
+            }
+        }
+
+        // HTML 片段渲染 tsx / toml / dockerfile 均应输出语法高亮 <span>
+        for (lang, code) in [
+            ("tsx", "const App = (): JSX.Element => <div>{1 + 2}</div>;"),
+            ("toml", "[package]\nname = \"zeroview\"\nversion = \"0.1.0\""),
+            ("dockerfile", "FROM rust:1.85-slim\nWORKDIR /app\nRUN cargo build"),
+        ] {
+            let md = format!("```{lang}\n{code}\n```");
+            let frag = markdown_to_html_fragment(&md, "InspiredGitHub");
+            assert!(frag.contains("zv-code-block"), "语言 `{lang}` 缺少代码块容器");
+            assert!(frag.contains("<span"), "语言 `{lang}` 未输出高亮 <span>: {frag}");
+        }
+    }
+
+    #[test]
+    fn assets_classify_percent_decode_candidates_and_format_image_ref() {
+        // 1. 来源分类（含大小写、空白与尖括号）
+        assert_eq!(
+            classify_image_source("https://example.com/a.png"),
+            ImageSourceKind::RemoteHttp("https://example.com/a.png".to_string())
+        );
+        assert_eq!(
+            classify_image_source("  HTTP://a.test/x.svg  "),
+            ImageSourceKind::RemoteHttp("HTTP://a.test/x.svg".to_string())
+        );
+        assert_eq!(
+            classify_image_source(" <https://example.com/a b.png> "),
+            ImageSourceKind::RemoteHttp("https://example.com/a b.png".to_string())
+        );
+        assert_eq!(
+            classify_image_source("data:image/png;base64,AAA="),
+            ImageSourceKind::DataUri("data:image/png;base64,AAA=".to_string())
+        );
+        assert_eq!(
+            classify_image_source("DATA:image/svg+xml,<svg></svg>"),
+            ImageSourceKind::DataUri("DATA:image/svg+xml,<svg></svg>".to_string())
+        );
+        assert_eq!(
+            classify_image_source("assets/my%20pic.png"),
+            ImageSourceKind::Local
+        );
+
+        // 2. 百分号解码（空格、中文 UTF-8、非法 %、截断、非法 UTF-8 字节）
+        assert_eq!(
+            percent_decode_path("my%20pic/%E4%B8%AD%E6%96%87.png"),
+            "my pic/中文.png"
+        );
+        assert_eq!(percent_decode_path("100%_ok%ZZ.png"), "100%_ok%ZZ.png");
+        assert_eq!(percent_decode_path("tail%2"), "tail%2");
+        assert_eq!(percent_decode_path("tail%"), "tail%");
+        assert_eq!(percent_decode_path("bad%FF.png"), "bad%FF.png");
+        assert_eq!(percent_decode_path("mix%20%FF%20c++.png"), "mix %FF c++.png");
+
+        // 3. 候选路径生成（非本地直接返回空、file://、Windows file:///C:/、?query#frag、解码与原文双候选）
+        assert!(resolve_image_path_candidates(None, "https://example.com/a.png").is_empty());
+        assert!(resolve_image_path_candidates(None, "data:image/png;base64,AAA=").is_empty());
+        assert!(resolve_image_path_candidates(None, "   ").is_empty());
+
+        let win_cands = resolve_image_path_candidates(
+            Some(std::path::Path::new("/docs/note.md")),
+            "file:///C:/Users/me/my%20pic.png?v=1#top",
+        );
+        assert!(win_cands.iter().any(|p| p == std::path::Path::new("C:/Users/me/my pic.png")));
+        assert!(win_cands.iter().any(|p| p == std::path::Path::new("C:/Users/me/my%20pic.png")));
+
+        let unix_cands = resolve_image_path_candidates(
+            None,
+            "file://localhost/Users/me/pic.png?t=123#sec",
+        );
+        assert_eq!(unix_cands, vec![std::path::PathBuf::from("/Users/me/pic.png")]);
+
+        // 使用真实临时目录验证 resolve_image_path 端到端命中：
+        // %20 空格、中文 URL 编码、file://、?v=1#top 以及字面含 % 的真实文件名
+        let tmp_root = std::env::temp_dir().join(format!("zv_assets_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let assets_sub = tmp_root.join("assets");
+        std::fs::create_dir_all(&assets_sub).unwrap();
+        let doc_file = tmp_root.join("note.md");
+
+        let space_cn_img = assets_sub.join("my 中文图.png");
+        std::fs::write(&space_cn_img, b"fake-png").unwrap();
+        let literal_pct_img = assets_sub.join("ratio_100%20real.png");
+        std::fs::write(&literal_pct_img, b"fake-png").unwrap();
+
+        let resolved_cn = resolve_image_path(
+            Some(&doc_file),
+            "assets/my%20%E4%B8%AD%E6%96%87%E5%9B%BE.png?v=1#top",
+        );
+        assert_eq!(resolved_cn.as_deref(), Some(space_cn_img.as_path()));
+
+        let file_uri = format!("file://{}?v=2#frag", space_cn_img.to_string_lossy());
+        let resolved_file_uri = resolve_image_path(Some(&doc_file), &file_uri);
+        assert_eq!(resolved_file_uri.as_deref(), Some(space_cn_img.as_path()));
+
+        let resolved_literal = resolve_image_path(Some(&doc_file), "assets/ratio_100%20real.png");
+        assert_eq!(resolved_literal.as_deref(), Some(literal_pct_img.as_path()));
+
+        // import_image_file 复用 format_image_ref，含空格文件名自动 <...> 包裹
+        let src_space = tmp_root.join("my diagram (v1).png");
+        std::fs::write(&src_space, b"fake-png").unwrap();
+        let (copied, md_ref) = import_image_file(&src_space, Some(&doc_file), "assets").unwrap();
+        assert!(copied.exists());
+        assert_eq!(md_ref, "![my diagram (v1)](<assets/my diagram (v1).png>)");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        // 4. format_image_ref（空格/括号/尖括号自动 <...>、alt 中 ] 转义、同目录/近邻相对与绝对路径）
+        let tmp = std::env::temp_dir().join("zv_assets_format_ref_doc");
+        let doc_f = tmp.join("note.md");
+        let img_space = tmp.join("assets").join("my chart.png");
+        assert_eq!(
+            format_image_ref(&img_space, Some(&doc_f), "图表"),
+            "![图表](<assets/my chart.png>)"
+        );
+        let img_paren = tmp.join("assets").join("chart(1).png");
+        assert_eq!(
+            format_image_ref(&img_paren, Some(&doc_f), "图[1]"),
+            "![图[1\\]](<assets/chart(1).png>)"
+        );
+        // 已转义的 \] 不重复转义
+        assert_eq!(
+            format_image_ref(&img_paren, Some(&doc_f), "图[1\\]"),
+            "![图[1\\]](<assets/chart(1).png>)"
+        );
+        // 含 < > 的路径在 <...> 内正确转义，与 zeroview_core::parse_markdown_link_dest 无损往返
+        let img_angle = tmp.join("assets").join("a<b>.png");
+        let formatted_angle = format_image_ref(&img_angle, Some(&doc_f), "尖括号");
+        assert_eq!(formatted_angle, "![尖括号](<assets/a\\<b\\>.png>)");
+        let dest_inner = formatted_angle
+            .strip_prefix("![尖括号](")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap();
+        assert_eq!(
+            zeroview_core::parse_markdown_link_dest(dest_inner),
+            Some(("assets/a<b>.png".to_string(), None))
+        );
+        let img_simple = tmp.join("assets").join("chart.png");
+        assert_eq!(
+            format_image_ref(&img_simple, Some(&doc_f), "图表"),
+            "![图表](assets/chart.png)"
+        );
+        // 近邻共享祖先目录支持相对路径
+        let sub_doc = tmp.join("docs").join("note.md");
+        let sibling_img = tmp.join("images").join("arch.png");
+        assert_eq!(
+            format_image_ref(&sibling_img, Some(&sub_doc), "架构"),
+            "![架构](../images/arch.png)"
+        );
+        let abs_other = std::path::PathBuf::from("/abs_root/img dir/a.png");
+        assert_eq!(
+            format_image_ref(&abs_other, None, "绝对图"),
+            "![绝对图](</abs_root/img dir/a.png>)"
+        );
     }
 }
