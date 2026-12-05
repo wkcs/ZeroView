@@ -329,6 +329,8 @@ pub struct EditorContextMenuRequest {
 /// 请求在代码块卡片头语言按钮位置弹出顶层可搜索语言选择器。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeLangPickerRequest {
+    pub doc_id: u64,
+    pub edit_revision: u64,
     pub block_index: usize,
     pub current_lang: String,
     pub position: Point<Pixels>,
@@ -3679,6 +3681,8 @@ impl MarkdownEditor {
             .unwrap_or("")
             .to_string();
         cx.emit(EditorEvent::OpenCodeLangPicker(CodeLangPickerRequest {
+            doc_id: self.doc.id,
+            edit_revision: self.doc.edit_revision,
             block_index,
             current_lang: effective_lang,
             position,
@@ -10289,30 +10293,103 @@ pub(crate) fn table_cell_edit_text_to_markdown(edit: &str) -> String {
     out
 }
 
-/// 展开图片保存目录配置中的 `${filename}` 模板占位符（替换为当前文档不带扩展名的文件名）。
+/// 从文档路径安全提取 `${filename}` 模板主干名。
 ///
-/// 未保存文档或文件名 stem 为空/`.`/`..` 时回退为 `"untitled"`；展开后为空时回退 `"./assets"`。
+/// 当文档未保存、纯扩展名点文件（如 `.md`）、全点主干（如 `..md` / `...md`）或清洗非法字符后为空时，
+/// 统一回退为 `"untitled"`。
+fn safe_doc_filename_stem(doc_path: Option<&Path>) -> String {
+    let Some(path) = doc_path else {
+        return "untitled".to_string();
+    };
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return "untitled".to_string();
+    };
+    // 例如 `/docs/.md`：无独立扩展名且文件名以 `.` 开头，不作为有效主干。
+    if path.extension().is_none() && file_name.starts_with('.') {
+        return "untitled".to_string();
+    }
+    let Some(raw_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return "untitled".to_string();
+    };
+    let cleaned: String = raw_stem
+        .chars()
+        .filter(|&c| c != '/' && c != '\\' && c != '\0' && !c.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty()
+        || cleaned.trim_start_matches('.').is_empty()
+        || cleaned.chars().all(|c| c == '.' || c.is_whitespace())
+    {
+        "untitled".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// 对展开后的图片保存目录执行跨平台安全相对路径校验。
+///
+/// - 拒绝绝对路径、前导 `/` 或 `\`、Windows 盘符前缀（如 `C:`）、NUL 与控制字符；
+/// - 拒绝任意路径段为 `..` 的路径穿越；
+/// - 放行合法相对子路径以及表示文档同目录的 `.` / `./`（统一归为 `.`）；
+/// - 非法输入返回 `None`，由调用方回退默认 `"./assets"`。
+fn sanitize_relative_image_folder(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() {
+        return None;
+    }
+
+    let mut has_normal_segment = false;
+    let mut has_dot_segment = false;
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." || seg.trim() == ".." {
+            return None;
+        }
+        if seg == "." {
+            has_dot_segment = true;
+        } else {
+            has_normal_segment = true;
+        }
+    }
+
+    if has_normal_segment {
+        Some(trimmed.to_string())
+    } else if has_dot_segment {
+        Some(".".to_string())
+    } else {
+        None
+    }
+}
+
+/// 展开图片保存目录配置中的 `${filename}` 模板占位符（替换为当前文档不带扩展名的安全主干名），
+/// 并对所有结果强制执行相对路径防逃逸/防穿越校验；任何不合法配置统一安全回退 `"./assets"`。
 fn expand_image_save_folder(folder: &str, doc_path: Option<&Path>) -> String {
     let trimmed = folder.trim();
     if trimmed.is_empty() {
         return "./assets".to_string();
     }
-    if !trimmed.contains("${filename}") {
-        return trimmed.to_string();
-    }
-    let stem = doc_path
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .unwrap_or("untitled");
-    let expanded = trimmed.replace("${filename}", stem);
-    let expanded_trimmed = expanded.trim();
-    if expanded_trimmed.is_empty() {
-        "./assets".to_string()
+    let expanded = if trimmed.contains("${filename}") {
+        let stem = safe_doc_filename_stem(doc_path);
+        trimmed.replace("${filename}", &stem)
     } else {
-        expanded_trimmed.to_string()
-    }
+        trimmed.to_string()
+    };
+    sanitize_relative_image_folder(&expanded).unwrap_or_else(|| "./assets".to_string())
 }
 
 #[cfg(test)]
@@ -12141,6 +12218,7 @@ mod tests {
     #[test]
     fn expand_image_save_folder_resolves_filename_template_and_fallbacks() {
         use std::path::Path;
+        // 合法模板与相对路径
         assert_eq!(
             expand_image_save_folder("${filename}.assets", Some(Path::new("/docs/my-note.md"))),
             "my-note.assets"
@@ -12153,6 +12231,18 @@ mod tests {
             "./中文 笔记.assets"
         );
         assert_eq!(
+            expand_image_save_folder("./images/sub", Some(Path::new("/docs/a.md"))),
+            "./images/sub"
+        );
+        assert_eq!(
+            expand_image_save_folder(".", Some(Path::new("/docs/a.md"))),
+            "."
+        );
+        assert_eq!(
+            expand_image_save_folder("./", Some(Path::new("/docs/a.md"))),
+            "."
+        );
+        assert_eq!(
             expand_image_save_folder("${filename}.assets", None),
             "untitled.assets"
         );
@@ -12160,9 +12250,39 @@ mod tests {
             expand_image_save_folder("   ", Some(Path::new("/docs/a.md"))),
             "./assets"
         );
+
+        // 纯扩展名点文件与全点主干 -> 回退 untitled
         assert_eq!(
-            expand_image_save_folder("./images", Some(Path::new("/docs/a.md"))),
-            "./images"
+            expand_image_save_folder("${filename}.assets", Some(Path::new("/docs/.md"))),
+            "untitled.assets"
         );
+        assert_eq!(
+            expand_image_save_folder("${filename}.assets", Some(Path::new("/docs/...md"))),
+            "untitled.assets"
+        );
+        assert_eq!(
+            expand_image_save_folder("${filename}.assets", Some(Path::new("/docs/..md"))),
+            "untitled.assets"
+        );
+
+        // 根路径逃逸、路径穿越、Windows 盘符、纯斜杠与控制字符 -> 统一安全回退 "./assets"
+        for unsafe_dir in [
+            "/${filename}.assets",
+            "/.assets",
+            "/assets",
+            "../outside",
+            "a/../../b",
+            "..\\outside",
+            "C:\\assets",
+            "///",
+            "assets/\0evil",
+            "assets\nnewline",
+        ] {
+            assert_eq!(
+                expand_image_save_folder(unsafe_dir, Some(Path::new("/docs/a.md"))),
+                "./assets",
+                "非法图片保存目录 `{unsafe_dir}` 应被拦截并回退 ./assets"
+            );
+        }
     }
 }

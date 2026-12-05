@@ -1019,7 +1019,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                this.active_popover = None;
+                                this.dismiss_active_popover();
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1027,7 +1027,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, _, w, cx| {
-                                this.active_popover = None;
+                                this.dismiss_active_popover();
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1540,6 +1540,7 @@ impl ZeroViewApp {
                                             |this, cx| {
                                                 this.show_preferences = false;
                                                 this.close_font_picker(cx);
+                                                this.pending_focus_editor = true;
                                                 cx.notify();
                                             },
                                         )),
@@ -3199,7 +3200,8 @@ impl ZeroViewApp {
         let selected_ix = self
             .code_lang_selected
             .min(item_count.saturating_sub(1));
-        let block_index = req.block_index;
+        let position = req.position;
+        let req_for_list = Rc::new(req);
         const ROW_H: f32 = 28.0;
         let list_h = ((item_count as f32) * ROW_H).clamp(ROW_H, 260.0);
 
@@ -3276,6 +3278,7 @@ impl ZeroViewApp {
                                         };
                                         let is_selected = ix == selected_ix;
                                         let lang_id_click = item.lang_id.clone();
+                                        let req_click = req_for_list.as_ref().clone();
                                         let label_color = if item.is_current || is_selected {
                                             accent
                                         } else if item.is_clear {
@@ -3312,7 +3315,7 @@ impl ZeroViewApp {
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.apply_code_lang_picker_choice(
-                                                            block_index,
+                                                            &req_click,
                                                             &lang_id_click,
                                                             Some(window),
                                                             cx,
@@ -3376,7 +3379,7 @@ impl ZeroViewApp {
         }
 
         anchored()
-            .position(req.position)
+            .position(position)
             .snap_to_window_with_margin(px(6.0))
             .child(box_el)
             .into_any_element()
@@ -4936,6 +4939,9 @@ pub fn build_code_lang_picker_items(query: &str, current_lang: &str) -> Vec<Code
         && !items
             .iter()
             .any(|item| item.lang_id.eq_ignore_ascii_case(custom_token))
+        && !POPULAR_CODE_LANGUAGES
+            .iter()
+            .any(|&(lang_id, _)| lang_id.eq_ignore_ascii_case(custom_token))
     {
         items.push(CodeLangPickerItem {
             lang_id: custom_token.to_string(),
@@ -5749,5 +5755,11 @@ mod tests {
         let exact_upper = build_code_lang_picker_items("RUST", "rust");
         assert_eq!(exact_upper.first().map(|i| i.lang_id.as_str()), Some("rust"));
         assert!(!exact_upper.iter().any(|i| i.is_custom));
+
+        // 7. 带尾随词且首 token 已属内置常用语言（如 "rust foo"）-> 不误产出自定义语言项
+        let trailing_known = build_code_lang_picker_items("rust foo", "");
+        assert!(!trailing_known.iter().any(|i| i.is_custom));
+        let trailing_known_upper = build_code_lang_picker_items("RUST extra", "");
+        assert!(!trailing_known_upper.iter().any(|i| i.is_custom));
     }
 }
