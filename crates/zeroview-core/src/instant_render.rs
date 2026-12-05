@@ -1,6 +1,8 @@
 use crate::buffer::Selection;
 use crate::html::parse_tag_attrs;
-use crate::markdown::{InlineSpan, InlineSpanKind, parse_inline_spans};
+use crate::markdown::{
+    InlineSpan, InlineSpanKind, parse_inline_spans, strip_html_self_closing_slash,
+};
 use crate::math::format_inline_math_unicode;
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -153,10 +155,7 @@ pub fn try_to_unicode_subscript(text: &str) -> Option<String> {
 pub(crate) fn extract_html_img_alt(tag_raw: &str) -> Option<String> {
     let inner = tag_raw.strip_prefix('<')?.strip_suffix('>')?;
     let after_name = inner.get(3..)?;
-    let attr_slice = after_name
-        .trim_end()
-        .strip_suffix('/')
-        .unwrap_or(after_name);
+    let attr_slice = strip_html_self_closing_slash(after_name);
     let attrs = parse_tag_attrs(attr_slice);
     attrs
         .into_iter()
@@ -187,6 +186,8 @@ pub struct StyledRun {
 pub struct OffsetSegment {
     pub display_range: Range<usize>,
     pub buffer_range: Range<usize>,
+    /// 该段是否为替换型原子片段（如折叠态公式、`<br>`、Unicode 上下标、空 alt 图片占位芯片）。
+    pub is_replaced: bool,
 }
 
 /// 单行送入文本整形引擎的最大展示字节数（16KB）。
@@ -476,6 +477,7 @@ impl ProjectedLine {
                 segments: vec![OffsetSegment {
                     display_range: 0..len,
                     buffer_range,
+                    is_replaced: false,
                 }],
                 markers_revealed: any_revealed,
                 is_long_line_clipped: false,
@@ -553,6 +555,7 @@ impl ProjectedLine {
                 segments.push(OffsetSegment {
                     display_range: disp_start..disp_end,
                     buffer_range: rep.range.clone(),
+                    is_replaced: true,
                 });
                 let mut style = compute_style_for_slice(rep.range.clone(), &marker_ranges, &spans);
                 style.is_replaced = true;
@@ -568,7 +571,10 @@ impl ProjectedLine {
                 if rep.inline_image {
                     style.inline_image = true;
                 }
-                if let Some(url) = &rep.link_url {
+                // 外层 `Link`（如 `<a href><img></a>`、`[![](img)](url)`）的链接目标优先级高于内层图片 URL。
+                if style.link_url.is_none()
+                    && let Some(url) = &rep.link_url
+                {
                     style.link_url = Some(url.clone());
                 }
                 runs.push(StyledRun {
@@ -660,6 +666,7 @@ impl ProjectedLine {
         segments.push(OffsetSegment {
             display_range: body_disp_start..body_disp_end,
             buffer_range: body_buf_range.clone(),
+            is_replaced: false,
         });
         runs.push(StyledRun {
             display_range: body_disp_start..body_disp_end,
@@ -706,15 +713,12 @@ impl ProjectedLine {
                 return seg.display_range.start;
             }
             if buf_byte <= seg.buffer_range.end {
-                if seg.display_range.len() == seg.buffer_range.len() {
+                if !seg.is_replaced && seg.display_range.len() == seg.buffer_range.len() {
                     let off = buf_byte - seg.buffer_range.start;
-                    let candidate = seg.display_range.start + off;
-                    if self.display_text.is_char_boundary(candidate) {
-                        return candidate;
-                    }
+                    return seg.display_range.start + off;
                 }
-                // 不等长替换段（如 `2` -> `₂`、`<br>` -> `\n`、`<img ...>` -> `[图标]`）：
-                // 端点精准对齐，内部回落段首，确保返回偏移恒落在合法 UTF-8 字符边界。
+                // 替换型原子段（含等长替换如 `"![](a.g)"` -> `"[图片]"`、`"$a_1中\\pi$"` -> `"a₁中π"`）：
+                // 端点精准对齐，内部回落段首，确保返回偏移恒为合法 UTF-8 字符边界且全局单调非递减。
                 return if buf_byte == seg.buffer_range.end {
                     seg.display_range.end
                 } else {
@@ -732,11 +736,11 @@ impl ProjectedLine {
         }
         for seg in &self.segments {
             if disp_byte < seg.display_range.end {
-                if seg.display_range.len() == seg.buffer_range.len() {
+                if !seg.is_replaced && seg.display_range.len() == seg.buffer_range.len() {
                     let offset = disp_byte.saturating_sub(seg.display_range.start);
                     return (seg.buffer_range.start + offset).min(seg.buffer_range.end);
                 }
-                // 不等长替换段任意位置点击均落回该替换段起点，既保证 UTF-8 边界安全又可立即触碰展开原文。
+                // 替换型原子段（含等长替换）任意位置点击均落回该替换段起点，既保证 UTF-8 边界安全又可立即触碰展开原文。
                 return seg.buffer_range.start;
             }
         }
@@ -821,6 +825,7 @@ fn emit_plain_interval(
     segments.push(OffsetSegment {
         display_range: disp_start..disp_end,
         buffer_range: interval.clone(),
+        is_replaced: false,
     });
 
     let mut cuts = vec![interval.start, interval.end];
@@ -897,7 +902,10 @@ fn compute_style_for_slice(
                 }
                 InlineSpanKind::Image => {
                     style.inline_image = true;
-                    if let Some(url) = &sp.url {
+                    // 仅当外层不存在链接时采用图片自身 URL，避免内层图片覆盖外层 `<a>` / `[...](url)` 目标。
+                    if style.link_url.is_none()
+                        && let Some(url) = &sp.url
+                    {
                         style.link_url = Some(url.clone());
                     }
                 }

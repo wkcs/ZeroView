@@ -1756,14 +1756,23 @@ impl Document {
             return false;
         }
 
-        // 清洗输入：仅取首个非空白 token（自动剔除空白与换行），并拦截反引号围栏内的非法 `` ` ``。
+        // 清洗输入：仅取首个非空白 token（自动剔除空白与换行），
+        // 并拦截反引号围栏内的非法 `` ` `` 以及波浪线围栏以 `~` 开头导致围栏被拉长吞并后文。
         let cleaned_lang = new_lang.split_whitespace().next().unwrap_or("");
-        if fence_char == '`' && cleaned_lang.contains('`') {
+        if (fence_char == '`' && cleaned_lang.contains('`'))
+            || (fence_char == '~' && cleaned_lang.starts_with('~'))
+        {
             return false;
         }
 
         let orig_info = self.buffer.slice_string(info_range.clone());
         let trimmed_start = orig_info.trim_start();
+        // 当原 info 非空时保留语言前导空白以保证幂等性（如 ```` ``` rust ```` 再设 `"rust"` 返回 `false`）。
+        let leading_ws = if trimmed_start.is_empty() {
+            ""
+        } else {
+            &orig_info[..orig_info.len() - trimmed_start.len()]
+        };
         // 定位首个非空白 token 结束位置及其后的尾随元信息（例如 `rust title="main.rs"` -> `" title=\"main.rs\""`）。
         let first_token_end = trimmed_start
             .find(char::is_whitespace)
@@ -1776,7 +1785,7 @@ impl Document {
         };
 
         let replacement = if !cleaned_lang.is_empty() {
-            format!("{cleaned_lang}{trailing}")
+            format!("{leading_ws}{cleaned_lang}{trailing}")
         } else if !trailing.is_empty() {
             // 清除语言但保留尾随元信息时保持开围栏后单空格分隔，避免与围栏粘连。
             format!(" {}", trailing.trim_start())

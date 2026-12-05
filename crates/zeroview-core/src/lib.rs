@@ -2370,4 +2370,195 @@ mod tests {
         assert!(!doc2.set_code_block_language(0, "python"));
         assert_eq!(doc2.buffer.text(), "```toml\nhello\n```\n段落\n");
     }
+
+    #[test]
+    fn equal_length_replaced_segments_keep_utf8_boundaries_and_monotonic_mapping() {
+        // 1. `"![](a.g)"` (8 字节) -> `"[图片]"` (8 字节) 等长替换
+        // 2. `"$a_1中\\pi$"` 中内容 `"a_1中\\pi"` (9 字节) -> `"a₁中π"` (9 字节) 等长替换
+        for line in ["前 ![](a.g) 后", "值 $a_1中\\pi$ 尾"] {
+            let proj = ProjectedLine::project_with_mode(
+                line,
+                0,
+                0,
+                false,
+                &Selection::collapsed(0),
+                false,
+                0,
+                false,
+            );
+            assert!(
+                proj.segments.iter().any(|s| s.is_replaced),
+                "行 `{line}` 应产生替换型 OffsetSegment"
+            );
+
+            // 全 buffer 字符边界遍历：映射到 display 均须合法且单调非递减
+            let mut prev_disp = 0usize;
+            for b in 0..=line.len() {
+                if line.is_char_boundary(b) {
+                    let d = proj.buffer_to_display(b);
+                    assert!(
+                        proj.display_text.is_char_boundary(d),
+                        "buffer_to_display({b})={d} 非法 UTF-8 边界，display=`{}`",
+                        proj.display_text
+                    );
+                    assert!(
+                        d >= prev_disp,
+                        "buffer_to_display 发生非单调倒退：{prev_disp} -> {d} (b={b})"
+                    );
+                    prev_disp = d;
+                }
+            }
+
+            // 全 display 字符边界遍历：映射回 buffer 均须合法且单调非递减
+            let mut prev_buf = 0usize;
+            for d in 0..=proj.display_text.len() {
+                if proj.display_text.is_char_boundary(d) {
+                    let b = proj.display_to_buffer(d);
+                    assert!(
+                        line.is_char_boundary(b),
+                        "display_to_buffer({d})={b} 非法 UTF-8 边界，line=`{line}`"
+                    );
+                    assert!(
+                        b >= prev_buf,
+                        "display_to_buffer 发生非单调倒退：{prev_buf} -> {b} (d={d})"
+                    );
+                    prev_buf = b;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_badge_links_html_img_trailing_slash_sub_br_and_angle_dest_guards() {
+        // 1. 徽章链接 `[![alt](img.png)](https://x.test)` 保留内层 Image 且链接优先指向外层
+        let b1 = "[![alt](img.png)](https://x.test)";
+        let s1 = parse_inline_spans(b1, 0);
+        assert!(s1.iter().any(|s| s.kind == InlineSpanKind::Link && s.url.as_deref() == Some("https://x.test")));
+        assert!(s1.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png")));
+        let p1 = ProjectedLine::project_with_mode(b1, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert_eq!(p1.display_text, "alt");
+        assert_eq!(p1.runs[0].style.link_url.as_deref(), Some("https://x.test"));
+        assert!(p1.runs[0].style.inline_image);
+
+        // 2. 空 alt 徽章链接 `[![](img.png)](https://x.test)`
+        let b2 = "[![](img.png)](https://x.test)";
+        let s2 = parse_inline_spans(b2, 0);
+        assert!(s2.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png")));
+        let p2 = ProjectedLine::project_with_mode(b2, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert_eq!(p2.display_text, "[图片]");
+        assert_eq!(p2.runs[0].style.link_url.as_deref(), Some("https://x.test"));
+        assert!(p2.runs[0].style.inline_image && p2.runs[0].style.is_replaced);
+
+        // 3. 加粗包裹图片的链接 `[**![icon](a.png)**](https://x.test)`
+        let b3 = "[**![icon](a.png)**](https://x.test)";
+        let s3 = parse_inline_spans(b3, 0);
+        assert!(s3.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png")));
+        let p3 = ProjectedLine::project_with_mode(b3, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert_eq!(p3.display_text, "icon");
+        assert!(p3.runs[0].style.bold && p3.runs[0].style.inline_image);
+        assert_eq!(p3.runs[0].style.link_url.as_deref(), Some("https://x.test"));
+
+        // 4. HTML `<a href="https://x.test"><img src="a.png" alt="图标"></a>` 外层链接不被内层图片覆盖
+        let h4 = "<a href=\"https://x.test\"><img src=\"a.png\" alt=\"图标\"></a>";
+        let s4 = parse_inline_spans(h4, 0);
+        assert!(s4.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png")));
+        let p4 = ProjectedLine::project_with_mode(h4, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert_eq!(p4.display_text, "[图标]");
+        assert_eq!(p4.runs[0].style.link_url.as_deref(), Some("https://x.test"));
+        assert!(p4.runs[0].style.inline_image && p4.runs[0].style.is_replaced);
+
+        // 5. HTML `<img>` 无引号属性末尾斜杠不被误删
+        let h5 = "图 <img src=https://example.com/ > 与 <img src=\"a.png\" alt=foo/ > 尾";
+        let s5 = parse_inline_spans(h5, 0);
+        let imgs5: Vec<_> = s5.iter().filter(|s| s.kind == InlineSpanKind::Image).collect();
+        assert_eq!(imgs5.len(), 2);
+        assert_eq!(imgs5[0].url.as_deref(), Some("https://example.com/"));
+        let p5 = ProjectedLine::project_with_mode(h5, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert!(p5.display_text.contains("[foo/]"));
+
+        // 6. `<sub>a<br>b</sub>` 内含子 `<br>` 不误整体替换，保留真实换行并继承 subscript
+        let sub_br = "<sub>a<br>b</sub>";
+        let p_sub_br = ProjectedLine::project_with_mode(
+            sub_br,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(p_sub_br.display_text, "a\nb");
+        assert!(p_sub_br.runs.iter().all(|r| r.style.subscript));
+        assert!(p_sub_br.runs.iter().any(|r| {
+            &p_sub_br.display_text[r.display_range.clone()] == "\n" && r.style.is_replaced
+        }));
+
+        // 7. 尖括号目标拒绝控制字符与未转义 `<`
+        assert_eq!(parse_markdown_link_dest("<a<b.png>"), None);
+        assert_eq!(parse_markdown_link_dest("<a\x00b.png>"), None);
+        assert_eq!(parse_markdown_link_dest("<a\tb.png>"), None);
+    }
+
+    #[test]
+    fn set_code_block_language_handles_tilde_fence_indented_leading_ws_and_selections() {
+        // 1. 波浪线围栏拒绝以 `~` 开头的语言名，防止围栏被拉长吞并后文
+        let mut tilde_doc = Document::new(1, "~~~rust\nlet a = 1;\n~~~\n后文\n", None);
+        assert!(!tilde_doc.set_code_block_language(0, "~rust"));
+        assert!(!tilde_doc.dirty);
+        assert!(tilde_doc.set_code_block_language(0, "python"));
+        assert_eq!(tilde_doc.buffer.text(), "~~~python\nlet a = 1;\n~~~\n后文\n");
+
+        // 2. 缩进围栏保持前导缩进不破坏块结构
+        let mut indented_doc = Document::new(2, "  ```rust\n  fn f() {}\n  ```\n", None);
+        assert!(indented_doc.set_code_block_language(0, "go"));
+        assert_eq!(indented_doc.buffer.text(), "  ```go\n  fn f() {}\n  ```\n");
+
+        // 3. `info_range` 前导空白幂等性：```` ``` rust title="main.rs" ```` 设为 `"rust"` 不标脏不写 Undo
+        let mut ws_doc = Document::new(3, "``` rust title=\"main.rs\"\nlet x = 1;\n```\n", None);
+        let rev0 = ws_doc.edit_revision;
+        assert!(!ws_doc.set_code_block_language(0, "rust"));
+        assert!(!ws_doc.dirty);
+        assert_eq!(ws_doc.edit_revision, rev0);
+        // 改语言时保留前导空格与尾随元信息
+        assert!(ws_doc.set_code_block_language(0, "ts"));
+        assert_eq!(
+            ws_doc.buffer.text(),
+            "``` ts title=\"main.rs\"\nlet x = 1;\n```\n"
+        );
+        // 清除语言时去除多余前导空格，保留单空格与尾随元信息
+        assert!(ws_doc.set_code_block_language(0, ""));
+        assert_eq!(
+            ws_doc.buffer.text(),
+            "``` title=\"main.rs\"\nlet x = 1;\n```\n"
+        );
+
+        // 4. 非空正向与反向选区随语言长度变更精确平移
+        let mut sel_doc = Document::new(4, "```rs\n中文变量 = 42;\n```\n", None);
+        let target_start = sel_doc.buffer.text().find("中文变量").unwrap();
+        let target_end = target_start + "中文变量".len();
+
+        // 正向选区（anchor < head）
+        sel_doc.selection = Selection::new(target_start, target_end);
+        sel_doc.selection_reversed = false;
+        assert!(sel_doc.set_code_block_language(0, "typescript"));
+        assert!(!sel_doc.selection_reversed);
+        assert!(sel_doc.selection.anchor < sel_doc.selection.head);
+        assert_eq!(
+            sel_doc.buffer.slice_string(sel_doc.selection.range()),
+            "中文变量"
+        );
+
+        // 反向选区（anchor > head）
+        let cur_range = sel_doc.selection.range();
+        sel_doc.selection = Selection::new(cur_range.end, cur_range.start);
+        sel_doc.selection_reversed = true;
+        assert!(sel_doc.set_code_block_language(0, "c"));
+        assert!(sel_doc.selection_reversed);
+        assert!(sel_doc.selection.anchor > sel_doc.selection.head);
+        assert_eq!(
+            sel_doc.buffer.slice_string(sel_doc.selection.range()),
+            "中文变量"
+        );
+    }
 }
