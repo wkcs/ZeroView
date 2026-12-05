@@ -23,6 +23,8 @@ zeroview-export = { path = "../zeroview-export" }
 
 anyhow.workspace = true
 arboard.workspace = true
+base64.workspace = true
+directories.workspace = true
 futures.workspace = true
 gpui.workspace = true
 image.workspace = true
@@ -34,4 +36,5 @@ smol.workspace = true
 syntect.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+ureq.workspace = true
 usvg.workspace = true

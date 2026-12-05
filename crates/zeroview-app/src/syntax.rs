@@ -43,8 +43,8 @@ const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
 const HIGHLIGHT_CACHE_LIMIT: usize = 768;
 
 pub struct SyntaxEngine {
-    syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
+    syntax_set: &'static SyntaxSet,
+    theme_set: &'static ThemeSet,
     cache: Mutex<HashMap<SyntaxCacheKey, SyntaxCacheEntry>>,
     order: Mutex<VecDeque<SyntaxCacheKey>>,
     in_flight: Mutex<HashSet<SyntaxCacheKey>>,
@@ -54,8 +54,8 @@ impl SyntaxEngine {
     pub fn global() -> &'static Self {
         static ENGINE: OnceLock<SyntaxEngine> = OnceLock::new();
         ENGINE.get_or_init(|| Self {
-            syntax_set: SyntaxSet::load_defaults_newlines(),
-            theme_set: ThemeSet::load_defaults(),
+            syntax_set: zeroview_export::shared_syntax_set(),
+            theme_set: zeroview_export::shared_theme_set(),
             cache: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
             in_flight: Mutex::new(HashSet::new()),
@@ -101,7 +101,7 @@ impl SyntaxEngine {
         syntect_theme_name: &str,
     ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
         let syntax = lang
-            .and_then(|l| self.syntax_set.find_syntax_by_token(l))
+            .and_then(|l| zeroview_export::find_syntax_for_lang(self.syntax_set, l))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
 
         let theme = self
@@ -125,7 +125,7 @@ impl SyntaxEngine {
             line_with_nl.push('\n');
 
             let mut spans = Vec::new();
-            if let Ok(ranges) = highlighter.highlight_line(&line_with_nl, &self.syntax_set) {
+            if let Ok(ranges) = highlighter.highlight_line(&line_with_nl, self.syntax_set) {
                 let mut offset = 0usize;
                 for (style, text) in ranges {
                     let clean = text.trim_end_matches('\n');
@@ -321,5 +321,72 @@ mod tests {
         assert!(!res[0].is_empty(), "正常代码行应照常输出高亮 span");
         assert!(res[1].is_empty(), "超长压缩单行应跳过逐 token 高亮保护性能");
         assert!(!res[2].is_empty(), "后续正常代码行应恢复高亮");
+    }
+
+    #[test]
+    fn syntax_engine_shares_export_sets_and_highlights_modern_languages() {
+        use std::collections::HashSet;
+
+        let engine = SyntaxEngine::global();
+        // 验证零重复内存分配：直接复用 zeroview-export 的进程唯一共享 SyntaxSet 与 ThemeSet
+        assert!(std::ptr::eq(
+            engine.syntax_set,
+            zeroview_export::shared_syntax_set()
+        ));
+        assert!(std::ptr::eq(
+            engine.theme_set,
+            zeroview_export::shared_theme_set()
+        ));
+
+        let cases: &[(&str, &[&str])] = &[
+            ("tsx", &["const App = (): JSX.Element => <div className=\"a\">{42}</div>;"]),
+            ("toml", &["[package]", "name = \"zeroview\"", "edition = \"2024\""]),
+            ("dockerfile", &["FROM rust:1.85-slim", "WORKDIR /app", "RUN cargo build --release"]),
+            ("rust,no_run", &["pub fn answer(x: usize) -> usize { x + 42 }"]),
+        ];
+
+        for &(lang, lines) in cases {
+            let highlighted = engine.highlight_block_lines(Some(lang), lines, "InspiredGitHub");
+            assert_eq!(highlighted.len(), lines.len());
+            let unique_colors: HashSet<(u32, u32, u32)> = highlighted
+                .iter()
+                .flatten()
+                .map(|(_, c)| {
+                    (
+                        (c.h * 1000.0).round() as u32,
+                        (c.s * 1000.0).round() as u32,
+                        (c.l * 1000.0).round() as u32,
+                    )
+                })
+                .collect();
+            assert!(
+                unique_colors.len() >= 2,
+                "现代语言 `{lang}` 应生成多种彩色语法高亮区间，实际颜色数: {}",
+                unique_colors.len()
+            );
+        }
+
+        // plain / text 走纯文本语法，不会产生多种语法高亮色
+        let plain_res = engine.highlight_block_lines(
+            Some("plain"),
+            &["const x: number = 42;"],
+            "InspiredGitHub",
+        );
+        let plain_colors: HashSet<(u32, u32, u32)> = plain_res
+            .iter()
+            .flatten()
+            .map(|(_, c)| {
+                (
+                    (c.h * 1000.0).round() as u32,
+                    (c.s * 1000.0).round() as u32,
+                    (c.l * 1000.0).round() as u32,
+                )
+            })
+            .collect();
+        assert!(
+            plain_colors.len() <= 1,
+            "plain 标识不应输出多种语法着色，实际: {}",
+            plain_colors.len()
+        );
     }
 }
