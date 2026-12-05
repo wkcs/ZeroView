@@ -1421,7 +1421,6 @@ impl<'a> HtmlRenderer<'a> {
             }
             "source" => None,
             "table" => self.render_html_table(node, align),
-            "img" => self.render_html_img(node, align),
             _ => {
                 let els = self.render_children(children, align);
                 if els.is_empty() {
@@ -1442,27 +1441,7 @@ impl<'a> HtmlRenderer<'a> {
         }
     }
 
-    fn render_html_img(&mut self, node: &HtmlNode, align: HtmlAlign) -> Option<AnyElement> {
-        let img_align = match node.align() {
-            HtmlAlign::Default => align,
-            other => other,
-        };
-        let content = self.render_img_element(node, self.content_w, false)?;
-        Some(
-            div()
-                .w_full()
-                .min_w_0()
-                .my_2()
-                .flex()
-                .flex_col()
-                .when(img_align == HtmlAlign::Center, |d| d.items_center())
-                .when(img_align == HtmlAlign::Right, |d| d.items_end())
-                .child(content)
-                .into_any_element(),
-        )
-    }
-
-    /// 渲染单个 HTML `<img>` 节点（供块级图片与行内混排复用），统一支持本地、远程 `http(s)://` 与 `data:` 图片。
+    /// 渲染单个 HTML `<img>` 节点（供独立块级图片与行内混排复用），统一支持本地、远程 `http(s)://` 与 `data:` 图片。
     fn render_img_element(
         &mut self,
         node: &HtmlNode,
@@ -1495,6 +1474,8 @@ impl<'a> HtmlRenderer<'a> {
                             format!("[图片: {alt} ({src})]")
                         };
                         div()
+                            .max_w_full()
+                            .min_w_0()
                             .px_2p5()
                             .py_1()
                             .rounded(px(4.0))
@@ -1516,9 +1497,10 @@ impl<'a> HtmlRenderer<'a> {
                             &hints,
                             safe_max_w,
                         );
+                        let (w, h) = clamp_html_img_render_size(w, h);
                         gpui::img(render_img)
                             .w(px(w))
-                            .h(px(h.min(2400.0)))
+                            .h(px(h))
                             .rounded(px(radius))
                             .into_any_element()
                     }
@@ -1546,9 +1528,10 @@ impl<'a> HtmlRenderer<'a> {
                             &hints,
                             safe_max_w,
                         );
+                        let (w, h) = clamp_html_img_render_size(w, h);
                         gpui::img(render_img)
                             .w(px(w))
-                            .h(px(h.min(2400.0)))
+                            .h(px(h))
                             .rounded(px(radius))
                             .into_any_element()
                     }
@@ -1570,6 +1553,8 @@ impl<'a> HtmlRenderer<'a> {
             format!("正在加载图片：{alt}…")
         };
         div()
+            .max_w_full()
+            .min_w_0()
             .px_2p5()
             .py_1()
             .rounded(px(4.0))
@@ -1592,6 +1577,8 @@ impl<'a> HtmlRenderer<'a> {
             format!("{alt} 加载失败：{err}")
         };
         div()
+            .max_w_full()
+            .min_w_0()
             .px_2p5()
             .py_1()
             .rounded(px(4.0))
@@ -1605,10 +1592,11 @@ impl<'a> HtmlRenderer<'a> {
             .gap_2()
             .text_xs()
             .text_color(self.theme.colors.text_muted.gpui())
-            .child(summary)
+            .child(div().min_w_0().max_w_full().child(summary))
             .child(
                 div()
                     .id(("html-img-retry", retry_id))
+                    .flex_shrink_0()
                     .px_1p5()
                     .py(px(1.0))
                     .rounded(px(3.0))
@@ -1643,9 +1631,10 @@ impl<'a> HtmlRenderer<'a> {
         if let Some((iw, ih)) = intrinsic.filter(|(w, h)| *w > 0 && *h > 0) {
             let (w, h) =
                 compute_html_img_display_size((iw as f32, ih as f32), hints, safe_max_w);
+            let (w, h) = clamp_html_img_render_size(w, h);
             return fast_local_img(path.to_path_buf())
                 .w(px(w))
-                .h(px(h.min(2400.0)))
+                .h(px(h))
                 .rounded(px(radius))
                 .into_any_element();
         }
@@ -1672,14 +1661,16 @@ impl<'a> HtmlRenderer<'a> {
                     w = eff_max_w;
                     h *= scale;
                 }
-                img_el = img_el.w(px(w.max(1.0))).h(px(h.clamp(1.0, 2400.0)));
+                let (w, h) = clamp_html_img_render_size(w, h);
+                img_el = img_el.w(px(w)).h(px(h));
             }
             (Some(wd), None) => {
                 let w = (resolve_dim_hint(wd, safe_max_w) * zoom).clamp(1.0, eff_max_w);
                 img_el = img_el.w(px(w));
             }
             (None, Some(hd)) => {
-                let h = (resolve_dim_hint(hd, safe_max_w) * zoom).clamp(1.0, 2400.0);
+                let h = (resolve_dim_hint(hd, safe_max_w) * zoom)
+                    .clamp(1.0, MAX_HTML_IMG_RENDER_HEIGHT);
                 img_el = img_el.h(px(h)).max_w(px(eff_max_w));
             }
             (None, None) => {
@@ -2136,8 +2127,10 @@ impl<'a> HtmlRenderer<'a> {
         base_weight: FontWeight,
         base_color: Hsla,
     ) -> Option<AnyElement> {
+        let standalone_img_align = inspect_standalone_img(nodes);
+        let is_standalone_img = standalone_img_align.is_some();
         let effective_align = if align == HtmlAlign::Default {
-            single_img_align(nodes).unwrap_or(HtmlAlign::Default)
+            standalone_img_align.unwrap_or(HtmlAlign::Default)
         } else {
             align
         };
@@ -2159,6 +2152,7 @@ impl<'a> HtmlRenderer<'a> {
             link_col: Hsla,
             code_bg: Hsla,
             hl_bg: Hsla,
+            inline_img_mode: bool,
             rows: Vec<Vec<RichInlineItem>>,
             cur_row: Vec<RichInlineItem>,
             text_buf: String,
@@ -2231,9 +2225,11 @@ impl<'a> HtmlRenderer<'a> {
                         if tag == "img" {
                             self.flush_text();
                             let content_w = self.renderer.content_w;
-                            if let Some(mut img_el) =
-                                self.renderer.render_img_element(node, content_w, true)
-                            {
+                            if let Some(mut img_el) = self.renderer.render_img_element(
+                                node,
+                                content_w,
+                                self.inline_img_mode,
+                            ) {
                                 if let Some(href) = st.url.as_ref().filter(|u| !u.is_empty())
                                     && let Some(on_link) = self.renderer.on_link.clone()
                                 {
@@ -2241,6 +2237,7 @@ impl<'a> HtmlRenderer<'a> {
                                     let href_owned = href.clone();
                                     img_el = div()
                                         .id(("html-inline-img-link", el_id))
+                                        .when(self.inline_img_mode, |d| d.mx(px(2.0)))
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.88))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2252,6 +2249,9 @@ impl<'a> HtmlRenderer<'a> {
                                         })
                                         .child(img_el)
                                         .into_any_element();
+                                } else if self.inline_img_mode {
+                                    // 行内图片自带轻量水平边距，避免整行 gap_x 拉裂同行 `H<sub>2</sub>O` 字符间距。
+                                    img_el = div().mx(px(2.0)).child(img_el).into_any_element();
                                 }
                                 self.cur_row.push(RichInlineItem::Image(img_el));
                                 self.prev_ends_ws = false;
@@ -2277,6 +2277,7 @@ impl<'a> HtmlRenderer<'a> {
             link_col,
             code_bg,
             hl_bg,
+            inline_img_mode: !is_standalone_img,
             rows: Vec::new(),
             cur_row: Vec::new(),
             text_buf: String::new(),
@@ -2302,51 +2303,7 @@ impl<'a> HtmlRenderer<'a> {
         let mut has_any_visible = false;
 
         for mut row_items in rows {
-            let row_has_img = row_items
-                .iter()
-                .any(|item| matches!(item, RichInlineItem::Image(_)));
-
-            if !row_has_img {
-                // 不含图片的行仅裁掉整行最左/最右多余空白，保留段间有意义的空格（如 `Hello <sub>world</sub>`）。
-                while let Some(first) = row_items.first_mut() {
-                    match first {
-                        RichInlineItem::TextSegment {
-                            text,
-                            runs,
-                            clickable_ranges,
-                            urls,
-                            ..
-                        } => {
-                            trim_text_segment_edges(text, runs, clickable_ranges, urls, true, false);
-                            if text.is_empty() {
-                                row_items.remove(0);
-                                continue;
-                            }
-                            break;
-                        }
-                        RichInlineItem::Image(_) => break,
-                    }
-                }
-                while let Some(last) = row_items.last_mut() {
-                    match last {
-                        RichInlineItem::TextSegment {
-                            text,
-                            runs,
-                            clickable_ranges,
-                            urls,
-                            ..
-                        } => {
-                            trim_text_segment_edges(text, runs, clickable_ranges, urls, false, true);
-                            if text.is_empty() {
-                                row_items.pop();
-                                continue;
-                            }
-                            break;
-                        }
-                        RichInlineItem::Image(_) => break,
-                    }
-                }
-            }
+            trim_rich_row_whitespace(&mut row_items);
 
             let mut children: Vec<AnyElement> = Vec::with_capacity(row_items.len());
             for item in row_items {
@@ -2356,23 +2313,12 @@ impl<'a> HtmlRenderer<'a> {
                         children.push(el);
                     }
                     RichInlineItem::TextSegment {
-                        mut text,
-                        mut runs,
-                        mut clickable_ranges,
-                        mut urls,
+                        text,
+                        runs,
+                        clickable_ranges,
+                        urls,
                         script,
                     } => {
-                        if row_has_img {
-                            // 含图片行已设 gap_x(4px)，裁掉文本两端空白防止双重缝隙，纯空白文本直接忽略。
-                            trim_text_segment_edges(
-                                &mut text,
-                                &mut runs,
-                                &mut clickable_ranges,
-                                &mut urls,
-                                true,
-                                true,
-                            );
-                        }
                         if text.is_empty() {
                             continue;
                         }
@@ -2422,6 +2368,12 @@ impl<'a> HtmlRenderer<'a> {
                                 .line_height(px(seg_lh))
                                 .font_weight(base_weight)
                                 .text_color(base_color)
+                                .when(effective_align == HtmlAlign::Center, |d| {
+                                    d.text_align(TextAlign::Center)
+                                })
+                                .when(effective_align == HtmlAlign::Right, |d| {
+                                    d.text_align(TextAlign::Right)
+                                })
                                 .when(top_pad > 0.0, |d| d.pt(px(top_pad)))
                                 .when(bottom_pad > 0.0, |d| d.pb(px(bottom_pad)))
                                 .child(inner)
@@ -2443,16 +2395,15 @@ impl<'a> HtmlRenderer<'a> {
                 continue;
             }
 
-            let gap_x = if row_has_img { 4.0 } else { 0.0 };
             rendered_rows.push(
                 div()
                     .w_full()
                     .min_w_0()
+                    .when(is_standalone_img, |d| d.my_2())
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(gap_x))
                     .gap_y(px(2.0))
                     .when(effective_align == HtmlAlign::Center, |d| d.justify_center())
                     .when(effective_align == HtmlAlign::Right, |d| d.justify_end())
@@ -2535,6 +2486,90 @@ enum RichInlineItem {
     Image(AnyElement),
 }
 
+/// 裁剪富行内混排单行中的多余空白：
+/// - 始终裁掉整行最左端前导空白与最右端尾随空白；
+/// - 仅在文本段紧邻 `Image` 的那一侧裁掉空白（由图片自身 `mx(2px)` 提供间距），
+///   完整保留相邻文本段及 `<sub>`/`<sup>` 之间的正常空格与紧贴关系（如 `<img ...> H<sub>2</sub>O`）。
+fn trim_rich_row_whitespace(row_items: &mut Vec<RichInlineItem>) {
+    // 1. 裁剪行首与行尾空白，并移除因此变空的文本段。
+    while let Some(first) = row_items.first_mut() {
+        match first {
+            RichInlineItem::TextSegment {
+                text,
+                runs,
+                clickable_ranges,
+                urls,
+                ..
+            } => {
+                trim_text_segment_edges(text, runs, clickable_ranges, urls, true, false);
+                if text.is_empty() {
+                    row_items.remove(0);
+                    continue;
+                }
+                break;
+            }
+            RichInlineItem::Image(_) => break,
+        }
+    }
+    while let Some(last) = row_items.last_mut() {
+        match last {
+            RichInlineItem::TextSegment {
+                text,
+                runs,
+                clickable_ranges,
+                urls,
+                ..
+            } => {
+                trim_text_segment_edges(text, runs, clickable_ranges, urls, false, true);
+                if text.is_empty() {
+                    row_items.pop();
+                    continue;
+                }
+                break;
+            }
+            RichInlineItem::Image(_) => break,
+        }
+    }
+
+    // 2. 仅在邻接图片的边缘裁掉空白（迭代直到不再移除纯空白节点，以正确处理 `<img/><ws><img/>`）。
+    loop {
+        let len = row_items.len();
+        let mut removed_any = false;
+        let is_img: Vec<bool> = row_items
+            .iter()
+            .map(|it| matches!(it, RichInlineItem::Image(_)))
+            .collect();
+        for idx in 0..len {
+            let left_img = idx > 0 && is_img[idx - 1];
+            let right_img = idx + 1 < len && is_img[idx + 1];
+            if !left_img && !right_img {
+                continue;
+            }
+            if let RichInlineItem::TextSegment {
+                text,
+                runs,
+                clickable_ranges,
+                urls,
+                ..
+            } = &mut row_items[idx]
+            {
+                trim_text_segment_edges(text, runs, clickable_ranges, urls, left_img, right_img);
+                if text.is_empty() {
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            row_items.retain(|it| match it {
+                RichInlineItem::TextSegment { text, .. } => !text.is_empty(),
+                RichInlineItem::Image(_) => true,
+            });
+        } else {
+            break;
+        }
+    }
+}
+
 /// 递归检测行内节点树是否包含 `<img>`、`<sub>` 或 `<sup>`，仅命中时升级为富行内混排容器。
 fn nodes_need_rich_inline_flow(nodes: &[&HtmlNode]) -> bool {
     fn has_rich_node(node: &HtmlNode) -> bool {
@@ -2549,8 +2584,9 @@ fn nodes_need_rich_inline_flow(nodes: &[&HtmlNode]) -> bool {
     nodes.iter().any(|n| has_rich_node(n))
 }
 
-/// 若整组行内节点仅包含单一有效 `<img>`（跳过空白与注释），继承其自身 `align` 属性。
-fn single_img_align(nodes: &[&HtmlNode]) -> Option<HtmlAlign> {
+/// 识别「单一独立图片」节点组（仅含 1 个 `<img>`，或仅含 1 个 `<a>` 内嵌 1 个 `<img>`，其余为空白/注释），
+/// 返回其自身声明的对齐方式（穿透单层 `<a>` 优先读取内部 `<img>` 的 `align`，未设时回退 `<a>` 的 `align`）。
+fn inspect_standalone_img(nodes: &[&HtmlNode]) -> Option<HtmlAlign> {
     let mut found: Option<HtmlAlign> = None;
     for node in nodes {
         match node {
@@ -2562,10 +2598,36 @@ fn single_img_align(nodes: &[&HtmlNode]) -> Option<HtmlAlign> {
                 }
                 found = Some(node.align());
             }
+            HtmlNode::Element { tag, children, .. } if tag == "a" => {
+                if found.is_some() {
+                    return None;
+                }
+                let child_refs: Vec<&HtmlNode> = children.iter().collect();
+                let mut inner_img_align: Option<HtmlAlign> = None;
+                for c in child_refs {
+                    match c {
+                        HtmlNode::Comment => {}
+                        HtmlNode::Text(t) if t.trim().is_empty() => {}
+                        HtmlNode::Element { tag: ctag, .. } if ctag == "img" => {
+                            if inner_img_align.is_some() {
+                                return None;
+                            }
+                            inner_img_align = Some(c.align());
+                        }
+                        _ => return None,
+                    }
+                }
+                let img_align = inner_img_align?;
+                let effective = match img_align {
+                    HtmlAlign::Default => node.align(),
+                    other => other,
+                };
+                found = Some(effective);
+            }
             _ => return None,
         }
     }
-    found.filter(|a| *a != HtmlAlign::Default)
+    found
 }
 
 /// 将一段 HTML 文本节点解析（支持内嵌 Markdown 粗体/斜体/代码/公式/链接）并追加到 `text`/`runs`。
@@ -3074,9 +3136,11 @@ pub(crate) fn render_shields_badge_pill(
 
 fn is_shields_io_url(raw: &str) -> bool {
     let cleaned = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
-    let rest = if cleaned.len() >= 8 && cleaned[..8].eq_ignore_ascii_case("https://") {
+    let bytes = cleaned.as_bytes();
+    // 使用字节切片做 ASCII 大小写不敏感前缀校验，避免对含多字节 UTF-8 的路径切字 panic。
+    let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         &cleaned[8..]
-    } else if cleaned.len() >= 7 && cleaned[..7].eq_ignore_ascii_case("http://") {
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
         &cleaned[7..]
     } else {
         return false;
@@ -3089,10 +3153,11 @@ fn is_shields_io_url(raw: &str) -> bool {
         .split(':')
         .next()
         .unwrap_or("");
+    let host_bytes = host.as_bytes();
+    const SUFFIX: &[u8] = b".shields.io";
     host.eq_ignore_ascii_case("shields.io")
-        || (host.len() > ".shields.io".len()
-            && host.is_char_boundary(host.len() - ".shields.io".len())
-            && host[host.len() - ".shields.io".len()..].eq_ignore_ascii_case(".shields.io"))
+        || (host_bytes.len() > SUFFIX.len()
+            && host_bytes[host_bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX))
 }
 
 fn parse_shields_query_param(url: &str, key: &str) -> Option<String> {
@@ -3417,12 +3482,13 @@ fn resolve_dim_hint(dim: DimHint, basis: f32) -> f32 {
 }
 
 /// 从 HTML `<img>` 属性列表中解析 `width`、`height`、`zoom` 与 `max-width` 样式提示。
-/// 内联 `style` 中的同名尺寸声明优先级高于 HTML 属性。
+/// 内联 `style` 中的同名尺寸声明优先级高于 HTML 属性；显式声明 `width: auto` / `height: auto`
+/// 会清空对应的 HTML `width`/`height` 属性回退，避免响应式图片被拉伸变形。
 pub(crate) fn parse_img_style_hints(attrs: &[(String, String)]) -> ImgStyleHints {
     let mut attr_w: Option<DimHint> = None;
     let mut attr_h: Option<DimHint> = None;
-    let mut style_w: Option<DimHint> = None;
-    let mut style_h: Option<DimHint> = None;
+    let mut style_w: Option<Option<DimHint>> = None;
+    let mut style_h: Option<Option<DimHint>> = None;
     let mut zoom: Option<f32> = None;
     let mut max_width: Option<DimHint> = None;
 
@@ -3442,12 +3508,16 @@ pub(crate) fn parse_img_style_hints(attrs: &[(String, String)]) -> ImgStyleHints
                 };
                 let prop = prop.trim();
                 if prop.eq_ignore_ascii_case("width") {
-                    if let Some(d) = parse_dim_hint(prop_val) {
-                        style_w = Some(d);
+                    if strip_css_important(prop_val).eq_ignore_ascii_case("auto") {
+                        style_w = Some(None);
+                    } else if let Some(d) = parse_dim_hint(prop_val) {
+                        style_w = Some(Some(d));
                     }
                 } else if prop.eq_ignore_ascii_case("height") {
-                    if let Some(d) = parse_dim_hint(prop_val) {
-                        style_h = Some(d);
+                    if strip_css_important(prop_val).eq_ignore_ascii_case("auto") {
+                        style_h = Some(None);
+                    } else if let Some(d) = parse_dim_hint(prop_val) {
+                        style_h = Some(Some(d));
                     }
                 } else if prop.eq_ignore_ascii_case("zoom") {
                     if let Some(z) = parse_zoom_hint(prop_val) {
@@ -3463,10 +3533,23 @@ pub(crate) fn parse_img_style_hints(attrs: &[(String, String)]) -> ImgStyleHints
     }
 
     ImgStyleHints {
-        width: style_w.or(attr_w),
-        height: style_h.or(attr_h),
+        width: style_w.unwrap_or(attr_w),
+        height: style_h.unwrap_or(attr_h),
         zoom,
         max_width,
+    }
+}
+
+/// HTML 图片单图渲染最大高度（px），超限时等比同步缩宽防止长图被压扁变形。
+const MAX_HTML_IMG_RENDER_HEIGHT: f32 = 2400.0;
+
+/// 超长竖图等比截断至 `MAX_HTML_IMG_RENDER_HEIGHT`，同步缩放宽度保持宽高比不失真。
+fn clamp_html_img_render_size(w: f32, h: f32) -> (f32, f32) {
+    if h.is_finite() && h > MAX_HTML_IMG_RENDER_HEIGHT {
+        let scale = MAX_HTML_IMG_RENDER_HEIGHT / h;
+        ((w * scale).max(1.0), MAX_HTML_IMG_RENDER_HEIGHT)
+    } else {
+        (w.max(1.0), h.max(1.0))
     }
 }
 
@@ -3749,15 +3832,23 @@ mod tests {
             parse_shields_badge_fallback("https://evil-shields.io/badge/a-b-red", "伪造").is_none(),
             "非 shields.io 域名后缀不应误判"
         );
+        // 多字节 UTF-8 中文路径绝不因字节切分 panic，且返回 None
+        for utf8_path in ["中文图片地址.png", "中文.png", "图", "图片/测试.svg"] {
+            assert!(
+                parse_shields_badge_fallback(utf8_path, "alt").is_none(),
+                "非 ASCII 路径 `{utf8_path}` 不应 panic 且应返回 None"
+            );
+        }
     }
 
     #[test]
     fn html_img_style_hints_and_rich_inline_helpers_handle_edge_cases() {
         use super::{
-            DimHint, nodes_need_rich_inline_flow, parse_img_style_hints, single_img_align,
-            trim_text_segment_edges,
+            DimHint, RichInlineItem, ScriptKind, clamp_html_img_render_size,
+            compute_html_img_display_size, inspect_standalone_img, nodes_need_rich_inline_flow,
+            parse_img_style_hints, trim_rich_row_whitespace, trim_text_segment_edges,
         };
-        use gpui::{TextRun, font};
+        use gpui::{IntoElement, TextRun, div, font};
         use zeroview_core::{HtmlAlign, parse_html_nodes};
 
         // inline style 优先级高于 HTML width/height 属性，兼容 !important 与大小写混合
@@ -3774,6 +3865,42 @@ mod tests {
         assert_eq!(hints.height, Some(DimHint::Px(200.0)));
         assert!((hints.zoom.unwrap() - 0.6).abs() < 0.001);
         assert_eq!(hints.max_width, Some(DimHint::Percent(80.0)));
+
+        // style="height: auto" / "width: auto" 显式清空 HTML 属性回退，防止响应式图片拉伸变形
+        let attrs_h_auto = vec![
+            ("width".to_string(), "800".to_string()),
+            ("height".to_string(), "400".to_string()),
+            (
+                "style".to_string(),
+                "width: 300px; height: auto;".to_string(),
+            ),
+        ];
+        let hints_h_auto = parse_img_style_hints(&attrs_h_auto);
+        assert_eq!(hints_h_auto.width, Some(DimHint::Px(300.0)));
+        assert_eq!(hints_h_auto.height, None);
+        let (wa, ha) = compute_html_img_display_size((800.0, 400.0), &hints_h_auto, 1000.0);
+        assert!((wa - 300.0).abs() < 0.5);
+        assert!((ha - 150.0).abs() < 0.5);
+
+        let attrs_w_auto = vec![
+            ("width".to_string(), "800".to_string()),
+            ("height".to_string(), "400".to_string()),
+            (
+                "style".to_string(),
+                "width: auto !important; height: 100px;".to_string(),
+            ),
+        ];
+        let hints_w_auto = parse_img_style_hints(&attrs_w_auto);
+        assert_eq!(hints_w_auto.width, None);
+        assert_eq!(hints_w_auto.height, Some(DimHint::Px(100.0)));
+        let (wb, hb) = compute_html_img_display_size((800.0, 400.0), &hints_w_auto, 1000.0);
+        assert!((wb - 200.0).abs() < 0.5);
+        assert!((hb - 100.0).abs() < 0.5);
+
+        // 超长竖图按 2400px 高度上限等比同步缩宽，绝不压扁变形
+        let (cw, ch) = clamp_html_img_render_size(600.0, 4800.0);
+        assert!((cw - 300.0).abs() < 0.5);
+        assert!((ch - 2400.0).abs() < 0.5);
 
         // 检测富行内流触发条件：仅含普通标签保持纯文本快路径，含 img / a>img / sub / sup 触发富混排
         let plain = parse_html_nodes("<b>粗体</b> <a href=\"https://a.test\">链接</a>");
@@ -3794,10 +3921,24 @@ mod tests {
             );
         }
 
-        // 单张独立 <img> 保留自身 align 属性
+        // 单张独立 <img> 与单层 <a><img align="..."></a> 均识别为独立图片且穿透对齐
         let single_center = parse_html_nodes("  <img src=\"logo.png\" align=\"center\" />  ");
         let sc_refs: Vec<_> = single_center.iter().collect();
-        assert_eq!(single_img_align(&sc_refs), Some(HtmlAlign::Center));
+        assert_eq!(inspect_standalone_img(&sc_refs), Some(HtmlAlign::Center));
+
+        let linked_single = parse_html_nodes(
+            "  <a href=\"https://example.com\"><img src=\"logo.png\" align=\"right\" /></a>  ",
+        );
+        let ls_refs: Vec<_> = linked_single.iter().collect();
+        assert_eq!(inspect_standalone_img(&ls_refs), Some(HtmlAlign::Right));
+
+        let multi_imgs = parse_html_nodes("<img src=\"a.png\" /><img src=\"b.png\" />");
+        let mi_refs: Vec<_> = multi_imgs.iter().collect();
+        assert_eq!(inspect_standalone_img(&mi_refs), None);
+
+        let mixed = parse_html_nodes("说明 <img src=\"a.png\" />");
+        let mx_refs: Vec<_> = mixed.iter().collect();
+        assert_eq!(inspect_standalone_img(&mx_refs), None);
 
         // trim_text_segment_edges 精确维护 runs 总长 == text.len() 与 clickable 偏移同步
         let mut text = "  hello world  ".to_string();
@@ -3817,5 +3958,29 @@ mod tests {
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
         assert_eq!(clickable, vec![0..5, 6..11]);
         assert_eq!(urls.len(), 2);
+
+        // trim_rich_row_whitespace：`<img/> H<sub>2</sub>O` 仅裁邻接图片侧空格，保留段间空格与上下标紧贴
+        let mk_seg = |s: &str, script: ScriptKind| RichInlineItem::TextSegment {
+            text: s.to_string(),
+            runs: vec![mk_run(s.len())],
+            clickable_ranges: Vec::new(),
+            urls: Vec::new(),
+            script,
+        };
+        let mut row = vec![
+            RichInlineItem::Image(div().into_any_element()),
+            mk_seg(" Hello ", ScriptKind::Normal),
+            mk_seg("2", ScriptKind::Sub),
+            mk_seg("O ", ScriptKind::Normal),
+        ];
+        trim_rich_row_whitespace(&mut row);
+        let texts: Vec<&str> = row
+            .iter()
+            .filter_map(|it| match it {
+                RichInlineItem::TextSegment { text, .. } => Some(text.as_str()),
+                RichInlineItem::Image(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["Hello ", "2", "O"]);
     }
 }

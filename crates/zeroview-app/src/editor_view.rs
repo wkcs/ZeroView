@@ -3624,9 +3624,6 @@ impl MarkdownEditor {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_loading_full {
-            return;
-        }
         let mut image_paths = Vec::new();
         for p in paths.paths() {
             if is_image_path(p) {
@@ -3635,7 +3632,8 @@ impl MarkdownEditor {
                 cx.emit(EditorEvent::OpenExternalFile(p.clone()));
             }
         }
-        if image_paths.is_empty() {
+        // 大文件后台加载期间仍允许拖入打开其他文档，但禁止向只读缓冲插入图片。
+        if image_paths.is_empty() || self.doc.is_loading_full {
             return;
         }
         let doc_path = self.doc.path.clone();
@@ -3645,6 +3643,8 @@ impl MarkdownEditor {
             if refs.is_empty() {
                 return;
             }
+            let was_composing = self.commit_active_composition(false, cx);
+            let rev_before = self.doc.edit_revision;
             self.doc.insert_text(&snippet);
             let msg = if refs.len() == 1 {
                 "已插入图片引用".to_string()
@@ -3652,7 +3652,9 @@ impl MarkdownEditor {
                 format!("已插入 {} 张图片引用", refs.len())
             };
             cx.emit(EditorEvent::Notify(msg));
-            self.emit_changed(cx);
+            if self.doc.edit_revision != rev_before || was_composing {
+                self.emit_changed(cx);
+            }
             return;
         }
 
@@ -3677,6 +3679,8 @@ impl MarkdownEditor {
                 if this.doc.is_loading_full {
                     return;
                 }
+                let was_composing = this.commit_active_composition(false, cx);
+                let rev_before = this.doc.edit_revision;
                 let mut snippet = String::new();
                 for md_ref in &imported {
                     snippet.push_str(md_ref);
@@ -3689,7 +3693,9 @@ impl MarkdownEditor {
                     format!("已插入 {} 张图片", imported.len())
                 };
                 cx.emit(EditorEvent::Notify(msg));
-                this.emit_changed(cx);
+                if this.doc.edit_revision != rev_before || was_composing {
+                    this.emit_changed(cx);
+                }
             });
         })
         .detach();
@@ -5447,11 +5453,14 @@ impl MarkdownEditor {
                                 cx,
                             ));
                             if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
+                                let preview_max_w = (base_sz * 26.0).max(80.0);
                                 let mut img_el = gpui::img(render_img).rounded_md();
                                 if let Some((w, h)) =
-                                    fitted_image_box_f32((sz.width, sz.height), base_sz * 26.0, 220.0)
+                                    fitted_image_box_f32((sz.width, sz.height), preview_max_w, 220.0)
                                 {
                                     img_el = img_el.w(px(w)).h(px(h));
+                                } else {
+                                    img_el = img_el.max_w(px(preview_max_w)).max_h(px(220.0));
                                 }
                                 col = col.child(
                                     div()
@@ -5470,12 +5479,14 @@ impl MarkdownEditor {
                                     let content_w = self.effective_content_width(
                                         self.config.content_max_width.clamp(560.0, 1400.0),
                                     );
-                                    let max_w = content_w - 4.0;
+                                    let max_w = (content_w - 4.0).max(80.0);
                                     let mut img_el = gpui::img(render_img).rounded(px(6.0));
                                     if let Some((w, h)) =
                                         fitted_image_box_f32((sz.width, sz.height), max_w, 460.0)
                                     {
                                         img_el = img_el.w(px(w)).h(px(h));
+                                    } else {
+                                        img_el = img_el.max_w(px(max_w)).max_h(px(460.0));
                                     }
                                     div()
                                         .id(("img-block-remote", block_ix))
@@ -5618,7 +5629,9 @@ impl MarkdownEditor {
                                             .justify_center()
                                             .child(
                                                 div()
+                                                    .id(("img-block-failed", block_ix))
                                                     .max_w_full()
+                                                    .min_w_0()
                                                     .px_3p5()
                                                     .py_2()
                                                     .rounded(px(6.0))
@@ -5637,6 +5650,18 @@ impl MarkdownEditor {
                                                     .text_color(
                                                         self.theme.colors.text_muted.gpui(),
                                                     )
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.focus_handle);
+                                                            this.doc.set_cursor(jump_offset, false);
+                                                            cx.notify();
+                                                        },
+                                                    ))
                                                     .child(headline)
                                                     .child(
                                                         div()
