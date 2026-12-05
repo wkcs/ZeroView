@@ -73,23 +73,24 @@ pub fn shared_theme_set() -> &'static ThemeSet {
 
 /// 归一化代码块语言标识。
 ///
-/// - 空串与 `plain` / `text` / `txt` / `plaintext` / `plain text` 显式返回 `None`（不着色）；
+/// - 先清理首尾空白并按空白、`','`、`';'`、`'{'` 截取首个语言 token（保留 `+`/`#`/`-`/`.` 以兼容 `c++`/`c#`/`f#`/`objective-c`）；
+/// - 空串与 `plain` / `text` / `txt` / `plaintext` 显式返回 `None`（不着色）；
 /// - 已登记的高频现代语言别名映射为 `two-face` 精确可识别的规范标识（零分配）；
 /// - 其余未列出的自定义语言返回清洗后的小写标识，透传给 `SyntaxSet` 匹配。
 pub fn normalize_syntax_lang(lang: &str) -> Option<Cow<'_, str>> {
-    let trimmed = lang.trim();
-    if trimmed.is_empty() {
+    let token = extract_lang_token(lang);
+    if token.is_empty() {
         return None;
     }
 
-    let lower: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(trimmed.to_ascii_lowercase())
+    let lower: Cow<'_, str> = if token.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(token.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(trimmed)
+        Cow::Borrowed(token)
     };
 
     let mapped = match lower.as_ref() {
-        "plain" | "text" | "txt" | "plaintext" | "plain text" => return None,
+        "plain" | "text" | "txt" | "plaintext" => return None,
         // TypeScript / JavaScript / React
         "ts" | "typescript" | "mts" | "cts" => "ts",
         // two-face 在纯 Rust syntect-fancy 下不包含独立 Babel JSX，统一映射至超集 TypeScriptReact (tsx)
@@ -168,20 +169,37 @@ pub fn find_syntax_for_lang<'a>(ss: &'a SyntaxSet, lang: &str) -> Option<&'a Syn
         return Some(s);
     }
 
-    let trimmed = lang.trim();
-    if trimmed != normalized.as_ref()
-        && let Some(s) = lookup_exact(ss, trimmed).filter(is_real)
+    let raw_token = extract_lang_token(lang);
+    if raw_token != normalized.as_ref()
+        && let Some(s) = lookup_exact(ss, raw_token).filter(is_real)
+    {
+        return Some(s);
+    }
+
+    // 大小写不敏感兜底分两步：优先精确匹配语法名称，未命中再匹配扩展名，避免被前列扩展名误抢占。
+    if let Some(s) = ss
+        .syntaxes()
+        .iter()
+        .find(|s| s.name != plain_name && s.name.eq_ignore_ascii_case(normalized.as_ref()))
     {
         return Some(s);
     }
 
     ss.syntaxes().iter().find(|s| {
         s.name != plain_name
-            && (s.name.eq_ignore_ascii_case(normalized.as_ref())
-                || s.file_extensions
-                    .iter()
-                    .any(|ext| ext.eq_ignore_ascii_case(normalized.as_ref())))
+            && s.file_extensions
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(normalized.as_ref()))
     })
+}
+
+/// 从代码块 info 字符串中提取首个语言 token，剥离附加元信息（如 `rust,no_run`、`ts title=a`、`rust{1,3}`）。
+fn extract_lang_token(lang: &str) -> &str {
+    let trimmed = lang.trim();
+    trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{'))
+        .next()
+        .unwrap_or("")
 }
 
 fn lookup_exact<'a>(ss: &'a SyntaxSet, token: &str) -> Option<&'a SyntaxReference> {

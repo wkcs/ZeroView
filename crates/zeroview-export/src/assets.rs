@@ -1,4 +1,5 @@
 use image::{ImageBuffer, Rgba};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -162,9 +163,10 @@ pub fn import_image_file(
 ///
 /// 规则：
 /// - `http(s)://` 与 `data:` 来源直接返回空列表；
-/// - 剥离可选 `file://` 前缀（兼容 `file://localhost/...`、Windows `file:///C:/...` 与 Unix `file:///...`）
-///   及尾部 `?query` / `#fragment`；
-/// - 对百分号解码路径与原始路径（二者不同时均保留）分别构建相对文档目录与工作目录/绝对路径候选并保序去重。
+/// - 剥离可选 `file://` 前缀（区分 `file:///...`、`file://localhost/...`、`file://X:/...` 与 UNC `file://host/share/...` 四种形态）；
+/// - 含 `?` 或 `#` 时优先尝试剥离 `?query`/`#fragment` 后的解码路径与原路径，并追加未剥离 `?`/`#` 的解码/原路径兜底
+///   （兼容 `C#/pic.png`、`foo#1.png`、`#inbox/pic.png` 等真实含 `#`/`?` 的本地路径）；
+/// - `file://` URI 不拼接 `doc_dir`，相对本地路径优先基于 `doc_dir` 拼接，随后追加工作目录/绝对路径兜底并保序去重。
 pub fn resolve_image_path_candidates(doc_path: Option<&Path>, raw_url: &str) -> Vec<PathBuf> {
     if !matches!(classify_image_source(raw_url), ImageSourceKind::Local) {
         return Vec::new();
@@ -175,24 +177,45 @@ pub fn resolve_image_path_candidates(doc_path: Option<&Path>, raw_url: &str) -> 
         return Vec::new();
     }
 
-    let (stripped, was_file_uri) = strip_file_uri_and_query(cleaned);
-    if stripped.is_empty() {
+    let (full_path, was_file_uri) = match strip_file_uri_prefix(cleaned) {
+        Some(uri_path) => (uri_path, true),
+        None => (Cow::Borrowed(cleaned), false),
+    };
+    if full_path.is_empty() {
         return Vec::new();
     }
 
-    let decoded_raw = percent_decode_path(stripped);
-    let decoded = if was_file_uri {
-        normalize_windows_file_uri_drive(&decoded_raw)
-    } else {
-        decoded_raw.as_str()
+    let stripped = strip_query_and_fragment(full_path.as_ref());
+    let mut variants: Vec<String> = Vec::with_capacity(4);
+    let mut push_variant = |candidate_str: &str| {
+        if candidate_str.is_empty() {
+            return;
+        }
+        let decoded_raw = percent_decode_path(candidate_str);
+        let decoded = if was_file_uri {
+            normalize_windows_file_uri_drive(&decoded_raw)
+        } else {
+            decoded_raw.as_str()
+        };
+        if !decoded.is_empty() && !variants.iter().any(|v| v == decoded) {
+            variants.push(decoded.to_string());
+        }
+        if !variants.iter().any(|v| v == candidate_str) {
+            variants.push(candidate_str.to_string());
+        }
     };
 
-    // 优先尝试解码后路径（兼容 Typora 的 %20 / 中文编码），同时保留原始路径以兼容字面含 `%` 的文件名。
-    let variants: Vec<&str> = if decoded != stripped {
-        vec![decoded, stripped]
-    } else {
-        vec![stripped]
-    };
+    // 先尝试剥离 ?query / #fragment 后的路径，再追加未剥离原路径兜底（防止 C#/pic.png 等误截断）。
+    if !stripped.is_empty() {
+        push_variant(stripped);
+    }
+    if full_path.as_ref() != stripped {
+        push_variant(full_path.as_ref());
+    }
+
+    if variants.is_empty() {
+        return Vec::new();
+    }
 
     let doc_dir = doc_path
         .and_then(|p| p.parent())
@@ -200,8 +223,10 @@ pub fn resolve_image_path_candidates(doc_path: Option<&Path>, raw_url: &str) -> 
 
     let mut out = Vec::with_capacity(variants.len() * 2);
 
-    // 先为相对路径生成基于文档目录的候选，再追加绝对路径或相对工作目录的兜底候选，避免被 CWD 误抢占。
-    if let Some(parent) = doc_dir {
+    // file:// URI 始终代表绝对或 UNC 路径，禁止再用 doc_dir.join(...) 误拼相对路径。
+    if !was_file_uri
+        && let Some(parent) = doc_dir
+    {
         for path_str in &variants {
             if !is_absolute_or_windows_drive(path_str) {
                 push_unique(&mut out, parent.join(path_str));
@@ -262,21 +287,35 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-/// 剥离尾部 `#fragment`、`?query` 与可选 `file://` URI 前缀，返回 `(路径片段, 是否为 file:// URI)`。
-fn strip_file_uri_and_query(cleaned: &str) -> (&str, bool) {
-    let no_frag = cleaned.split('#').next().unwrap_or(cleaned);
-    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
-
-    if starts_with_ignore_ascii_case(no_query, "file://") {
-        let mut rest = &no_query["file://".len()..];
-        if starts_with_ignore_ascii_case(rest, "localhost/") {
-            rest = &rest["localhost".len()..];
-        }
-        rest = normalize_windows_file_uri_drive(rest);
-        (rest, true)
-    } else {
-        (no_query, false)
+/// 剥离 `file://` URI 前缀并兼容 4 种形态：
+/// 1. `file:///...` → `/...`（Windows `/X:/...` 归一化为 `X:/...`）；
+/// 2. `file://localhost/...`（忽略大小写）→ 去 `localhost` 得 `/...` 同上归一化；
+/// 3. `file://X:/...` / `file://X:\...`（含 `X%3A/...`）→ 保留 `X:/...`；
+/// 4. 其余 `file://host/share/...`（UNC）→ 补 `//` 得 `//host/share/...`。
+fn strip_file_uri_prefix(cleaned: &str) -> Option<Cow<'_, str>> {
+    if !starts_with_ignore_ascii_case(cleaned, "file://") {
+        return None;
     }
+    let rest = &cleaned["file://".len()..];
+    if rest.is_empty() {
+        return Some(Cow::Borrowed(""));
+    }
+    if rest.starts_with('/') {
+        Some(Cow::Borrowed(normalize_windows_file_uri_drive(rest)))
+    } else if starts_with_ignore_ascii_case(rest, "localhost/") {
+        let local_path = &rest["localhost".len()..];
+        Some(Cow::Borrowed(normalize_windows_file_uri_drive(local_path)))
+    } else if is_windows_drive_prefix(rest) {
+        Some(Cow::Borrowed(rest))
+    } else {
+        Some(Cow::Owned(format!("//{rest}")))
+    }
+}
+
+/// 剥离尾部 `#fragment` 与 `?query`。
+fn strip_query_and_fragment(path: &str) -> &str {
+    let no_frag = path.split('#').next().unwrap_or(path);
+    no_frag.split('?').next().unwrap_or(no_frag).trim()
 }
 
 /// 将 Windows `file:///C:/...` 剥离前导 `/` 规范为 `C:/...`，保持 Unix `/Users/...` 不变。
@@ -294,15 +333,30 @@ fn normalize_windows_file_uri_drive(path: &str) -> &str {
     }
 }
 
-fn is_absolute_or_windows_drive(path_str: &str) -> bool {
-    if Path::new(path_str).is_absolute() {
-        return true;
-    }
+/// 判断是否以 Windows 盘符开头（`C:/...`、`C:\...` 或百分号编码的 `C%3A/...`）。
+fn is_windows_drive_prefix(path_str: &str) -> bool {
     let bytes = path_str.as_bytes();
-    bytes.len() >= 3
+    let plain_drive = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\')
+        && matches!(bytes[2], b'/' | b'\\');
+    let encoded_drive = bytes.len() >= 5
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b'%'
+        && bytes[2] == b'3'
+        && matches!(bytes[3], b'a' | b'A')
+        && matches!(bytes[4], b'/' | b'\\');
+    plain_drive || encoded_drive
+}
+
+fn is_absolute_or_windows_drive(path_str: &str) -> bool {
+    if Path::new(path_str).is_absolute()
+        || path_str.starts_with(r"\\")
+        || path_str.starts_with("//")
+    {
+        return true;
+    }
+    is_windows_drive_prefix(path_str)
 }
 
 fn push_unique(list: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -386,7 +440,7 @@ fn compute_preferred_relative(source_path: &Path, doc_dir: &Path) -> Option<Path
         && common < dir_comps.len()
         && src_comps[common] == dir_comps[common]
     {
-        if matches!(src_comps[common], Component::Normal(_)) {
+        if matches!(src_comps[common], Component::Normal(seg) if !is_windows_drive_segment(seg)) {
             common_normal += 1;
         }
         common += 1;
@@ -416,6 +470,18 @@ fn compute_preferred_relative(source_path: &Path, doc_dir: &Path) -> Option<Path
     }
 }
 
+/// 判断 Unix 平台上拆出的首个 `Component::Normal` 是否形如 Windows 盘符（如 `"C:"`）。
+fn is_windows_drive_segment(seg: &std::ffi::OsStr) -> bool {
+    let Some(s) = seg.to_str() else {
+        return false;
+    };
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// 对 Markdown 图片 `alt` 文本做对称括号转义与尾随反斜杠保护：
+/// - `[` 与 `]` 均按前置连续反斜杠奇偶性转义，防止嵌套方括号导致整张图片退化为纯文本；
+/// - 末尾存在奇数个反斜杠时追加一个 `\`，防止吞掉外层闭合 `]`。
 fn escape_markdown_alt(alt: &str) -> String {
     let mut out = String::with_capacity(alt.len());
     let mut backslashes = 0usize;
@@ -430,11 +496,11 @@ fn escape_markdown_alt(alt: &str) -> String {
                 out.push('\\');
                 backslashes += 1;
             }
-            ']' => {
+            '[' | ']' => {
                 if backslashes.is_multiple_of(2) {
                     out.push('\\');
                 }
-                out.push(']');
+                out.push(ch);
                 backslashes = 0;
             }
             other => {
@@ -442,6 +508,9 @@ fn escape_markdown_alt(alt: &str) -> String {
                 backslashes = 0;
             }
         }
+    }
+    if !backslashes.is_multiple_of(2) {
+        out.push('\\');
     }
     out
 }
