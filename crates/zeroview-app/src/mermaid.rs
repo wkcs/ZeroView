@@ -303,36 +303,34 @@ fn rasterize(source: &str, dark: bool, max_width: f32, density: f32) -> Option<M
     })
 }
 
-/// 解析 SVG 用的选项：复用一份系统字体库，避免每张图都重新扫描字体。
-fn parse_options() -> usvg::Options<'static> {
-    let mut options = usvg::Options {
-        font_family: font_stack(),
-        ..Default::default()
-    };
+/// 获取全进程唯一共享的系统字体库（供 Mermaid 与远程/内联 SVG 栅格化共同复用，
+/// 避免重复扫描系统字体及双份内存常驻）。
+pub(crate) fn shared_svg_fontdb() -> Arc<usvg::fontdb::Database> {
     let mut cache = match FONT_DB.lock() {
         Ok(cache) => cache,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let db = cache.get_or_insert_with(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
-    options.fontdb = db.clone();
-    options
+    cache
+        .get_or_insert_with(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+/// 解析 SVG 用的选项：复用一份系统字体库，避免每张图都重新扫描字体。
+fn parse_options() -> usvg::Options<'static> {
+    usvg::Options {
+        font_family: font_stack(),
+        fontdb: shared_svg_fontdb(),
+        ..Default::default()
+    }
 }
 
 /// 后台静默预热系统字体库，避免主线程首次渲染 Mermaid 图表时因扫描系统字体卡顿。
 pub fn warmup_font_db() {
-    let mut cache = match FONT_DB.lock() {
-        Ok(cache) => cache,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    cache.get_or_insert_with(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
+    let _ = shared_svg_fontdb();
 }
 
 fn font_stack() -> String {
