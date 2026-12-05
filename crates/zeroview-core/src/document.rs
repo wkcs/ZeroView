@@ -1729,6 +1729,83 @@ impl Document {
         self.selection = Selection::collapsed(caret);
     }
 
+    /// 原位更新指定围栏代码块的语言标识（保留首 token 后的尾随元信息并支持单步撤销）。
+    ///
+    /// 当大文件处于只读首屏加载态、目标块不是代码块、语言名在反引号围栏中非法包含反引号，
+    /// 或最终 info 字符串与原文一致时返回 `false`（不标脏、不写撤销记录）。
+    pub fn set_code_block_language(&mut self, block_index: usize, new_lang: &str) -> bool {
+        if self.is_loading_full {
+            return false;
+        }
+        let Some(block) = self.blocks.get(block_index).cloned() else {
+            return false;
+        };
+        let BlockKind::CodeBlock {
+            fence_char,
+            info_range,
+            ..
+        } = block.kind
+        else {
+            return false;
+        };
+        if info_range.start > info_range.end
+            || info_range.end > self.buffer.len_bytes()
+            || !self.buffer.is_char_boundary(info_range.start)
+            || !self.buffer.is_char_boundary(info_range.end)
+        {
+            return false;
+        }
+
+        // 清洗输入：仅取首个非空白 token（自动剔除空白与换行），并拦截反引号围栏内的非法 `` ` ``。
+        let cleaned_lang = new_lang.split_whitespace().next().unwrap_or("");
+        if fence_char == '`' && cleaned_lang.contains('`') {
+            return false;
+        }
+
+        let orig_info = self.buffer.slice_string(info_range.clone());
+        let trimmed_start = orig_info.trim_start();
+        // 定位首个非空白 token 结束位置及其后的尾随元信息（例如 `rust title="main.rs"` -> `" title=\"main.rs\""`）。
+        let first_token_end = trimmed_start
+            .find(char::is_whitespace)
+            .unwrap_or(trimmed_start.len());
+        let after_first = &trimmed_start[first_token_end..];
+        let trailing = if after_first.trim().is_empty() {
+            ""
+        } else {
+            after_first
+        };
+
+        let replacement = if !cleaned_lang.is_empty() {
+            format!("{cleaned_lang}{trailing}")
+        } else if !trailing.is_empty() {
+            // 清除语言但保留尾随元信息时保持开围栏后单空格分隔，避免与围栏粘连。
+            format!(" {}", trailing.trim_start())
+        } else {
+            String::new()
+        };
+
+        if replacement == orig_info {
+            return false;
+        }
+
+        let adjust_pos = |pos: usize| -> usize {
+            if pos <= info_range.start {
+                pos
+            } else if pos >= info_range.end {
+                let delta = replacement.len() as isize - info_range.len() as isize;
+                (pos as isize + delta).max(0) as usize
+            } else {
+                info_range.start + replacement.len()
+            }
+        };
+        let adjusted_selection = Selection::new(
+            adjust_pos(self.selection.anchor),
+            adjust_pos(self.selection.head),
+        );
+        self.replace_range_with_selection(info_range, &replacement, adjusted_selection);
+        true
+    }
+
     pub fn insert_math_block(&mut self) {
         if self.is_loading_full {
             return;

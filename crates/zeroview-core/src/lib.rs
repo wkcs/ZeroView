@@ -27,12 +27,12 @@ pub use html_to_md::{
 };
 pub use instant_render::{
     DISPLAY_LINE_MAX_BYTES, InlineStyle, OffsetSegment, ProjectedLine, StyledRun,
-    split_styled_runs,
+    split_styled_runs, try_to_unicode_subscript, try_to_unicode_superscript,
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
     BlockKind, INLINE_PARSE_MAX_BYTES, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks,
-    parse_inline_spans,
+    parse_inline_spans, parse_markdown_link_dest,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{
@@ -2069,5 +2069,305 @@ mod tests {
         assert!(initial.is_char_boundary(doc.selection.head));
         assert_eq!(doc.edit_revision, rev_before);
         assert!(!doc.dirty);
+    }
+
+    #[test]
+    fn standalone_and_inline_image_parsing_strips_titles_angle_brackets_and_multi_image_lines() {
+        // 1. 独立图剥离可选标题与尖括号空格路径
+        let doc1 = Document::new(
+            1,
+            "![封面](pic.png \"示例标题\")\n![架构](<my dir/a b.png> '说明')\n![括号](pic(1).png (含括号标题))\n![引号含括号](a.png \"图 (1)\")\n",
+            None,
+        );
+        match &doc1.blocks[0].kind {
+            BlockKind::ImageBlock { alt, url, .. } => {
+                assert_eq!(alt, "封面");
+                assert_eq!(url, "pic.png");
+            }
+            other => panic!("期望 ImageBlock，实际: {other:?}"),
+        }
+        match &doc1.blocks[1].kind {
+            BlockKind::ImageBlock { alt, url, .. } => {
+                assert_eq!(alt, "架构");
+                assert_eq!(url, "my dir/a b.png");
+            }
+            other => panic!("期望 ImageBlock，实际: {other:?}"),
+        }
+        match &doc1.blocks[2].kind {
+            BlockKind::ImageBlock { alt, url, .. } => {
+                assert_eq!(alt, "括号");
+                assert_eq!(url, "pic(1).png");
+            }
+            other => panic!("期望 ImageBlock，实际: {other:?}"),
+        }
+        match &doc1.blocks[3].kind {
+            BlockKind::ImageBlock { alt, url, .. } => {
+                assert_eq!(alt, "引号含括号");
+                assert_eq!(url, "a.png");
+            }
+            other => panic!("期望 ImageBlock，实际: {other:?}"),
+        }
+
+        // 2. 同行多图与图后带文本必须回归 Paragraph，不可误判为单个 ImageBlock
+        let doc2 = Document::new(2, "![a](1.png) ![b](2.png)\n![a](1.png) 后续文本\n", None);
+        assert!(matches!(doc2.blocks[0].kind, BlockKind::Paragraph { .. }));
+        assert!(matches!(doc2.blocks[1].kind, BlockKind::Paragraph { .. }));
+
+        // 3. 行内图片与行内链接复用 parse_markdown_link_dest（修复尖括号空格截断与可选标题剥离）
+        let line = "![a](1.png) ![b](<two pic.png> \"t\") [文档](<my docs/guide v2.md> '说明')";
+        let spans = parse_inline_spans(line, 0);
+        let imgs: Vec<_> = spans
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Image)
+            .collect();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0].url.as_deref(), Some("1.png"));
+        assert_eq!(imgs[1].url.as_deref(), Some("two pic.png"));
+        let links: Vec<_> = spans
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Link)
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url.as_deref(), Some("my docs/guide v2.md"));
+
+        // 4. parse_markdown_link_dest 边界行为
+        assert_eq!(parse_markdown_link_dest(""), None);
+        assert_eq!(parse_markdown_link_dest("   "), None);
+        assert_eq!(parse_markdown_link_dest("<a\nb.png>"), None);
+        assert_eq!(parse_markdown_link_dest("a.png extra_word"), None);
+        assert_eq!(parse_markdown_link_dest("a.png \"t\" extra"), None);
+        assert_eq!(parse_markdown_link_dest("a(b.png"), None);
+        assert_eq!(
+            parse_markdown_link_dest("<C:\\Users\\nick\\my pic.png> \"win\""),
+            Some(("C:\\Users\\nick\\my pic.png".to_string(), Some("win".to_string())))
+        );
+    }
+
+    #[test]
+    fn inline_br_html_img_sub_sup_and_conflicts_parse_and_project_cleanly() {
+        // 1. <br> 投影为真实 '\n'，光标移入展开对应 <br> 原文，另一处保持换行
+        let line = "第一行<br>第二行<BR />第三行";
+        let collapsed = ProjectedLine::project_with_mode(
+            line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            true,
+        );
+        assert_eq!(collapsed.display_text, "第一行\n第二行\n第三行");
+        let br_pos = line.find("<br>").unwrap() + 1;
+        let expanded = ProjectedLine::project_with_mode(
+            line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(br_pos),
+            false,
+            0,
+            true,
+        );
+        assert_eq!(expanded.display_text, "第一行<br>第二行\n第三行");
+        // 嵌套加粗内 <br> 替换成 '\n' 且继承加粗样式，无重叠区间
+        let bold_br = "**粗体<br>续行**";
+        let bold_proj = ProjectedLine::project_with_mode(
+            bold_br,
+            0,
+            0,
+            false,
+            &Selection::collapsed(bold_br.len() + 5),
+            false,
+            0,
+            true,
+        );
+        assert_eq!(bold_proj.display_text, "粗体\n续行");
+        assert!(bold_proj.runs.iter().all(|r| r.style.bold));
+        assert!(bold_proj.runs.iter().any(|r| {
+            &bold_proj.display_text[r.display_range.clone()] == "\n"
+                && r.style.bold
+                && r.style.is_replaced
+        }));
+
+        // 2. 段落内 <img ... />、HTML5 <img ...>、大小写与无引号属性归入 Image 且投影为可见芯片；无 src 不误吞
+        let html_img_line =
+            "前 <img src=\"a.png\" alt=\"图标\" /> 中 <IMG SRC='b.png'> 与 <img src=c.png alt=无引号> 空 <img alt=\"无源\" /> 后";
+        let spans = parse_inline_spans(html_img_line, 0);
+        let imgs: Vec<_> = spans
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Image)
+            .collect();
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(imgs[0].url.as_deref(), Some("a.png"));
+        assert_eq!(imgs[1].url.as_deref(), Some("b.png"));
+        assert_eq!(imgs[2].url.as_deref(), Some("c.png"));
+        // 无 src 的 <img> 不能被吞为 HtmlHidden
+        assert!(!spans.iter().any(|s| s.kind == InlineSpanKind::HtmlHidden));
+
+        let proj_img = ProjectedLine::project_with_mode(
+            html_img_line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
+        assert!(proj_img.display_text.contains("[图标]"));
+        assert!(proj_img.display_text.contains("[图片]"));
+        assert!(proj_img.display_text.contains("[无引号]"));
+        assert!(proj_img.display_text.contains("<img alt=\"无源\" />"));
+        assert!(proj_img.runs.iter().any(|r| r.style.inline_image && r.style.is_replaced));
+
+        // Markdown 行内图片：有 alt 保留 alt 并置 inline_image，无 alt 替换为 [图片]
+        let md_img_line = "看 ![封面](cover.png) 和 ![](empty.png)";
+        let proj_md_img = ProjectedLine::project_with_mode(
+            md_img_line,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(proj_md_img.display_text, "看 封面 和 [图片]");
+        assert!(proj_md_img.runs.iter().any(|r| {
+            &proj_md_img.display_text[r.display_range.clone()] == "封面"
+                && r.style.inline_image
+                && !r.style.is_replaced
+        }));
+        assert!(proj_md_img.runs.iter().any(|r| {
+            &proj_md_img.display_text[r.display_range.clone()] == "[图片]"
+                && r.style.inline_image
+                && r.style.is_replaced
+        }));
+
+        // 3. ~下标~ / ^上标^ / <sub> / <sup> Unicode 替换、中文降级与光标展开
+        assert_eq!(
+            try_to_unicode_subscript("0123456789+-=()aehijklmnoprstuvx").as_deref(),
+            Some("₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ")
+        );
+        assert_eq!(try_to_unicode_subscript("q"), None);
+        assert_eq!(try_to_unicode_subscript(""), None);
+        assert_eq!(
+            try_to_unicode_superscript("0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW")
+                .as_deref(),
+            Some("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ")
+        );
+        assert_eq!(try_to_unicode_superscript("q"), None);
+        assert_eq!(try_to_unicode_superscript("注"), None);
+        assert_eq!(try_to_unicode_superscript(""), None);
+
+        let sub_sup = "H~2~O 与 x^2^ 与 <sub>n</sub> 与 <sup>注</sup>";
+        let proj = ProjectedLine::project_with_mode(
+            sub_sup,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            true,
+        );
+        assert!(proj.display_text.contains("H₂O"));
+        assert!(proj.display_text.contains("x²"));
+        assert!(proj.display_text.contains("ₙ"));
+        assert!(proj.display_text.contains("注"));
+        assert!(proj.runs.iter().any(|r| r.style.superscript && !r.style.is_replaced));
+        assert!(proj.runs.iter().any(|r| r.style.subscript && r.style.is_replaced));
+
+        // 校验任意 buffer 偏移映射到 display 均落在合法 UTF-8 字符边界
+        for b in 0..=sub_sup.len() {
+            if sub_sup.is_char_boundary(b) {
+                let d = proj.buffer_to_display(b);
+                assert!(proj.display_text.is_char_boundary(d));
+            }
+        }
+        // 光标移入 H~2~O 展开原文
+        let sub_pos = sub_sup.find('2').unwrap();
+        let proj_sub_active = ProjectedLine::project_with_mode(
+            sub_sup,
+            0,
+            0,
+            false,
+            &Selection::collapsed(sub_pos),
+            false,
+            0,
+            true,
+        );
+        assert!(proj_sub_active.display_text.contains("H~2~O"));
+
+        // 4. 冲突隔离验证（~~删除线~~、未闭合 ~~、[^1] 脚注、$x^2$ 公式、空白、转义、行内代码）
+        let conflict = "~~删除~~ 未闭~~a~ 见[^1]和[^2] 区间 ~10 ~ 20 公式 $a^2+b^2$ 转义 \\~1~ \\^2^ 代码 `~x~ ^y^` 括号 x^a[1]^";
+        let c_spans = parse_inline_spans(conflict, 0);
+        assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::Strikethrough));
+        assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::InlineMath));
+        assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::InlineCode));
+        assert!(!c_spans.iter().any(|s| s.kind == InlineSpanKind::Superscript));
+        assert!(!c_spans.iter().any(|s| s.kind == InlineSpanKind::Subscript));
+
+        // 5. 大纲剥离在 <br>/上下标/<img> 下保持整洁
+        assert_eq!(strip_inline_markdown("Hello<br>World"), "Hello World");
+        assert_eq!(strip_inline_markdown("H~2~O 与 x^2^ 与 <sup>注</sup>"), "H2O 与 x2 与 注");
+        assert_eq!(
+            strip_inline_markdown("标题 <img src=\"a.png\" alt=\"图标\" />"),
+            "标题 图标"
+        );
+    }
+
+    #[test]
+    fn set_code_block_language_updates_info_preserves_metadata_respects_readonly_and_undo() {
+        let mut doc = Document::new(1, "```rust title=\"main.rs\"\nlet x = 1;\n```\n", None);
+        // 把光标放到代码体 `let x = 1;` 中，验证改语言后光标随平移保持原位
+        let body_pos = doc.buffer.text().find("x = 1").unwrap();
+        doc.set_cursor(body_pos, false);
+
+        assert!(doc.set_code_block_language(0, "  typescript \n ignored"));
+        assert_eq!(
+            doc.buffer.text(),
+            "```typescript title=\"main.rs\"\nlet x = 1;\n```\n"
+        );
+        assert_eq!(
+            doc.buffer.slice_string(doc.cursor_byte()..(doc.cursor_byte() + 5)),
+            "x = 1"
+        );
+
+        // 相同语言返回 false 且不标脏/不写多余撤销步
+        let rev_before = doc.edit_revision;
+        assert!(!doc.set_code_block_language(0, "typescript"));
+        assert_eq!(doc.edit_revision, rev_before);
+
+        // 清除语言但保留尾随元信息与单空格分隔
+        assert!(doc.set_code_block_language(0, ""));
+        assert_eq!(
+            doc.buffer.text(),
+            "``` title=\"main.rs\"\nlet x = 1;\n```\n"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            doc.buffer.text(),
+            "```typescript title=\"main.rs\"\nlet x = 1;\n```\n"
+        );
+
+        // 纯语言替换、清除、非法反引号拒绝、只读守卫与非代码块/越界校验
+        let mut doc2 = Document::new(2, "```\nhello\n```\n段落\n", None);
+        assert!(!doc2.set_code_block_language(0, ""));
+        assert!(!doc2.dirty);
+        assert!(!doc2.set_code_block_language(0, "rust`bad"));
+        assert!(!doc2.dirty);
+        assert!(doc2.set_code_block_language(0, "toml"));
+        assert_eq!(doc2.buffer.text(), "```toml\nhello\n```\n段落\n");
+        assert!(doc2.set_code_block_language(0, ""));
+        assert_eq!(doc2.buffer.text(), "```\nhello\n```\n段落\n");
+        assert!(doc2.set_code_block_language(0, "toml"));
+        assert!(!doc2.set_code_block_language(1, "rust"));
+        assert!(!doc2.set_code_block_language(99, "rust"));
+
+        doc2.is_loading_full = true;
+        assert!(!doc2.set_code_block_language(0, "python"));
+        assert_eq!(doc2.buffer.text(), "```toml\nhello\n```\n段落\n");
     }
 }

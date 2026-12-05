@@ -1,5 +1,6 @@
 use crate::html::{HtmlNode, parse_html_nodes};
-use crate::markdown::{BlockKind, MarkdownBlock, parse_inline_spans};
+use crate::instant_render::extract_html_img_alt;
+use crate::markdown::{BlockKind, InlineSpanKind, MarkdownBlock, parse_inline_spans};
 use crate::search::fuzzy_match_subsequence;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -59,8 +60,20 @@ pub fn strip_inline_markdown(raw: &str) -> String {
                 continue;
             }
             out.push_str(&cur[cursor..span.full_range.start]);
-            // `HtmlHidden` 对注释/<br>/自闭合标签的 `content_range` 为空，对 `<span>`/`<font>` 保留内部正文。
-            out.push_str(&cur[span.content_range.clone()]);
+            // `<br>` 转为单空格防粘连；HTML `<img ...>` 提取 alt；其余跨度剥离标记保留 `content_range` 正文。
+            if span.kind == InlineSpanKind::LineBreak {
+                if !out.ends_with(|c: char| c.is_whitespace())
+                    && !cur[span.full_range.end..].starts_with(|c: char| c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else if span.kind == InlineSpanKind::Image && span.content_range.is_empty() {
+                if let Some(alt) = extract_html_img_alt(&cur[span.full_range.clone()]) {
+                    out.push_str(&alt);
+                }
+            } else {
+                out.push_str(&cur[span.content_range.clone()]);
+            }
             cursor = span.full_range.end;
             changed = true;
         }

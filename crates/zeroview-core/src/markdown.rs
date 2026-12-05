@@ -86,7 +86,12 @@ pub enum InlineSpanKind {
     Highlight,
     InlineCode,
     InlineMath,
-    SubSup,
+    /// 行内硬换行（`<br>` / `<br/>` / `<br />`）
+    LineBreak,
+    /// 下标（`<sub>...</sub>` 或 `~...~`）
+    Subscript,
+    /// 上标（`<sup>...</sup>` 或 `^...^`）
+    Superscript,
     HtmlHidden,
     Link,
     Image,
@@ -804,27 +809,349 @@ struct StandaloneImage {
     url_range: Range<usize>,
 }
 
+/// 统计 `bytes` 中下标 `pos` 之前紧邻的连续反斜杠 `\` 数量。
+#[inline]
+fn count_preceding_backslashes(bytes: &[u8], pos: usize) -> usize {
+    let mut n = 0usize;
+    let mut k = pos;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        n += 1;
+        k -= 1;
+    }
+    n
+}
+
+/// 解析 Markdown 链接/图片目标括号 `(...)` 内部原文，返回 `(干净 URL, 可选标题)`。
+///
+/// 规则：
+/// - 先 `trim()`，空输入返回 `None`；
+/// - 若以 `'<'` 开头：查找首个未转义的 `'>'` 提取目标 URL（允许内部空格，拒绝换行），
+///   其后仅允许为空白或合法可选标题（`"..."` / `'...'` / `(...)`）后接空白；
+/// - 否则：扫描至首个空白字符作为目标 URL（要求圆括号配对平衡、不含控制字符），
+///   其后同样仅允许为空白或合法可选标题后接空白。
+pub fn parse_markdown_link_dest(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+
+    if bytes[0] == b'<' {
+        let mut i = 1usize;
+        let mut close_gt = None;
+        while i < trimmed.len() {
+            let ch = trimmed[i..].chars().next()?;
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            if ch == '>' && count_preceding_backslashes(bytes, i).is_multiple_of(2) {
+                close_gt = Some(i);
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        let close_gt = close_gt?;
+        let raw_url = &trimmed[1..close_gt];
+        if raw_url.is_empty() {
+            return None;
+        }
+        // 仅反转义尖括号内对 `>` 的转义，避免破坏 Windows 路径中的普通反斜杠。
+        let url = if raw_url.contains("\\>") {
+            let mut out = String::with_capacity(raw_url.len());
+            let mut k = 0usize;
+            let rb = raw_url.as_bytes();
+            while k < raw_url.len() {
+                if rb[k] == b'\\'
+                    && rb.get(k + 1) == Some(&b'>')
+                    && count_preceding_backslashes(rb, k).is_multiple_of(2)
+                {
+                    out.push('>');
+                    k += 2;
+                    continue;
+                }
+                let ch = raw_url[k..].chars().next()?;
+                out.push(ch);
+                k += ch.len_utf8();
+            }
+            out
+        } else {
+            raw_url.to_string()
+        };
+        let rest = &trimmed[close_gt + 1..];
+        let title = parse_optional_link_title(rest)?;
+        return Some((url, title));
+    }
+
+    // 非尖括号裸目标：扫描至首个空白，同时检查圆括号平衡并拒绝控制字符。
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    while i < trimmed.len() {
+        let ch = trimmed[i..].chars().next()?;
+        if ch.is_whitespace() {
+            break;
+        }
+        if ch.is_control() {
+            return None;
+        }
+        if ch == '\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'(' | b')' | b'\\')
+        {
+            i += 2;
+            continue;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+        } else if ch == ')' {
+            if paren_depth == 0 {
+                return None;
+            }
+            paren_depth -= 1;
+        }
+        i += ch.len_utf8();
+    }
+    if paren_depth != 0 || i == 0 {
+        return None;
+    }
+    let url = trimmed[..i].to_string();
+    let rest = &trimmed[i..];
+    let title = parse_optional_link_title(rest)?;
+    Some((url, title))
+}
+
+/// 解析链接/图片目标后的可选标题（`"..."` / `'...'` / `(...)`），若存在非法尾随文本返回 `None`。
+fn parse_optional_link_title(rest: &str) -> Option<Option<String>> {
+    if rest.is_empty() {
+        return Some(None);
+    }
+    // 目标与标题之间必须存在至少一个空白字符
+    if !rest.chars().next()?.is_whitespace() {
+        return None;
+    }
+    let after_ws = rest.trim_start();
+    if after_ws.is_empty() {
+        return Some(None);
+    }
+    let (open_ch, close_ch) = match after_ws.chars().next()? {
+        '"' => ('"', '"'),
+        '\'' => ('\'', '\''),
+        '(' => ('(', ')'),
+        _ => return None,
+    };
+
+    let mut title = String::new();
+    let mut i = open_ch.len_utf8();
+    let mut close_end = None;
+    while i < after_ws.len() {
+        let ch = after_ws[i..].chars().next()?;
+        if ch == '\n' || ch == '\r' {
+            return None;
+        }
+        if ch == '\\' && i + 1 < after_ws.len() {
+            let next_ch = after_ws[i + 1..].chars().next()?;
+            if next_ch == '\n' || next_ch == '\r' {
+                return None;
+            }
+            if next_ch == close_ch || next_ch == open_ch || next_ch == '\\' {
+                title.push(next_ch);
+            } else {
+                title.push('\\');
+                title.push(next_ch);
+            }
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if open_ch == '(' && ch == '(' {
+            return None;
+        }
+        if ch == close_ch {
+            close_end = Some(i + ch.len_utf8());
+            break;
+        }
+        title.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let close_end = close_end?;
+    if !after_ws[close_end..].trim().is_empty() {
+        return None;
+    }
+    Some(Some(title))
+}
+
+/// 从 `open_bracket`（指向 `'['`）起按反斜杠转义与嵌套层级扫描匹配的闭合 `']'` 字节下标。
+fn scan_matching_bracket(text: &str, open_bracket: usize) -> Option<usize> {
+    let mut i = open_bracket + 1;
+    let mut depth = 1usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next()?;
+        if ch == '\\' && i + 1 < text.len() {
+            let next_len = text[i + 1..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(0);
+            i += 1 + next_len;
+            continue;
+        }
+        if ch == '[' {
+            depth += 1;
+        } else if ch == ']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// 从 `open_paren`（指向 `'('`）起按转义、尖括号 `<...>` 与引号/括号标题扫描对应的平衡闭合 `')'` 字节下标。
+fn scan_link_dest_close_paren(text: &str, open_paren: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut j = open_paren + 1;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+        return None;
+    }
+    if bytes[j] == b')' {
+        return Some(j);
+    }
+
+    // 1. 扫描目标 URL 区间（支持 `<...>` 或圆括号平衡的裸目标）
+    if bytes[j] == b'<' {
+        j += 1;
+        let mut found_gt = false;
+        while j < text.len() {
+            let ch = text[j..].chars().next()?;
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            if ch == '>' && count_preceding_backslashes(bytes, j).is_multiple_of(2) {
+                j += 1;
+                found_gt = true;
+                break;
+            }
+            j += ch.len_utf8();
+        }
+        if !found_gt {
+            return None;
+        }
+    } else {
+        let mut paren_depth = 1usize;
+        while j < text.len() {
+            let ch = text[j..].chars().next()?;
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            if ch == '\\'
+                && j + 1 < bytes.len()
+                && matches!(bytes[j + 1], b'(' | b')' | b'\\')
+            {
+                j += 2;
+                continue;
+            }
+            if ch == '(' {
+                paren_depth += 1;
+            } else if ch == ')' {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    return Some(j);
+                }
+            } else if ch.is_whitespace() {
+                if paren_depth != 1 {
+                    return None;
+                }
+                break;
+            }
+            j += ch.len_utf8();
+        }
+    }
+
+    // 2. 扫描目标后的空白与可选标题（`"..."` / `'...'` / `(...)`）直至外层闭合 `)`
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+        return None;
+    }
+    if bytes[j] == b')' {
+        return Some(j);
+    }
+
+    let (open_ch, close_ch) = match text[j..].chars().next()? {
+        '"' => ('"', '"'),
+        '\'' => ('\'', '\''),
+        '(' => ('(', ')'),
+        _ => return None,
+    };
+    j += open_ch.len_utf8();
+    let mut closed_title = false;
+    while j < text.len() {
+        let ch = text[j..].chars().next()?;
+        if ch == '\n' || ch == '\r' {
+            return None;
+        }
+        if ch == '\\' && j + 1 < text.len() {
+            let next_len = text[j + 1..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(0);
+            j += 1 + next_len;
+            continue;
+        }
+        if open_ch == '(' && ch == '(' {
+            return None;
+        }
+        if ch == close_ch {
+            j += ch.len_utf8();
+            closed_title = true;
+            break;
+        }
+        j += ch.len_utf8();
+    }
+    if !closed_title {
+        return None;
+    }
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b')') {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 fn parse_standalone_image(line: &str, base_offset: usize) -> Option<StandaloneImage> {
     let trimmed = line.trim();
-    if !trimmed.starts_with("![") || !trimmed.ends_with(')') {
+    if !trimmed.starts_with("![") {
         return None;
     }
     let trim_lead = line.len() - line.trim_start().len();
-    let close_bracket = trimmed.find("](")?;
-    // Ensure there are no trailing links or extra text on the same line
-    let url_part = &trimmed[close_bracket + 2..trimmed.len() - 1];
-    if url_part.contains('\n') {
+    let close_bracket = scan_matching_bracket(trimmed, 1)?;
+    if trimmed.as_bytes().get(close_bracket + 1) != Some(&b'(') {
         return None;
     }
+    let close_paren = scan_link_dest_close_paren(trimmed, close_bracket + 1)?;
+    // 关键约束：闭合 `)` 后若仍存在任意非空白字符（如同行多图或图后正文），返回 None 回归段落块。
+    if close_paren + 1 != trimmed.len() {
+        return None;
+    }
+    let raw_dest = &trimmed[close_bracket + 2..close_paren];
+    let (url, _title) = parse_markdown_link_dest(raw_dest)?;
     let alt = trimmed[2..close_bracket].to_string();
-    let url = url_part
-        .trim()
-        .trim_matches(|c| c == '<' || c == '>')
-        .to_string();
     let alt_start = base_offset + trim_lead + 2;
     let alt_end = base_offset + trim_lead + close_bracket;
     let url_start = alt_end + 2;
-    let url_end = base_offset + trim_lead + trimmed.len() - 1;
+    let url_end = base_offset + trim_lead + close_paren;
     Some(StandaloneImage {
         alt,
         url,
@@ -849,7 +1176,7 @@ fn has_inline_syntax_byte(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| {
         matches!(
             b,
-            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'='
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^'
         )
     })
 }
@@ -883,7 +1210,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         // 非语法起始字节快速步进（无需解码完整 UTF-8 字符）
         if !matches!(
             b,
-            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'='
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^'
         ) {
             i += utf8_char_len(b);
             continue;
@@ -935,9 +1262,9 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
             }
         }
 
-        // Inline HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<del>`, `<code>`, `<kbd>`, `<mark>`, `<a>`, `<br>`, `<!-- -->`)
+        // 行内 HTML（`<b>`、`<i>`、`<u>`、`<s>`、`<del>`、`<code>`、`<kbd>`、`<mark>`、`<a>`、`<br>`、`<img ...>`、`<sub>`/`<sup>`、`<!-- -->`）
         if b == b'<' {
-            if let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset) {
+            if let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset, depth) {
                 spans.extend(html_spans);
                 i = next_i;
                 continue;
@@ -1059,6 +1386,64 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                 let content_end = span_end - 2;
                 spans.push(InlineSpan {
                     kind: InlineSpanKind::Highlight,
+                    full_range: (base_offset + i)..(base_offset + span_end),
+                    open_marker: (base_offset + i)..(base_offset + content_start),
+                    content_range: (base_offset + content_start)..(base_offset + content_end),
+                    close_marker: (base_offset + content_end)..(base_offset + span_end),
+                    url: None,
+                });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
+                i = span_end;
+                continue;
+            }
+        }
+
+        // 下标 `~...~`（严格置于 `~~删除线~~` 之后；前后均不可紧邻 `~`，内容非空且不含空白）
+        if b == b'~'
+            && bytes.get(i + 1) != Some(&b'~')
+            && (i == 0 || bytes[i - 1] != b'~')
+        {
+            let content_start = i + 1;
+            if let Some(content_end) = find_closing_subscript(text, content_start) {
+                let span_end = content_end + 1;
+                spans.push(InlineSpan {
+                    kind: InlineSpanKind::Subscript,
+                    full_range: (base_offset + i)..(base_offset + span_end),
+                    open_marker: (base_offset + i)..(base_offset + content_start),
+                    content_range: (base_offset + content_start)..(base_offset + content_end),
+                    close_marker: (base_offset + content_end)..(base_offset + span_end),
+                    url: None,
+                });
+                push_nested_spans(
+                    &mut spans,
+                    text,
+                    base_offset,
+                    content_start,
+                    content_end,
+                    depth,
+                );
+                i = span_end;
+                continue;
+            }
+        }
+
+        // 上标 `^...^`（彻底免疫 `[^1]` 脚注与 `^^`，内容非空且不含空白、`[`、`]`、`^`）
+        if b == b'^'
+            && bytes.get(i + 1) != Some(&b'^')
+            && (i == 0 || (bytes[i - 1] != b'[' && bytes[i - 1] != b'^'))
+        {
+            let content_start = i + 1;
+            if let Some(content_end) = find_closing_superscript(text, content_start) {
+                let span_end = content_end + 1;
+                spans.push(InlineSpan {
+                    kind: InlineSpanKind::Superscript,
                     full_range: (base_offset + i)..(base_offset + span_end),
                     open_marker: (base_offset + i)..(base_offset + content_start),
                     content_range: (base_offset + content_start)..(base_offset + content_end),
@@ -1247,6 +1632,62 @@ fn find_closing_delim(
     None
 }
 
+/// 扫描行内下标 `~...~` 的闭合 `~` 位置：要求非空、不含空白，且不可命中 `~~` 的组成部分。
+fn find_closing_subscript(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < text.len() {
+        let ch = text[j..].chars().next()?;
+        if ch == '\\' && j + 1 < text.len() {
+            let next_ch = text[j + 1..].chars().next()?;
+            if next_ch.is_whitespace() {
+                return None;
+            }
+            j += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if ch.is_whitespace() {
+            return None;
+        }
+        if ch == '~' {
+            if bytes.get(j + 1) == Some(&b'~') {
+                return None;
+            }
+            return if j > content_start { Some(j) } else { None };
+        }
+        j += ch.len_utf8();
+    }
+    None
+}
+
+/// 扫描行内上标 `^...^` 的闭合 `^` 位置：要求非空、不含空白/`[`/`]`/`^`，且不可命中 `^^`。
+fn find_closing_superscript(text: &str, content_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = content_start;
+    while j < text.len() {
+        let ch = text[j..].chars().next()?;
+        if ch == '\\' && j + 1 < text.len() {
+            let next_ch = text[j + 1..].chars().next()?;
+            if next_ch.is_whitespace() {
+                return None;
+            }
+            j += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if ch.is_whitespace() || ch == '[' || ch == ']' {
+            return None;
+        }
+        if ch == '^' {
+            if bytes.get(j + 1) == Some(&b'^') {
+                return None;
+            }
+            return if j > content_start { Some(j) } else { None };
+        }
+        j += ch.len_utf8();
+    }
+    None
+}
+
 fn try_parse_link_or_image(
     text: &str,
     start: usize,
@@ -1254,74 +1695,17 @@ fn try_parse_link_or_image(
     is_image: bool,
 ) -> Option<(InlineSpan, usize)> {
     let prefix_len = if is_image { 2 } else { 1 };
+    let open_bracket = start + prefix_len - 1;
     let content_start = start + prefix_len;
-    let mut i = content_start;
-    let mut bracket_depth = 1usize;
-    let mut close_bracket = None;
-
-    while i < text.len() {
-        let ch = text[i..].chars().next()?;
-        if ch == '\\' && i + 1 < text.len() {
-            let next_len = text[i + 1..]
-                .chars()
-                .next()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            i += 1 + next_len;
-            continue;
-        }
-        if ch == '[' {
-            bracket_depth += 1;
-        } else if ch == ']' {
-            bracket_depth -= 1;
-            if bracket_depth == 0 {
-                close_bracket = Some(i);
-                break;
-            }
-        }
-        i += ch.len_utf8();
-    }
-
-    let close_bracket = close_bracket?;
+    let close_bracket = scan_matching_bracket(text, open_bracket)?;
     if !text[close_bracket + 1..].starts_with('(') {
         return None;
     }
-    let url_start = close_bracket + 2;
-    let mut j = url_start;
-    let mut paren_depth = 1usize;
-    let mut close_paren = None;
-    while j < text.len() {
-        let ch = text[j..].chars().next()?;
-        if ch == '\\' && j + 1 < text.len() {
-            let next_len = text[j + 1..]
-                .chars()
-                .next()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            j += 1 + next_len;
-            continue;
-        }
-        if ch == '(' {
-            paren_depth += 1;
-        } else if ch == ')' {
-            paren_depth -= 1;
-            if paren_depth == 0 {
-                close_paren = Some(j);
-                break;
-            }
-        }
-        j += ch.len_utf8();
-    }
-
-    let close_paren = close_paren?;
+    let open_paren = close_bracket + 1;
+    let close_paren = scan_link_dest_close_paren(text, open_paren)?;
     let full_end = close_paren + 1;
-    let raw_url = text[url_start..close_paren].trim();
-    let url = raw_url
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c| c == '<' || c == '>')
-        .to_string();
+    let url_start = open_paren + 1;
+    let (url, _title) = parse_markdown_link_dest(&text[url_start..close_paren])?;
 
     // Unwrap linked image badges like `[![Alt](img_url)](link_url)` so WYSIWYG shows `Alt` cleanly.
     let (open_end, disp_start, disp_end, close_start) = if !is_image {
@@ -1390,10 +1774,11 @@ fn try_parse_inline_html(
     text: &str,
     start: usize,
     base_offset: usize,
+    depth: usize,
 ) -> Option<(Vec<InlineSpan>, usize)> {
     let slice = &text[start..];
-    if slice.starts_with("<!--") {
-        if let Some(rel) = slice[4..].find("-->") {
+    if let Some(after_open) = slice.strip_prefix("<!--") {
+        if let Some(rel) = after_open.find("-->") {
             let end = start + 4 + rel + 3;
             let span = InlineSpan {
                 kind: InlineSpanKind::HtmlHidden,
@@ -1417,8 +1802,49 @@ fn try_parse_inline_html(
     let tag_inner = &text[start + 1..start + gt_rel];
     let self_closing = tag_inner.trim_end().ends_with('/');
 
-    // Self-closing or void inline tags (`<br>`, `<br/>`, `<hr/>`, `<img ...>`)
-    if self_closing || matches!(tag.as_str(), "br" | "hr" | "wbr") {
+    // 行内硬换行标签：大小写不敏感匹配 `<br>` / `<br/>` / `<br />`（允许空白与自闭合斜杠）
+    if tag == "br" {
+        let after_name = tag_inner[tag.len().min(tag_inner.len())..].trim();
+        if after_name.is_empty() || after_name == "/" {
+            let span = InlineSpan {
+                kind: InlineSpanKind::LineBreak,
+                full_range: (base_offset + start)..(base_offset + open_end),
+                open_marker: (base_offset + start)..(base_offset + open_end),
+                content_range: (base_offset + open_end)..(base_offset + open_end),
+                close_marker: (base_offset + open_end)..(base_offset + open_end),
+                url: None,
+            };
+            return Some((vec![span], open_end));
+        }
+        return None;
+    }
+
+    // 行内 HTML 图片标签：无论 `<img ...>` 还是 `<img ... />` 均提取 `src`，无有效 `src` 不误吞为 HtmlHidden
+    if tag == "img" {
+        let after_name = tag.len().min(tag_inner.len());
+        let attr_slice = tag_inner[after_name..]
+            .trim_end()
+            .strip_suffix('/')
+            .unwrap_or(&tag_inner[after_name..]);
+        let attrs = parse_tag_attrs(attr_slice);
+        let src = attrs
+            .into_iter()
+            .find(|(k, _)| k == "src")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let span = InlineSpan {
+            kind: InlineSpanKind::Image,
+            full_range: (base_offset + start)..(base_offset + open_end),
+            open_marker: (base_offset + start)..(base_offset + open_end),
+            content_range: (base_offset + open_end)..(base_offset + open_end),
+            close_marker: (base_offset + open_end)..(base_offset + open_end),
+            url: Some(src),
+        };
+        return Some((vec![span], open_end));
+    }
+
+    // 其余自闭合或空元素（`<hr/>`, `<wbr>` 等）仍按隐藏标签处理
+    if self_closing || matches!(tag.as_str(), "hr" | "wbr") {
         let span = InlineSpan {
             kind: InlineSpanKind::HtmlHidden,
             full_range: (base_offset + start)..(base_offset + open_end),
@@ -1438,7 +1864,8 @@ fn try_parse_inline_html(
         "mark" => Some(InlineSpanKind::Highlight),
         "code" | "kbd" | "samp" => Some(InlineSpanKind::InlineCode),
         "a" => Some(InlineSpanKind::Link),
-        "sub" | "sup" => Some(InlineSpanKind::SubSup),
+        "sub" => Some(InlineSpanKind::Subscript),
+        "sup" => Some(InlineSpanKind::Superscript),
         "span" | "font" => Some(InlineSpanKind::HtmlHidden),
         _ => None,
     }?;
@@ -1464,10 +1891,7 @@ fn try_parse_inline_html(
         url,
     }];
     if span_kind != InlineSpanKind::InlineCode {
-        out.extend(parse_inline_spans(
-            &text[open_end..close_start],
-            base_offset + open_end,
-        ));
+        push_nested_spans(&mut out, text, base_offset, open_end, close_start, depth);
     }
     Some((out, close_end))
 }

@@ -1,6 +1,8 @@
 use crate::buffer::Selection;
+use crate::html::parse_tag_attrs;
 use crate::markdown::{InlineSpan, InlineSpanKind, parse_inline_spans};
 use crate::math::format_inline_math_unicode;
+use std::cmp::Reverse;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -12,11 +14,166 @@ pub struct InlineStyle {
     pub code: bool,
     pub highlight: bool,
     pub math: bool,
-    pub subsup: bool,
+    pub subscript: bool,
+    pub superscript: bool,
+    pub inline_image: bool,
     pub is_marker: bool,
-    /// 该 Run 的展示文本是否为非原样截取的替换内容（如折叠态行内公式 Unicode 替换），切分时必须保持整体。
+    /// 该 Run 的展示文本是否为非原样截取的替换内容（如折叠态行内公式、`<br>`、Unicode 上下标、空 alt 图片占位芯片），切分时必须保持整体。
     pub is_replaced: bool,
     pub link_url: Option<String>,
+}
+
+/// 尝试将纯文本整体映射为 Unicode 标准上标字符；空串或含任一不可映射字符时返回 `None`。
+///
+/// 覆盖范围：`0`–`9`、`+ - = ( )`、小写 `a`–`z`（除 Unicode 无标准码位的 `q` 共 25 个）、
+/// 大写 `A B D E G H I J K L M N O P R T U V W`。
+pub fn try_to_unicode_superscript(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() * 3);
+    for ch in text.chars() {
+        let mapped = match ch {
+            '0' => '\u{2070}',
+            '1' => '\u{00B9}',
+            '2' => '\u{00B2}',
+            '3' => '\u{00B3}',
+            '4' => '\u{2074}',
+            '5' => '\u{2075}',
+            '6' => '\u{2076}',
+            '7' => '\u{2077}',
+            '8' => '\u{2078}',
+            '9' => '\u{2079}',
+            '+' => '\u{207A}',
+            '-' | '−' => '\u{207B}',
+            '=' => '\u{207C}',
+            '(' => '\u{207D}',
+            ')' => '\u{207E}',
+            'a' => '\u{1D43}',
+            'b' => '\u{1D47}',
+            'c' => '\u{1D9C}',
+            'd' => '\u{1D48}',
+            'e' => '\u{1D49}',
+            'f' => '\u{1DA0}',
+            'g' => '\u{1D4D}',
+            'h' => '\u{02B0}',
+            'i' => '\u{2071}',
+            'j' => '\u{02B2}',
+            'k' => '\u{1D4F}',
+            'l' => '\u{02E1}',
+            'm' => '\u{1D50}',
+            'n' => '\u{207F}',
+            'o' => '\u{1D52}',
+            'p' => '\u{1D56}',
+            'r' => '\u{02B3}',
+            's' => '\u{02E2}',
+            't' => '\u{1D57}',
+            'u' => '\u{1D58}',
+            'v' => '\u{1D5B}',
+            'w' => '\u{02B7}',
+            'x' => '\u{02E3}',
+            'y' => '\u{02B8}',
+            'z' => '\u{1DBB}',
+            'A' => '\u{1D2C}',
+            'B' => '\u{1D2E}',
+            'D' => '\u{1D30}',
+            'E' => '\u{1D31}',
+            'G' => '\u{1D33}',
+            'H' => '\u{1D34}',
+            'I' => '\u{1D35}',
+            'J' => '\u{1D36}',
+            'K' => '\u{1D37}',
+            'L' => '\u{1D38}',
+            'M' => '\u{1D39}',
+            'N' => '\u{1D3A}',
+            'O' => '\u{1D3C}',
+            'P' => '\u{1D3E}',
+            'R' => '\u{1D3F}',
+            'T' => '\u{1D40}',
+            'U' => '\u{1D41}',
+            'V' => '\u{2C7D}',
+            'W' => '\u{1D42}',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+/// 尝试将纯文本整体映射为 Unicode 标准下标字符；空串或含任一不可映射字符时返回 `None`。
+///
+/// 覆盖范围：`0`–`9`、`+ - = ( )`、小写 `a e h i j k l m n o p r s t u v x`。
+pub fn try_to_unicode_subscript(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() * 3);
+    for ch in text.chars() {
+        let mapped = match ch {
+            '0' => '\u{2080}',
+            '1' => '\u{2081}',
+            '2' => '\u{2082}',
+            '3' => '\u{2083}',
+            '4' => '\u{2084}',
+            '5' => '\u{2085}',
+            '6' => '\u{2086}',
+            '7' => '\u{2087}',
+            '8' => '\u{2088}',
+            '9' => '\u{2089}',
+            '+' => '\u{208A}',
+            '-' | '−' => '\u{208B}',
+            '=' => '\u{208C}',
+            '(' => '\u{208D}',
+            ')' => '\u{208E}',
+            'a' => '\u{2090}',
+            'e' => '\u{2091}',
+            'h' => '\u{2095}',
+            'i' => '\u{1D62}',
+            'j' => '\u{2C7C}',
+            'k' => '\u{2096}',
+            'l' => '\u{2097}',
+            'm' => '\u{2098}',
+            'n' => '\u{2099}',
+            'o' => '\u{2092}',
+            'p' => '\u{209A}',
+            'r' => '\u{1D63}',
+            's' => '\u{209B}',
+            't' => '\u{209C}',
+            'u' => '\u{1D64}',
+            'v' => '\u{1D65}',
+            'x' => '\u{2093}',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+/// 从行内 HTML `<img ...>` 标签源码中提取非空 `alt` 属性值（供投影芯片与大纲剥离复用）。
+pub(crate) fn extract_html_img_alt(tag_raw: &str) -> Option<String> {
+    let inner = tag_raw.strip_prefix('<')?.strip_suffix('>')?;
+    let after_name = inner.get(3..)?;
+    let attr_slice = after_name
+        .trim_end()
+        .strip_suffix('/')
+        .unwrap_or(after_name);
+    let attrs = parse_tag_attrs(attr_slice);
+    attrs
+        .into_iter()
+        .find(|(k, _)| k == "alt")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 单段缓冲区字节区间到展示文本的统一替换项（行内公式、`<br>`、图片占位芯片、Unicode 上下标）。
+struct TextReplacement {
+    range: Range<usize>,
+    display: String,
+    math: bool,
+    subscript: bool,
+    superscript: bool,
+    inline_image: bool,
+    link_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +289,7 @@ impl ProjectedLine {
 
         let mut hidden_ranges: Vec<Range<usize>> = Vec::new();
         let mut marker_ranges: Vec<Range<usize>> = Vec::new();
-        let mut math_replacements: Vec<(Range<usize>, String)> = Vec::new();
+        let mut replacements: Vec<TextReplacement> = Vec::new();
         let mut any_revealed = source_mode;
 
         // Block prefix marker (e.g. `## `, `- `, `> `)
@@ -151,8 +308,8 @@ impl ProjectedLine {
             }
         }
 
-        // Inline spans (`**bold**`, `[link](url)`, `` `code` ``, inline HTML tags, etc.)
-        for span in &spans {
+        // 行内跨度投影（`**粗体**`、`[链接](url)`、`<br>`、`<img ...>`、`~下标~`/`^上标^`、`<sub>`/`<sup>` 等）
+        for (span_idx, span) in spans.iter().enumerate() {
             let span_active = source_mode
                 || (reveal_inline_on_cursor
                     && selection_touches_range(
@@ -170,28 +327,133 @@ impl ProjectedLine {
                 if !span.close_marker.is_empty() {
                     marker_ranges.push(span.close_marker.clone());
                 }
-            } else {
-                if !span.open_marker.is_empty() {
-                    hidden_ranges.push(span.open_marker.clone());
+                continue;
+            }
+
+            match span.kind {
+                InlineSpanKind::LineBreak => {
+                    // 未触碰光标时将 `<br>` 原位替换为真实换行符 `\n`
+                    replacements.push(TextReplacement {
+                        range: span.full_range.clone(),
+                        display: "\n".to_string(),
+                        math: false,
+                        subscript: false,
+                        superscript: false,
+                        inline_image: false,
+                        link_url: None,
+                    });
                 }
-                if !span.close_marker.is_empty() {
-                    hidden_ranges.push(span.close_marker.clone());
+                InlineSpanKind::Image => {
+                    if span.content_range.is_empty() {
+                        // 空 alt 的 Markdown 图 `![](url)` 或 HTML `<img ...>` 替换为紧凑占位芯片
+                        let rs = span.full_range.start.saturating_sub(line_start_byte);
+                        let re = span.full_range.end.saturating_sub(line_start_byte);
+                        let label = if rs < re && re <= line_text.len() {
+                            let raw_tag = &line_text[rs..re];
+                            if raw_tag.starts_with('<') {
+                                match extract_html_img_alt(raw_tag) {
+                                    Some(alt) => format!("[{alt}]"),
+                                    None => "[图片]".to_string(),
+                                }
+                            } else {
+                                "[图片]".to_string()
+                            }
+                        } else {
+                            "[图片]".to_string()
+                        };
+                        replacements.push(TextReplacement {
+                            range: span.full_range.clone(),
+                            display: label,
+                            math: false,
+                            subscript: false,
+                            superscript: false,
+                            inline_image: true,
+                            link_url: span.url.clone(),
+                        });
+                    } else {
+                        // 非空 alt 的 Markdown 图 `![alt](url)` 隐藏标记、保留 alt 并标记 `inline_image`
+                        if !span.open_marker.is_empty() {
+                            hidden_ranges.push(span.open_marker.clone());
+                        }
+                        if !span.close_marker.is_empty() {
+                            hidden_ranges.push(span.close_marker.clone());
+                        }
+                    }
                 }
-                if span.kind == InlineSpanKind::InlineMath {
+                InlineSpanKind::InlineMath => {
+                    if !span.open_marker.is_empty() {
+                        hidden_ranges.push(span.open_marker.clone());
+                    }
+                    if !span.close_marker.is_empty() {
+                        hidden_ranges.push(span.close_marker.clone());
+                    }
                     let rs = span.content_range.start.saturating_sub(line_start_byte);
                     let re = span.content_range.end.saturating_sub(line_start_byte);
                     if rs <= re && re <= line_text.len() {
                         let formatted = format_inline_math_unicode(&line_text[rs..re]);
                         if !formatted.is_empty() {
-                            math_replacements.push((span.content_range.clone(), formatted));
+                            replacements.push(TextReplacement {
+                                range: span.content_range.clone(),
+                                display: formatted,
+                                math: true,
+                                subscript: false,
+                                superscript: false,
+                                inline_image: false,
+                                link_url: None,
+                            });
                         }
+                    }
+                }
+                InlineSpanKind::Subscript | InlineSpanKind::Superscript => {
+                    if !span.open_marker.is_empty() {
+                        hidden_ranges.push(span.open_marker.clone());
+                    }
+                    if !span.close_marker.is_empty() {
+                        hidden_ranges.push(span.close_marker.clone());
+                    }
+                    // 仅当内部无嵌套子 span 且全串可映射为 Unicode 上下标时执行替换；
+                    // 否则保留完整原文并保持 `is_replaced = false`，交由渲染层启用 OpenType/样式降级。
+                    if !has_nested_span(&spans, span_idx) {
+                        let rs = span.content_range.start.saturating_sub(line_start_byte);
+                        let re = span.content_range.end.saturating_sub(line_start_byte);
+                        if rs < re && re <= line_text.len() {
+                            let content_str = &line_text[rs..re];
+                            let mapped = if span.kind == InlineSpanKind::Subscript {
+                                try_to_unicode_subscript(content_str)
+                            } else {
+                                try_to_unicode_superscript(content_str)
+                            };
+                            if let Some(unicode) = mapped {
+                                replacements.push(TextReplacement {
+                                    range: span.content_range.clone(),
+                                    display: unicode,
+                                    math: false,
+                                    subscript: span.kind == InlineSpanKind::Subscript,
+                                    superscript: span.kind == InlineSpanKind::Superscript,
+                                    inline_image: false,
+                                    link_url: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if !span.open_marker.is_empty() {
+                        hidden_ranges.push(span.open_marker.clone());
+                    }
+                    if !span.close_marker.is_empty() {
+                        hidden_ranges.push(span.close_marker.clone());
                     }
                 }
             }
         }
 
-        // 高频纯文本快路径：无行内语法、无隐藏前缀且无语法标记时，直接单段单 run 返回。
-        if spans.is_empty() && hidden_ranges.is_empty() && marker_ranges.is_empty() {
+        // 高频纯文本快路径：无行内语法、无隐藏前缀、无语法标记且无替换项时，直接单段单 run 返回。
+        if spans.is_empty()
+            && hidden_ranges.is_empty()
+            && marker_ranges.is_empty()
+            && replacements.is_empty()
+        {
             if line_text.is_empty() {
                 return Self {
                     buffer_range,
@@ -222,7 +484,26 @@ impl ProjectedLine {
 
         hidden_ranges = merge_ranges(hidden_ranges);
 
-        // Build visible buffer intervals from `line_start_byte..line_end_byte` minus `hidden_ranges`
+        // 规整替换区间：过滤越界、与隐藏区间相交以及相互重叠的项，确保按起始偏移严格递增且互不重叠。
+        replacements.retain(|r| {
+            r.range.start < r.range.end
+                && r.range.start >= line_start_byte
+                && r.range.end <= line_end_byte
+                && !hidden_ranges
+                    .iter()
+                    .any(|h| r.range.start < h.end && r.range.end > h.start)
+        });
+        replacements.sort_by_key(|r| (r.range.start, Reverse(r.range.end)));
+        let mut clean_replacements: Vec<TextReplacement> = Vec::with_capacity(replacements.len());
+        let mut last_rep_end = line_start_byte;
+        for rep in replacements {
+            if rep.range.start >= last_rep_end {
+                last_rep_end = rep.range.end;
+                clean_replacements.push(rep);
+            }
+        }
+
+        // 从整行区间中剔除 `hidden_ranges` 得到可见的原始缓冲区区间序列
         let mut visible_buf_intervals = Vec::new();
         let mut cursor = line_start_byte;
         for h in &hidden_ranges {
@@ -238,78 +519,78 @@ impl ProjectedLine {
         }
 
         let mut display_text = String::with_capacity(line_text.len());
-        let mut segments = Vec::with_capacity(visible_buf_intervals.len());
+        let mut segments = Vec::with_capacity(visible_buf_intervals.len() + clean_replacements.len());
         let mut runs = Vec::new();
+        let mut rep_idx = 0usize;
 
         for interval in visible_buf_intervals {
-            if let Some((_, pretty_math)) = math_replacements.iter().find(|(mr, _)| *mr == interval)
+            while rep_idx < clean_replacements.len()
+                && clean_replacements[rep_idx].range.end <= interval.start
             {
+                rep_idx += 1;
+            }
+            let mut seg_cursor = interval.start;
+
+            while rep_idx < clean_replacements.len()
+                && clean_replacements[rep_idx].range.start < interval.end
+            {
+                let rep = &clean_replacements[rep_idx];
+                if rep.range.start > seg_cursor {
+                    emit_plain_interval(
+                        seg_cursor..rep.range.start,
+                        line_text,
+                        line_start_byte,
+                        &marker_ranges,
+                        &spans,
+                        &mut display_text,
+                        &mut segments,
+                        &mut runs,
+                    );
+                }
                 let disp_start = display_text.len();
-                display_text.push_str(pretty_math);
+                display_text.push_str(&rep.display);
                 let disp_end = display_text.len();
                 segments.push(OffsetSegment {
                     display_range: disp_start..disp_end,
-                    buffer_range: interval.clone(),
+                    buffer_range: rep.range.clone(),
                 });
+                let mut style = compute_style_for_slice(rep.range.clone(), &marker_ranges, &spans);
+                style.is_replaced = true;
+                if rep.math {
+                    style.math = true;
+                }
+                if rep.subscript {
+                    style.subscript = true;
+                }
+                if rep.superscript {
+                    style.superscript = true;
+                }
+                if rep.inline_image {
+                    style.inline_image = true;
+                }
+                if let Some(url) = &rep.link_url {
+                    style.link_url = Some(url.clone());
+                }
                 runs.push(StyledRun {
                     display_range: disp_start..disp_end,
-                    buffer_range: interval,
-                    style: InlineStyle {
-                        math: true,
-                        is_replaced: true,
-                        ..InlineStyle::default()
-                    },
-                });
-                continue;
-            }
-
-            let disp_start = display_text.len();
-            let rel_start = interval.start - line_start_byte;
-            let rel_end = interval.end - line_start_byte;
-            display_text.push_str(&line_text[rel_start..rel_end]);
-            let disp_end = display_text.len();
-
-            segments.push(OffsetSegment {
-                display_range: disp_start..disp_end,
-                buffer_range: interval.clone(),
-            });
-
-            // Collect boundary points inside `interval` for style splits
-            let mut cuts = vec![interval.start, interval.end];
-            for mr in &marker_ranges {
-                if mr.start > interval.start && mr.start < interval.end {
-                    cuts.push(mr.start);
-                }
-                if mr.end > interval.start && mr.end < interval.end {
-                    cuts.push(mr.end);
-                }
-            }
-            for sp in &spans {
-                if sp.content_range.start > interval.start && sp.content_range.start < interval.end
-                {
-                    cuts.push(sp.content_range.start);
-                }
-                if sp.content_range.end > interval.start && sp.content_range.end < interval.end {
-                    cuts.push(sp.content_range.end);
-                }
-            }
-            cuts.sort_unstable();
-            cuts.dedup();
-
-            for win in cuts.windows(2) {
-                let b_start = win[0];
-                let b_end = win[1];
-                if b_start >= b_end {
-                    continue;
-                }
-                let d_start = disp_start + (b_start - interval.start);
-                let d_end = disp_start + (b_end - interval.start);
-                let style = compute_style_for_slice(b_start..b_end, &marker_ranges, &spans);
-                runs.push(StyledRun {
-                    display_range: d_start..d_end,
-                    buffer_range: b_start..b_end,
+                    buffer_range: rep.range.clone(),
                     style,
                 });
+                seg_cursor = rep.range.end;
+                rep_idx += 1;
+            }
+
+            if seg_cursor < interval.end {
+                emit_plain_interval(
+                    seg_cursor..interval.end,
+                    line_text,
+                    line_start_byte,
+                    &marker_ranges,
+                    &spans,
+                    &mut display_text,
+                    &mut segments,
+                    &mut runs,
+                );
             }
         }
 
@@ -425,8 +706,20 @@ impl ProjectedLine {
                 return seg.display_range.start;
             }
             if buf_byte <= seg.buffer_range.end {
-                let off = (buf_byte - seg.buffer_range.start).min(seg.display_range.len());
-                return seg.display_range.start + off;
+                if seg.display_range.len() == seg.buffer_range.len() {
+                    let off = buf_byte - seg.buffer_range.start;
+                    let candidate = seg.display_range.start + off;
+                    if self.display_text.is_char_boundary(candidate) {
+                        return candidate;
+                    }
+                }
+                // 不等长替换段（如 `2` -> `₂`、`<br>` -> `\n`、`<img ...>` -> `[图标]`）：
+                // 端点精准对齐，内部回落段首，确保返回偏移恒落在合法 UTF-8 字符边界。
+                return if buf_byte == seg.buffer_range.end {
+                    seg.display_range.end
+                } else {
+                    seg.display_range.start
+                };
             }
         }
         self.display_text.len()
@@ -439,8 +732,12 @@ impl ProjectedLine {
         }
         for seg in &self.segments {
             if disp_byte < seg.display_range.end {
-                let offset = disp_byte.saturating_sub(seg.display_range.start);
-                return (seg.buffer_range.start + offset).min(seg.buffer_range.end);
+                if seg.display_range.len() == seg.buffer_range.len() {
+                    let offset = disp_byte.saturating_sub(seg.display_range.start);
+                    return (seg.buffer_range.start + offset).min(seg.buffer_range.end);
+                }
+                // 不等长替换段任意位置点击均落回该替换段起点，既保证 UTF-8 边界安全又可立即触碰展开原文。
+                return seg.buffer_range.start;
             }
         }
         self.buffer_range.end
@@ -487,6 +784,82 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     merged
 }
 
+/// 判断 `spans[idx]` 的 `content_range` 内部是否包含其他嵌套子 span。
+fn has_nested_span(spans: &[InlineSpan], idx: usize) -> bool {
+    let content = &spans[idx].content_range;
+    if content.is_empty() {
+        return false;
+    }
+    spans.iter().enumerate().any(|(other_idx, other)| {
+        other_idx != idx
+            && other.full_range.start >= content.start
+            && other.full_range.end <= content.end
+    })
+}
+
+/// 将一段未经替换的原始缓冲区切片按样式边界切分并追加至投影结果。
+#[allow(clippy::too_many_arguments)]
+fn emit_plain_interval(
+    interval: Range<usize>,
+    line_text: &str,
+    line_start_byte: usize,
+    marker_ranges: &[Range<usize>],
+    spans: &[InlineSpan],
+    display_text: &mut String,
+    segments: &mut Vec<OffsetSegment>,
+    runs: &mut Vec<StyledRun>,
+) {
+    if interval.start >= interval.end {
+        return;
+    }
+    let disp_start = display_text.len();
+    let rel_start = interval.start - line_start_byte;
+    let rel_end = interval.end - line_start_byte;
+    display_text.push_str(&line_text[rel_start..rel_end]);
+    let disp_end = display_text.len();
+
+    segments.push(OffsetSegment {
+        display_range: disp_start..disp_end,
+        buffer_range: interval.clone(),
+    });
+
+    let mut cuts = vec![interval.start, interval.end];
+    for mr in marker_ranges {
+        if mr.start > interval.start && mr.start < interval.end {
+            cuts.push(mr.start);
+        }
+        if mr.end > interval.start && mr.end < interval.end {
+            cuts.push(mr.end);
+        }
+    }
+    for sp in spans {
+        if sp.content_range.start > interval.start && sp.content_range.start < interval.end {
+            cuts.push(sp.content_range.start);
+        }
+        if sp.content_range.end > interval.start && sp.content_range.end < interval.end {
+            cuts.push(sp.content_range.end);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    for win in cuts.windows(2) {
+        let b_start = win[0];
+        let b_end = win[1];
+        if b_start >= b_end {
+            continue;
+        }
+        let d_start = disp_start + (b_start - interval.start);
+        let d_end = disp_start + (b_end - interval.start);
+        let style = compute_style_for_slice(b_start..b_end, marker_ranges, spans);
+        runs.push(StyledRun {
+            display_range: d_start..d_end,
+            buffer_range: b_start..b_end,
+            style,
+        });
+    }
+}
+
 fn compute_style_for_slice(
     slice: Range<usize>,
     marker_ranges: &[Range<usize>],
@@ -513,9 +886,17 @@ fn compute_style_for_slice(
                 InlineSpanKind::Highlight => style.highlight = true,
                 InlineSpanKind::InlineCode => style.code = true,
                 InlineSpanKind::InlineMath => style.math = true,
-                InlineSpanKind::SubSup => style.subsup = true,
+                InlineSpanKind::LineBreak => {}
+                InlineSpanKind::Subscript => style.subscript = true,
+                InlineSpanKind::Superscript => style.superscript = true,
                 InlineSpanKind::HtmlHidden => {}
-                InlineSpanKind::Link | InlineSpanKind::Image => {
+                InlineSpanKind::Link => {
+                    if let Some(url) = &sp.url {
+                        style.link_url = Some(url.clone());
+                    }
+                }
+                InlineSpanKind::Image => {
+                    style.inline_image = true;
                     if let Some(url) = &sp.url {
                         style.link_url = Some(url.clone());
                     }
