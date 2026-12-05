@@ -1,5 +1,7 @@
 use crate::actions::*;
-use crate::editor_view::{EditorContextMenuRequest, EditorEvent, MarkdownEditor};
+use crate::editor_view::{
+    CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, MarkdownEditor,
+};
 use crate::io_pool::{
     CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
     run_interactive_io, spawn_watcher_service,
@@ -100,6 +102,7 @@ pub enum ActivePopover {
         position: Point<Pixels>,
     },
     EditorContext(EditorContextMenuRequest),
+    CodeLangPicker(CodeLangPickerRequest),
     Themes,
     WordCount,
 }
@@ -206,6 +209,7 @@ pub struct ToastNotice {
 pub(crate) enum PendingFocusTarget {
     Find,
     Replace,
+    CodeLangPicker,
 }
 
 const BUILTIN_README_MD: &str = include_str!("../../../README.md");
@@ -282,6 +286,14 @@ pub struct ZeroViewApp {
     pub font_picker: Option<FontPickTarget>,
     /// 字体选择器的搜索过滤输入。
     pub font_filter_input: Entity<SimpleTextInput>,
+    /// 偏好设置中的图片保存目录输入框。
+    pub image_folder_input: Entity<SimpleTextInput>,
+    /// 代码块语言下拉选择器的搜索输入框（启用上下键导航）。
+    pub code_lang_input: Entity<SimpleTextInput>,
+    /// 代码块语言下拉选择器当前键盘高亮项索引。
+    pub code_lang_selected: usize,
+    /// 代码块语言下拉选择器虚拟列表滚动句柄。
+    pub code_lang_scroll: UniformListScrollHandle,
     /// 系统已安装字族，按字典序排序去重，供字体选择器过滤（启动后后台异步填充，零首帧阻塞）。
     pub font_families: Vec<String>,
     /// 已缓存的内置+自定义主题列表（启动先用内置主题零 I/O 渲染，后台异步加载自定义主题目录）。
@@ -380,6 +392,17 @@ impl ZeroViewApp {
         let outline_filter_input = cx.new(|cx| {
             let mut inp = SimpleTextInput::new("筛选标题...", cx);
             inp.apply_theme(&theme);
+            inp
+        });
+        let code_lang_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("搜索或输入语言…", cx).with_nav_keys(true);
+            inp.apply_theme(&theme);
+            inp
+        });
+        let image_folder_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("./assets 或 ${filename}.assets", cx);
+            inp.apply_theme(&theme);
+            inp.set_text(config.image_save_folder.clone(), cx);
             inp
         });
         // 系统字体枚举推迟到后台计算线程完成，避免启动首帧被数百种系统字体扫描拖慢。
@@ -506,6 +529,63 @@ impl ZeroViewApp {
                 cx.notify();
             }
         });
+        let s8 = cx.subscribe(&code_lang_input, |this, _, event, cx| {
+            let Some(ActivePopover::CodeLangPicker(req)) = this.active_popover.clone() else {
+                return;
+            };
+            match event {
+                SimpleInputEvent::Changed(_) => {
+                    this.code_lang_selected = 0;
+                    this.code_lang_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+                SimpleInputEvent::MoveUp => {
+                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let items =
+                        crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
+                    if let Some((next, _)) =
+                        step_cyclic_selection(this.code_lang_selected, items.len(), false)
+                    {
+                        this.code_lang_selected = next;
+                        this.code_lang_scroll
+                            .scroll_to_item(next, ScrollStrategy::Center);
+                        cx.notify();
+                    }
+                }
+                SimpleInputEvent::MoveDown => {
+                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let items =
+                        crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
+                    if let Some((next, _)) =
+                        step_cyclic_selection(this.code_lang_selected, items.len(), true)
+                    {
+                        this.code_lang_selected = next;
+                        this.code_lang_scroll
+                            .scroll_to_item(next, ScrollStrategy::Center);
+                        cx.notify();
+                    }
+                }
+                SimpleInputEvent::Submitted(_) => {
+                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let items =
+                        crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
+                    let chosen_ix = this.code_lang_selected.min(items.len().saturating_sub(1));
+                    if let Some(item) = items.get(chosen_ix) {
+                        this.apply_code_lang_picker_choice(req.block_index, &item.lang_id, None, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+        let s9 = cx.subscribe(&image_folder_input, |this, _, event, cx| {
+            if let SimpleInputEvent::Changed(text) = event {
+                let normalized = normalize_image_save_folder(text);
+                if normalized != this.config.image_save_folder {
+                    this.config.image_save_folder = normalized;
+                    this.sync_config_to_tabs(cx);
+                }
+            }
+        });
 
         // 纯路径形态启发式判断：若启动参数看起来只有 Markdown 文件而无目录，直接先按专注阅读隐藏侧栏，
         // 避免在启动主线程同步执行 is_file()/is_dir() syscall 阻塞网络盘。
@@ -583,6 +663,10 @@ impl ZeroViewApp {
             show_preferences: false,
             font_picker: None,
             font_filter_input,
+            image_folder_input,
+            code_lang_input,
+            code_lang_selected: 0,
+            code_lang_scroll: UniformListScrollHandle::new(),
             font_families,
             available_themes,
             active_popover: None,
@@ -614,7 +698,7 @@ impl ZeroViewApp {
             sidebar_search_scroll: UniformListScrollHandle::new(),
             pending_jump_by_path: HashMap::new(),
             pending_jump_by_doc_id: HashMap::new(),
-            _subs: vec![s1, s2, s3, s4, s5, s6, s7],
+            _subs: vec![s1, s2, s3, s4, s5, s6, s7, s8, s9],
         };
 
         app.start_watcher_event_loop(watcher_ev_rx, cx);
@@ -1327,8 +1411,17 @@ impl ZeroViewApp {
                     cx.notify();
                 }
             }
-            EditorEvent::OpenCodeLangPicker(_) => {
-                // 过渡占位分支，完整顶层可搜索语言下拉选择器在 Task 7 接线。
+            EditorEvent::OpenCodeLangPicker(req) => {
+                if this.active_editor().as_ref() == Some(&ed) {
+                    this.code_lang_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
+                    this.code_lang_selected = 0;
+                    this.code_lang_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.active_popover = Some(ActivePopover::CodeLangPicker(req.clone()));
+                    this.pending_focus_editor = false;
+                    this.pending_focus_input = Some(PendingFocusTarget::CodeLangPicker);
+                    cx.notify();
+                }
             }
         });
         self.doc_remote_flags.insert(doc_id, is_remote);
@@ -2396,6 +2489,51 @@ impl ZeroViewApp {
             .update(cx, |i, _| i.apply_theme(&theme));
         self.outline_filter_input
             .update(cx, |i, _| i.apply_theme(&theme));
+        self.code_lang_input.update(cx, |i, cx| {
+            i.apply_theme(&theme);
+            cx.notify();
+        });
+        self.image_folder_input.update(cx, |i, cx| {
+            i.apply_theme(&theme);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
+    pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
+        self.active_popover = None;
+        self.show_preferences = true;
+        let folder = self.config.image_save_folder.clone();
+        self.image_folder_input
+            .update(cx, |inp, cx| inp.set_text(folder, cx));
+        cx.notify();
+    }
+
+    /// 应用代码块语言下拉选择器的选定语言，关闭弹窗并将焦点交还活动编辑器。
+    pub fn apply_code_lang_picker_choice(
+        &mut self,
+        block_index: usize,
+        lang_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_popover = None;
+        if self.pending_focus_input == Some(PendingFocusTarget::CodeLangPicker) {
+            self.pending_focus_input = None;
+        }
+        if let Some(ed) = self.active_editor() {
+            let lang = lang_id.to_string();
+            ed.update(cx, |editor, cx| {
+                editor.set_code_block_language(block_index, &lang, cx);
+            });
+        }
+        if let Some(w) = window {
+            self.pending_focus_editor = false;
+            self.focus_active_editor(w, cx);
+        } else {
+            self.pending_focus_editor = true;
+        }
         cx.notify();
     }
 
@@ -4000,6 +4138,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_))) {
+            self.active_popover = None;
+        }
         if let Some(ed) = self.active_editor() {
             let label = ed.update(cx, |e, cx| {
                 e.toggle_view_mode(window, cx);
@@ -4520,6 +4661,7 @@ impl ZeroViewApp {
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_popover = None;
         self.show_quick_open = true;
         self.quick_open_selected = 0;
         self.pending_focus_editor = false;
@@ -4601,12 +4743,15 @@ impl ZeroViewApp {
             cx.notify();
         }
     }
-    fn on_toggle_prefs(&mut self, _: &TogglePreferences, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_preferences = !self.show_preferences;
-        if !self.show_preferences {
+    fn on_toggle_prefs(&mut self, _: &TogglePreferences, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_preferences {
+            self.show_preferences = false;
             self.close_font_picker(cx);
+            self.focus_active_editor(window, cx);
+            cx.notify();
+        } else {
+            self.open_preferences(cx);
         }
-        cx.notify();
     }
     pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true);
@@ -4690,6 +4835,9 @@ impl ZeroViewApp {
             self.focus_active_editor(window, cx);
         } else if self.active_popover.is_some() {
             self.active_popover = None;
+            if self.pending_focus_input == Some(PendingFocusTarget::CodeLangPicker) {
+                self.pending_focus_input = None;
+            }
             self.focus_active_editor(window, cx);
         } else if self.sidebar_inline_edit.is_some() {
             self.cancel_sidebar_inline_edit(Some(window), cx);
@@ -4743,6 +4891,11 @@ impl Render for ZeroViewApp {
                     self.replace_input
                         .update(cx, |inp, cx| inp.select_all_text(cx));
                     window.focus(&self.replace_input.read(cx).focus_handle);
+                }
+                PendingFocusTarget::CodeLangPicker => {
+                    if matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_))) {
+                        window.focus(&self.code_lang_input.read(cx).focus_handle);
+                    }
                 }
             }
         }
@@ -5166,13 +5319,23 @@ fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(u
     }
 }
 
+/// 归一化偏好设置中的图片保存目录输入：去首尾空白，空串回退 `"./assets"`。
+fn normalize_image_save_folder(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "./assets".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DeleteConfirmMode, SidebarInlineEdit, adaptive_doc_sync_interval,
         adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
-        find_match_index_for_selection, is_valid_find_seed, should_skip_auto_save,
-        stale_inline_edit_notice, step_cyclic_selection,
+        find_match_index_for_selection, is_valid_find_seed, normalize_image_save_folder,
+        should_skip_auto_save, stale_inline_edit_notice, step_cyclic_selection,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -5378,6 +5541,17 @@ mod tests {
         assert_eq!(
             find_match_index_for_selection(&after_replace, 3..3, false),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn normalize_image_save_folder_trims_and_falls_back_to_default() {
+        assert_eq!(normalize_image_save_folder(""), "./assets");
+        assert_eq!(normalize_image_save_folder("   \t "), "./assets");
+        assert_eq!(normalize_image_save_folder("  ./images  "), "./images");
+        assert_eq!(
+            normalize_image_save_folder(" ${filename}.assets "),
+            "${filename}.assets"
         );
     }
 }

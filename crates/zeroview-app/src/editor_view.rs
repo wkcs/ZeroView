@@ -329,14 +329,8 @@ pub struct EditorContextMenuRequest {
 /// 请求在代码块卡片头语言按钮位置弹出顶层可搜索语言选择器。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeLangPickerRequest {
-    // Task 7 接线后移除 allow(dead_code)
-    #[allow(dead_code)]
     pub block_index: usize,
-    // Task 7 接线后移除 allow(dead_code)
-    #[allow(dead_code)]
     pub current_lang: String,
-    // Task 7 接线后移除 allow(dead_code)
-    #[allow(dead_code)]
     pub position: Point<Pixels>,
 }
 
@@ -350,8 +344,6 @@ pub enum EditorEvent {
     /// 请求在编辑器画布指定窗口坐标弹出动态右键上下文菜单。
     OpenContextMenu(EditorContextMenuRequest),
     /// 请求在代码块卡片头语言按钮处弹出顶层语言下拉选择器。
-    // Task 7 接线后移除 allow(dead_code)
-    #[allow(dead_code)]
     OpenCodeLangPicker(CodeLangPickerRequest),
 }
 
@@ -3301,7 +3293,10 @@ impl MarkdownEditor {
                     }
                     let raw_bytes = gpui_img.bytes.clone();
                     let doc_path = self.doc.path.clone();
-                    let folder = self.config.image_save_folder.clone();
+                    let folder = expand_image_save_folder(
+                        &self.config.image_save_folder,
+                        doc_path.as_deref(),
+                    );
                     cx.spawn(async move |this, cx| {
                         let saved = crate::io_pool::run_blocking_io(move || {
                             let decoded = image::load_from_memory(&raw_bytes).ok()?;
@@ -3373,7 +3368,8 @@ impl MarkdownEditor {
             let h = img_data.height as u32;
             let rgba_bytes = img_data.bytes.into_owned();
             let doc_path = self.doc.path.clone();
-            let folder = self.config.image_save_folder.clone();
+            let folder =
+                expand_image_save_folder(&self.config.image_save_folder, doc_path.as_deref());
             cx.spawn(async move |this, cx| {
                 let saved = crate::io_pool::run_blocking_io(move || {
                     save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes)
@@ -3693,8 +3689,6 @@ impl MarkdownEditor {
     }
 
     /// 原位更新指定围栏代码块的语言标识（供顶层语言下拉选择器调用）。
-    // Task 7 接线后移除 allow(dead_code)
-    #[allow(dead_code)]
     pub fn set_code_block_language(
         &mut self,
         block_index: usize,
@@ -3956,7 +3950,7 @@ impl MarkdownEditor {
             return;
         }
 
-        let folder = self.config.image_save_folder.clone();
+        let folder = expand_image_save_folder(&self.config.image_save_folder, doc_path.as_deref());
         cx.spawn(async move |this, cx| {
             let imported = crate::io_pool::run_blocking_io(move || {
                 let mut refs = Vec::new();
@@ -10295,13 +10289,39 @@ pub(crate) fn table_cell_edit_text_to_markdown(edit: &str) -> String {
     out
 }
 
+/// 展开图片保存目录配置中的 `${filename}` 模板占位符（替换为当前文档不带扩展名的文件名）。
+///
+/// 未保存文档或文件名 stem 为空/`.`/`..` 时回退为 `"untitled"`；展开后为空时回退 `"./assets"`。
+fn expand_image_save_folder(folder: &str, doc_path: Option<&Path>) -> String {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return "./assets".to_string();
+    }
+    if !trimmed.contains("${filename}") {
+        return trimmed.to_string();
+    }
+    let stem = doc_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("untitled");
+    let expanded = trimmed.replace("${filename}", stem);
+    let expanded_trimmed = expanded.trim();
+    if expanded_trimmed.is_empty() {
+        "./assets".to_string()
+    } else {
+        expanded_trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ActiveTableCell, MarkdownEditor, ScrollbarGeometry, TableDrag, TableDragAxis,
-        block_fraction_for_line, has_url_scheme, heading_slug, link_modifier_held, loose_slug,
-        percent_decode, point, px, resolve_anchor_scroll_offset, table_cell_fraction,
-        table_row_line_index,
+        block_fraction_for_line, expand_image_save_folder, has_url_scheme, heading_slug,
+        link_modifier_held, loose_slug, percent_decode, point, px, resolve_anchor_scroll_offset,
+        table_cell_fraction, table_row_line_index,
     };
     use gpui::Modifiers;
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
@@ -12115,6 +12135,34 @@ mod tests {
         assert!(
             (cached_with_ln - h_with_ln).abs() < 0.01 && cached_with_ln > cached_no_ln,
             "切换代码块行号开关后虚拟滚动模型必须重算高度（cached_with_ln={cached_with_ln}, cached_no_ln={cached_no_ln}）"
+        );
+    }
+
+    #[test]
+    fn expand_image_save_folder_resolves_filename_template_and_fallbacks() {
+        use std::path::Path;
+        assert_eq!(
+            expand_image_save_folder("${filename}.assets", Some(Path::new("/docs/my-note.md"))),
+            "my-note.assets"
+        );
+        assert_eq!(
+            expand_image_save_folder(
+                "./${filename}.assets",
+                Some(Path::new("/docs/中文 笔记.md"))
+            ),
+            "./中文 笔记.assets"
+        );
+        assert_eq!(
+            expand_image_save_folder("${filename}.assets", None),
+            "untitled.assets"
+        );
+        assert_eq!(
+            expand_image_save_folder("   ", Some(Path::new("/docs/a.md"))),
+            "./assets"
+        );
+        assert_eq!(
+            expand_image_save_folder("./images", Some(Path::new("/docs/a.md"))),
+            "./images"
         );
     }
 }

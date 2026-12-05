@@ -5,7 +5,7 @@ use crate::app_state::{
     ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
     ReloadConfirm, ZeroViewApp,
 };
-use crate::editor_view::{EditorContextMenuRequest, MarkdownEditor};
+use crate::editor_view::{CodeLangPickerRequest, EditorContextMenuRequest, MarkdownEditor};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
@@ -16,10 +16,12 @@ use gpui::{
     IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful, StyledText, TextRun, Window,
     anchored, div, prelude::*, px, uniform_list,
 };
+use std::rc::Rc;
 // 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
 #[cfg(target_os = "windows")]
 use gpui::WindowControlArea;
-use zeroview_core::ViewMode;
+use zeroview_core::{ViewMode, fuzzy_match_subsequence};
+use zeroview_export::POPULAR_CODE_LANGUAGES;
 #[cfg(not(target_os = "macos"))]
 use zeroview_export::PandocFormat;
 use zeroview_workspace::AppConfig;
@@ -1049,6 +1051,9 @@ impl ZeroViewApp {
                 Some(ActivePopover::EditorContext(req)) => {
                     Some(self.render_editor_context_popover(req, cx))
                 }
+                Some(ActivePopover::CodeLangPicker(req)) => {
+                    Some(self.render_code_lang_picker_popover(req, cx))
+                }
                 Some(ActivePopover::Themes) => {
                     Some(
                         div()
@@ -1594,8 +1599,18 @@ impl ZeroViewApp {
                                     |this| this.config.auto_save = !this.config.auto_save,
                                 ))
                                 .child(self.pref_toggle(
+                                    "pref-code-linenum",
+                                    "代码块显示行号",
+                                    self.config.show_line_numbers_in_code,
+                                    cx,
+                                    |this| {
+                                        this.config.show_line_numbers_in_code =
+                                            !this.config.show_line_numbers_in_code
+                                    },
+                                ))
+                                .child(self.pref_toggle(
                                     "pref-copyimg",
-                                    "拖放图片时复制到 ./assets 目录",
+                                    "拖入图片时复制到保存目录",
                                     self.config.copy_image_on_drop,
                                     cx,
                                     |this| {
@@ -1603,6 +1618,7 @@ impl ZeroViewApp {
                                             !this.config.copy_image_on_drop
                                     },
                                 ))
+                                .child(self.pref_image_folder_row(cx))
                                 .child(div().text_xs().text_color(c.text_muted.gpui()).child(
                                     format!(
                                         "配置路径: {}",
@@ -2143,8 +2159,7 @@ impl ZeroViewApp {
                         false,
                         cx,
                         |this, _, cx| {
-                            this.show_preferences = true;
-                            cx.notify();
+                            this.open_preferences(cx);
                         },
                     ))
                     .child(self.menu_entry(
@@ -3168,6 +3183,202 @@ impl ZeroViewApp {
             .position(req.position)
             .snap_to_window_with_margin(px(6.0))
             .child(menu)
+            .into_any_element()
+    }
+
+    /// 渲染代码块顶层可搜索语言下拉选择器（规避代码块卡片 `.overflow_hidden()` 裁切）。
+    fn render_code_lang_picker_popover(
+        &self,
+        req: CodeLangPickerRequest,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let c = &self.theme.colors;
+        let query = self.code_lang_input.read(cx).text().to_string();
+        let items = Rc::new(build_code_lang_picker_items(&query, &req.current_lang));
+        let item_count = items.len();
+        let selected_ix = self
+            .code_lang_selected
+            .min(item_count.saturating_sub(1));
+        let block_index = req.block_index;
+        const ROW_H: f32 = 28.0;
+        let list_h = ((item_count as f32) * ROW_H).clamp(ROW_H, 260.0);
+
+        let search_box = div()
+            .px_2()
+            .py(px(4.0))
+            .mb_1()
+            .rounded(px(4.0))
+            .bg(c.editor_bg.gpui())
+            .border_1()
+            .border_color(c.accent.gpui())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.code_lang_input.clone()),
+            );
+
+        let mut box_el = self
+            .popup_menu_box("code-lang-picker", 240.0)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(search_box);
+
+        if item_count == 0 {
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .h(px(ROW_H))
+                    .flex_shrink_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(c.text_muted.gpui())
+                    .child("无匹配语言"),
+            );
+        } else {
+            let items_for_list = Rc::clone(&items);
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .h(px(list_h))
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "code-lang-list",
+                            item_count,
+                            cx.processor(
+                                move |this, range: std::ops::Range<usize>, _window, cx| {
+                                    let c = &this.theme.colors;
+                                    let accent = c.accent.gpui();
+                                    let accent_soft = c.accent_soft.gpui();
+                                    let hover_bg = c.border_subtle.gpui();
+                                    let border_subtle = c.border_subtle.gpui();
+                                    let text_primary = c.text_primary.gpui();
+                                    let text_muted = c.text_muted.gpui();
+                                    let mono_font =
+                                        this.current_font_family(FontPickTarget::Code);
+
+                                    let mut rows: Vec<AnyElement> = Vec::with_capacity(
+                                        range.end.saturating_sub(range.start),
+                                    );
+                                    for ix in range {
+                                        let Some(item) = items_for_list.get(ix) else {
+                                            continue;
+                                        };
+                                        let is_selected = ix == selected_ix;
+                                        let lang_id_click = item.lang_id.clone();
+                                        let label_color = if item.is_current || is_selected {
+                                            accent
+                                        } else if item.is_clear {
+                                            text_muted
+                                        } else {
+                                            text_primary
+                                        };
+                                        let show_id = !item.is_clear
+                                            && !item.is_custom
+                                            && !item.lang_id.is_empty();
+
+                                        rows.push(
+                                            div()
+                                                .id(("code-lang-item", ix))
+                                                .w_full()
+                                                .h(px(ROW_H))
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .when(item.is_clear, |d| {
+                                                    d.border_b_1().border_color(border_subtle)
+                                                })
+                                                .when(is_selected, |d| d.bg(accent_soft))
+                                                .when(!is_selected, |d| {
+                                                    d.hover(move |s| s.bg(hover_bg))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.apply_code_lang_picker_choice(
+                                                            block_index,
+                                                            &lang_id_click,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(item.is_current, |d| {
+                                                            d.child(ui_icon(
+                                                                UiIcon::Check,
+                                                                12.0,
+                                                                accent,
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_color(label_color)
+                                                                .when(
+                                                                    item.is_current || is_selected,
+                                                                    |d| {
+                                                                        d.font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(item.label.clone()),
+                                                        ),
+                                                )
+                                                .when(show_id, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(mono_font.clone())
+                                                            .text_size(px(11.0))
+                                                            .text_color(text_muted)
+                                                            .child(item.lang_id.clone()),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    rows
+                                },
+                            ),
+                        )
+                        .w_full()
+                        .h_full()
+                        .track_scroll(self.code_lang_scroll.clone()),
+                    ),
+            );
+        }
+
+        anchored()
+            .position(req.position)
+            .snap_to_window_with_margin(px(6.0))
+            .child(box_el)
             .into_any_element()
     }
 
@@ -4585,6 +4796,157 @@ impl ZeroViewApp {
                     .child(if enabled { "ON" } else { "OFF" }),
             )
     }
+
+    /// 偏好设置：图片保存目录配置行与模板说明。
+    fn pref_image_folder_row(&self, _cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(c.text_primary.gpui())
+                            .child("图片保存目录"),
+                    )
+                    .child(
+                        div()
+                            .w(px(236.0))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(c.editor_bg.gpui())
+                            .border_1()
+                            .border_color(c.border.gpui())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(self.image_folder_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(c.text_muted.gpui())
+                    .child("支持相对路径与 ${filename}.assets 模板（留空默认 ./assets）"),
+            )
+    }
+}
+
+/// 代码块语言下拉选择器的单条候选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLangPickerItem {
+    pub lang_id: String,
+    pub label: String,
+    pub is_clear: bool,
+    pub is_custom: bool,
+    pub is_current: bool,
+}
+
+/// 根据用户输入查询串与代码块当前语言，构建可搜索语言下拉选择器候选项列表。
+///
+/// 规则：
+/// - 空查询时，若当前代码块已有语言则置顶「清除语言（纯文本）」，随后按预设顺序展示全部常用语言；
+/// - 非空查询时，使用 `fuzzy_match_subsequence` 同时对 `lang_id` 与展示名 `label` 打分取最高分，
+///   对精确/前缀命中给予加权后按分数降序（同分保留原序）排列；
+/// - 若首 token 非空、不含非法反引号 `` ` `` 且不以 `~` 开头，并与所有已命中项的 `lang_id`
+///   均不大小写相等，则在末尾追加「使用自定义语言」条目。
+pub fn build_code_lang_picker_items(query: &str, current_lang: &str) -> Vec<CodeLangPickerItem> {
+    let cur = current_lang.trim();
+    let trimmed = query.trim();
+
+    if trimmed.is_empty() {
+        let mut items =
+            Vec::with_capacity(POPULAR_CODE_LANGUAGES.len() + usize::from(!cur.is_empty()));
+        if !cur.is_empty() {
+            items.push(CodeLangPickerItem {
+                lang_id: String::new(),
+                label: "清除语言（纯文本）".to_string(),
+                is_clear: true,
+                is_custom: false,
+                is_current: false,
+            });
+        }
+        for &(lang_id, label) in POPULAR_CODE_LANGUAGES {
+            items.push(CodeLangPickerItem {
+                lang_id: lang_id.to_string(),
+                label: label.to_string(),
+                is_clear: false,
+                is_custom: false,
+                is_current: !cur.is_empty() && lang_id.eq_ignore_ascii_case(cur),
+            });
+        }
+        return items;
+    }
+
+    let trimmed_lower = trimmed.to_lowercase();
+    let mut scored: Vec<(i32, usize, CodeLangPickerItem)> = Vec::new();
+    for (orig_ix, &(lang_id, label)) in POPULAR_CODE_LANGUAGES.iter().enumerate() {
+        let id_score = fuzzy_match_subsequence(trimmed, lang_id).map(|m| m.score);
+        let label_score = fuzzy_match_subsequence(trimmed, label).map(|m| m.score);
+        let Some(base_score) = (match (id_score, label_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            continue;
+        };
+
+        // 精确命中与前缀命中适度加权，保证键入 "rust"/"ts"/"py" 时最相关语言稳居最前。
+        let bonus = if lang_id.eq_ignore_ascii_case(trimmed) {
+            10_000
+        } else if label.eq_ignore_ascii_case(trimmed) {
+            8_000
+        } else if lang_id.to_lowercase().starts_with(&trimmed_lower) {
+            2_000
+        } else if label.to_lowercase().starts_with(&trimmed_lower) {
+            1_000
+        } else {
+            0
+        };
+
+        scored.push((
+            base_score + bonus,
+            orig_ix,
+            CodeLangPickerItem {
+                lang_id: lang_id.to_string(),
+                label: label.to_string(),
+                is_clear: false,
+                is_custom: false,
+                is_current: !cur.is_empty() && lang_id.eq_ignore_ascii_case(cur),
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut items: Vec<CodeLangPickerItem> = scored.into_iter().map(|(_, _, item)| item).collect();
+
+    let custom_token = trimmed.split_whitespace().next().unwrap_or("");
+    if !custom_token.is_empty()
+        && !custom_token.contains('`')
+        && !custom_token.starts_with('~')
+        && !items
+            .iter()
+            .any(|item| item.lang_id.eq_ignore_ascii_case(custom_token))
+    {
+        items.push(CodeLangPickerItem {
+            lang_id: custom_token.to_string(),
+            label: format!("使用自定义语言：`{custom_token}`"),
+            is_clear: false,
+            is_custom: true,
+            is_current: !cur.is_empty() && custom_token.eq_ignore_ascii_case(cur),
+        });
+    }
+
+    items
 }
 
 fn stat_row(
@@ -4980,8 +5342,9 @@ impl EditorContextMenuSections {
 mod tests {
     use super::{
         EditorContextMenuSections, FIND_BAR_RIGHT_INSET_PX, FIND_BAR_TOP_INSET_PX,
-        about_shortcut_groups_for_platform, close_confirm_copy, delete_confirm_copy_for_platform,
-        format_tab_tooltip, should_show_conflict_banner, split_text_highlight_segments,
+        about_shortcut_groups_for_platform, build_code_lang_picker_items, close_confirm_copy,
+        delete_confirm_copy_for_platform, format_tab_tooltip, should_show_conflict_banner,
+        split_text_highlight_segments,
     };
     use crate::app_state::{CloseScope, DeleteConfirm, DeleteConfirmMode};
     use std::path::{Path, PathBuf};
@@ -5331,5 +5694,60 @@ mod tests {
             EditorContextMenuSections::from_request(&req_readonly),
             readonly_text
         );
+    }
+
+    #[test]
+    fn code_lang_picker_items_fuzzy_filter_custom_entry_and_clear_option() {
+        // 1. 空查询 + 当前有语言 -> 置顶提供清除项，并标注当前语言（大小写不敏感）
+        let empty_with_cur = build_code_lang_picker_items("", "RUST");
+        assert!(
+            empty_with_cur
+                .first()
+                .is_some_and(|i| i.is_clear && i.lang_id.is_empty() && !i.is_custom)
+        );
+        assert!(
+            empty_with_cur
+                .iter()
+                .any(|i| i.lang_id == "rust" && i.is_current && !i.is_clear && !i.is_custom)
+        );
+        assert!(empty_with_cur.iter().any(|i| i.lang_id == "typescript"));
+
+        // 2. 空查询 + 当前无语言（或纯空白） -> 不显示多余清除项，且不生成自定义项
+        let empty_no_cur = build_code_lang_picker_items("", "");
+        assert!(!empty_no_cur.iter().any(|i| i.is_clear || i.is_custom));
+        assert!(!empty_no_cur.is_empty());
+        let ws_only = build_code_lang_picker_items("   \t ", "   ");
+        assert!(!ws_only.iter().any(|i| i.is_clear || i.is_custom));
+        assert_eq!(ws_only.len(), empty_no_cur.len());
+
+        // 3. 模糊搜索 "ts" -> 命中 TypeScript 与 TSX，不含清除项
+        let ts_items = build_code_lang_picker_items("ts", "rust");
+        assert!(!ts_items.iter().any(|i| i.is_clear));
+        assert!(ts_items.iter().any(|i| i.lang_id == "typescript"));
+        assert!(ts_items.iter().any(|i| i.lang_id == "tsx"));
+
+        // 4. 输入未知自定义语言 "wgsl" -> 追加自定义语言条目
+        let custom = build_code_lang_picker_items("wgsl", "");
+        assert!(
+            custom
+                .iter()
+                .any(|i| i.is_custom && !i.is_clear && i.lang_id == "wgsl")
+        );
+
+        // 5. 含非法反引号或波浪线开头 -> 不生成非法自定义项
+        let bad_tick = build_code_lang_picker_items("foo`bar", "rust");
+        assert!(bad_tick.is_empty());
+        let triple_tick = build_code_lang_picker_items("```", "rust");
+        assert!(triple_tick.is_empty());
+        let tilde_start = build_code_lang_picker_items("~~~lang", "rust");
+        assert!(!tilde_start.iter().any(|i| i.is_custom));
+
+        // 6. 精确匹配已有语言（含大小写变体） -> 不重复追加自定义项
+        let exact_rust = build_code_lang_picker_items("rust", "");
+        assert_eq!(exact_rust.first().map(|i| i.lang_id.as_str()), Some("rust"));
+        assert!(!exact_rust.iter().any(|i| i.is_custom));
+        let exact_upper = build_code_lang_picker_items("RUST", "rust");
+        assert_eq!(exact_upper.first().map(|i| i.lang_id.as_str()), Some("rust"));
+        assert!(!exact_upper.iter().any(|i| i.is_custom));
     }
 }
