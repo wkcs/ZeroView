@@ -3652,7 +3652,6 @@ impl MarkdownEditor {
     fn open_code_lang_picker(
         &mut self,
         block_index: usize,
-        current_lang: String,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -3661,32 +3660,34 @@ impl MarkdownEditor {
         }
         let was_composing = self.commit_active_composition(true, cx);
         let had_table_cell = self.active_table_cell.take().is_some();
+        let had_mermaid_active = self.mermaid_active.take().is_some();
+        let had_mermaid_pan = self.mermaid_pan.take().is_some();
+        let had_mermaid = had_mermaid_active || had_mermaid_pan;
         self.is_selecting = false;
         self.table_drag = None;
         self.link_press = None;
         self.pending_link_click = None;
-        self.mermaid_active = None;
-        self.mermaid_pan = None;
-        // 若提交 IME 预编辑导致文档微调，重新核对目标块仍是代码块并读取最新语言。
-        let effective_lang = match self.doc.blocks.get(block_index).map(|b| &b.kind) {
-            Some(BlockKind::CodeBlock { lang, .. }) => lang
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("")
-                .to_string(),
-            _ if was_composing => {
+        // 核对目标块仍是代码块并读取最新语言，避免陈旧索引或非代码块误弹。
+        let Some(BlockKind::CodeBlock { lang, .. }) =
+            self.doc.blocks.get(block_index).map(|b| &b.kind)
+        else {
+            if was_composing || had_table_cell || had_mermaid {
                 cx.notify();
-                return;
             }
-            _ => current_lang,
+            return;
         };
+        let effective_lang = lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
         cx.emit(EditorEvent::OpenCodeLangPicker(CodeLangPickerRequest {
             block_index,
             current_lang: effective_lang,
             position,
         }));
-        if was_composing || had_table_cell {
+        if was_composing || had_table_cell || had_mermaid {
             cx.notify();
         }
     }
@@ -3707,6 +3708,8 @@ impl MarkdownEditor {
         let was_composing = self.commit_active_composition(false, cx);
         let changed = self.doc.set_code_block_language(block_index, new_lang);
         if changed {
+            // 同步清除该块 Mermaid 视图态，既取消在途 180ms 清晰化重栅格化，也避免切回时残留旧缩放/平移。
+            self.mermaid_views.remove(&block_index);
             if self.mermaid_active == Some(block_index) {
                 self.mermaid_active = None;
             }
@@ -3715,7 +3718,8 @@ impl MarkdownEditor {
             }
         }
         if changed || was_composing {
-            self.emit_changed(cx);
+            // 仅通知文档变更与重绘，不强行滚动回旧光标位置，避免长文档异位改语言时视口跳离当前代码块。
+            self.emit_document_changed(false, cx);
         } else if had_table_cell {
             cx.notify();
         }
@@ -4958,21 +4962,25 @@ impl MarkdownEditor {
                 let lang_display = if current_lang.is_empty() {
                     "纯文本".to_string()
                 } else {
-                    current_lang.clone()
+                    current_lang
                 };
                 let lang_hover_bg = self.theme.colors.border_subtle.gpui();
                 let chevron_color = self.theme.colors.syntax_marker.gpui();
                 let lang_control = if self.doc.is_loading_full {
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
                         .px(px(6.0))
                         .py(px(2.0))
                         .text_color(self.theme.colors.syntax_marker.gpui())
                         .child(lang_display)
                         .into_any_element()
                 } else {
-                    let lang_for_click = current_lang;
                     div()
                         .id(("code-lang-btn", block_ix))
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
@@ -4985,16 +4993,11 @@ impl MarkdownEditor {
                         .on_click(cx.listener(
                             move |this, ev: &gpui::ClickEvent, _window, cx| {
                                 cx.stop_propagation();
-                                this.open_code_lang_picker(
-                                    block_ix,
-                                    lang_for_click.clone(),
-                                    ev.position(),
-                                    cx,
-                                );
+                                this.open_code_lang_picker(block_ix, ev.position(), cx);
                             },
                         ))
-                        .child(lang_display)
-                        .child(div().text_color(chevron_color).child(" ▾"))
+                        .child(div().min_w_0().truncate().child(lang_display))
+                        .child(div().flex_shrink_0().text_color(chevron_color).child(" ▾"))
                         .into_any_element()
                 };
 
@@ -5022,6 +5025,7 @@ impl MarkdownEditor {
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
                             .child(lang_control)
@@ -5351,6 +5355,7 @@ impl MarkdownEditor {
                             .flex_shrink_0()
                             .pr(px(12.0))
                             .text_right()
+                            .whitespace_nowrap()
                             .font(mono_font.clone())
                             .text_size(px(code_sz * 0.9))
                             .line_height(relative(code_lh))
