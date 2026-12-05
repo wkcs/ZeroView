@@ -41,10 +41,10 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
-    HtmlAlign, HtmlNode, InlineSpanKind, InlineStyle, MarkdownBlock, ParsedDiskSnapshot,
-    ProjectedLine, ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex,
-    html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans, strip_markdown_to_plain_text,
-    visible_line_content_start,
+    HtmlAlign, HtmlNode, INLINE_PARSE_MAX_BYTES, InlineSpanKind, InlineStyle, MarkdownBlock,
+    ParsedDiskSnapshot, ProjectedLine, ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode,
+    VirtualHeightIndex, html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans,
+    strip_markdown_to_plain_text, visible_line_content_start,
 };
 use zeroview_export::{
     ImageSourceKind, classify_image_source, format_image_ref, import_image_file, is_image_path,
@@ -912,10 +912,10 @@ struct HeightEstimateCtx {
     source_mode: bool,
 }
 
-/// 快速探测单行文本是否包含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
-fn line_has_inline_image_hint(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    if bytes.len() < 4 {
+/// 在字节切片内探测是否含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
+/// `at_line_end` 控制末尾恰好为 4 字节 `<img` 时是否视为命中（避免跨 chunk 拆分 `<img` + `x` 误判）。
+fn bytes_have_inline_image_hint(bytes: &[u8], at_line_end: bool) -> bool {
+    if bytes.len() < 2 {
         return false;
     }
     for i in 0..bytes.len() - 1 {
@@ -927,27 +927,124 @@ fn line_has_inline_image_hint(line: &str) -> bool {
             && bytes[i + 1].eq_ignore_ascii_case(&b'i')
             && bytes[i + 2].eq_ignore_ascii_case(&b'm')
             && bytes[i + 3].eq_ignore_ascii_case(&b'g')
-            && bytes
-                .get(i + 4)
-                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
         {
-            return true;
+            match bytes.get(i + 4) {
+                Some(b) if b.is_ascii_whitespace() || matches!(b, b'/' | b'>') => return true,
+                None if at_line_end => return true,
+                _ => {}
+            }
         }
     }
     false
 }
 
-/// 零拷贝优先检测缓冲指定行是否含行内图片特征，用于虚拟滚动块高快速预估。
-fn buffer_line_has_inline_image_hint(buffer: &TextBuffer, line_idx: usize) -> bool {
+/// 快速探测单行文本是否包含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
+fn line_has_inline_image_hint(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&bytes.len()) {
+        return false;
+    }
+    bytes_have_inline_image_hint(bytes, true)
+}
+
+/// 使用 4 字节栈上尾窗对分片字节流执行零堆分配扫描，精确处理跨 chunk 边界的 `![` 与 `<img` 标签。
+fn chunks_have_inline_image_hint<'a, I>(chunks: I, line_len: usize, prefix_len: usize) -> bool
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let body_len = line_len.saturating_sub(prefix_len);
+    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&body_len) {
+        return false;
+    }
+    let mut consumed = 0usize;
+    let mut skip = prefix_len;
+    let mut tail = [0u8; 4];
+    let mut tail_len = 0usize;
+
+    for raw in chunks {
+        let rem = line_len.saturating_sub(consumed);
+        if rem == 0 {
+            break;
+        }
+        let mut c = &raw[..raw.len().min(rem)];
+        consumed += c.len();
+        let is_last = consumed == line_len;
+        if skip > 0 {
+            if skip >= c.len() {
+                skip -= c.len();
+                continue;
+            }
+            c = &c[skip..];
+            skip = 0;
+        }
+        if c.is_empty() {
+            continue;
+        }
+        if tail_len > 0 {
+            let take_head = c.len().min(4);
+            let mut bridge = [0u8; 8];
+            bridge[..tail_len].copy_from_slice(&tail[..tail_len]);
+            bridge[tail_len..tail_len + take_head].copy_from_slice(&c[..take_head]);
+            let bridge_at_end = is_last && take_head == c.len();
+            if bytes_have_inline_image_hint(&bridge[..tail_len + take_head], bridge_at_end) {
+                return true;
+            }
+        }
+        if bytes_have_inline_image_hint(c, is_last) {
+            return true;
+        }
+        if c.len() >= 4 {
+            tail.copy_from_slice(&c[c.len() - 4..]);
+            tail_len = 4;
+        } else {
+            let keep = tail_len.min(4 - c.len());
+            if keep > 0 {
+                tail.copy_within(tail_len - keep..tail_len, 0);
+            }
+            tail[keep..keep + c.len()].copy_from_slice(c);
+            tail_len = keep + c.len();
+        }
+    }
+    false
+}
+
+/// 零堆分配检测缓冲指定行（可选跳过块前缀 `prefix_len`）是否含行内图片特征：
+/// 与 `zeroview_core::parse_inline_spans` 对齐，行正文超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝返回 `false`。
+fn buffer_line_has_inline_image_hint_with_prefix(
+    buffer: &TextBuffer,
+    line_idx: usize,
+    prefix_len: usize,
+) -> bool {
     if line_idx >= buffer.len_lines() {
+        return false;
+    }
+    let line_len = buffer.line_len_bytes(line_idx);
+    let body_len = line_len.saturating_sub(prefix_len);
+    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&body_len) {
         return false;
     }
     let slice = buffer.rope().line(line_idx);
     if let Some(s) = slice.as_str() {
-        line_has_inline_image_hint(s)
+        let end = line_len.min(s.len());
+        let start = prefix_len.min(end);
+        let scan = if s.is_char_boundary(start) {
+            &s[start..end]
+        } else {
+            &s[..end]
+        };
+        bytes_have_inline_image_hint(scan.as_bytes(), true)
     } else {
-        line_has_inline_image_hint(&buffer.line_text(line_idx))
+        chunks_have_inline_image_hint(
+            slice.chunks().map(str::as_bytes),
+            line_len,
+            prefix_len,
+        )
     }
+}
+
+/// 零拷贝检测缓冲指定行是否含行内图片特征，超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝。
+fn buffer_line_has_inline_image_hint(buffer: &TextBuffer, line_idx: usize) -> bool {
+    buffer_line_has_inline_image_hint_with_prefix(buffer, line_idx, 0)
 }
 
 /// 保守估算一个块的高度（像素）。仅用于未上屏块占位，上屏后会以实测值修正。
@@ -970,10 +1067,21 @@ fn estimate_block_height(
         let avg_cols = (bytes as f32 / count) * 0.72;
         (avg_cols / cpr).ceil().max(1.0) * count
     };
-    let inline_img_extra = || -> f32 {
-        if buffer.is_some_and(|buf| {
-            block.range.len() >= 4 && buffer_line_has_inline_image_hint(buf, block.line_range.start)
-        }) {
+    let inline_img_extra = |prefix_len: usize| -> f32 {
+        let body_len = block.range.len().saturating_sub(prefix_len);
+        if (4..=INLINE_PARSE_MAX_BYTES).contains(&body_len)
+            && buffer.is_some_and(|buf| {
+                if prefix_len == 0 {
+                    buffer_line_has_inline_image_hint(buf, block.line_range.start)
+                } else {
+                    buffer_line_has_inline_image_hint_with_prefix(
+                        buf,
+                        block.line_range.start,
+                        prefix_len,
+                    )
+                }
+            })
+        {
             120.0
         } else {
             0.0
@@ -994,14 +1102,17 @@ fn estimate_block_height(
             lh * scale + if *level <= 2 { 26.0 } else { 20.0 }
         }
         BlockKind::Paragraph { .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh + 6.0 + inline_img_extra()
+            rows(block.range.len(), line_count, body_cpr) * lh + 6.0 + inline_img_extra(0)
         }
-        BlockKind::Blockquote { .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh + 14.0 + inline_img_extra()
+        BlockKind::Blockquote { marker_range, .. } => {
+            rows(block.range.len(), line_count, body_cpr) * lh
+                + 14.0
+                + inline_img_extra(marker_range.len())
         }
-        BlockKind::ListItem { .. } => {
+        BlockKind::ListItem { content_range, .. } => {
+            let prefix_len = content_range.start.saturating_sub(block.range.start);
             (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
-                + inline_img_extra()
+                + inline_img_extra(prefix_len)
         }
         BlockKind::CodeBlock { .. } => {
             let inner = line_count.saturating_sub(2).max(1);
@@ -3930,13 +4041,14 @@ impl MarkdownEditor {
         }
     }
 
-    /// 从单行正文（可选跳过隐藏块前缀 `prefix_len`）提取行内图片列表；无图片特征时零堆分配快速返回。
+    /// 从单行正文（可选跳过隐藏块前缀 `prefix_len`）提取行内图片列表；
+    /// 超过 `INLINE_PARSE_MAX_BYTES` 或无图片特征时零堆分配快速返回。
     fn extract_line_inline_images(
         &self,
         line_idx: usize,
         prefix_len: usize,
     ) -> Vec<InlineImageSpec> {
-        if !buffer_line_has_inline_image_hint(&self.doc.buffer, line_idx) {
+        if !buffer_line_has_inline_image_hint_with_prefix(&self.doc.buffer, line_idx, prefix_len) {
             return Vec::new();
         }
         let line_start = self.doc.buffer.line_byte_range(line_idx).start;
@@ -4177,10 +4289,15 @@ impl MarkdownEditor {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.commit_active_composition(true, cx);
-                        this.preferred_x = None;
+                        // 点击预览图时退出表格/Mermaid/源码块等临时活跃态，避免拦截后续键盘导航。
+                        this.active_table_cell = None;
+                        this.table_drag = None;
+                        this.mermaid_active = None;
+                        this.active_source_block = None;
+                        this.active_table_source = None;
                         window.focus(&this.focus_handle);
-                        this.doc.set_cursor(jump_offset, false);
-                        cx.notify();
+                        let safe_offset = clamp_offset_out_of_hidden_prefix(&this.doc, jump_offset);
+                        this.finish_cursor_move(safe_offset, false, true, cx);
                     }))
                     .child(inner),
             );
@@ -9096,7 +9213,9 @@ fn wrapped_lines_index_for_position(
         hit_wrapped_segment_by_y(&segs, f32::from(local.y), strict)?;
     let wl = wrapped.get(seg_ix)?;
     if strict {
-        let seg_local = point(local.x, px((f32::from(local.y) - y_offset).max(0.0)));
+        let seg_h = segs[seg_ix].1;
+        let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.01).max(0.0));
+        let seg_local = point(local.x, px(seg_local_y));
         let in_seg = wl.index_for_position(seg_local, lh).ok()?;
         Some(seg_start + in_seg.min(wl.len()))
     } else {
@@ -11634,5 +11753,63 @@ mod tests {
             .abs()
                 < 0.01
         );
+    }
+
+    #[test]
+    fn oversized_line_prunes_inline_image_hint_and_chunk_boundary_scan_is_exact() {
+        use super::{
+            HeightEstimateCtx, buffer_line_has_inline_image_hint, chunks_have_inline_image_hint,
+            estimate_block_height,
+        };
+        use zeroview_core::{Document, INLINE_PARSE_MAX_BYTES};
+
+        // 1. 超过 INLINE_PARSE_MAX_BYTES 的压缩长行即使包含 `![a](b.png)` 也必须 O(1) 剪枝，不误加 120px 预估高
+        let long_with_img = format!(
+            "![a](b.png) {}",
+            "x".repeat(INLINE_PARSE_MAX_BYTES + 32)
+        );
+        let long_plain = format!(
+            "plain_text! {}",
+            "x".repeat(INLINE_PARSE_MAX_BYTES + 32)
+        );
+        let doc_long_img = Document::new(10, &long_with_img, None);
+        let doc_long_plain = Document::new(11, &long_plain, None);
+        assert!(
+            !buffer_line_has_inline_image_hint(&doc_long_img.buffer, 0),
+            "超过 INLINE_PARSE_MAX_BYTES 的超长行必须剪枝返回 false"
+        );
+        let ctx = HeightEstimateCtx {
+            content_w: 760.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+        };
+        let h_long_img =
+            estimate_block_height(&doc_long_img.blocks[0], Some(&doc_long_img.buffer), ctx);
+        let h_long_plain =
+            estimate_block_height(&doc_long_plain.blocks[0], Some(&doc_long_plain.buffer), ctx);
+        assert!(
+            (h_long_img - h_long_plain).abs() < 0.01,
+            "超长行不应因行内图片特征误加 120px（实际 {h_long_img} vs {h_long_plain}）"
+        );
+
+        // 2. 跨 chunk 边界（含 1 字节碎片）零拷贝扫描精确命中 `![` 与 `<img` 且不误判 `<imgx`
+        let md_chunks: [&[u8]; 3] = [b"hello !", b"[alt](", b"a.png)"];
+        let md_len: usize = md_chunks.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(md_chunks, md_len, 0));
+
+        let html_chunks: [&[u8]; 4] = [b"pre <i", b"m", b"g", b" src=\"a.png\">"];
+        let html_len: usize = html_chunks.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(html_chunks, html_len, 0));
+
+        let false_tag: [&[u8]; 2] = [b"pre <img", b"x src=\"a.png\">"];
+        let false_len: usize = false_tag.iter().map(|c| c.len()).sum();
+        assert!(!chunks_have_inline_image_hint(false_tag, false_len, 0));
+
+        // 3. 恰好在 prefix_len 之前的图片标记会被跳过，正文内的正常命中
+        let prefixed: [&[u8]; 2] = [b"> ", b"![ok](x.png)"];
+        let pref_len: usize = prefixed.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(prefixed, pref_len, 2));
     }
 }
