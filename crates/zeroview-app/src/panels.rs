@@ -3403,6 +3403,7 @@ impl ZeroViewApp {
         let text_primary = c.text_primary.gpui();
         let text_muted = c.text_muted.gpui();
         let badge_idle_bg = c.code_inline_bg.gpui().opacity(0.75);
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         let item_count = HEADING_PICKER_ITEMS.len();
         let selected_ix = self
             .heading_picker_selected
@@ -3510,6 +3511,7 @@ impl ZeroViewApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .font_family(mono_font.clone())
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_current { accent } else { text_muted })

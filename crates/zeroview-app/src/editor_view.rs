@@ -3748,7 +3748,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full || self.doc.view_mode != ViewMode::LivePreview {
             return;
         }
-        let was_composing = self.commit_active_composition(false, cx);
+        let was_composing = self.commit_active_composition(true, cx);
         let had_table_cell = self.active_table_cell.take().is_some();
         let had_mermaid_active = self.mermaid_active.take().is_some();
         let had_mermaid_pan = self.mermaid_pan.take().is_some();
@@ -3795,10 +3795,10 @@ impl MarkdownEditor {
         let had_table_cell = self.active_table_cell.take().is_some();
         let was_composing = self.commit_active_composition(false, cx);
         let changed = self.doc.set_heading_at_line(line_idx, level);
-        if changed {
+        if changed || was_composing {
             // 不强制将视口跳回旧光标，确保悬停修改远端标题时页面保持稳定。
             self.emit_document_changed(false, cx);
-        } else if had_table_cell || was_composing {
+        } else if had_table_cell {
             cx.notify();
         }
     }
@@ -4774,7 +4774,8 @@ impl MarkdownEditor {
                                 .when(badge_interactive, |b| {
                                     b.cursor_pointer()
                                         .hover(move |s| {
-                                            s.bg(badge_hover_bg)
+                                            s.opacity(1.0)
+                                                .bg(badge_hover_bg)
                                                 .text_color(badge_hover_fg)
                                                 .border_color(badge_hover_fg.opacity(0.45))
                                         })
@@ -8319,12 +8320,12 @@ fn fitted_image_box(
     }
 }
 
-/// Centers a block within a full-width flex row so the content column width is
-/// resolved before measuring wrapped text height (preventing flex-column height
-/// under-reporting).
+/// 将单个块居中包裹在全宽 flex 行容器内，先解析正文栏宽再测量软换行高度，避免 flex-column 高度偏小。
 ///
-/// 宽度用显式像素而不靠 `max-width`：GPUI/Taffy 在“宽度受限 + 内容很高”时测量阶段
-/// 与排布阶段会给出不一致的高度，展开后表现为块下方多出一大片空白。
+/// 水平留白 `.px(px(48.0))` 设在最外层全宽行容器（而非 `editor-scroll`）上，确保行级 `GroupHitboxes`
+/// 覆盖整行 `[0, vp_w]`（包含左侧 `48px` 槽区、`Hx` 徽标与 `8px` 过渡间隙），在任意窗宽下悬停不闪烁；
+/// 栏宽用显式像素而不靠 `max-width`：GPUI/Taffy 在“宽度受限 + 内容很高”时测量阶段与排布阶段会给出
+/// 不一致的高度，展开后表现为块下方多出一大片空白。
 fn wrap_scroll_block(
     max_w: f32,
     row_group: Option<SharedString>,
@@ -8332,6 +8333,7 @@ fn wrap_scroll_block(
 ) -> gpui::AnyElement {
     div()
         .w_full()
+        .px(px(48.0))
         .flex_shrink_0()
         .flex()
         .flex_row()
@@ -8943,7 +8945,7 @@ impl Render for MarkdownEditor {
                         this.set_pending_typewriter_center(false);
                         this.schedule_scroll_spy_check(window, cx);
                     }))
-                    .px(px(48.0))
+                    // 水平 `48px` 内边距下沉至 `wrap_scroll_block` 外层全宽行，保证整行悬停分组命中盒覆盖左侧 `Hx` 槽区。
                     .flex()
                     .flex_col()
                     .children(scroll_children),

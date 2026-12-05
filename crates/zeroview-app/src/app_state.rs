@@ -3298,6 +3298,8 @@ impl ZeroViewApp {
                 (m, doc.id)
             };
             if matches {
+                // 移除标签页前先关闭绑定该文档的浮层并同步清理标题 `Hx` 高亮态。
+                self.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
                 self.tabs.remove(ix);
                 if ix < self.tab_subs.len() {
                     let _ = self.tab_subs.remove(ix);
