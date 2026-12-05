@@ -5,7 +5,9 @@ use crate::app_state::{
     ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
     ReloadConfirm, ZeroViewApp,
 };
-use crate::editor_view::{CodeLangPickerRequest, EditorContextMenuRequest, MarkdownEditor};
+use crate::editor_view::{
+    CodeLangPickerRequest, EditorContextMenuRequest, HeadingLevelPickerRequest, MarkdownEditor,
+};
 use crate::icons::{UiIcon, sidebar_toggle_icon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
@@ -14,7 +16,7 @@ use gpui::point;
 use gpui::{
     Action, AnyElement, Context, Div, Entity, Font, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful, StyledText, TextRun, Window,
-    anchored, div, prelude::*, px, uniform_list,
+    anchored, deferred, div, prelude::*, px, uniform_list,
 };
 use std::rc::Rc;
 // 只有 Windows 用系统窗口控制区处理拖动与最小化/最大化/关闭。
@@ -160,7 +162,7 @@ impl ZeroViewApp {
                                     Some(ActivePopover::TopMenu(cur)) if cur != kind
                                 )
                             {
-                                this.active_popover = Some(ActivePopover::TopMenu(kind));
+                                this.set_active_popover(Some(ActivePopover::TopMenu(kind)), cx);
                                 cx.notify();
                             }
                         }))
@@ -1019,7 +1021,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                this.dismiss_active_popover();
+                                this.dismiss_active_popover(cx);
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1027,7 +1029,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, _, w, cx| {
-                                this.dismiss_active_popover();
+                                this.dismiss_active_popover(cx);
                                 this.focus_active_editor(w, cx);
                                 cx.notify();
                             }),
@@ -1053,6 +1055,9 @@ impl ZeroViewApp {
                 }
                 Some(ActivePopover::CodeLangPicker(req)) => {
                     Some(self.render_code_lang_picker_popover(req, cx))
+                }
+                Some(ActivePopover::HeadingLevelPicker(req)) => {
+                    Some(self.render_heading_level_picker_popover(req, cx))
                 }
                 Some(ActivePopover::Themes) => {
                     Some(
@@ -1132,7 +1137,7 @@ impl ZeroViewApp {
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.apply_theme_by_id(&tid, cx);
-                                                this.active_popover = None;
+                                                this.dismiss_active_popover(cx);
                                             }))
                                             .child(t.name.clone())
                                             .when(is_cur, |d| {
@@ -1859,7 +1864,7 @@ impl ZeroViewApp {
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, w, cx| {
-                this.active_popover = None;
+                this.dismiss_active_popover(cx);
                 handler(this, w, cx);
             }))
             .child(
@@ -2106,7 +2111,7 @@ impl ZeroViewApp {
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.active_popover = None;
+                                        this.dismiss_active_popover(cx);
                                         this.open_path(path.clone(), w, cx);
                                     }))
                                     .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
@@ -2659,7 +2664,7 @@ impl ZeroViewApp {
                                     .hover(|s| s.bg(c.border_subtle.gpui()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_theme_by_id(&tid, cx);
-                                        this.active_popover = None;
+                                        this.dismiss_active_popover(cx);
                                     }))
                                     .child(
                                         div()
@@ -3383,6 +3388,167 @@ impl ZeroViewApp {
             .snap_to_window_with_margin(px(6.0))
             .child(box_el)
             .into_any_element()
+    }
+
+    /// 渲染标题左侧 `Hx` 触发的顶层纵向级别选择器（支持鼠标点选与 `1–6`/`0`/`↑`/`↓`/`Enter`/`Esc` 快选）。
+    fn render_heading_level_picker_popover(
+        &self,
+        req: HeadingLevelPickerRequest,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let c = &self.theme.colors;
+        let accent = c.accent.gpui();
+        let accent_soft = c.accent_soft.gpui();
+        let hover_bg = c.border_subtle.gpui();
+        let text_primary = c.text_primary.gpui();
+        let text_muted = c.text_muted.gpui();
+        let badge_idle_bg = c.code_inline_bg.gpui().opacity(0.75);
+        let item_count = HEADING_PICKER_ITEMS.len();
+        let selected_ix = self
+            .heading_picker_selected
+            .min(item_count.saturating_sub(1));
+        let position = req.position;
+        let req_for_key = req.clone();
+
+        let mut box_el = self
+            .popup_menu_box("heading-level-picker", 204.0)
+            .track_focus(&self.heading_picker_focus)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                let m = &ev.keystroke.modifiers;
+                let has_cmd_or_ctrl = m.platform || m.control;
+                let has_alt_or_shift_or_fn = m.alt || m.shift || m.function;
+                match resolve_heading_picker_key(
+                    ev.keystroke.key.as_str(),
+                    has_cmd_or_ctrl,
+                    has_alt_or_shift_or_fn,
+                    this.heading_picker_selected,
+                    HEADING_PICKER_ITEMS.len(),
+                ) {
+                    HeadingPickerKeyAction::Move(next) => {
+                        cx.stop_propagation();
+                        this.heading_picker_selected = next;
+                        cx.notify();
+                    }
+                    HeadingPickerKeyAction::Apply(level) => {
+                        cx.stop_propagation();
+                        this.apply_heading_level_picker_choice(
+                            &req_for_key,
+                            level,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    HeadingPickerKeyAction::ConfirmSelected => {
+                        cx.stop_propagation();
+                        let ix = this
+                            .heading_picker_selected
+                            .min(HEADING_PICKER_ITEMS.len().saturating_sub(1));
+                        let level = HEADING_PICKER_ITEMS[ix].level;
+                        this.apply_heading_level_picker_choice(
+                            &req_for_key,
+                            level,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    HeadingPickerKeyAction::Ignored => {}
+                }
+            }));
+
+        for (ix, item) in HEADING_PICKER_ITEMS.iter().enumerate() {
+            // 在 H6 与「正文段落」之间放置视觉分割线
+            if ix == 6 {
+                box_el = box_el.child(self.menu_sep());
+            }
+            let is_current = item.level == req.current_level;
+            let is_selected = ix == selected_ix;
+            let req_click = req.clone();
+            let target_level = item.level;
+
+            box_el = box_el.child(
+                div()
+                    .id(("heading-picker-row", ix))
+                    .w_full()
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .px_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(is_selected, |d| d.bg(accent_soft))
+                    .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_heading_level_picker_choice(
+                            &req_click,
+                            target_level,
+                            Some(window),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .bg(if is_current {
+                                        accent_soft
+                                    } else {
+                                        badge_idle_bg
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_current { accent } else { text_muted })
+                                    .child(item.badge),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .when(is_current, |d| {
+                                        d.font_weight(FontWeight::SEMIBOLD).text_color(accent)
+                                    })
+                                    .when(!is_current, |d| d.text_color(text_primary))
+                                    .child(item.label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when(is_current, |d| d.child(ui_icon(UiIcon::Check, 12.0, accent)))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(text_muted)
+                                    .child(shortcut_label(item.shortcut)),
+                            ),
+                    ),
+            );
+        }
+
+        deferred(
+            anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(6.0))
+                .child(box_el),
+        )
+        .into_any_element()
     }
 
     fn render_tab_context_popover(
@@ -4955,6 +5121,114 @@ pub fn build_code_lang_picker_items(query: &str, current_lang: &str) -> Vec<Code
     items
 }
 
+/// 标题 `Hx` 级别选择器的单个选项元数据。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeadingPickerItem {
+    /// 目标级别：`1..=6` 对应 `H1`–`H6`，`0` 对应普通正文段落。
+    pub level: u8,
+    /// 左侧紧凑徽标文字（`H1`..`H6` 或 `¶`）。
+    pub badge: &'static str,
+    /// 选项中文名称。
+    pub label: &'static str,
+    /// 右侧平台自适应快捷键提示。
+    pub shortcut: ShortcutHint,
+}
+
+/// 标题级别选择器的固定有序选项列表（`H1`–`H6` + `正文段落`）。
+pub(crate) const HEADING_PICKER_ITEMS: [HeadingPickerItem; 7] = [
+    HeadingPickerItem {
+        level: 1,
+        badge: "H1",
+        label: "一级标题",
+        shortcut: ShortcutHint::Heading1,
+    },
+    HeadingPickerItem {
+        level: 2,
+        badge: "H2",
+        label: "二级标题",
+        shortcut: ShortcutHint::Heading2,
+    },
+    HeadingPickerItem {
+        level: 3,
+        badge: "H3",
+        label: "三级标题",
+        shortcut: ShortcutHint::Heading3,
+    },
+    HeadingPickerItem {
+        level: 4,
+        badge: "H4",
+        label: "四级标题",
+        shortcut: ShortcutHint::Heading4,
+    },
+    HeadingPickerItem {
+        level: 5,
+        badge: "H5",
+        label: "五级标题",
+        shortcut: ShortcutHint::Heading5,
+    },
+    HeadingPickerItem {
+        level: 6,
+        badge: "H6",
+        label: "六级标题",
+        shortcut: ShortcutHint::Heading6,
+    },
+    HeadingPickerItem {
+        level: 0,
+        badge: "¶",
+        label: "正文段落",
+        shortcut: ShortcutHint::Paragraph,
+    },
+];
+
+/// 标题级别选择器键盘输入解析结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadingPickerKeyAction {
+    /// 移动键盘高亮至指定项索引。
+    Move(usize),
+    /// 直接应用指定级别（`0` = 正文，`1..=6` = `H1`–`H6`）。
+    Apply(u8),
+    /// 确认应用当前键盘高亮项。
+    ConfirmSelected,
+    /// 忽略该按键（不吞掉事件，允许如 `Escape` 冒泡）。
+    Ignored,
+}
+
+/// 将标题级别选择器收到的按键映射为确定动作（纯函数，便于无头测试）。
+pub(crate) fn resolve_heading_picker_key(
+    key: &str,
+    has_cmd_or_ctrl: bool,
+    has_alt_or_shift_or_fn: bool,
+    selected: usize,
+    item_count: usize,
+) -> HeadingPickerKeyAction {
+    if has_alt_or_shift_or_fn {
+        return HeadingPickerKeyAction::Ignored;
+    }
+    match key {
+        "1" => return HeadingPickerKeyAction::Apply(1),
+        "2" => return HeadingPickerKeyAction::Apply(2),
+        "3" => return HeadingPickerKeyAction::Apply(3),
+        "4" => return HeadingPickerKeyAction::Apply(4),
+        "5" => return HeadingPickerKeyAction::Apply(5),
+        "6" => return HeadingPickerKeyAction::Apply(6),
+        "0" => return HeadingPickerKeyAction::Apply(0),
+        _ => {}
+    }
+    if has_cmd_or_ctrl {
+        return HeadingPickerKeyAction::Ignored;
+    }
+    match key {
+        "up" => crate::app_state::step_cyclic_selection(selected, item_count, false)
+            .map(|(next, _)| HeadingPickerKeyAction::Move(next))
+            .unwrap_or(HeadingPickerKeyAction::Ignored),
+        "down" => crate::app_state::step_cyclic_selection(selected, item_count, true)
+            .map(|(next, _)| HeadingPickerKeyAction::Move(next))
+            .unwrap_or(HeadingPickerKeyAction::Ignored),
+        "enter" | "space" => HeadingPickerKeyAction::ConfirmSelected,
+        _ => HeadingPickerKeyAction::Ignored,
+    }
+}
+
 fn stat_row(
     label: &'static str,
     val: usize,
@@ -5348,8 +5622,9 @@ impl EditorContextMenuSections {
 mod tests {
     use super::{
         EditorContextMenuSections, FIND_BAR_RIGHT_INSET_PX, FIND_BAR_TOP_INSET_PX,
-        about_shortcut_groups_for_platform, build_code_lang_picker_items, close_confirm_copy,
-        delete_confirm_copy_for_platform, format_tab_tooltip, should_show_conflict_banner,
+        HEADING_PICKER_ITEMS, HeadingPickerKeyAction, about_shortcut_groups_for_platform,
+        build_code_lang_picker_items, close_confirm_copy, delete_confirm_copy_for_platform,
+        format_tab_tooltip, resolve_heading_picker_key, should_show_conflict_banner,
         split_text_highlight_segments,
     };
     use crate::app_state::{CloseScope, DeleteConfirm, DeleteConfirmMode};
@@ -5761,5 +6036,81 @@ mod tests {
         assert!(!trailing_known.iter().any(|i| i.is_custom));
         let trailing_known_upper = build_code_lang_picker_items("RUST extra", "");
         assert!(!trailing_known_upper.iter().any(|i| i.is_custom));
+    }
+
+    #[test]
+    fn heading_picker_key_resolution_handles_digits_navigation_confirm_and_modifiers() {
+        let count = HEADING_PICKER_ITEMS.len();
+        assert_eq!(count, 7);
+
+        // 数字 1..=6 与 0 无论单按还是配 Cmd/Ctrl 均直达对应级别
+        assert_eq!(
+            resolve_heading_picker_key("1", false, false, 0, count),
+            HeadingPickerKeyAction::Apply(1)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("6", true, false, 0, count),
+            HeadingPickerKeyAction::Apply(6)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("0", false, false, 2, count),
+            HeadingPickerKeyAction::Apply(0)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("0", true, false, 2, count),
+            HeadingPickerKeyAction::Apply(0)
+        );
+
+        // 带 Alt / Shift / Fn 修饰键一律忽略（避免误吃 Shift+1 等符号键）
+        assert_eq!(
+            resolve_heading_picker_key("1", false, true, 0, count),
+            HeadingPickerKeyAction::Ignored
+        );
+        assert_eq!(
+            resolve_heading_picker_key("up", false, true, 0, count),
+            HeadingPickerKeyAction::Ignored
+        );
+
+        // 上下键支持首尾循环，但带 Cmd/Ctrl 时不劫持
+        assert_eq!(
+            resolve_heading_picker_key("up", false, false, 0, count),
+            HeadingPickerKeyAction::Move(count - 1)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("down", false, false, count - 1, count),
+            HeadingPickerKeyAction::Move(0)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("down", false, false, 2, count),
+            HeadingPickerKeyAction::Move(3)
+        );
+        assert_eq!(
+            resolve_heading_picker_key("up", true, false, 2, count),
+            HeadingPickerKeyAction::Ignored
+        );
+
+        // Enter / Space 确认当前高亮项；带 Cmd/Ctrl 忽略
+        assert_eq!(
+            resolve_heading_picker_key("enter", false, false, 3, count),
+            HeadingPickerKeyAction::ConfirmSelected
+        );
+        assert_eq!(
+            resolve_heading_picker_key("space", false, false, 3, count),
+            HeadingPickerKeyAction::ConfirmSelected
+        );
+        assert_eq!(
+            resolve_heading_picker_key("enter", true, false, 3, count),
+            HeadingPickerKeyAction::Ignored
+        );
+
+        // Escape 必须忽略，交由 ZeroViewApp::on_escape 关闭浮层并恢复编辑器焦点
+        assert_eq!(
+            resolve_heading_picker_key("escape", false, false, 1, count),
+            HeadingPickerKeyAction::Ignored
+        );
+        assert_eq!(
+            resolve_heading_picker_key("a", false, false, 1, count),
+            HeadingPickerKeyAction::Ignored
+        );
     }
 }

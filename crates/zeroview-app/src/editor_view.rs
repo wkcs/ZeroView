@@ -336,6 +336,16 @@ pub struct CodeLangPickerRequest {
     pub position: Point<Pixels>,
 }
 
+/// 请求在标题左侧 `Hx` 徽标处弹出顶层标题级别选择器。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadingLevelPickerRequest {
+    pub doc_id: u64,
+    pub edit_revision: u64,
+    pub line_idx: usize,
+    pub current_level: u8,
+    pub position: Point<Pixels>,
+}
+
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     DocumentChanged,
@@ -347,6 +357,8 @@ pub enum EditorEvent {
     OpenContextMenu(EditorContextMenuRequest),
     /// 请求在代码块卡片头语言按钮处弹出顶层语言下拉选择器。
     OpenCodeLangPicker(CodeLangPickerRequest),
+    /// 请求在标题左侧 `Hx` 徽标处弹出顶层标题级别选择器。
+    OpenHeadingLevelPicker(HeadingLevelPickerRequest),
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -1501,6 +1513,8 @@ pub struct MarkdownEditor {
     pub table_cell_input: Entity<SimpleTextInput>,
     pub active_source_block: Option<usize>,
     pub active_table_source: Option<ActiveTableSource>,
+    /// 当前正打开顶层标题级别选择器的标题行索引（用于保持对应 `Hx` 徽标常显与主题高亮）。
+    pub heading_picker_line: Option<usize>,
     pub toggled_html_details: HashSet<u64>,
     pending_scroll: Option<PendingScroll>,
     pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
@@ -1585,6 +1599,7 @@ impl MarkdownEditor {
             table_cell_input,
             active_source_block: None,
             active_table_source: None,
+            heading_picker_line: None,
             toggled_html_details: HashSet::new(),
             pending_scroll: None,
             pending_mode_anchor: Rc::new(Cell::new(None)),
@@ -3723,6 +3738,71 @@ impl MarkdownEditor {
         }
     }
 
+    /// 在标题 `Hx` 徽标点击处请求打开顶层标题级别选择器（先提交 IME 并清理表格/Mermaid 活跃态）。
+    fn open_heading_level_picker(
+        &mut self,
+        line_idx: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full || self.doc.view_mode != ViewMode::LivePreview {
+            return;
+        }
+        let was_composing = self.commit_active_composition(false, cx);
+        let had_table_cell = self.active_table_cell.take().is_some();
+        let had_mermaid_active = self.mermaid_active.take().is_some();
+        let had_mermaid_pan = self.mermaid_pan.take().is_some();
+        let had_mermaid = had_mermaid_active || had_mermaid_pan;
+        self.is_selecting = false;
+        self.table_drag = None;
+        self.link_press = None;
+        self.pending_link_click = None;
+
+        let Some(current_level) = self.doc.blocks.iter().find_map(|block| {
+            if block.line_range.start == line_idx
+                && block.line_range.end == line_idx + 1
+                && let BlockKind::Heading { level, .. } = block.kind
+            {
+                return Some(level);
+            }
+            None
+        }) else {
+            if was_composing || had_table_cell || had_mermaid {
+                cx.notify();
+            }
+            return;
+        };
+
+        cx.emit(EditorEvent::OpenHeadingLevelPicker(
+            HeadingLevelPickerRequest {
+                doc_id: self.doc.id,
+                edit_revision: self.doc.edit_revision,
+                line_idx,
+                current_level,
+                position,
+            },
+        ));
+        if was_composing || had_table_cell || had_mermaid {
+            cx.notify();
+        }
+    }
+
+    /// 原位更新指定标题行的级别（供顶层标题级别选择器调用，不强行滚动视口回旧光标）。
+    pub fn set_heading_at_line(&mut self, line_idx: usize, level: u8, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let had_table_cell = self.active_table_cell.take().is_some();
+        let was_composing = self.commit_active_composition(false, cx);
+        let changed = self.doc.set_heading_at_line(line_idx, level);
+        if changed {
+            // 不强制将视口跳回旧光标，确保悬停修改远端标题时页面保持稳定。
+            self.emit_document_changed(false, cx);
+        } else if had_table_cell || was_composing {
+            cx.notify();
+        }
+    }
+
     // --- Mouse Handlers ---
 
     fn on_mouse_down(
@@ -4628,13 +4708,32 @@ impl MarkdownEditor {
                 } else {
                     10.0
                 };
-                let show_level_badge = self.doc.view_mode == ViewMode::LivePreview
-                    && self.doc.cursor_line() == line_idx;
+                let is_live_preview = self.doc.view_mode == ViewMode::LivePreview;
+                let is_cursor_line = self.doc.cursor_line() == line_idx;
+                let is_picker_open = self.heading_picker_line == Some(line_idx);
+                let always_visible = is_cursor_line || is_picker_open;
+                let badge_interactive = !self.doc.is_loading_full;
+                let row_group = SharedString::from(format!("heading-row-{line_idx}"));
                 // 左侧外挂 H1–H6 徽标垂直居中对齐标题首行，不占正文宽度、不触发水平位移。
                 let badge_top =
                     top_pad_px + ((base_sz * scale * self.config.line_height) - 18.0).max(0.0) * 0.5;
-                let badge_text_color = self.theme.colors.syntax_marker.gpui();
-                let badge_bg_color = self.theme.colors.code_inline_bg.gpui().opacity(0.65);
+                let badge_text_color = if is_picker_open {
+                    self.theme.colors.accent.gpui()
+                } else {
+                    self.theme.colors.syntax_marker.gpui()
+                };
+                let badge_bg_color = if is_picker_open {
+                    self.theme.colors.accent_soft.gpui()
+                } else {
+                    self.theme.colors.code_inline_bg.gpui().opacity(0.65)
+                };
+                let badge_hover_bg = self.theme.colors.accent_soft.gpui();
+                let badge_hover_fg = self.theme.colors.accent.gpui();
+                let badge_border = if is_picker_open {
+                    self.theme.colors.accent.gpui()
+                } else {
+                    self.theme.colors.border_subtle.gpui().opacity(0.0)
+                };
 
                 div()
                     .relative()
@@ -4649,9 +4748,10 @@ impl MarkdownEditor {
                         d.border_b_1()
                             .border_color(self.theme.colors.border_subtle.gpui())
                     })
-                    .when(show_level_badge, |d| {
+                    .when(is_live_preview, |d| {
                         d.child(
                             div()
+                                .id(("heading-badge", line_idx))
                                 .absolute()
                                 .left(px(-34.0))
                                 .top(px(badge_top))
@@ -4659,12 +4759,36 @@ impl MarkdownEditor {
                                 .h(px(18.0))
                                 .rounded(px(4.0))
                                 .bg(badge_bg_color)
+                                .border_1()
+                                .border_color(badge_border)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .font(mono_font)
                                 .text_size(px(10.5))
                                 .text_color(badge_text_color)
+                                .when(!always_visible, |b| {
+                                    b.opacity(0.0)
+                                        .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                })
+                                .when(badge_interactive, |b| {
+                                    b.cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(badge_hover_bg)
+                                                .text_color(badge_hover_fg)
+                                                .border_color(badge_hover_fg.opacity(0.45))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui::ClickEvent, _window, cx| {
+                                                let anchor =
+                                                    point(ev.position().x, ev.position().y + px(8.0));
+                                                this.open_heading_level_picker(line_idx, anchor, cx);
+                                            },
+                                        ))
+                                })
                                 .child(format!("H{level}")),
                         )
                     })
@@ -8201,13 +8325,18 @@ fn fitted_image_box(
 ///
 /// 宽度用显式像素而不靠 `max-width`：GPUI/Taffy 在“宽度受限 + 内容很高”时测量阶段
 /// 与排布阶段会给出不一致的高度，展开后表现为块下方多出一大片空白。
-fn wrap_scroll_block(max_w: f32, content: gpui::AnyElement) -> gpui::AnyElement {
+fn wrap_scroll_block(
+    max_w: f32,
+    row_group: Option<SharedString>,
+    content: gpui::AnyElement,
+) -> gpui::AnyElement {
     div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .justify_center()
+        .when_some(row_group, |d, grp| d.group(grp))
         .child(
             div()
                 .w(px(max_w.max(160.0)))
@@ -8419,7 +8548,7 @@ impl Render for MarkdownEditor {
                             base_sz,
                             cx,
                         );
-                        scroll_children.push(wrap_scroll_block(estimate_w, card));
+                        scroll_children.push(wrap_scroll_block(estimate_w, None, card));
                         c_ix
                     });
                     self.last_block_to_child.borrow_mut().set(ix, child_ix);
@@ -8429,8 +8558,20 @@ impl Render for MarkdownEditor {
             self.last_block_to_child
                 .borrow_mut()
                 .set(ix, scroll_children.len());
+            let heading_row_group = (self.doc.view_mode == ViewMode::LivePreview)
+                .then(|| {
+                    if matches!(block.kind, BlockKind::Heading { .. }) {
+                        Some(SharedString::from(format!(
+                            "heading-row-{}",
+                            block.line_range.start
+                        )))
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
             let block_el = self.render_block(ix, block, active_block, &mut pending, window, cx);
-            scroll_children.push(wrap_scroll_block(estimate_w, block_el));
+            scroll_children.push(wrap_scroll_block(estimate_w, heading_row_group, block_el));
         }
         spawn_image_probes(pending.probes, cx);
         if !pending.remote_images.is_empty() {

@@ -178,11 +178,8 @@ pub enum ShortcutHint {
     Heading1,
     Heading2,
     Heading3,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading4,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading5,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Heading6,
     HeadingRange,
     Paragraph,

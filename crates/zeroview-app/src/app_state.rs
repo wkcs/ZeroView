@@ -1,6 +1,7 @@
 use crate::actions::*;
 use crate::editor_view::{
-    CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, MarkdownEditor,
+    CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, HeadingLevelPickerRequest,
+    MarkdownEditor,
 };
 use crate::io_pool::{
     CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
@@ -103,6 +104,7 @@ pub enum ActivePopover {
     },
     EditorContext(EditorContextMenuRequest),
     CodeLangPicker(CodeLangPickerRequest),
+    HeadingLevelPicker(HeadingLevelPickerRequest),
     Themes,
     WordCount,
 }
@@ -210,6 +212,7 @@ pub(crate) enum PendingFocusTarget {
     Find,
     Replace,
     CodeLangPicker,
+    HeadingLevelPicker,
 }
 
 const BUILTIN_README_MD: &str = include_str!("../../../README.md");
@@ -294,6 +297,10 @@ pub struct ZeroViewApp {
     pub code_lang_selected: usize,
     /// 代码块语言下拉选择器虚拟列表滚动句柄。
     pub code_lang_scroll: UniformListScrollHandle,
+    /// 标题级别选择器的焦点句柄，用于承接 `1–6`/`0`/`↑`/`↓`/`Enter`/`Space` 键盘快选。
+    pub(crate) heading_picker_focus: FocusHandle,
+    /// 标题级别选择器当前键盘高亮项索引。
+    pub(crate) heading_picker_selected: usize,
     /// 系统已安装字族，按字典序排序去重，供字体选择器过滤（启动后后台异步填充，零首帧阻塞）。
     pub font_families: Vec<String>,
     /// 已缓存的内置+自定义主题列表（启动先用内置主题零 I/O 渲染，后台异步加载自定义主题目录）。
@@ -675,6 +682,8 @@ impl ZeroViewApp {
             code_lang_input,
             code_lang_selected: 0,
             code_lang_scroll: UniformListScrollHandle::new(),
+            heading_picker_focus: cx.focus_handle(),
+            heading_picker_selected: 0,
             font_families,
             available_themes,
             active_popover: None,
@@ -1268,7 +1277,7 @@ impl ZeroViewApp {
                 });
                 match outcome {
                     ReloadOutcome::Reloaded => {
-                        this.dismiss_code_lang_picker_if_matches(Some(doc_id));
+                        this.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
                         if this.show_find_bar
                             && this
                                 .active_editor()
@@ -1338,8 +1347,8 @@ impl ZeroViewApp {
     }
 
     /// 关闭最后一个文档后的收尾：回到空状态页，不再补一个空白文档。
-    fn enter_empty_state(&mut self) {
-        self.dismiss_active_popover();
+    fn enter_empty_state(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_active_popover(cx);
         self.active_tab = 0;
         self.show_find_bar = false;
         self.show_replace_row = false;
@@ -1382,7 +1391,7 @@ impl ZeroViewApp {
         let editor = cx.new(|cx| MarkdownEditor::new(doc, theme, config, cx));
         let sub = cx.subscribe(&editor, |this, ed, event, cx| match event {
             EditorEvent::DocumentChanged => {
-                this.dismiss_code_lang_picker_if_matches(Some(ed.read(cx).doc.id));
+                this.dismiss_doc_bound_picker_if_matches(Some(ed.read(cx).doc.id), cx);
                 if this.show_find_bar {
                     this.refresh_find_matches_only(cx);
                 }
@@ -1418,7 +1427,7 @@ impl ZeroViewApp {
             }
             EditorEvent::OpenContextMenu(req) => {
                 if this.active_editor().as_ref() == Some(&ed) {
-                    this.active_popover = Some(ActivePopover::EditorContext(req.clone()));
+                    this.set_active_popover(Some(ActivePopover::EditorContext(req.clone())), cx);
                     cx.notify();
                 }
             }
@@ -1428,14 +1437,28 @@ impl ZeroViewApp {
                         .update(cx, |inp, cx| inp.set_text("", cx));
                     this.code_lang_selected = 0;
                     this.code_lang_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    this.active_popover = Some(ActivePopover::CodeLangPicker(req.clone()));
+                    this.set_active_popover(Some(ActivePopover::CodeLangPicker(req.clone())), cx);
                     this.pending_focus_editor = false;
                     this.pending_focus_input = Some(PendingFocusTarget::CodeLangPicker);
                     cx.notify();
                 }
             }
+            EditorEvent::OpenHeadingLevelPicker(req) => {
+                if this.active_editor().as_ref() == Some(&ed) {
+                    let item_count = crate::panels::HEADING_PICKER_ITEMS.len();
+                    this.heading_picker_selected = (req.current_level.saturating_sub(1) as usize)
+                        .min(item_count.saturating_sub(1));
+                    this.set_active_popover(
+                        Some(ActivePopover::HeadingLevelPicker(req.clone())),
+                        cx,
+                    );
+                    this.pending_focus_editor = false;
+                    this.pending_focus_input = Some(PendingFocusTarget::HeadingLevelPicker);
+                    cx.notify();
+                }
+            }
         });
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
         self.tabs.push(editor);
@@ -1460,7 +1483,7 @@ impl ZeroViewApp {
         jump_range: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.active_tab = existing;
         if focus_after {
             self.pending_focus_editor = true;
@@ -1485,7 +1508,7 @@ impl ZeroViewApp {
 
     pub fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
-            self.dismiss_active_popover();
+            self.dismiss_active_popover(cx);
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
             self.sync_watcher_targets(cx);
@@ -1508,7 +1531,7 @@ impl ZeroViewApp {
         }
         if self.tabs[ix].read(cx).doc.dirty {
             let title = self.tabs[ix].read(cx).doc.title();
-            self.active_popover = None;
+            self.dismiss_active_popover(cx);
             self.pending_close = Some(CloseConfirm {
                 scope: CloseScope::Tab(ix),
                 titles: vec![title],
@@ -1556,7 +1579,7 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         let (doc_id, closed_readme) = {
             let r = self.tabs[ix].read(cx);
             (r.doc.id, r.doc.virtual_title.as_deref() == Some("README.md"))
@@ -1584,7 +1607,7 @@ impl ZeroViewApp {
             cancel.cancel();
         }
         if self.tabs.is_empty() {
-            self.enter_empty_state();
+            self.enter_empty_state(cx);
         } else if ix < self.active_tab {
             self.active_tab -= 1;
         } else if self.active_tab >= self.tabs.len() {
@@ -1633,7 +1656,7 @@ impl ZeroViewApp {
             self.close_tabs_now(&targets, window, cx);
             return;
         }
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.pending_close = Some(CloseConfirm {
             scope: CloseScope::Tabs(targets),
             titles: dirty_titles,
@@ -1755,7 +1778,7 @@ impl ZeroViewApp {
             return;
         }
         if !self.dirty_tab_indices(cx).is_empty() {
-            self.active_popover = None;
+            self.dismiss_active_popover(cx);
             self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
             cx.notify();
             return;
@@ -1772,7 +1795,7 @@ impl ZeroViewApp {
         if self.dirty_tab_indices(cx).is_empty() {
             return true;
         }
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.pending_close = Some(self.build_close_confirm(CloseScope::Window, cx));
         cx.notify();
         false
@@ -2515,30 +2538,88 @@ impl ZeroViewApp {
         cx.notify();
     }
 
-    /// 关闭当前活动顶层浮层，并同步清理挂起的代码语言选择器聚焦标记。
-    pub(crate) fn dismiss_active_popover(&mut self) {
-        self.active_popover = None;
-        if self.pending_focus_input == Some(PendingFocusTarget::CodeLangPicker) {
+    /// 统一设置/替换当前顶层浮层，自动同步标题 `Hx` 激活态并清理失效的挂起焦点目标。
+    pub(crate) fn set_active_popover(
+        &mut self,
+        next: Option<ActivePopover>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_heading = match &self.active_popover {
+            Some(ActivePopover::HeadingLevelPicker(req)) => Some((req.doc_id, req.line_idx)),
+            _ => None,
+        };
+        let next_heading = match &next {
+            Some(ActivePopover::HeadingLevelPicker(req)) => Some((req.doc_id, req.line_idx)),
+            _ => None,
+        };
+
+        self.active_popover = next;
+
+        if !matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_)))
+            && self.pending_focus_input == Some(PendingFocusTarget::CodeLangPicker)
+        {
             self.pending_focus_input = None;
+        }
+        if !matches!(
+            self.active_popover,
+            Some(ActivePopover::HeadingLevelPicker(_))
+        ) && self.pending_focus_input == Some(PendingFocusTarget::HeadingLevelPicker)
+        {
+            self.pending_focus_input = None;
+        }
+
+        if prev_heading != next_heading {
+            if let Some((old_doc_id, _)) = prev_heading {
+                for tab in &self.tabs {
+                    if tab.read(cx).doc.id == old_doc_id
+                        && tab.read(cx).heading_picker_line.is_some()
+                    {
+                        tab.update(cx, |ed, cx| {
+                            ed.heading_picker_line = None;
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            if let Some((new_doc_id, line_idx)) = next_heading {
+                for tab in &self.tabs {
+                    if tab.read(cx).doc.id == new_doc_id
+                        && tab.read(cx).heading_picker_line != Some(line_idx)
+                    {
+                        tab.update(cx, |ed, cx| {
+                            ed.heading_picker_line = Some(line_idx);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
         }
     }
 
-    /// 仅当当前活动浮层为代码语言选择器（且匹配可选 `doc_id`）时关闭之。
-    fn dismiss_code_lang_picker_if_matches(&mut self, doc_id: Option<u64>) {
+    /// 关闭当前活动顶层浮层，并同步清理挂起焦点与标题 `Hx` 高亮态。
+    pub(crate) fn dismiss_active_popover(&mut self, cx: &mut Context<Self>) {
+        self.set_active_popover(None, cx);
+    }
+
+    /// 仅当当前活动浮层为文档绑定型选择器（代码语言 / 标题级别）且匹配可选 `doc_id` 时关闭之。
+    fn dismiss_doc_bound_picker_if_matches(&mut self, doc_id: Option<u64>, cx: &mut Context<Self>) {
         let should_dismiss = match &self.active_popover {
             Some(ActivePopover::CodeLangPicker(req)) => {
+                doc_id.is_none_or(|id| req.doc_id == id)
+            }
+            Some(ActivePopover::HeadingLevelPicker(req)) => {
                 doc_id.is_none_or(|id| req.doc_id == id)
             }
             _ => false,
         };
         if should_dismiss {
-            self.dismiss_active_popover();
+            self.dismiss_active_popover(cx);
         }
     }
 
     /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.show_preferences = true;
         let folder = self.config.image_save_folder.clone();
         self.image_folder_input
@@ -2557,7 +2638,7 @@ impl ZeroViewApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         if let Some(ed) = self.active_editor() {
             let can_apply = {
                 let doc = &ed.read(cx).doc;
@@ -2586,9 +2667,45 @@ impl ZeroViewApp {
         cx.notify();
     }
 
+    /// 应用标题级别选择器的选定级别，关闭浮层并将焦点交还活动编辑器。
+    pub fn apply_heading_level_picker_choice(
+        &mut self,
+        req: &HeadingLevelPickerRequest,
+        level: u8,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_active_popover(cx);
+        if let Some(ed) = self.active_editor() {
+            let can_apply = {
+                let doc = &ed.read(cx).doc;
+                should_apply_heading_level_picker_choice(
+                    req.doc_id,
+                    req.edit_revision,
+                    doc.id,
+                    doc.edit_revision,
+                    doc.is_loading_full,
+                )
+            };
+            if can_apply {
+                let line_idx = req.line_idx;
+                ed.update(cx, |editor, cx| {
+                    editor.set_heading_at_line(line_idx, level, cx);
+                });
+            }
+        }
+        if let Some(w) = window {
+            self.pending_focus_editor = false;
+            self.focus_active_editor(w, cx);
+        } else {
+            self.pending_focus_editor = true;
+        }
+        cx.notify();
+    }
+
     pub fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
         if self.active_popover.as_ref() == Some(&target) {
-            self.active_popover = None;
+            self.dismiss_active_popover(cx);
         } else {
             #[cfg(not(target_os = "macos"))]
             let needs_theme_refresh = matches!(
@@ -2597,7 +2714,7 @@ impl ZeroViewApp {
             );
             #[cfg(target_os = "macos")]
             let needs_theme_refresh = matches!(target, ActivePopover::Themes);
-            self.active_popover = Some(target);
+            self.set_active_popover(Some(target), cx);
             if needs_theme_refresh {
                 self.refresh_themes_async(cx);
             }
@@ -2613,12 +2730,15 @@ impl ZeroViewApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = Some(ActivePopover::TreeContext {
-            target,
-            is_dir,
-            is_root,
-            position,
-        });
+        self.set_active_popover(
+            Some(ActivePopover::TreeContext {
+                target,
+                is_dir,
+                is_root,
+                position,
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -2629,11 +2749,14 @@ impl ZeroViewApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = Some(ActivePopover::TabContext {
-            tab_index,
-            path,
-            position,
-        });
+        self.set_active_popover(
+            Some(ActivePopover::TabContext {
+                tab_index,
+                path,
+                position,
+            }),
+            cx,
+        );
         cx.notify();
     }
 
@@ -2661,7 +2784,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         if let Some(ed) = self.active_editor() {
             let fh = ed.read(cx).focus_handle.clone();
             window.focus(&fh);
@@ -2752,7 +2875,7 @@ impl ZeroViewApp {
         target_dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         cx.spawn(async move |this, cx| {
             let from_bg = from.clone();
             let target_bg = target_dir.clone();
@@ -2820,7 +2943,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.ensure_files_sidebar_visible(cx);
         let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
         if expanded_new {
@@ -2852,7 +2975,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.ensure_files_sidebar_visible(cx);
         let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
         if expanded_new {
@@ -2881,7 +3004,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         if self.workspace_tree.root.as_ref() == Some(&target) {
             self.notify_toast("不支持重命名当前工作区根目录", cx);
             return;
@@ -3070,7 +3193,7 @@ impl ZeroViewApp {
     }
 
     pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         if self.workspace_tree.root.as_ref() == Some(&target) {
             self.notify_toast("不支持删除工作区根目录", cx);
             return;
@@ -3199,7 +3322,7 @@ impl ZeroViewApp {
             }
         }
         if self.tabs.is_empty() {
-            self.enter_empty_state();
+            self.enter_empty_state(cx);
         } else {
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
@@ -3716,7 +3839,7 @@ impl ZeroViewApp {
                 None
             }
         };
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.show_find_bar = true;
         self.show_replace_row = with_replace;
         self.pending_focus_editor = false;
@@ -4188,7 +4311,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_code_lang_picker_if_matches(None);
+        self.dismiss_doc_bound_picker_if_matches(None, cx);
         if let Some(ed) = self.active_editor() {
             let label = ed.update(cx, |e, cx| {
                 e.toggle_view_mode(window, cx);
@@ -4322,6 +4445,9 @@ impl ZeroViewApp {
         self.request_delete_entry(path, false, cx);
     }
     fn on_toggle_about(&mut self, _: &ToggleAbout, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_about {
+            self.dismiss_active_popover(cx);
+        }
         self.show_about = !self.show_about;
         cx.notify();
     }
@@ -4358,7 +4484,7 @@ impl ZeroViewApp {
             return;
         }
         if dirty {
-            self.active_popover = None;
+            self.dismiss_active_popover(cx);
             self.pending_reload = Some(ReloadConfirm {
                 doc_id,
                 title,
@@ -4373,7 +4499,7 @@ impl ZeroViewApp {
     /// 异步从磁盘强制全量重载指定标签页，覆盖内存内容并清理冲突标记。
     pub fn force_reload_tab(&mut self, doc_id: u64, cx: &mut Context<Self>) {
         self.pending_reload = None;
-        self.dismiss_code_lang_picker_if_matches(Some(doc_id));
+        self.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
         let Some(ed) = self
             .tabs
             .iter()
@@ -4421,7 +4547,7 @@ impl ZeroViewApp {
                                 ed.reset_layout_after_reload();
                                 cx.notify();
                             });
-                            this.dismiss_code_lang_picker_if_matches(Some(doc_id));
+                            this.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
                             if this.show_find_bar
                                 && this
                                     .active_editor()
@@ -4454,7 +4580,7 @@ impl ZeroViewApp {
         self.request_quit(cx);
     }
     fn on_select_theme(&mut self, action: &SelectTheme, _: &mut Window, cx: &mut Context<Self>) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.apply_theme_by_id(&action.theme_id, cx);
     }
     fn on_open_recent_file(
@@ -4463,7 +4589,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.open_path(action.path.clone(), window, cx);
     }
     fn on_clear_recent_files(
@@ -4483,7 +4609,7 @@ impl ZeroViewApp {
         cx.notify();
     }
     fn on_open_readme(&mut self, _: &OpenReadme, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.open_builtin_readme(window, cx);
     }
     fn on_minimize_window(
@@ -4657,7 +4783,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_popover = None;
+        self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Search;
@@ -4711,7 +4837,7 @@ impl ZeroViewApp {
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.show_quick_open = true;
         self.quick_open_selected = 0;
         self.pending_focus_editor = false;
@@ -4820,7 +4946,7 @@ impl ZeroViewApp {
         cx.notify();
     }
     pub fn on_show_search(&mut self, _: &ShowSearchTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_active_popover();
+        self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Search;
@@ -4884,7 +5010,7 @@ impl ZeroViewApp {
             self.close_quick_open();
             self.focus_active_editor(window, cx);
         } else if self.active_popover.is_some() {
-            self.dismiss_active_popover();
+            self.dismiss_active_popover(cx);
             self.focus_active_editor(window, cx);
         } else if self.sidebar_inline_edit.is_some() {
             self.cancel_sidebar_inline_edit(Some(window), cx);
@@ -4942,6 +5068,14 @@ impl Render for ZeroViewApp {
                 PendingFocusTarget::CodeLangPicker => {
                     if matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_))) {
                         window.focus(&self.code_lang_input.read(cx).focus_handle);
+                    }
+                }
+                PendingFocusTarget::HeadingLevelPicker => {
+                    if matches!(
+                        self.active_popover,
+                        Some(ActivePopover::HeadingLevelPicker(_))
+                    ) {
+                        window.focus(&self.heading_picker_focus);
                     }
                 }
             }
@@ -5348,7 +5482,7 @@ fn find_match_index_for_selection(
 }
 
 /// 列表键盘上下循环移动辅助：返回 `Some((下一索引, 是否发生边界回绕))`。
-fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(usize, bool)> {
+pub(crate) fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(usize, bool)> {
     if len == 0 {
         return None;
     }
@@ -5389,14 +5523,27 @@ fn should_apply_code_lang_picker_choice(
         && active_edit_revision == req_edit_revision
 }
 
+/// 标题级别选择器落盘前的一致性守卫：仅当活动文档身份、修订号匹配且非只读加载态时放行。
+pub(crate) fn should_apply_heading_level_picker_choice(
+    req_doc_id: u64,
+    req_edit_revision: u64,
+    active_doc_id: u64,
+    active_edit_revision: u64,
+    active_is_loading_full: bool,
+) -> bool {
+    !active_is_loading_full
+        && req_doc_id == active_doc_id
+        && req_edit_revision == active_edit_revision
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DeleteConfirmMode, SidebarInlineEdit, adaptive_doc_sync_interval,
         adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
         find_match_index_for_selection, is_valid_find_seed, normalize_image_save_folder,
-        should_apply_code_lang_picker_choice, should_skip_auto_save, stale_inline_edit_notice,
-        step_cyclic_selection,
+        should_apply_code_lang_picker_choice, should_apply_heading_level_picker_choice,
+        should_skip_auto_save, stale_inline_edit_notice, step_cyclic_selection,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -5625,5 +5772,24 @@ mod tests {
         assert!(!should_apply_code_lang_picker_choice(7, 42, 7, 43, false));
         // 大文件只读加载态 -> 拒绝写入
         assert!(!should_apply_code_lang_picker_choice(7, 42, 7, 42, true));
+    }
+
+    #[test]
+    fn heading_level_picker_apply_guard_rejects_stale_doc_revision_or_loading() {
+        assert!(should_apply_heading_level_picker_choice(
+            42, 7, 42, 7, false
+        ));
+        // 切换标签页（doc_id 变化）必须拒绝
+        assert!(!should_apply_heading_level_picker_choice(
+            42, 7, 43, 7, false
+        ));
+        // 文档已被后台编辑或重载（edit_revision 变化）必须拒绝
+        assert!(!should_apply_heading_level_picker_choice(
+            42, 7, 42, 8, false
+        ));
+        // 大文件首屏只读加载态必须拒绝
+        assert!(!should_apply_heading_level_picker_choice(
+            42, 7, 42, 7, true
+        ));
     }
 }
