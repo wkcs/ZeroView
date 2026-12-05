@@ -4405,23 +4405,35 @@ impl MarkdownEditor {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.commit_active_composition(true, cx);
-                        // 点击预览图时退出表格/Mermaid/源码块等临时活跃态，避免拦截后续键盘导航。
-                        this.active_table_cell = None;
-                        this.table_drag = None;
-                        this.mermaid_active = None;
-                        this.active_source_block = None;
-                        this.active_table_source = None;
-                        window.focus(&this.focus_handle);
-                        let safe_offset = clamp_offset_out_of_hidden_prefix(&this.doc, jump_offset);
-                        this.finish_cursor_move(safe_offset, false, true, cx);
+                        this.focus_image_source_at(jump_offset, window, cx);
                     }))
                     .child(inner),
             );
         }
 
         strip.into_any_element()
+    }
+
+    /// 点击行内图片预览带或独立图片块后，统一提交活跃 IME 组合态、清理表格/Mermaid/源码块等
+    /// 临时交互态，并将焦点与光标安全落回目标图片源码位置。
+    fn focus_image_source_at(
+        &mut self,
+        jump_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.commit_active_composition(true, cx);
+        // 退出表格/Mermaid/源码块等临时活跃态，避免残留状态拦截主编辑器按键或滚轮。
+        self.active_table_cell = None;
+        self.table_drag = None;
+        self.mermaid_active = None;
+        self.mermaid_pan = None;
+        self.active_source_block = None;
+        self.active_table_source = None;
+        window.focus(&self.focus_handle);
+        let safe_offset = clamp_offset_out_of_hidden_prefix(&self.doc, jump_offset);
+        self.finish_cursor_move(safe_offset, false, true, cx);
     }
 
     fn render_block(
@@ -6082,9 +6094,7 @@ impl MarkdownEditor {
                                             cx.stop_propagation()
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            this.doc.set_cursor(jump_offset, false);
-                                            cx.notify();
+                                            this.focus_image_source_at(jump_offset, window, cx);
                                         }))
                                         .child(img_el)
                                         .when(!caption.is_empty(), |d| {
@@ -6124,9 +6134,7 @@ impl MarkdownEditor {
                                             cx.stop_propagation()
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            this.doc.set_cursor(jump_offset, false);
-                                            cx.notify();
+                                            this.focus_image_source_at(jump_offset, window, cx);
                                         }))
                                         .child(caption)
                                         .into_any_element()
@@ -6204,9 +6212,7 @@ impl MarkdownEditor {
                                             cx.stop_propagation()
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            this.doc.set_cursor(jump_offset, false);
-                                            cx.notify();
+                                            this.focus_image_source_at(jump_offset, window, cx);
                                         }))
                                         .child(img_el)
                                         .when(!caption.is_empty(), |d| {
@@ -6236,9 +6242,7 @@ impl MarkdownEditor {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                this.doc.set_cursor(jump_offset, false);
-                                                cx.notify();
+                                                this.focus_image_source_at(jump_offset, window, cx);
                                             }))
                                             .child(render_shields_badge_pill(
                                                 &badge,
@@ -6279,9 +6283,11 @@ impl MarkdownEditor {
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            window.focus(&this.focus_handle);
-                                                            this.doc.set_cursor(jump_offset, false);
-                                                            cx.notify();
+                                                            this.focus_image_source_at(
+                                                                jump_offset,
+                                                                window,
+                                                                cx,
+                                                            );
                                                         },
                                                     ))
                                                     .child(label),
@@ -6306,9 +6312,7 @@ impl MarkdownEditor {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                this.doc.set_cursor(jump_offset, false);
-                                                cx.notify();
+                                                this.focus_image_source_at(jump_offset, window, cx);
                                             }))
                                             .child(render_shields_badge_pill(
                                                 &badge,
@@ -6358,10 +6362,11 @@ impl MarkdownEditor {
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            window.focus(&this.focus_handle);
-                                                            this.doc.set_cursor(jump_offset, false);
-                                                            cx.notify();
+                                                            this.focus_image_source_at(
+                                                                jump_offset,
+                                                                window,
+                                                                cx,
+                                                            );
                                                         },
                                                     ))
                                                     .child(headline)
@@ -6434,15 +6439,11 @@ impl MarkdownEditor {
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    window.focus(
-                                                                        &this.focus_handle,
-                                                                    );
-                                                                    this.doc.set_cursor(
+                                                                    this.focus_image_source_at(
                                                                         jump_offset,
-                                                                        false,
+                                                                        window,
+                                                                        cx,
                                                                     );
-                                                                    cx.notify();
                                                                 },
                                                             ))
                                                             .child("编辑源码"),

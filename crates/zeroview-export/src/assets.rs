@@ -250,7 +250,7 @@ pub fn resolve_image_path(doc_path: Option<&Path>, raw_url: &str) -> Option<Path
 ///
 /// - 若 `doc_path` 存在有效父目录，优先计算 POSIX `/` 相对路径（同目录子树或近邻共享祖先目录）；
 /// - 路径包含空白字符、`(`、`)`、`<` 或 `>` 时自动使用 `<...>` 包裹（内部 `<`/`>` 做反斜杠转义）；
-/// - `alt` 中未转义的 `]` 自动转义为 `\]`，确保与 Markdown 解析器无损往返。
+/// - `alt` 中 `[`/`]` 按前置反斜杠奇偶对称转义、尾随奇数 `\` 自动转义防吞掉闭合 `]`、换行转为空格，确保与 Markdown 解析器无损往返。
 pub fn format_image_ref(source_path: &Path, doc_path: Option<&Path>, alt: &str) -> String {
     let chosen = doc_path
         .and_then(|p| p.parent())

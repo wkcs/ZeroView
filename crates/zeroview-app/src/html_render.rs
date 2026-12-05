@@ -11,7 +11,7 @@ use crate::mermaid::{
 use crate::syntax::{HighlightJob, SyntaxEngine, spawn_highlight_jobs};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    AnyElement, App, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
+    AnyElement, App, Context, Font, FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement,
     InteractiveText, IntoElement, MouseButton, SharedString, StrikethroughStyle, StyledText,
     TextAlign, TextRun, TextSystem, UnderlineStyle, div, prelude::*, px,
 };
@@ -120,43 +120,22 @@ pub(crate) fn split_table_cell_br_lines(raw: &str) -> Vec<&str> {
     lines
 }
 
-/// 渲染单行 Markdown/HTML 行内片段，供 `render_inline_markup_text` 单行直通与多行 `<br>` 子行复用。
-#[allow(clippy::too_many_arguments)]
-fn render_single_inline_markup_line(
-    id_base: (&'static str, usize),
-    raw: &str,
-    font: Font,
-    italic_font: Font,
-    mono_font: Font,
-    font_size: f32,
-    line_height_mult: f32,
+/// 将单行 `ProjectedLine` 转换为 GPUI `TextRun` 列表及可点击链接范围：
+/// - Unicode 缺字降级上下标附加 OpenType `sups`/`subs` 特性，并在无更高优先级文字色时采用柔和主题色；
+/// - 行内图片芯片复用链接色与浅底色（低于高亮与行内代码背景优先级）。
+fn build_inline_markup_runs(
+    projected: &ProjectedLine,
+    font: &Font,
+    italic_font: &Font,
+    mono_font: &Font,
     text_color: Hsla,
     theme: &Theme,
-    align: HtmlAlign,
-    on_link: Option<LinkClickHandler>,
-) -> AnyElement {
-    let projected = ProjectedLine::project_with_mode(
-        raw,
-        0,
-        0,
-        true,
-        &Selection::collapsed(0),
-        false,
-        0,
-        false,
-    );
-    if projected.display_text.is_empty() {
-        return div()
-            .w_full()
-            .min_w_0()
-            .min_h(px(font_size * line_height_mult))
-            .into_any_element();
-    }
-
+) -> (Vec<TextRun>, Vec<Range<usize>>, Vec<String>) {
     let mut runs = Vec::with_capacity(projected.runs.len().max(1));
     let mut clickable_ranges = Vec::new();
     let mut urls = Vec::new();
     let link_col = theme.colors.link.gpui();
+    let subsup_col = theme.colors.quote_text.gpui();
     let inline_bg = theme.colors.code_inline_bg.gpui();
     let hl_bg = theme.colors.highlight_bg.gpui();
 
@@ -183,15 +162,34 @@ fn render_single_inline_markup_line(
         if st.bold {
             f.weight = FontWeight::BOLD;
         }
-        let color = if st.link_url.is_some() {
+        // Unicode 缺字降级态（如中文 `<sup>注</sup>`、`<sub>说明</sub>`、含 `q`）：
+        // 附加 OpenType `sups`/`subs` 特性（保留既有其他 features）并辅以柔和主题色区分。
+        let is_degraded_subsup =
+            (st.subscript || st.superscript) && !st.is_replaced && !st.is_marker;
+        if is_degraded_subsup {
+            let tag = if st.superscript { "sups" } else { "subs" };
+            let mut feats = (*f.features.0).clone();
+            if let Some((_, val)) = feats.iter_mut().find(|(t, _)| t == tag) {
+                *val = 1;
+            } else {
+                feats.push((tag.to_string(), 1));
+            }
+            f.features = FontFeatures(Arc::new(feats));
+        }
+        let color = if st.link_url.is_some() || st.inline_image {
             link_col
+        } else if is_degraded_subsup && !st.code {
+            subsup_col
         } else {
             text_color
         };
+        // 背景优先级：行内高亮 > 行内代码 > 行内图片芯片
         let bg = if st.highlight {
             Some(hl_bg)
         } else if st.code {
             Some(inline_bg)
+        } else if st.inline_image && !st.is_marker {
+            Some(inline_bg.opacity(0.75))
         } else {
             None
         };
@@ -231,6 +229,51 @@ fn render_single_inline_markup_line(
             strikethrough,
         });
     }
+
+    (runs, clickable_ranges, urls)
+}
+
+/// 渲染单行 Markdown/HTML 行内片段，供 `render_inline_markup_text` 单行直通与多行 `<br>` 子行复用。
+#[allow(clippy::too_many_arguments)]
+fn render_single_inline_markup_line(
+    id_base: (&'static str, usize),
+    raw: &str,
+    font: Font,
+    italic_font: Font,
+    mono_font: Font,
+    font_size: f32,
+    line_height_mult: f32,
+    text_color: Hsla,
+    theme: &Theme,
+    align: HtmlAlign,
+    on_link: Option<LinkClickHandler>,
+) -> AnyElement {
+    let projected = ProjectedLine::project_with_mode(
+        raw,
+        0,
+        0,
+        true,
+        &Selection::collapsed(0),
+        false,
+        0,
+        false,
+    );
+    if projected.display_text.is_empty() {
+        return div()
+            .w_full()
+            .min_w_0()
+            .min_h(px(font_size * line_height_mult))
+            .into_any_element();
+    }
+
+    let (mut runs, clickable_ranges, urls) = build_inline_markup_runs(
+        &projected,
+        &font,
+        &italic_font,
+        &mono_font,
+        text_color,
+        theme,
+    );
 
     let text: SharedString = projected.display_text.into();
     if runs.is_empty() {
@@ -3982,5 +4025,135 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["Hello ", "2", "O"]);
+    }
+
+    #[test]
+    fn inline_markup_runs_sync_degraded_subsup_and_inline_image_chip() {
+        use super::build_inline_markup_runs;
+        use crate::theme_ext::RgbaExt;
+        use gpui::font;
+        use zeroview_core::{ProjectedLine, Selection};
+
+        let theme = zeroview_theme::builtin_themes()
+            .into_iter()
+            .next()
+            .expect("至少应存在一个内置主题");
+        let base_font = font("sans-serif");
+        let italic_font = font("sans-serif");
+        let mono_font = font("monospace");
+        let text_color = theme.colors.text_primary.gpui();
+        let link_col = theme.colors.link.gpui();
+        let subsup_col = theme.colors.quote_text.gpui();
+        let inline_bg = theme.colors.code_inline_bg.gpui();
+        let hl_bg = theme.colors.highlight_bg.gpui();
+
+        let project = |raw: &str| {
+            ProjectedLine::project_with_mode(
+                raw,
+                0,
+                0,
+                true,
+                &Selection::collapsed(0),
+                false,
+                0,
+                false,
+            )
+        };
+
+        // 1. 降级上下标附加 sups/subs OpenType 特性并使用柔和主题色，可替换数字上下标不受影响
+        let p_subsup = project("x<sup>2</sup> 词<sup>注</sup> 词<sub>说明</sub>");
+        let (runs_subsup, _, _) = build_inline_markup_runs(
+            &p_subsup,
+            &base_font,
+            &italic_font,
+            &mono_font,
+            text_color,
+            &theme,
+        );
+        let sup_degraded = runs_subsup
+            .iter()
+            .find(|r| {
+                r.font
+                    .features
+                    .0
+                    .iter()
+                    .any(|(t, v)| t == "sups" && *v == 1)
+            })
+            .expect("中文降级上标应附加 OpenType sups 特性");
+        assert_eq!(sup_degraded.color, subsup_col);
+
+        let sub_degraded = runs_subsup
+            .iter()
+            .find(|r| {
+                r.font
+                    .features
+                    .0
+                    .iter()
+                    .any(|(t, v)| t == "subs" && *v == 1)
+            })
+            .expect("中文降级下标应附加 OpenType subs 特性");
+        assert_eq!(sub_degraded.color, subsup_col);
+
+        let replaced_count = runs_subsup
+            .iter()
+            .filter(|r| {
+                r.font
+                    .features
+                    .0
+                    .iter()
+                    .any(|(t, _)| t == "sups" || t == "subs")
+            })
+            .count();
+        assert_eq!(
+            replaced_count, 2,
+            "已 Unicode 替换的 `2` 不应再附加 sups/subs"
+        );
+
+        // 2. 链接内降级上标：保留链接色优先，同时仍附加 sups 特性
+        let p_link_sup = project("[<sup>注</sup>](https://example.com)");
+        let (runs_link_sup, clickable, urls) = build_inline_markup_runs(
+            &p_link_sup,
+            &base_font,
+            &italic_font,
+            &mono_font,
+            text_color,
+            &theme,
+        );
+        assert_eq!(clickable.len(), 1);
+        assert_eq!(urls, vec!["https://example.com".to_string()]);
+        let link_sup_run = runs_link_sup
+            .iter()
+            .find(|r| {
+                r.font
+                    .features
+                    .0
+                    .iter()
+                    .any(|(t, v)| t == "sups" && *v == 1)
+            })
+            .expect("链接内降级上标应保留 sups 特性");
+        assert_eq!(link_sup_run.color, link_col);
+
+        // 3. 行内图片芯片：附加浅底色与链接色；外层高亮仍优先于图片芯片底色
+        let p_img = project("前缀 ![徽章](badge.png) ==![高亮图](hl.png)==");
+        let (runs_img, _, _) = build_inline_markup_runs(
+            &p_img,
+            &base_font,
+            &italic_font,
+            &mono_font,
+            text_color,
+            &theme,
+        );
+        assert!(
+            runs_img.iter().any(|r| {
+                r.color == link_col && r.background_color == Some(inline_bg.opacity(0.75))
+            }),
+            "行内图片芯片应带链接色和 0.75 不透明度的浅底色"
+        );
+        assert!(
+            runs_img
+                .iter()
+                .any(|r| r.color == link_col && r.background_color == Some(hl_bg)),
+            "高亮包裹行内图片芯片时高亮底色应优先于图片芯片底色"
+        );
     }
 }
