@@ -1208,9 +1208,19 @@ impl Document {
     }
 
     pub fn replace_range(&mut self, range: Range<usize>, new_text: &str, coalesce: CoalesceKind) {
+        let _ = self.replace_range_inner(range, new_text, coalesce);
+    }
+
+    /// 执行底层范围替换与增量重解析；返回本次 `apply_edit` 是否压入了新的撤销记录。
+    fn replace_range_inner(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        coalesce: CoalesceKind,
+    ) -> bool {
         if self.is_loading_full {
             // 全文仍在后台加载中：禁止改动预览文本，防止编辑丢失或截断原文件。
-            return;
+            return false;
         }
         // 既有编辑入口保护：进入直接编辑前先提交活跃的 IME 预编辑，防止 composition 偏移与缓冲脱节。
         if self.is_composing() {
@@ -1226,9 +1236,11 @@ impl Document {
         let edit_range = self.buffer.clamp_range_to_char_boundary(range.clone());
         let region = self.reparse_region_for(&range);
         let did_change = self.buffer.slice_string(edit_range.clone()) != normalized.as_ref();
+        let undo_before = self.buffer.undo_len();
         let after =
             self.buffer
                 .apply_edit(range, normalized.as_ref(), self.selection.clone(), coalesce);
+        let pushed_undo = self.buffer.undo_len() > undo_before;
         self.selection = after;
         self.selection_reversed = false;
         self.mark_modified();
@@ -1241,6 +1253,7 @@ impl Document {
             }
             _ => self.reparse(),
         }
+        pushed_undo
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -1570,6 +1583,8 @@ impl Document {
     }
 
     /// 替换指定范围并设置精确的目标选区，统一走增量重解析，避免大文档格式化操作退化为全量解析。
+    /// 若本次调用确实产生了文本变更并压入新的撤销记录，同时将钳位后的目标选区回写到该记录的
+    /// `after_selection`，保证 `undo() -> redo()` 后完整恢复选区与远端光标位置。
     pub(crate) fn replace_range_with_selection(
         &mut self,
         range: Range<usize>,
@@ -1579,7 +1594,7 @@ impl Document {
         if self.is_loading_full {
             return;
         }
-        self.replace_range(range, new_text, CoalesceKind::None);
+        let pushed_undo = self.replace_range_inner(range, new_text, CoalesceKind::None);
         let max_bytes = self.buffer.len_bytes();
         let anchor = self
             .buffer
@@ -1589,6 +1604,10 @@ impl Document {
             .clamp_byte_to_char_boundary(next_selection.head.min(max_bytes));
         self.selection = Selection::new(anchor, head);
         self.selection_reversed = self.selection.head < self.selection.anchor;
+        if pushed_undo {
+            self.buffer
+                .set_last_undo_after_selection(self.selection.clone());
+        }
     }
 
     /// Toggles `[ ]` <-> `[x]` at the task list item block index.

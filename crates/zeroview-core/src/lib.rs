@@ -2583,13 +2583,19 @@ mod tests {
         assert!(doc.dirty);
         assert_eq!(doc.outline[0].level, 4);
 
-        // 3. 单步撤销完整还原原文与选区
+        // 3. 单步撤销与重做完整还原原文、选区与大纲
         assert!(doc.undo());
         assert_eq!(doc.buffer.line_text(0), "## Hello **C#** 世界");
         assert_eq!(doc.buffer.slice_string(doc.selection.range()), "世");
         assert_eq!(doc.outline[0].level, 2);
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.line_text(0), "#### Hello **C#** 世界");
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "世");
+        assert_eq!(doc.outline[0].level, 4);
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(0), "## Hello **C#** 世界");
 
-        // 4. 光标位于「普通正文」时修改前后远端标题：原光标相对正文位置完全不动
+        // 4. 光标位于「普通正文」时修改前后远端标题：原光标相对正文位置完全不动（含 undo -> redo）
         let body_pos = doc.buffer.text().find("正文").unwrap();
         doc.selection = Selection::collapsed(body_pos);
         // 修改光标之后的远端标题（第 8 行：### 远端标题 -> # 远端标题）
@@ -2600,8 +2606,36 @@ mod tests {
                 .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
             "正文"
         );
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(8), "### 远端标题");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.line_text(8), "# 远端标题");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
         // 修改光标之前的远端标题（第 0 行：## -> ######）
         assert!(doc.set_heading_at_line(0, 6));
+        assert_eq!(doc.buffer.line_text(0), "###### Hello **C#** 世界");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(0), "## Hello **C#** 世界");
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "正文".len()),
+            "正文"
+        );
+        assert!(doc.redo());
         assert_eq!(doc.buffer.line_text(0), "###### Hello **C#** 世界");
         assert_eq!(
             doc.buffer
@@ -2619,6 +2653,10 @@ mod tests {
         assert!(doc.set_heading_at_line(8, 9));
         assert_eq!(doc.buffer.line_text(8), "###### 远端标题");
         assert_eq!(doc.outline[0].level, 6);
+        // 已是 H6 时再次传入越界级别 9，钳位后同级幂等返回 false
+        let rev_h6 = doc.edit_revision;
+        assert!(!doc.set_heading_at_line(8, 9));
+        assert_eq!(doc.edit_revision, rev_h6);
 
         // 6. 非标题行守卫：普通段落、代码块内 `# comment`、越界行号均返回 false
         assert!(!doc.set_heading_at_line(2, 1));
@@ -2646,7 +2684,7 @@ mod tests {
 
     #[test]
     fn set_heading_at_line_handles_reversed_selection_utf8_empty_and_indented_headings() {
-        // 1. 反向选区（anchor > head）跨越与位于正文内均保持方向和 UTF-8 边界
+        // 1. 正文内反向选区（anchor > head）改级及 undo -> redo 均保持方向和 UTF-8 边界
         let mut doc = Document::new(2, "## 🚀 中文标题\n\n  ### 缩进标题\n\n##\n", None);
         let cn_start = doc.buffer.text().find("中文").unwrap();
         let cn_end = cn_start + "中文".len();
@@ -2658,6 +2696,36 @@ mod tests {
         assert!(doc.selection_reversed);
         assert!(doc.selection.anchor > doc.selection.head);
         assert_eq!(doc.buffer.slice_string(doc.selection.range()), "中文");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(0), "## 🚀 中文标题");
+        assert!(doc.selection_reversed);
+        assert!(doc.selection.anchor > doc.selection.head);
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "中文");
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.line_text(0), "##### 🚀 中文标题");
+        assert!(doc.selection_reversed);
+        assert!(doc.selection.anchor > doc.selection.head);
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "中文");
+
+        // 1b. 跨越 marker_range 与正文的反向选区（anchor 在正文内、head 在 marker_range 内）
+        let cn_end_h5 = doc.buffer.text().find("中文").unwrap() + "中文".len();
+        doc.selection = Selection::new(cn_end_h5, 2);
+        doc.selection_reversed = true;
+        assert!(doc.set_heading_at_line(0, 2));
+        assert_eq!(doc.buffer.line_text(0), "## 🚀 中文标题");
+        assert!(doc.selection_reversed);
+        assert!(doc.selection.anchor > doc.selection.head);
+        assert_eq!(doc.selection.head, "## ".len());
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "🚀 中文");
+        assert!(doc.undo());
+        assert_eq!(doc.selection, Selection::new(cn_end_h5, 2));
+        assert!(doc.selection_reversed);
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.line_text(0), "## 🚀 中文标题");
+        assert!(doc.selection_reversed);
+        assert!(doc.selection.anchor > doc.selection.head);
+        assert_eq!(doc.selection.head, "## ".len());
+        assert_eq!(doc.buffer.slice_string(doc.selection.range()), "🚀 中文");
 
         // 2. 光标在行首（marker_range.start）时改级，光标保持在行首
         doc.selection = Selection::collapsed(0);
@@ -2677,5 +2745,62 @@ mod tests {
         assert_eq!(doc.buffer.line_text(4), "### ");
         assert!(doc.set_heading_at_line(4, 0));
         assert_eq!(doc.buffer.line_text(4), "");
+
+        // 5. 干净 H6 文档传入越界级别 9：钳位后同级幂等，不标脏、不递增 revision、不入 Undo 栈
+        let mut h6_doc = Document::new(3, "###### 已是六级\n", None);
+        let h6_rev = h6_doc.edit_revision;
+        assert!(!h6_doc.set_heading_at_line(0, 9));
+        assert!(!h6_doc.dirty);
+        assert_eq!(h6_doc.edit_revision, h6_rev);
+        assert!(!h6_doc.buffer.can_undo());
+
+        // 6. 紧邻无空行分隔的两行标题逐行改级，验证 partition_point 紧邻边界
+        let mut adjacent_doc = Document::new(4, "# A\n## B\n", None);
+        assert!(adjacent_doc.set_heading_at_line(0, 3));
+        assert_eq!(adjacent_doc.buffer.line_text(0), "### A");
+        assert_eq!(adjacent_doc.buffer.line_text(1), "## B");
+        assert!(adjacent_doc.set_heading_at_line(1, 5));
+        assert_eq!(adjacent_doc.buffer.line_text(0), "### A");
+        assert_eq!(adjacent_doc.buffer.line_text(1), "##### B");
+        assert_eq!(adjacent_doc.outline.len(), 2);
+        assert_eq!(adjacent_doc.outline[0].level, 3);
+        assert_eq!(adjacent_doc.outline[1].level, 5);
+        assert!(adjacent_doc.set_heading_at_line(0, 0));
+        assert_eq!(adjacent_doc.buffer.line_text(0), "A");
+        assert!(adjacent_doc.set_heading_at_line(1, 1));
+        assert_eq!(adjacent_doc.buffer.line_text(1), "# B");
+        assert_eq!(adjacent_doc.outline.len(), 1);
+        assert_eq!(adjacent_doc.outline[0].level, 1);
+    }
+
+    #[test]
+    fn replace_range_with_selection_noop_does_not_clobber_previous_undo_after_selection() {
+        let mut doc = Document::new(5, "## 标题\n\n保留远端光标\n", None);
+        let body_pos = doc.buffer.text().find("远端光标").unwrap();
+        doc.selection = Selection::collapsed(body_pos);
+
+        // 先执行一次真实改级并记录重做应恢复的目标选区
+        assert!(doc.set_heading_at_line(0, 4));
+        let expected_after_sel = doc.selection.clone();
+        assert_eq!(
+            doc.buffer
+                .slice_string(expected_after_sel.head..expected_after_sel.head + "远端光标".len()),
+            "远端光标"
+        );
+
+        // 无文本变化的 replace_range_with_selection 不压栈，绝不能覆盖上一条 Undo 记录的 after_selection
+        doc.replace_range_with_selection(0..4, "####", Selection::collapsed(0));
+        assert_eq!(doc.selection, Selection::collapsed(0));
+
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.line_text(0), "## 标题");
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.line_text(0), "#### 标题");
+        assert_eq!(doc.selection, expected_after_sel);
+        assert_eq!(
+            doc.buffer
+                .slice_string(doc.selection.head..doc.selection.head + "远端光标".len()),
+            "远端光标"
+        );
     }
 }

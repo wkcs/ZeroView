@@ -478,6 +478,18 @@ impl TextBuffer {
         !self.redo_stack.is_empty()
     }
 
+    /// 返回当前撤销栈深度，供文档层校验单次编辑是否压入了新的撤销记录。
+    pub(crate) fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// 同步更新最近一次入栈编辑的 `after_selection`，避免 `redo()` 时丢失自定义选区或拉偏远端光标。
+    pub(crate) fn set_last_undo_after_selection(&mut self, selection: Selection) {
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.after_selection = selection;
+        }
+    }
+
     pub fn composition(&self) -> Option<&CompositionSession> {
         self.composition.as_ref()
     }
