@@ -1,6 +1,7 @@
 use crate::actions::*;
 use crate::html_render::{
-    HtmlRenderer, LinkClickHandler, parse_shields_badge_fallback, render_inline_markup_text,
+    DimHint, HtmlRenderer, ImgStyleHints, LinkClickHandler, compute_html_img_display_size,
+    parse_img_style_hints, parse_shields_badge_fallback, render_inline_markup_text,
     render_shields_badge_pill, split_table_cell_br_lines,
 };
 use crate::icons::{UiIcon, ui_icon};
@@ -19,7 +20,8 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
+    ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight,
+    GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle,
@@ -34,13 +36,13 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
     HtmlAlign, HtmlNode, InlineSpanKind, InlineStyle, MarkdownBlock, ParsedDiskSnapshot,
-    ProjectedLine, ReloadOutcome, TableAlign, TableModel, ViewMode, VirtualHeightIndex,
+    ProjectedLine, ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex,
     html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans, strip_markdown_to_plain_text,
     visible_line_content_start,
 };
@@ -910,8 +912,50 @@ struct HeightEstimateCtx {
     source_mode: bool,
 }
 
+/// 快速探测单行文本是否包含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
+fn line_has_inline_image_hint(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    for i in 0..bytes.len() - 1 {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            return true;
+        }
+        if bytes[i] == b'<'
+            && i + 4 <= bytes.len()
+            && bytes[i + 1].eq_ignore_ascii_case(&b'i')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'm')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'g')
+            && bytes
+                .get(i + 4)
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 零拷贝优先检测缓冲指定行是否含行内图片特征，用于虚拟滚动块高快速预估。
+fn buffer_line_has_inline_image_hint(buffer: &TextBuffer, line_idx: usize) -> bool {
+    if line_idx >= buffer.len_lines() {
+        return false;
+    }
+    let slice = buffer.rope().line(line_idx);
+    if let Some(s) = slice.as_str() {
+        line_has_inline_image_hint(s)
+    } else {
+        line_has_inline_image_hint(&buffer.line_text(line_idx))
+    }
+}
+
 /// 保守估算一个块的高度（像素）。仅用于未上屏块占位，上屏后会以实测值修正。
-fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
+fn estimate_block_height(
+    block: &MarkdownBlock,
+    buffer: Option<&TextBuffer>,
+    ctx: HeightEstimateCtx,
+) -> f32 {
     let line_count = block.line_range.len().max(1);
     let lines = line_count as f32;
     let lh = ctx.line_h.max(1.0);
@@ -925,6 +969,15 @@ fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
         let count = count.max(1) as f32;
         let avg_cols = (bytes as f32 / count) * 0.72;
         (avg_cols / cpr).ceil().max(1.0) * count
+    };
+    let inline_img_extra = || -> f32 {
+        if buffer.is_some_and(|buf| {
+            block.range.len() >= 4 && buffer_line_has_inline_image_hint(buf, block.line_range.start)
+        }) {
+            120.0
+        } else {
+            0.0
+        }
     };
     match &block.kind {
         // 空行始终保持恒定 1.0x 行高，与渲染严格同步，消除光标经过时的垂直硬跳。
@@ -940,10 +993,15 @@ fn estimate_block_height(block: &MarkdownBlock, ctx: HeightEstimateCtx) -> f32 {
             };
             lh * scale + if *level <= 2 { 26.0 } else { 20.0 }
         }
-        BlockKind::Paragraph { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 6.0,
-        BlockKind::Blockquote { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 14.0,
+        BlockKind::Paragraph { .. } => {
+            rows(block.range.len(), line_count, body_cpr) * lh + 6.0 + inline_img_extra()
+        }
+        BlockKind::Blockquote { .. } => {
+            rows(block.range.len(), line_count, body_cpr) * lh + 14.0 + inline_img_extra()
+        }
         BlockKind::ListItem { .. } => {
             (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
+                + inline_img_extra()
         }
         BlockKind::CodeBlock { .. } => {
             let inner = line_count.saturating_sub(2).max(1);
@@ -1033,12 +1091,14 @@ struct VirtualScrollModel {
 }
 
 impl VirtualScrollModel {
+    #[allow(clippy::too_many_arguments)]
     fn ensure(
         &mut self,
         key: VirtualKey,
         doc_revision: u64,
         last_block_edit: Option<BlockEditDelta>,
         blocks: &[MarkdownBlock],
+        buffer: &TextBuffer,
         ctx: HeightEstimateCtx,
         top_pad: f32,
     ) {
@@ -1064,7 +1124,7 @@ impl VirtualScrollModel {
                 if self.sigs[i] != sig {
                     self.sigs[i] = sig;
                     self.measured[i] = false;
-                    let est = estimate_block_height(&blocks[i], ctx);
+                    let est = estimate_block_height(&blocks[i], Some(buffer), ctx);
                     self.index.set_height(i, est);
                 }
             }
@@ -1093,7 +1153,7 @@ impl VirtualScrollModel {
                 heights.push(if keep {
                     self.index.height_of(i)
                 } else {
-                    estimate_block_height(block, ctx)
+                    estimate_block_height(block, Some(buffer), ctx)
                 });
                 self.measured.push(keep && prev_measured[i]);
                 self.sigs.push(sig);
@@ -2005,6 +2065,7 @@ impl MarkdownEditor {
             self.doc.edit_revision,
             self.doc.last_block_edit,
             &self.doc.blocks,
+            &self.doc.buffer,
             ctx,
             top_pad,
         );
@@ -2239,12 +2300,12 @@ impl MarkdownEditor {
         let cur_line = self.doc.cursor_line();
         let records = self.line_records.borrow();
         let rec = records.iter().find(|r| r.line_index == cur_line)?;
-        if let Some(wl) = rec.wrapped_lines.first() {
-            let disp = rec.projected.buffer_to_display(self.doc.cursor_byte());
-            if let Some(pt) = wl.position_for_index(disp, rec.line_height) {
-                let top = rec.bounds.top() + pt.y;
-                return Some((top, top + rec.line_height));
-            }
+        let disp = rec.projected.buffer_to_display(self.doc.cursor_byte());
+        if let Some(pt) =
+            wrapped_lines_position_for_index(&rec.wrapped_lines, disp, rec.line_height)
+        {
+            let top = rec.bounds.top() + pt.y;
+            return Some((top, top + rec.line_height));
         }
         Some((rec.bounds.top(), rec.bounds.bottom()))
     }
@@ -2416,11 +2477,12 @@ impl MarkdownEditor {
                 continue;
             }
             let local = pos - rec.bounds.origin;
-            if f32::from(local.x) < 0.0 || f32::from(local.y) < 0.0 {
-                return None;
-            }
-            let wrapped = rec.wrapped_lines.first()?;
-            let disp = wrapped.index_for_position(local, rec.line_height).ok()?;
+            let disp = wrapped_lines_index_for_position(
+                &rec.wrapped_lines,
+                local,
+                rec.line_height,
+                true,
+            )?;
             return strict_link_at_display_offset(&rec.projected, disp);
         }
         None
@@ -2435,18 +2497,13 @@ impl MarkdownEditor {
                     continue;
                 }
                 let local = pos - rec.bounds.origin;
-                let Some(wrapped) = rec.wrapped_lines.first() else {
+                let Some(disp) = wrapped_lines_index_for_position(
+                    &rec.wrapped_lines,
+                    local,
+                    rec.line_height,
+                    false,
+                ) else {
                     continue;
-                };
-                // 把指针位置钳在行内，避免落在行外时 shaping 命中失败
-                let max_y = (wrapped.wrap_boundaries.len() as f32 * f32::from(rec.line_height))
-                    + (f32::from(rec.line_height) * 0.5);
-                let clamped = point(
-                    px(f32::from(local.x).max(0.0)),
-                    px(f32::from(local.y).clamp(1.0, max_y.max(1.0))),
-                );
-                let disp = match wrapped.closest_index_for_position(clamped, rec.line_height) {
-                    Ok(ix) | Err(ix) => ix,
                 };
                 hit = rec
                     .projected
@@ -2478,10 +2535,10 @@ impl MarkdownEditor {
         let line_idx = self.doc.buffer.byte_to_line(buffer_offset);
         if let Some(rec) = records.iter().find(|r| r.line_index == line_idx) {
             let disp = rec.projected.buffer_to_display(buffer_offset);
-            if let Some(wrapped) = rec.wrapped_lines.first() {
-                if let Some(pt) = wrapped.position_for_index(disp, rec.line_height) {
-                    return rec.bounds.left() + pt.x;
-                }
+            if let Some(pt) =
+                wrapped_lines_position_for_index(&rec.wrapped_lines, disp, rec.line_height)
+            {
+                return rec.bounds.left() + pt.x;
             }
             return rec.bounds.left();
         }
@@ -2508,7 +2565,7 @@ impl MarkdownEditor {
 
         let cur_line = self.doc.cursor_line();
 
-        // 优先尝试在当前软换行逻辑行内部按视觉行偏移移动（含单步与超长段落内的翻页）。
+        // 优先尝试在当前逻辑行（含 `<br>` 多分段与段内软换行）内部按视觉行偏移平滑移动。
         if delta != 0 {
             let within_line_offset = {
                 let records = self.line_records.borrow();
@@ -2516,29 +2573,39 @@ impl MarkdownEditor {
                     .iter()
                     .find(|r| r.line_index == cur_line)
                     .and_then(|rec| {
-                        let wrapped = rec.wrapped_lines.first()?;
-                        let total_rows = wrapped.wrap_boundaries.len() + 1;
+                        let total_rows = wrapped_lines_visual_row_count(&rec.wrapped_lines);
                         if total_rows <= 1 {
                             return None;
                         }
                         let lh = f32::from(rec.line_height).max(1.0);
                         let disp = rec.projected.buffer_to_display(cur_byte);
-                        let pos = wrapped.position_for_index(disp, rec.line_height)?;
-                        let cur_row = (((f32::from(pos.y) + lh * 0.25) / lh).floor().max(0.0)
-                            as usize)
-                            .min(total_rows - 1);
+                        let segs = wrapped_segment_metrics(&rec.wrapped_lines, rec.line_height);
+                        let (seg_ix, local_idx, _y_off) = locate_wrapped_segment(&segs, disp);
+                        let wl = rec.wrapped_lines.get(seg_ix)?;
+                        let rows_before: usize = rec.wrapped_lines[..seg_ix]
+                            .iter()
+                            .map(|w| w.wrap_boundaries.len() + 1)
+                            .sum();
+                        let seg_pos = wl
+                            .position_for_index(local_idx, rec.line_height)
+                            .unwrap_or_default();
+                        let row_in_seg = (((f32::from(seg_pos.y) + lh * 0.25) / lh)
+                            .floor()
+                            .max(0.0) as usize)
+                            .min(wl.wrap_boundaries.len());
+                        let cur_row = (rows_before + row_in_seg).min(total_rows - 1);
                         let target_row_isize = cur_row as isize + delta;
                         if target_row_isize < 0 || target_row_isize >= total_rows as isize {
                             return None;
                         }
                         let mut next_row = target_row_isize as usize;
                         let local_x = (target_x - rec.bounds.left()).max(px(0.0));
-                        let mut next_disp = match wrapped.closest_index_for_position(
-                            point(local_x, px(lh * (next_row as f32 + 0.5))),
+                        let mut next_disp = wrapped_lines_index_for_visual_row(
+                            &rec.wrapped_lines,
+                            next_row,
+                            local_x,
                             rec.line_height,
-                        ) {
-                            Ok(i) | Err(i) => i,
-                        };
+                        )?;
                         // 规避 GPUI 软换行边界索引归属上一行末尾导致的原地踏步
                         if (delta > 0 && next_disp <= disp) || (delta < 0 && next_disp >= disp) {
                             if delta > 0 && next_row + 1 < total_rows {
@@ -2550,12 +2617,12 @@ impl MarkdownEditor {
                             } else {
                                 return None;
                             }
-                            next_disp = match wrapped.closest_index_for_position(
-                                point(local_x, px(lh * (next_row as f32 + 0.5))),
+                            next_disp = wrapped_lines_index_for_visual_row(
+                                &rec.wrapped_lines,
+                                next_row,
+                                local_x,
                                 rec.line_height,
-                            ) {
-                                Ok(i) | Err(i) => i,
-                            };
+                            )?;
                         }
                         Some(rec.projected.display_to_buffer(next_disp))
                     })
@@ -2575,18 +2642,18 @@ impl MarkdownEditor {
         let target_offset = {
             let records = self.line_records.borrow();
             if let Some(rec) = records.iter().find(|r| r.line_index == next_line) {
-                if let Some(wrapped) = rec.wrapped_lines.first() {
-                    let lh = f32::from(rec.line_height).max(1.0);
-                    let total_rows = wrapped.wrap_boundaries.len() + 1;
+                if !rec.wrapped_lines.is_empty() {
+                    let total_rows = wrapped_lines_visual_row_count(&rec.wrapped_lines);
                     let entry_row =
                         visual_row_entry_for_line_move(cur_line, next_line, delta, total_rows);
-                    let local = point(
-                        (target_x - rec.bounds.left()).max(px(0.0)),
-                        px(lh * (entry_row as f32 + 0.5)),
-                    );
-                    let disp = match wrapped.closest_index_for_position(local, rec.line_height) {
-                        Ok(i) | Err(i) => i,
-                    };
+                    let local_x = (target_x - rec.bounds.left()).max(px(0.0));
+                    let disp = wrapped_lines_index_for_visual_row(
+                        &rec.wrapped_lines,
+                        entry_row,
+                        local_x,
+                        rec.line_height,
+                    )
+                    .unwrap_or(0);
                     rec.projected.display_to_buffer(disp)
                 } else {
                     clamp_offset_out_of_hidden_prefix(&self.doc, rec.buffer_range.start)
@@ -3846,6 +3913,7 @@ impl MarkdownEditor {
             base_color,
             marker_color: self.theme.colors.syntax_marker.gpui(),
             link_color: self.theme.colors.link.gpui(),
+            subsup_color: self.theme.colors.quote_text.gpui(),
             inline_code_bg: self.theme.colors.code_inline_bg.gpui(),
             highlight_bg: self.theme.colors.highlight_bg.gpui(),
             selection_bg: self.theme.colors.selection_bg.gpui(),
@@ -3860,6 +3928,265 @@ impl MarkdownEditor {
             records: self.line_records.clone(),
             shape_cache: self.live_shape_cache.clone(),
         }
+    }
+
+    /// 从单行正文（可选跳过隐藏块前缀 `prefix_len`）提取行内图片列表；无图片特征时零堆分配快速返回。
+    fn extract_line_inline_images(
+        &self,
+        line_idx: usize,
+        prefix_len: usize,
+    ) -> Vec<InlineImageSpec> {
+        if !buffer_line_has_inline_image_hint(&self.doc.buffer, line_idx) {
+            return Vec::new();
+        }
+        let line_start = self.doc.buffer.line_byte_range(line_idx).start;
+        let line_text = self.doc.buffer.line_text(line_idx);
+        let rel = prefix_len.min(line_text.len());
+        if line_text.is_char_boundary(rel) {
+            extract_inline_images_from_line(&line_text[rel..], line_start + rel)
+        } else {
+            extract_inline_images_from_line(&line_text, line_start)
+        }
+    }
+
+    /// 渲染可编辑正文块（段落/列表项/引用）下方的行内图片并排预览带。
+    /// 支持本地图、远程 `http(s)://` 与 `data:` 图以及 `shields.io` 胶囊过渡/降级；
+    /// 点击任意预览图将光标跳转至该图片源码起点并聚焦编辑器展开源码。
+    fn render_inline_image_strip(
+        &self,
+        block_ix: usize,
+        specs: &[InlineImageSpec],
+        max_w: f32,
+        pending: &mut RenderPendingJobs,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let base_sz = self.base_font_size();
+        let safe_max_w = max_w.max(80.0);
+        let mut strip = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_end()
+            .gap(px(8.0))
+            .mt(px(4.0));
+
+        for (img_ix, spec) in specs.iter().enumerate() {
+            let jump_offset = spec.full_range.start;
+            let item_id = ElementId::Name(format!("inline-img-{block_ix}-{img_ix}").into());
+            let make_chip = |label: String| -> gpui::AnyElement {
+                div()
+                    .max_w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(self.theme.colors.code_bg.gpui())
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child(label)
+                    .into_any_element()
+            };
+
+            let inner: gpui::AnyElement = match classify_image_source(&spec.url) {
+                ImageSourceKind::Local => {
+                    match resolve_cached_local_image(
+                        self.doc.path.as_deref(),
+                        &spec.url,
+                        &mut pending.probes,
+                    ) {
+                        LocalImageState::Ready { path, size } => {
+                            if let Some((iw, ih)) = size.filter(|(w, h)| *w > 0 && *h > 0) {
+                                let (w, h) = compute_inline_strip_img_size(
+                                    (iw as f32, ih as f32),
+                                    &spec.style_hints,
+                                    safe_max_w,
+                                );
+                                fast_local_img(path)
+                                    .w(px(w))
+                                    .h(px(h))
+                                    .rounded(px(4.0))
+                                    .into_any_element()
+                            } else {
+                                // 无栅格头尺寸（例如本地 SVG）时按样式提示与高度上限安全约束
+                                let zoom = spec
+                                    .style_hints
+                                    .zoom
+                                    .filter(|z| z.is_finite() && *z > 0.0)
+                                    .map(|z| z.clamp(0.05, 4.0))
+                                    .unwrap_or(1.0);
+                                let resolve_dim = |d: DimHint| match d {
+                                    DimHint::Px(v) => v,
+                                    DimHint::Percent(p) => safe_max_w * p / 100.0,
+                                };
+                                let eff_max_w = spec
+                                    .style_hints
+                                    .max_width
+                                    .map(|d| resolve_dim(d).min(safe_max_w))
+                                    .unwrap_or(safe_max_w)
+                                    .max(1.0);
+                                let mut img_el = fast_local_img(path).rounded(px(4.0));
+                                match (spec.style_hints.width, spec.style_hints.height) {
+                                    (Some(wd), Some(hd)) => {
+                                        let mut w = resolve_dim(wd) * zoom;
+                                        let mut h = resolve_dim(hd) * zoom;
+                                        if w > eff_max_w {
+                                            let s = eff_max_w / w;
+                                            w = eff_max_w;
+                                            h *= s;
+                                        }
+                                        if h > MAX_INLINE_STRIP_IMG_HEIGHT {
+                                            let s = MAX_INLINE_STRIP_IMG_HEIGHT / h;
+                                            h = MAX_INLINE_STRIP_IMG_HEIGHT;
+                                            w *= s;
+                                        }
+                                        img_el = img_el.w(px(w.max(1.0))).h(px(h.max(1.0)));
+                                    }
+                                    (Some(wd), None) => {
+                                        let w = (resolve_dim(wd) * zoom).clamp(1.0, eff_max_w);
+                                        img_el =
+                                            img_el.w(px(w)).max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
+                                    }
+                                    (None, Some(hd)) => {
+                                        let h = (resolve_dim(hd) * zoom)
+                                            .clamp(1.0, MAX_INLINE_STRIP_IMG_HEIGHT);
+                                        img_el = img_el.h(px(h)).max_w(px(eff_max_w));
+                                    }
+                                    (None, None) => {
+                                        img_el = img_el
+                                            .max_w(px(eff_max_w))
+                                            .max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
+                                    }
+                                }
+                                img_el.into_any_element()
+                            }
+                        }
+                        LocalImageState::Loading => make_chip("加载中…".to_string()),
+                        LocalImageState::Missing => {
+                            let label = if spec.alt.is_empty() {
+                                "图片缺失".to_string()
+                            } else {
+                                format!("图片缺失：{}", spec.alt)
+                            };
+                            make_chip(label)
+                        }
+                    }
+                }
+                source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
+                    let remote_http_url = match &source_kind {
+                        ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
+                        _ => None,
+                    };
+                    match resolve_cached_remote_or_data_image(
+                        &spec.url,
+                        &mut pending.remote_images,
+                    ) {
+                        RemoteOrDataImageState::Ready(render_img, sz) => {
+                            let (w, h) = compute_inline_strip_img_size(
+                                (sz.width, sz.height),
+                                &spec.style_hints,
+                                safe_max_w,
+                            );
+                            gpui::img(render_img)
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(4.0))
+                                .into_any_element()
+                        }
+                        RemoteOrDataImageState::Loading => {
+                            if let Some(badge) = remote_http_url
+                                .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
+                            {
+                                render_shields_badge_pill(&badge, &self.theme, base_sz)
+                            } else {
+                                make_chip("加载中…".to_string())
+                            }
+                        }
+                        RemoteOrDataImageState::Failed(reason) => {
+                            if let Some(badge) = remote_http_url
+                                .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
+                            {
+                                render_shields_badge_pill(&badge, &self.theme, base_sz)
+                            } else {
+                                let retry_url = spec.url.clone();
+                                let retry_id = ElementId::Name(
+                                    format!("inline-img-retry-{block_ix}-{img_ix}").into(),
+                                );
+                                let label = if spec.alt.is_empty() {
+                                    format!("加载失败：{reason}")
+                                } else {
+                                    format!("{} 加载失败：{reason}", spec.alt)
+                                };
+                                div()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(self.theme.colors.code_bg.gpui())
+                                    .border_1()
+                                    .border_color(self.theme.colors.border_subtle.gpui())
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(self.theme.colors.text_muted.gpui())
+                                    .child(div().min_w_0().max_w_full().child(label))
+                                    .child(
+                                        div()
+                                            .id(retry_id)
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .border_1()
+                                            .border_color(self.theme.colors.border.gpui())
+                                            .bg(self.theme.colors.editor_bg.gpui())
+                                            .text_color(self.theme.colors.text_secondary.gpui())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                retry_remote_image(&retry_url);
+                                                cx.notify();
+                                            }))
+                                            .child("重试"),
+                                    )
+                                    .into_any_element()
+                            }
+                        }
+                    }
+                }
+            };
+
+            strip = strip.child(
+                div()
+                    .id(item_id)
+                    .max_w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.commit_active_composition(true, cx);
+                        this.preferred_x = None;
+                        window.focus(&this.focus_handle);
+                        this.doc.set_cursor(jump_offset, false);
+                        cx.notify();
+                    }))
+                    .child(inner),
+            );
+        }
+
+        strip.into_any_element()
     }
 
     fn render_block(
@@ -4123,6 +4450,19 @@ impl MarkdownEditor {
                 } else {
                     None
                 };
+                let inline_imgs = self.extract_line_inline_images(line_idx, 0);
+                let strip_el = (!inline_imgs.is_empty()).then(|| {
+                    let content_w = self.effective_content_width(
+                        self.config.content_max_width.clamp(560.0, 1400.0),
+                    );
+                    self.render_inline_image_strip(
+                        block_ix,
+                        &inline_imgs,
+                        (content_w - 4.0).max(80.0),
+                        pending,
+                        cx,
+                    )
+                });
                 div()
                     .w_full()
                     .min_w_0()
@@ -4142,12 +4482,26 @@ impl MarkdownEditor {
                         placeholder,
                         cx,
                     ))
+                    .when_some(strip_el, |d, strip| d.child(strip))
                     .into_any_element()
             }
 
             BlockKind::Blockquote { marker_range, .. } => {
                 let line_idx = block.line_range.start;
                 let prefix_len = marker_range.len();
+                let inline_imgs = self.extract_line_inline_images(line_idx, prefix_len);
+                let strip_el = (!inline_imgs.is_empty()).then(|| {
+                    let content_w = self.effective_content_width(
+                        self.config.content_max_width.clamp(560.0, 1400.0),
+                    );
+                    self.render_inline_image_strip(
+                        block_ix,
+                        &inline_imgs,
+                        (content_w - 28.0).max(80.0),
+                        pending,
+                        cx,
+                    )
+                });
                 div()
                     .w_full()
                     .min_w_0()
@@ -4171,6 +4525,7 @@ impl MarkdownEditor {
                         None,
                         cx,
                     ))
+                    .when_some(strip_el, |d, strip| d.child(strip))
                     .into_any_element()
             }
 
@@ -4240,6 +4595,20 @@ impl MarkdownEditor {
                         .into_any_element()
                 };
 
+                let inline_imgs = self.extract_line_inline_images(line_idx, prefix_len);
+                let strip_el = (!inline_imgs.is_empty()).then(|| {
+                    let content_w = self.effective_content_width(
+                        self.config.content_max_width.clamp(560.0, 1400.0),
+                    );
+                    self.render_inline_image_strip(
+                        block_ix,
+                        &inline_imgs,
+                        (content_w - indent_px - 28.0).max(80.0),
+                        pending,
+                        cx,
+                    )
+                });
+
                 div()
                     .w_full()
                     .min_w_0()
@@ -4258,7 +4627,8 @@ impl MarkdownEditor {
                             .child(self.make_live_line(
                                 line_idx, prefix_len, true, prefix_len, body_font, base_sz,
                                 text_col, None, None, cx,
-                            )),
+                            ))
+                            .when_some(strip_el, |d, strip| d.child(strip)),
                     )
                     .into_any_element()
             }
@@ -6832,15 +7202,10 @@ fn hit_test_in_records(
 }
 
 fn index_in_record(doc: &Document, rec: &LineLayoutRecord, pos: Point<Pixels>) -> usize {
-    let mut local = pos - rec.bounds.origin;
-    let raw = if let Some(wrapped) = rec.wrapped_lines.first() {
-        let max_y = (wrapped.wrap_boundaries.len() as f32 * f32::from(rec.line_height))
-            + (f32::from(rec.line_height) * 0.5);
-        local.y = px(f32::from(local.y).clamp(1.0, max_y.max(1.0)));
-        local.x = local.x.max(px(0.0));
-        let disp = match wrapped.closest_index_for_position(local, rec.line_height) {
-            Ok(i) | Err(i) => i,
-        };
+    let local = pos - rec.bounds.origin;
+    let raw = if let Some(disp) =
+        wrapped_lines_index_for_position(&rec.wrapped_lines, local, rec.line_height, false)
+    {
         rec.projected.display_to_buffer(disp)
     } else {
         rec.buffer_range.start
@@ -7032,17 +7397,15 @@ impl EntityInputHandler for MarkdownEditor {
         let rec = records.iter().find(|r| r.line_index == line_idx)?;
         let disp_start = rec.projected.buffer_to_display(range.start);
         let disp_end = rec.projected.buffer_to_display(range.end);
-        let Some(wrapped) = rec.wrapped_lines.first() else {
+        if rec.wrapped_lines.is_empty() {
             return Some(Bounds::new(
                 rec.bounds.origin,
                 size(px(2.0), rec.line_height),
             ));
-        };
-        let p1 = wrapped
-            .position_for_index(disp_start, rec.line_height)
+        }
+        let p1 = wrapped_lines_position_for_index(&rec.wrapped_lines, disp_start, rec.line_height)
             .unwrap_or_default();
-        let p2 = wrapped
-            .position_for_index(disp_end, rec.line_height)
+        let p2 = wrapped_lines_position_for_index(&rec.wrapped_lines, disp_end, rec.line_height)
             .unwrap_or(p1);
         let _ = bounds;
         Some(Bounds::from_corners(
@@ -7969,14 +8332,14 @@ impl Render for MarkdownEditor {
                                     .iter()
                                     .find(|r| r.line_index == cur_line)
                                     .map(|rec| {
-                                        if let Some(wl) = rec.wrapped_lines.first() {
-                                            let disp = rec.projected.buffer_to_display(cur_byte);
-                                            if let Some(pt) =
-                                                wl.position_for_index(disp, rec.line_height)
-                                            {
-                                                let top = f32::from(rec.bounds.top() + pt.y);
-                                                return (top, top + f32::from(rec.line_height));
-                                            }
+                                        let disp = rec.projected.buffer_to_display(cur_byte);
+                                        if let Some(pt) = wrapped_lines_position_for_index(
+                                            &rec.wrapped_lines,
+                                            disp,
+                                            rec.line_height,
+                                        ) {
+                                            let top = f32::from(rec.bounds.top() + pt.y);
+                                            return (top, top + f32::from(rec.line_height));
                                         }
                                         (
                                             f32::from(rec.bounds.top()),
@@ -8501,6 +8864,373 @@ fn map_buf_range_to_display(projected: &ProjectedLine, r: &Range<usize>) -> Opti
     (d_start < d_end).then_some(d_start..d_end)
 }
 
+/// 正文行内图片预览带单图最大显示高度（px），超出时同步等比缩宽防止变形。
+const MAX_INLINE_STRIP_IMG_HEIGHT: f32 = 240.0;
+
+/// 单行内提取出的行内图片描述（兼容 Markdown `![alt](url)`、嵌套徽章与 HTML `<img ...>`）。
+#[derive(Clone, Debug, PartialEq)]
+struct InlineImageSpec {
+    full_range: Range<usize>,
+    url: String,
+    alt: String,
+    style_hints: ImgStyleHints,
+}
+
+/// 从单行文本提取全部行内图片（覆盖 Markdown `![alt](url)`、徽章链接 `[![alt](img)](link)`、
+/// HTML 自闭合 `<img ... />` 与 HTML5 无斜杠 `<img ...>`），并解析 HTML 尺寸/缩放提示。
+fn extract_inline_images_from_line(line_text: &str, line_start: usize) -> Vec<InlineImageSpec> {
+    if !line_has_inline_image_hint(line_text) {
+        return Vec::new();
+    }
+    let spans = parse_inline_spans(line_text, line_start);
+    let mut specs = Vec::new();
+    for span in spans {
+        if span.kind != InlineSpanKind::Image {
+            continue;
+        }
+        let Some(raw_url) = span.url else {
+            continue;
+        };
+        let url = raw_url.trim().to_string();
+        if url.is_empty() {
+            continue;
+        }
+        let rel_start = span.full_range.start.saturating_sub(line_start);
+        let rel_end = span.full_range.end.saturating_sub(line_start);
+        let raw_slice = if rel_start < rel_end
+            && rel_end <= line_text.len()
+            && line_text.is_char_boundary(rel_start)
+            && line_text.is_char_boundary(rel_end)
+        {
+            &line_text[rel_start..rel_end]
+        } else {
+            ""
+        };
+        let (alt, style_hints) = if raw_slice.starts_with('<') {
+            let nodes = parse_html_nodes(raw_slice);
+            if let Some(HtmlNode::Element { attrs, .. }) = nodes.iter().find(|n| {
+                matches!(n, HtmlNode::Element { tag, .. } if tag.eq_ignore_ascii_case("img"))
+            }) {
+                let alt = attrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("alt"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                let hints = parse_img_style_hints(attrs);
+                (alt, hints)
+            } else {
+                (String::new(), ImgStyleHints::default())
+            }
+        } else {
+            let cs = span.content_range.start.saturating_sub(line_start);
+            let ce = span.content_range.end.saturating_sub(line_start);
+            let alt = if cs <= ce
+                && ce <= line_text.len()
+                && line_text.is_char_boundary(cs)
+                && line_text.is_char_boundary(ce)
+            {
+                line_text[cs..ce].trim().to_string()
+            } else {
+                String::new()
+            };
+            (alt, ImgStyleHints::default())
+        };
+        specs.push(InlineImageSpec {
+            full_range: span.full_range,
+            url,
+            alt,
+            style_hints,
+        });
+    }
+    specs
+}
+
+/// 计算正文行内图片预览带中单图的最终显示尺寸：
+/// 先复用 `compute_html_img_display_size` 解析 `width`/`height`/`zoom`/`max-width`，
+/// 再对高度超出 `240px` 的竖图按比例同步缩宽，防止拉伸变形。
+fn compute_inline_strip_img_size(
+    intrinsic: (f32, f32),
+    hints: &ImgStyleHints,
+    max_w: f32,
+) -> (f32, f32) {
+    let (mut w, mut h) = compute_html_img_display_size(intrinsic, hints, max_w.max(40.0));
+    if h.is_finite() && h > MAX_INLINE_STRIP_IMG_HEIGHT {
+        let scale = MAX_INLINE_STRIP_IMG_HEIGHT / h;
+        h = MAX_INLINE_STRIP_IMG_HEIGHT;
+        w = (w * scale).max(1.0);
+    }
+    (w.max(1.0), h.max(1.0))
+}
+
+/// 将展示文本中的全局字节索引映射到多段 `WrappedLine`（段间由 1 字节 `'\n'` 隔开）：
+/// `segs` 每项为 `(seg_byte_len, seg_height)`，返回 `(seg_ix, local_idx, y_offset)`。
+fn locate_wrapped_segment(segs: &[(usize, f32)], disp_idx: usize) -> (usize, usize, f32) {
+    if segs.is_empty() {
+        return (0, 0, 0.0);
+    }
+    let mut seg_start = 0usize;
+    let mut y_acc = 0.0f32;
+    let mut last_y = 0.0f32;
+    for (seg_ix, &(seg_len, seg_h)) in segs.iter().enumerate() {
+        let seg_end = seg_start + seg_len;
+        if disp_idx <= seg_end {
+            return (seg_ix, disp_idx - seg_start, y_acc);
+        }
+        last_y = y_acc;
+        y_acc += seg_h;
+        // 段间间隔 1 字节的 `'\n'`
+        seg_start = seg_end + 1;
+    }
+    let last_ix = segs.len() - 1;
+    (last_ix, segs[last_ix].0, last_y)
+}
+
+/// 按局部 Y 坐标在多段 `WrappedLine` 中定位命中的分段，返回 `(seg_ix, seg_start_byte, y_offset)`。
+/// `strict == true` 时越界（`< 0` 或 `>= total_height`）返回 `None`；`strict == false` 时钳位到首/末段。
+fn hit_wrapped_segment_by_y(
+    segs: &[(usize, f32)],
+    local_y: f32,
+    strict: bool,
+) -> Option<(usize, usize, f32)> {
+    if segs.is_empty() || !local_y.is_finite() {
+        return None;
+    }
+    if local_y < 0.0 {
+        return if strict { None } else { Some((0, 0, 0.0)) };
+    }
+    let mut seg_start = 0usize;
+    let mut y_acc = 0.0f32;
+    let mut last_seg_start = 0usize;
+    let mut last_y = 0.0f32;
+    for (seg_ix, &(seg_len, seg_h)) in segs.iter().enumerate() {
+        let y_end = y_acc + seg_h;
+        if local_y < y_end {
+            return Some((seg_ix, seg_start, y_acc));
+        }
+        last_seg_start = seg_start;
+        last_y = y_acc;
+        y_acc = y_end;
+        seg_start += seg_len + 1;
+    }
+    if strict {
+        None
+    } else {
+        Some((segs.len() - 1, last_seg_start, last_y))
+    }
+}
+
+/// 将跨 `<br>` 多分段的全局视觉行号映射回 `(seg_ix, seg_start_byte, row_in_seg)`。
+/// `segs` 每项为 `(seg_byte_len, seg_visual_rows)`。
+fn locate_visual_row_segment(
+    segs: &[(usize, usize)],
+    visual_row: usize,
+) -> Option<(usize, usize, usize)> {
+    let mut seg_start = 0usize;
+    let mut row_acc = 0usize;
+    for (seg_ix, &(seg_len, seg_rows)) in segs.iter().enumerate() {
+        let rows = seg_rows.max(1);
+        if visual_row < row_acc + rows {
+            return Some((seg_ix, seg_start, visual_row - row_acc));
+        }
+        row_acc += rows;
+        seg_start += seg_len + 1;
+    }
+    None
+}
+
+/// 提取多段 `WrappedLine` 的 `(字节长度, 段像素高度)` 元数据列表（栈上优先，零堆分配）。
+fn wrapped_segment_metrics(wrapped: &[WrappedLine], lh: Pixels) -> SmallVec<[(usize, f32); 4]> {
+    let mut out = SmallVec::with_capacity(wrapped.len());
+    for wl in wrapped {
+        out.push((wl.len(), f32::from(wl.size(lh).height)));
+    }
+    out
+}
+
+/// 计算多段 `WrappedLine` 垂直堆叠后的总高度（至少保持 1 行高度）。
+fn wrapped_lines_total_height(wrapped: &[WrappedLine], lh: Pixels) -> Pixels {
+    let mut total_h = px(0.0);
+    for wl in wrapped {
+        total_h += wl.size(lh).height;
+    }
+    total_h.max(lh)
+}
+
+/// 统计多段 `WrappedLine` 展开后的总视觉行数（各段内软折行数累加）。
+fn wrapped_lines_visual_row_count(wrapped: &[WrappedLine]) -> usize {
+    wrapped.iter().map(|wl| wl.wrap_boundaries.len() + 1).sum()
+}
+
+/// 将投影展示文本中的全局字节偏移映射到多段 `WrappedLine` 布局下的局部像素坐标。
+fn wrapped_lines_position_for_index(
+    wrapped: &[WrappedLine],
+    disp_idx: usize,
+    lh: Pixels,
+) -> Option<Point<Pixels>> {
+    if wrapped.is_empty() {
+        return None;
+    }
+    let segs = wrapped_segment_metrics(wrapped, lh);
+    let (seg_ix, local_idx, y_offset) = locate_wrapped_segment(&segs, disp_idx);
+    let wl = wrapped.get(seg_ix)?;
+    let local_pos = wl.position_for_index(local_idx, lh).unwrap_or_default();
+    Some(point(local_pos.x, px(y_offset) + local_pos.y))
+}
+
+/// 将多段 `WrappedLine` 布局下的局部像素坐标命中转换为展示文本的全局字节偏移。
+/// `strict == true` 时严格要求命中某段真实字形区间；`strict == false` 时越界钳位至首/末段。
+fn wrapped_lines_index_for_position(
+    wrapped: &[WrappedLine],
+    local: Point<Pixels>,
+    lh: Pixels,
+    strict: bool,
+) -> Option<usize> {
+    if wrapped.is_empty() {
+        return None;
+    }
+    if strict && f32::from(local.x) < 0.0 {
+        return None;
+    }
+    let segs = wrapped_segment_metrics(wrapped, lh);
+    let (seg_ix, seg_start, y_offset) =
+        hit_wrapped_segment_by_y(&segs, f32::from(local.y), strict)?;
+    let wl = wrapped.get(seg_ix)?;
+    if strict {
+        let seg_local = point(local.x, px((f32::from(local.y) - y_offset).max(0.0)));
+        let in_seg = wl.index_for_position(seg_local, lh).ok()?;
+        Some(seg_start + in_seg.min(wl.len()))
+    } else {
+        let seg_h = segs[seg_ix].1;
+        let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.5).max(0.0));
+        let seg_local = point(local.x.max(px(0.0)), px(seg_local_y));
+        let in_seg = match wl.closest_index_for_position(seg_local, lh) {
+            Ok(i) | Err(i) => i.min(wl.len()),
+        };
+        Some(seg_start + in_seg)
+    }
+}
+
+/// 将全局视觉行号与水平坐标 `local_x` 映射到多段 `WrappedLine` 对应的全局展示字节偏移。
+fn wrapped_lines_index_for_visual_row(
+    wrapped: &[WrappedLine],
+    visual_row: usize,
+    local_x: Pixels,
+    lh: Pixels,
+) -> Option<usize> {
+    if wrapped.is_empty() {
+        return None;
+    }
+    let mut row_segs: SmallVec<[(usize, usize); 4]> = SmallVec::with_capacity(wrapped.len());
+    for wl in wrapped {
+        row_segs.push((wl.len(), wl.wrap_boundaries.len() + 1));
+    }
+    let (seg_ix, seg_start, row_in_seg) = locate_visual_row_segment(&row_segs, visual_row)?;
+    let wl = wrapped.get(seg_ix)?;
+    let lh_f = f32::from(lh).max(1.0);
+    let local_y = px(lh_f * (row_in_seg as f32 + 0.5));
+    let in_seg = match wl.closest_index_for_position(point(local_x.max(px(0.0)), local_y), lh) {
+        Ok(i) | Err(i) => i.min(wl.len()),
+    };
+    Some(seg_start + in_seg)
+}
+
+/// 为多段 `WrappedLine` 构建选区高亮矩形列表：
+/// 逐段与 `sel` 求交集，支持单段内软折多行；当跨段选中包含段尾 `'\n'` 或跨逻辑行延展时画至段右缘，
+/// 空段被选中时提供合理最小宽度反馈。
+fn wrapped_lines_selection_quads(
+    wrapped: &[WrappedLine],
+    sel: Range<usize>,
+    extends_past_eol: bool,
+    bounds: Bounds<Pixels>,
+    lh: Pixels,
+    bg: Hsla,
+) -> Vec<PaintQuad> {
+    let mut quads = Vec::new();
+    if wrapped.is_empty() {
+        if extends_past_eol {
+            quads.push(fill(Bounds::new(bounds.origin, size(px(10.0), lh)), bg));
+        }
+        return quads;
+    }
+
+    let (sel_start, sel_end) = (sel.start.min(sel.end), sel.start.max(sel.end));
+    let mut seg_start = 0usize;
+    let mut y_acc = px(0.0);
+    let seg_count = wrapped.len();
+    for (seg_ix, wl) in wrapped.iter().enumerate() {
+        let seg_len = wl.len();
+        let seg_end = seg_start + seg_len;
+        let seg_h = wl.size(lh).height;
+        let is_last = seg_ix + 1 == seg_count;
+        let includes_trailing_break =
+            (!is_last && sel_end > seg_end) || (is_last && extends_past_eol);
+
+        if sel_start <= seg_end && sel_end >= seg_start {
+            let loc_s = sel_start.saturating_sub(seg_start).min(seg_len);
+            let loc_e = sel_end.saturating_sub(seg_start).min(seg_len);
+            if loc_s < loc_e || includes_trailing_break {
+                let seg_top = bounds.top() + y_acc;
+                let p1 = wl.position_for_index(loc_s, lh).unwrap_or_default();
+                let p2 = wl.position_for_index(loc_e, lh).unwrap_or(p1);
+                if f32::from(p1.y - p2.y).abs() < 1.0 {
+                    let min_w = if seg_len == 0 { px(10.0) } else { px(4.0) };
+                    let right_x = if includes_trailing_break {
+                        bounds.right().max(bounds.left() + p1.x + min_w)
+                    } else {
+                        (bounds.left() + p2.x).max(bounds.left() + p1.x + min_w)
+                    };
+                    quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p1.x, seg_top + p1.y),
+                            point(right_x, seg_top + p1.y + lh),
+                        ),
+                        bg,
+                    ));
+                } else {
+                    // 段内软折多行选区
+                    quads.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p1.x, seg_top + p1.y),
+                            point(bounds.right(), seg_top + p1.y + lh),
+                        ),
+                        bg,
+                    ));
+                    let mut y = p1.y + lh;
+                    while y + px(1.0) < p2.y {
+                        quads.push(fill(
+                            Bounds::from_corners(
+                                point(bounds.left(), seg_top + y),
+                                point(bounds.right(), seg_top + y + lh),
+                            ),
+                            bg,
+                        ));
+                        y += lh;
+                    }
+                    let last_right = if includes_trailing_break {
+                        bounds.right()
+                    } else {
+                        bounds.left() + p2.x
+                    };
+                    if last_right > bounds.left() {
+                        quads.push(fill(
+                            Bounds::from_corners(
+                                point(bounds.left(), seg_top + p2.y),
+                                point(last_right, seg_top + p2.y + lh),
+                            ),
+                            bg,
+                        ));
+                    }
+                }
+            }
+        }
+
+        y_acc += seg_h;
+        seg_start = seg_end + 1;
+    }
+
+    quads
+}
+
 /// 普通行 `TextRun` 构建所需的字体与四层配色参数。
 struct LiveLineRunStyle<'a> {
     font: &'a Font,
@@ -8509,6 +9239,7 @@ struct LiveLineRunStyle<'a> {
     base_color: Hsla,
     marker_color: Hsla,
     link_color: Hsla,
+    subsup_color: Hsla,
     inline_code_bg: Hsla,
     highlight_bg: Hsla,
     caret_color: Hsla,
@@ -8583,10 +9314,26 @@ fn build_projected_line_runs(
         } else if st.italic {
             font.style = FontStyle::Italic;
         }
+        // Unicode 缺字降级态（如中文 `<sup>注</sup>`、`<sub>说明</sub>`、含 `q`）：
+        // 附加 OpenType `sups`/`subs` 特性（保留既有其他 features）并辅以柔和主题色区分。
+        let is_degraded_subsup =
+            (st.subscript || st.superscript) && !st.is_replaced && !st.is_marker;
+        if is_degraded_subsup {
+            let tag = if st.superscript { "sups" } else { "subs" };
+            let mut feats = (*font.features.0).clone();
+            if let Some((_, val)) = feats.iter_mut().find(|(t, _)| t == tag) {
+                *val = 1;
+            } else {
+                feats.push((tag.to_string(), 1));
+            }
+            font.features = FontFeatures(Arc::new(feats));
+        }
         let color = if st.is_marker {
             style.marker_color
-        } else if st.link_url.is_some() {
+        } else if st.link_url.is_some() || st.inline_image {
             style.link_color
+        } else if is_degraded_subsup {
+            style.subsup_color
         } else {
             style.base_color
         };
@@ -8599,7 +9346,7 @@ fn build_projected_line_runs(
                 prun.buffer_range.start >= r.start && prun.buffer_range.end <= r.end
             }
         };
-        // 背景优先级：当前激活查找 > 普通查找 > 行内高亮 > 行内代码
+        // 背景优先级：当前激活查找 > 普通查找 > 行内高亮 > 行内代码 > 行内图片芯片
         let is_active_find = non_empty_buf && clamped_active.as_ref().is_some_and(&matches_run);
         let has_find = non_empty_buf && clamped_finds.iter().any(&matches_run);
         let bg = if is_active_find {
@@ -8610,6 +9357,8 @@ fn build_projected_line_runs(
             Some(style.highlight_bg)
         } else if st.code {
             Some(style.inline_code_bg)
+        } else if st.inline_image && !st.is_marker {
+            Some(style.inline_code_bg.opacity(0.75))
         } else {
             None
         };
@@ -8677,6 +9426,11 @@ fn runs_signature(runs: &[TextRun]) -> u64 {
         r.font.family.as_ref().hash(&mut h);
         r.font.weight.0.to_bits().hash(&mut h);
         (r.font.style as u8).hash(&mut h);
+        r.font.features.0.len().hash(&mut h);
+        for (tag, value) in r.font.features.0.iter() {
+            tag.hash(&mut h);
+            value.hash(&mut h);
+        }
         hash_hsla(r.color, &mut h);
         match r.background_color {
             Some(bg) => {
@@ -8726,6 +9480,7 @@ struct LiveLineElement {
     base_color: Hsla,
     marker_color: Hsla,
     link_color: Hsla,
+    subsup_color: Hsla,
     inline_code_bg: Hsla,
     highlight_bg: Hsla,
     selection_bg: Hsla,
@@ -8817,6 +9572,7 @@ impl LiveLineElement {
             base_color: self.base_color,
             marker_color: self.marker_color,
             link_color: self.link_color,
+            subsup_color: self.subsup_color,
             inline_code_bg: self.inline_code_bg,
             highlight_bg: self.highlight_bg,
             caret_color: self.caret_color,
@@ -8945,15 +9701,14 @@ impl Element for LiveLineElement {
                     .text_system()
                     .shape_text(text.clone(), font_size, &runs, wrap_width, None)
                     .unwrap_or_default();
-                let mut total_h = px(0.0);
-                let mut max_w = px(0.0);
-                for line in &wrapped {
-                    let lsz = line.size(line_height);
-                    total_h += lsz.height;
-                    max_w = max_w.max(lsz.width);
-                }
-                let final_h = total_h.max(line_height);
-                let out_sz = size(wrap_width.unwrap_or_else(|| max_w.max(px(1.0))), final_h);
+                let final_h = wrapped_lines_total_height(&wrapped, line_height);
+                let out_w = wrap_width.unwrap_or_else(|| {
+                    wrapped
+                        .iter()
+                        .map(|wl| wl.size(line_height).width)
+                        .fold(px(1.0), |acc, w| acc.max(w))
+                });
+                let out_sz = size(out_w, final_h);
                 {
                     let mut cache = shape_cache.borrow_mut();
                     // 虚拟滚动下每帧只需为视口内的行做 shaping，FIFO 淘汰保证视口热行不被误清。
@@ -9050,75 +9805,20 @@ impl Element for LiveLineElement {
             let ds = self.projected.buffer_to_display(sel_s);
             let de = self.projected.buffer_to_display(sel_e);
             let extends_past_eol = self.selection_range.end > line_buf.end;
-
-            if let Some(wl) = wrapped_lines.first() {
-                let p1 = wl
-                    .position_for_index(ds, self.line_height)
-                    .unwrap_or_default();
-                let p2 = wl.position_for_index(de, self.line_height).unwrap_or(p1);
-                if f32::from(p1.y - p2.y).abs() < 1.0 {
-                    let right_x = if extends_past_eol {
-                        bounds.right()
-                    } else {
-                        bounds.left() + p2.x
-                    };
-                    selection_quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p1.x, bounds.top() + p1.y),
-                            point(
-                                right_x.max(bounds.left() + p1.x + px(4.0)),
-                                bounds.top() + p1.y + self.line_height,
-                            ),
-                        ),
-                        self.selection_bg,
-                    ));
-                } else {
-                    // Multi-row wrapped selection
-                    selection_quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p1.x, bounds.top() + p1.y),
-                            point(bounds.right(), bounds.top() + p1.y + self.line_height),
-                        ),
-                        self.selection_bg,
-                    ));
-                    let mut y = p1.y + self.line_height;
-                    while y + px(1.0) < p2.y {
-                        selection_quads.push(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), bounds.top() + y),
-                                point(bounds.right(), bounds.top() + y + self.line_height),
-                            ),
-                            self.selection_bg,
-                        ));
-                        y += self.line_height;
-                    }
-                    let last_right = if extends_past_eol {
-                        bounds.right()
-                    } else {
-                        bounds.left() + p2.x
-                    };
-                    selection_quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left(), bounds.top() + p2.y),
-                            point(last_right, bounds.top() + p2.y + self.line_height),
-                        ),
-                        self.selection_bg,
-                    ));
-                }
-            } else if extends_past_eol {
-                selection_quads.push(fill(
-                    Bounds::new(bounds.origin, size(px(10.0), self.line_height)),
-                    self.selection_bg,
-                ));
-            }
+            selection_quads = wrapped_lines_selection_quads(
+                &wrapped_lines,
+                ds..de,
+                extends_past_eol,
+                bounds,
+                self.line_height,
+                self.selection_bg,
+            );
         }
 
         let caret_quad = if self.is_caret_line && is_focused && self.selection_range.is_empty() {
             let disp = self.projected.buffer_to_display(self.caret_offset);
             let pos = if !layout_state.is_placeholder {
-                wrapped_lines
-                    .first()
-                    .and_then(|wl| wl.position_for_index(disp, self.line_height))
+                wrapped_lines_position_for_index(&wrapped_lines, disp, self.line_height)
                     .unwrap_or_default()
             } else {
                 Point::default()
@@ -9703,6 +10403,7 @@ mod tests {
             base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
             marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
             link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
             inline_code_bg: code_bg,
             highlight_bg: hl_bg,
             caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
@@ -9835,6 +10536,7 @@ mod tests {
             base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
             marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
             link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
             inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
             highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
             caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
@@ -9914,6 +10616,7 @@ mod tests {
             base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
             marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
             link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
             inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
             highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
             caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
@@ -10444,7 +11147,10 @@ mod tests {
             line_h: 16.0 * 1.6,
             source_mode: false,
         };
-        assert!((estimate_block_height(&blank, ctx) - blank_line_height_px(16.0, 1.6)).abs() < 1e-4);
+        assert!(
+            (estimate_block_height(&blank, None, ctx) - blank_line_height_px(16.0, 1.6)).abs()
+                < 1e-4
+        );
     }
 
     #[test]
@@ -10712,5 +11418,221 @@ mod tests {
         assert_eq!(fitted_image_box_f32((0.0, 100.0), 800.0, 460.0), None);
         assert_eq!(fitted_image_box_f32((-10.0, 100.0), 800.0, 460.0), None);
         assert_eq!(fitted_image_box_f32((f32::NAN, 100.0), 800.0, 460.0), None);
+    }
+
+    #[test]
+    fn multi_segment_display_offset_mapping_handles_br_newlines_accurately() {
+        use super::{
+            hit_wrapped_segment_by_y, locate_visual_row_segment, locate_wrapped_segment,
+        };
+
+        // 模拟 "第一行\n\n第三行" 三段（字节长度 9, 0, 9，段高 24, 24, 48，其中第 3 段软折两行）
+        let segs = [(9usize, 24.0f32), (0, 24.0), (9, 48.0)];
+        assert_eq!(locate_wrapped_segment(&segs, 0), (0, 0, 0.0));
+        assert_eq!(locate_wrapped_segment(&segs, 9), (0, 9, 0.0));
+        // 索引 10 位于第 2 段（空行）
+        assert_eq!(locate_wrapped_segment(&segs, 10), (1, 0, 24.0));
+        // 索引 11..=20 位于第 3 段
+        assert_eq!(locate_wrapped_segment(&segs, 11), (2, 0, 48.0));
+        assert_eq!(locate_wrapped_segment(&segs, 20), (2, 9, 48.0));
+        // 越界偏移安全钳位至末段末尾
+        assert_eq!(locate_wrapped_segment(&segs, 99), (2, 9, 48.0));
+        assert_eq!(locate_wrapped_segment(&[], 5), (0, 0, 0.0));
+
+        // Y 坐标命中测试（含非严格钳位与严格越界拒绝）
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 10.0, false), Some((0, 0, 0.0)));
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 30.0, false), Some((1, 10, 24.0)));
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 70.0, false), Some((2, 11, 48.0)));
+        assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, false), Some((0, 0, 0.0)));
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, false), Some((2, 11, 48.0)));
+        assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 96.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&[], 10.0, false), None);
+
+        // 跨 `<br>` 分段视觉行步进映射：第 0 段折 2 行、第 1 段空行 1 行、第 2 段折 2 行
+        let row_segs = [(12usize, 2usize), (0, 1), (9, 2)];
+        assert_eq!(locate_visual_row_segment(&row_segs, 0), Some((0, 0, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 1), Some((0, 0, 1)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 2), Some((1, 13, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 3), Some((2, 14, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 4), Some((2, 14, 1)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 5), None);
+    }
+
+    #[test]
+    fn runs_signature_distinguishes_font_features_and_extracts_inline_images() {
+        use super::{
+            HeightEstimateCtx, LiveLineRunStyle, build_projected_line_runs,
+            compute_inline_strip_img_size, estimate_block_height, extract_inline_images_from_line,
+            runs_signature,
+        };
+        use crate::html_render::ImgStyleHints;
+        use gpui::{Font, FontFeatures, TextRun};
+        use std::sync::Arc;
+        use zeroview_core::{Document, ProjectedLine, Selection};
+
+        // 1. runs_signature 必须对 FontFeatures 敏感，避免上下标 OpenType 特性串缓存
+        let f1 = gpui::font("Inter");
+        let mut f2 = gpui::font("Inter");
+        f2.features = FontFeatures(Arc::new(vec![("sups".to_string(), 1)]));
+        let mut f3 = gpui::font("Inter");
+        f3.features = FontFeatures(Arc::new(vec![("subs".to_string(), 1)]));
+        let mk = |font: Font| {
+            vec![TextRun {
+                len: 3,
+                font,
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let r1 = mk(f1);
+        let r2 = mk(f2);
+        let r3 = mk(f3);
+        assert_ne!(runs_signature(&r1), runs_signature(&r2));
+        assert_ne!(runs_signature(&r2), runs_signature(&r3));
+
+        // 2. 降级态上下标（中文）附加 OpenType sups/subs 与柔和主题色；Unicode 替换态与行内图芯片样式正确
+        let body_font = gpui::font("Inter");
+        let mono_font = gpui::font("Menlo");
+        let subsup_col = gpui::hsla(0.0, 0.0, 0.65, 1.0);
+        let link_col = gpui::hsla(0.6, 0.8, 0.6, 1.0);
+        let code_bg = gpui::hsla(0.0, 0.0, 0.2, 1.0);
+        let style = LiveLineRunStyle {
+            font: &body_font,
+            italic_font: &body_font,
+            mono_font: &mono_font,
+            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
+            link_color: link_col,
+            subsup_color: subsup_col,
+            inline_code_bg: code_bg,
+            highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
+            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
+            find_highlight_bg: gpui::hsla(0.15, 0.8, 0.6, 0.25),
+            active_find_highlight_bg: gpui::hsla(0.1, 0.9, 0.5, 0.36),
+        };
+        let rich = "前 <sup>注</sup> <sub>明</sub> H~2~O ![标](a.png)";
+        let proj = ProjectedLine::project_live(
+            rich,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            true,
+            true,
+        );
+        let rich_runs = build_projected_line_runs(&proj, &[], None, None, &style);
+        let find_run_for = |needle: &str| -> &TextRun {
+            let start = proj.display_text.find(needle).expect("needle in display");
+            let mut off = 0usize;
+            for r in &rich_runs {
+                if start >= off && start < off + r.len {
+                    return r;
+                }
+                off += r.len;
+            }
+            panic!("run not found for {needle}");
+        };
+        let sup_run = find_run_for("注");
+        assert!(
+            sup_run
+                .font
+                .features
+                .0
+                .iter()
+                .any(|(tag, v)| tag == "sups" && *v == 1)
+        );
+        assert_eq!(sup_run.color, subsup_col);
+
+        let sub_run = find_run_for("明");
+        assert!(
+            sub_run
+                .font
+                .features
+                .0
+                .iter()
+                .any(|(tag, v)| tag == "subs" && *v == 1)
+        );
+        assert_eq!(sub_run.color, subsup_col);
+
+        // `~2~` 已被 Unicode 替换为 `₂`（is_replaced = true），不叠加多余 subs 特性
+        let unicode_sub_run = find_run_for("₂");
+        assert!(unicode_sub_run.font.features.0.is_empty());
+
+        let img_run = find_run_for("标");
+        assert_eq!(img_run.color, link_col);
+        assert_eq!(img_run.background_color, Some(code_bg.opacity(0.75)));
+
+        // 3. 行内图片提取：覆盖 Markdown 行内图、嵌套徽章链接、自闭合 HTML <img /> 与 HTML5 无斜杠 <img>
+        let line = concat!(
+            "看 ![徽章](https://a.test/b.svg) 与 ",
+            "[![Build](https://img.shields.io/badge/build-pass-green)](https://ci.test) 与 ",
+            "<img src=\"pic.png\" alt=\"图\" style=\"zoom: 50%\" /> 与 ",
+            "<img src=\"banner.jpg\" alt=\"横幅\" width=\"320\">"
+        );
+        let specs = extract_inline_images_from_line(line, 100);
+        assert_eq!(specs.len(), 4);
+
+        assert_eq!(specs[0].url, "https://a.test/b.svg");
+        assert_eq!(specs[0].alt, "徽章");
+        assert_eq!(
+            &line[specs[0].full_range.start - 100..specs[0].full_range.end - 100],
+            "![徽章](https://a.test/b.svg)"
+        );
+
+        assert_eq!(specs[1].url, "https://img.shields.io/badge/build-pass-green");
+        assert_eq!(specs[1].alt, "Build");
+        assert_eq!(
+            &line[specs[1].full_range.start - 100..specs[1].full_range.end - 100],
+            "![Build](https://img.shields.io/badge/build-pass-green)"
+        );
+
+        assert_eq!(specs[2].url, "pic.png");
+        assert_eq!(specs[2].alt, "图");
+        assert!((specs[2].style_hints.zoom.unwrap() - 0.5).abs() < 0.001);
+
+        assert_eq!(specs[3].url, "banner.jpg");
+        assert_eq!(specs[3].alt, "横幅");
+        assert!(specs[3].style_hints.width.is_some());
+
+        // 行内代码中的图片语法与空 URL 必须被过滤
+        assert!(extract_inline_images_from_line("`![代码](a.png)` `<img src=\"b.png\">`", 0).is_empty());
+        assert!(extract_inline_images_from_line("![空]() <img src=\"   \" alt=\"空\">", 0).is_empty());
+
+        // 4. 预览带单图高度超 240px 时必须等比同步缩宽防变形
+        let (w, h) =
+            compute_inline_strip_img_size((600.0, 1200.0), &ImgStyleHints::default(), 800.0);
+        assert!((h - 240.0).abs() < 0.5);
+        assert!((w - 120.0).abs() < 0.5);
+
+        // 5. estimate_block_height 在 LivePreview 下为含行内图片的段落追加预估预览带高度，Source 模式不追加
+        let doc_img = Document::new(1, "前文 ![图](a.png) 后文", None);
+        let doc_plain = Document::new(2, "前文 普通文字后文", None);
+        let live_ctx = HeightEstimateCtx {
+            content_w: 760.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+        };
+        let src_ctx = HeightEstimateCtx {
+            source_mode: true,
+            ..live_ctx
+        };
+        let h_img = estimate_block_height(&doc_img.blocks[0], Some(&doc_img.buffer), live_ctx);
+        let h_plain =
+            estimate_block_height(&doc_plain.blocks[0], Some(&doc_plain.buffer), live_ctx);
+        assert!(h_img >= h_plain + 100.0);
+        assert!(
+            (estimate_block_height(&doc_img.blocks[0], Some(&doc_img.buffer), src_ctx)
+                - estimate_block_height(&doc_plain.blocks[0], Some(&doc_plain.buffer), src_ctx))
+            .abs()
+                < 0.01
+        );
     }
 }
