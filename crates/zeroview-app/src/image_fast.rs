@@ -355,7 +355,6 @@ fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<Frame>, ImageError> {
     decode_gif_frames_with_limits(bytes, None)
 }
 
-#[allow(dead_code)]
 fn decode_gif_frames_with_limits(
     bytes: &[u8],
     limits: Option<Limits>,
@@ -395,8 +394,6 @@ fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<Frame>, ImageError> {
 // ============================================================================
 
 /// 远程 `http(s)://` 或内联 `data:` 图片的非阻塞缓存查询状态。
-// 待 Task 4 在 editor_view.rs 与 html_render.rs 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 #[derive(Clone)]
 pub enum RemoteOrDataImageState {
     Loading,
@@ -408,22 +405,18 @@ pub enum RemoteOrDataImageState {
 ///
 /// 使用紧凑 128-bit 哈希键做缓存索引，原始来源字符串以 `Arc<str>` 共享，
 /// 避免超大 `data:` URI 在队列与缓存结构中重复拷贝。
-// 待 Task 4 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RemoteImageRequest {
     cache_key: String,
     source: RemoteImageSource,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 enum RemoteImageSource {
     Http(Arc<str>),
     DataUri(Arc<str>),
 }
 
-#[allow(dead_code)]
 #[derive(Clone)]
 enum RemoteCacheEntry {
     Ready {
@@ -435,7 +428,6 @@ enum RemoteCacheEntry {
 }
 
 impl RemoteCacheEntry {
-    #[allow(dead_code)]
     fn pixels(&self) -> u64 {
         match self {
             Self::Ready { pixels, .. } => *pixels,
@@ -443,7 +435,6 @@ impl RemoteCacheEntry {
         }
     }
 
-    #[allow(dead_code)]
     fn to_state(&self) -> RemoteOrDataImageState {
         match self {
             Self::Ready { image, size, .. } => {
@@ -465,7 +456,6 @@ struct RemoteMemoryLru {
     pixel_budget: u64,
 }
 
-#[allow(dead_code)]
 impl RemoteMemoryLru {
     fn new(entry_limit: usize, pixel_budget: u64) -> Self {
         Self {
@@ -539,7 +529,6 @@ impl RemoteMemoryLru {
     }
 }
 
-#[allow(dead_code)]
 fn remote_mem_cache() -> &'static Mutex<RemoteMemoryLru> {
     static CACHE: OnceLock<Mutex<RemoteMemoryLru>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -550,7 +539,6 @@ fn remote_mem_cache() -> &'static Mutex<RemoteMemoryLru> {
     })
 }
 
-#[allow(dead_code)]
 fn classify_remote_request(raw_url: &str) -> Option<(String, RemoteImageSource)> {
     match classify_image_source(raw_url) {
         ImageSourceKind::RemoteHttp(url) => {
@@ -567,8 +555,6 @@ fn classify_remote_request(raw_url: &str) -> Option<(String, RemoteImageSource)>
 
 /// 渲染热路径专用（零网络/磁盘阻塞）：查询远程或 `data:` 图片内存 LRU 缓存。
 /// 未命中时登记单飞异步请求并立即返回 `Loading`。
-// 待 Task 4 在 editor_view.rs 与 html_render.rs 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub fn resolve_cached_remote_or_data_image(
     raw_url: &str,
     pending: &mut Vec<RemoteImageRequest>,
@@ -591,8 +577,6 @@ pub fn resolve_cached_remote_or_data_image(
 }
 
 /// 清除指定远程或 `data:` 图片的失败缓存记录（及可能损坏的磁盘缓存文件），以便重新拉取。
-// 待 Task 4 在 editor_view.rs 与 html_render.rs 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub fn retry_remote_image(raw_url: &str) {
     let Some((cache_key, source)) = classify_remote_request(raw_url) else {
         return;
@@ -612,8 +596,6 @@ pub fn retry_remote_image(raw_url: &str) {
 
 /// 将渲染期间收集到的远程 / `data:` 图片请求派发到独立 `zv-net-img` 4 线程池执行，
 /// 每批请求完成后通过 `cx.spawn` 合并唤醒通知视图 `cx.notify()` 重绘。
-// 待 Task 4 在 editor_view.rs 与 html_render.rs 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub fn spawn_remote_image_loads<V: 'static>(requests: Vec<RemoteImageRequest>, cx: &Context<V>) {
     if requests.is_empty() {
         return;
@@ -659,7 +641,6 @@ struct NetImgPoolQueue {
 }
 
 /// 独立 4 线程远程图片拉取与解码池（`zv-net-img-0..3`），与本地文件 `io_pool` 彻底隔离。
-#[allow(dead_code)]
 fn remote_img_pool() -> &'static Arc<NetImgPoolQueue> {
     static POOL: OnceLock<Arc<NetImgPoolQueue>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -695,7 +676,6 @@ fn remote_img_pool() -> &'static Arc<NetImgPoolQueue> {
     })
 }
 
-#[allow(dead_code)]
 fn submit_to_remote_img_pool(job: impl FnOnce() + Send + 'static) {
     let queue = remote_img_pool();
     let mut guard = match queue.jobs.lock() {
@@ -706,7 +686,6 @@ fn submit_to_remote_img_pool(job: impl FnOnce() + Send + 'static) {
     queue.cv.notify_one();
 }
 
-#[allow(dead_code)]
 fn finish_remote_image_load(cache_key: String, entry: RemoteCacheEntry) {
     let mut guard = match remote_mem_cache().lock() {
         Ok(g) => g,
@@ -715,7 +694,6 @@ fn finish_remote_image_load(cache_key: String, entry: RemoteCacheEntry) {
     guard.finish_load(cache_key, entry);
 }
 
-#[allow(dead_code)]
 fn execute_remote_image_request(req: RemoteImageRequest) {
     let cache_key = req.cache_key.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -733,7 +711,6 @@ fn execute_remote_image_request(req: RemoteImageRequest) {
     finish_remote_image_load(cache_key, entry);
 }
 
-#[allow(dead_code)]
 fn load_remote_or_data_entry(
     source: &RemoteImageSource,
 ) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
@@ -775,7 +752,6 @@ fn load_remote_or_data_entry(
     }
 }
 
-#[allow(dead_code)]
 fn remote_http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -790,7 +766,6 @@ fn remote_http_agent() -> &'static ureq::Agent {
     })
 }
 
-#[allow(dead_code)]
 fn is_http_or_https_url(url: &str) -> bool {
     starts_with_ignore_ascii_case(url, "http://") || starts_with_ignore_ascii_case(url, "https://")
 }
@@ -798,7 +773,6 @@ fn is_http_or_https_url(url: &str) -> bool {
 /// 识别明确的网页/脚本/媒体非图片 `Content-Type`，避免下载无用响应体浪费带宽。
 /// 对无 `Content-Type`、`image/*`、`application/octet-stream`、`binary/octet-stream`、
 /// `text/xml`、`application/xml` 等常见图床响应头保持放行。
-#[allow(dead_code)]
 fn is_rejected_non_image_content_type(ct: &str) -> bool {
     matches!(
         ct,
@@ -813,7 +787,6 @@ fn is_rejected_non_image_content_type(ct: &str) -> bool {
 
 /// 解析 HTTP 重定向 `Location`（支持绝对 URL、协议相对 `//host/...`、根相对 `/...`、
 /// 查询相对 `?...`、锚点 `#...` 与目录相对路径），并在发起下一跳前严格校验目标协议仅为 `http`/`https`。
-#[allow(dead_code)]
 fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String> {
     let loc = location.trim();
     if loc.is_empty() {
@@ -883,7 +856,6 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String
     Ok(resolved)
 }
 
-#[allow(dead_code)]
 fn extract_explicit_uri_scheme(loc: &str) -> Option<&str> {
     let colon = loc.find(':')?;
     let prefix = &loc[..colon];
@@ -908,7 +880,6 @@ fn extract_explicit_uri_scheme(loc: &str) -> Option<&str> {
     }
 }
 
-#[allow(dead_code)]
 fn normalize_url_path(path: &str) -> String {
     let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut stack: Vec<&str> = Vec::new();
@@ -929,7 +900,6 @@ fn normalize_url_path(path: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
 fn fetch_remote_image_bytes(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
     let mut current_url = url.trim().to_string();
     if !is_http_or_https_url(&current_url) {
@@ -1021,7 +991,6 @@ fn fetch_remote_image_bytes(url: &str) -> Result<(Vec<u8>, Option<String>), Stri
     Ok((buf, content_type))
 }
 
-#[allow(dead_code)]
 fn format_ureq_error(err: ureq::Error) -> String {
     match err {
         ureq::Error::Timeout(_) => format!("图片加载超时（{REMOTE_HTTP_TIMEOUT_SECS}s）"),
@@ -1037,8 +1006,6 @@ fn format_ureq_error(err: ureq::Error) -> String {
 /// - 仅允许 `image/` 开头的 MIME 类型；
 /// - 支持 `;base64`（忽略空白并兼容省略 `=` 填充）与非 Base64 百分号编码（如 `data:image/svg+xml,...`）；
 /// - 强制限制解码体积 ≤ `15 MiB`。
-// 待 Task 4 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String>), String> {
     let mut cleaned = uri.trim();
     if let Some(inner) = cleaned.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
@@ -1104,7 +1071,6 @@ pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String
 }
 
 /// 字节级百分号解码（用于非 Base64 `data:image/svg+xml,...` 等载荷），解码期间硬限制输出体积。
-#[allow(dead_code)]
 fn percent_decode_bytes_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
@@ -1127,7 +1093,6 @@ fn percent_decode_bytes_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-#[allow(dead_code)]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -1139,8 +1104,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// 共享有界图片解码入口（支持 SVG 离线安全栅格化、动图 GIF/WebP 及静态光栅图），
 /// 输出可直接交给 `gpui::img(render_image)` 的 BGRA `RenderImage` 与逻辑尺寸。
-// 待 Task 4 接线后移除 allow(dead_code)
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn decode_image_bytes_bounded(
     bytes: &[u8],
     mime_or_url_hint: Option<&str>,
@@ -1149,7 +1113,6 @@ pub(crate) fn decode_image_bytes_bounded(
     Ok((img, sz))
 }
 
-#[allow(dead_code)]
 fn decode_image_bytes_bounded_with_pixels(
     bytes: &[u8],
     mime_or_url_hint: Option<&str>,
@@ -1215,7 +1178,6 @@ fn decode_image_bytes_bounded_with_pixels(
     Ok((render_img, gpui::size(orig_w as f32, orig_h as f32), total_pixels))
 }
 
-#[allow(dead_code)]
 fn bounded_raster_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_RASTER_EDGE_PX);
@@ -1224,7 +1186,6 @@ fn bounded_raster_limits() -> Limits {
     limits
 }
 
-#[allow(dead_code)]
 fn read_raster_dimensions_checked(
     bytes: &[u8],
     format: Option<ImageFormat>,
@@ -1252,7 +1213,6 @@ fn read_raster_dimensions_checked(
 }
 
 /// 判断字节流是否为 SVG 图像（同时防止把明确的光栅魔数因 URL 路径误判为 SVG）。
-#[allow(dead_code)]
 fn is_svg_image(bytes: &[u8], mime_or_url_hint: Option<&str>) -> bool {
     // 若字节流本身是明确的光栅图片魔数，直接走光栅解码器。
     if has_known_raster_magic(bytes) {
@@ -1308,7 +1268,6 @@ fn is_svg_image(bytes: &[u8], mime_or_url_hint: Option<&str>) -> bool {
     false
 }
 
-#[allow(dead_code)]
 fn url_path_ends_with_svg(raw: &str) -> bool {
     let path_part = raw
         .split('#')
@@ -1322,7 +1281,6 @@ fn url_path_ends_with_svg(raw: &str) -> bool {
         && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".svg")
 }
 
-#[allow(dead_code)]
 fn starts_with_svg_tag(s: &str) -> bool {
     if !starts_with_ignore_ascii_case(s, "<svg") {
         return false;
@@ -1333,7 +1291,6 @@ fn starts_with_svg_tag(s: &str) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn has_known_raster_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -1342,7 +1299,6 @@ fn has_known_raster_magic(bytes: &[u8]) -> bool {
         || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
-#[allow(dead_code)]
 fn svg_font_stack() -> String {
     if cfg!(target_os = "windows") {
         "Segoe UI, Microsoft YaHei UI, Arial, sans-serif".to_string()
@@ -1354,7 +1310,6 @@ fn svg_font_stack() -> String {
 }
 
 /// 离线安全栅格化 SVG（绝不发起外部资源请求，不执行脚本，按 2x 清晰度且长边不超过 1600px）。
-#[allow(dead_code)]
 fn decode_svg_bytes_bounded(
     bytes: &[u8],
 ) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
@@ -1423,7 +1378,6 @@ fn decode_svg_bytes_bounded(
 
 /// 将 `tiny_skia::Pixmap` 输出的预乘 RGBA 像素转换为 GPUI `RenderImage` 所需的非预乘 BGRA，
 /// 避免半透明抗锯齿边缘或半透明色块出现偏色或变暗。
-#[allow(dead_code)]
 fn premul_rgba_to_straight_bgra(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -1442,13 +1396,10 @@ fn premul_rgba_to_straight_bgra(pixels: &mut [u8]) {
 // ============================================================================
 
 /// 为远程图片 URL 生成跨平台确定的 128-bit 双种子十六进制缓存文件名（以 `.img` 结尾，无路径分隔符）。
-// 待 Task 4 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub(crate) fn remote_cache_key_filename(url: &str) -> String {
     format!("{}.img", stable_hash_128_hex(url))
 }
 
-#[allow(dead_code)]
 fn stable_hash_128_hex(input: &str) -> String {
     const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME_1: u64 = 0x0000_0100_0000_01b3;
@@ -1471,26 +1422,22 @@ fn stable_hash_128_hex(input: &str) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-#[allow(dead_code)]
 fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
 
-#[allow(dead_code)]
 fn remote_disk_cache_dir() -> PathBuf {
     directories::ProjectDirs::from("dev", "zeroview", "ZeroView")
         .map(|dirs| dirs.cache_dir().join("remote_images"))
         .unwrap_or_else(|| std::env::temp_dir().join("zeroview-remote-images"))
 }
 
-#[allow(dead_code)]
 fn read_disk_cache_hit(url: &str) -> Option<Vec<u8>> {
     read_disk_cache_hit_in(&remote_disk_cache_dir(), url)
 }
 
-#[allow(dead_code)]
 fn read_disk_cache_hit_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
     let path = dir.join(remote_cache_key_filename(url));
     let meta = std::fs::metadata(&path).ok()?;
@@ -1509,7 +1456,6 @@ fn read_disk_cache_hit_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[allow(dead_code)]
 fn touch_disk_cache_mtime(path: &Path) {
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(SystemTime::now());
@@ -1518,7 +1464,6 @@ fn touch_disk_cache_mtime(path: &Path) {
 
 /// 原子写盘（同目录临时文件 + `rename`）并在写完后执行磁盘 LRU 配额裁剪；
 /// 目录不可写时静默降级为纯内存模式，绝不 panic。
-#[allow(dead_code)]
 fn write_disk_cache_atomic(url: &str, bytes: &[u8]) {
     write_disk_cache_atomic_in(
         &remote_disk_cache_dir(),
@@ -1529,7 +1474,6 @@ fn write_disk_cache_atomic(url: &str, bytes: &[u8]) {
     );
 }
 
-#[allow(dead_code)]
 fn write_disk_cache_atomic_in(
     dir: &Path,
     url: &str,
@@ -1577,8 +1521,6 @@ fn write_disk_cache_atomic_in(
 ///
 /// - 跳过子目录及 `.DS_Store`、`readme.txt` 等非缓存文件（不计入配额也不删除）；
 /// - 自动清理 `mtime` 超过 10 分钟的崩溃遗留孤儿 `.tmp-` 临时文件，保留仍在写入的新鲜 `.tmp-` 文件。
-// 待 Task 4 接线后移除 allow(dead_code)
-#[allow(dead_code)]
 pub(crate) fn prune_disk_cache_lru(dir: &Path, max_bytes: u64, target_bytes: u64) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
@@ -1643,14 +1585,12 @@ pub(crate) fn prune_disk_cache_lru(dir: &Path, max_bytes: u64, target_bytes: u64
     }
 }
 
-#[allow(dead_code)]
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len()
         && s.is_char_boundary(prefix.len())
         && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-#[allow(dead_code)]
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;

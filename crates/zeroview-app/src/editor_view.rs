@@ -1,10 +1,13 @@
 use crate::actions::*;
 use crate::html_render::{
-    HtmlRenderer, LinkClickHandler, render_inline_markup_text, split_table_cell_br_lines,
+    HtmlRenderer, LinkClickHandler, parse_shields_badge_fallback, render_inline_markup_text,
+    render_shields_badge_pill, split_table_cell_br_lines,
 };
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
-    ImageProbeKey, LocalImageState, fast_local_img, resolve_cached_local_image, spawn_image_probes,
+    ImageProbeKey, LocalImageState, RemoteImageRequest, RemoteOrDataImageState, fast_local_img,
+    resolve_cached_local_image, resolve_cached_remote_or_data_image, retry_remote_image,
+    spawn_image_probes, spawn_remote_image_loads,
 };
 use crate::math_render::{MathElement, math_serif_font};
 use crate::mermaid::{
@@ -29,7 +32,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -42,7 +45,8 @@ use zeroview_core::{
     visible_line_content_start,
 };
 use zeroview_export::{
-    import_image_file, is_image_path, markdown_to_html_fragment, resolve_image_path, save_rgba_png,
+    ImageSourceKind, classify_image_source, format_image_ref, import_image_file, is_image_path,
+    markdown_to_html_fragment, resolve_image_path, save_rgba_png,
 };
 use zeroview_theme::Theme;
 use zeroview_workspace::AppConfig;
@@ -1183,6 +1187,7 @@ impl WindowBlockMap {
 #[derive(Default)]
 struct RenderPendingJobs {
     probes: Vec<ImageProbeKey>,
+    remote_images: Vec<RemoteImageRequest>,
     highlights: Vec<HighlightJob>,
     mermaid: Vec<MermaidRenderJob>,
 }
@@ -3619,6 +3624,9 @@ impl MarkdownEditor {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
         let mut image_paths = Vec::new();
         for p in paths.paths() {
             if is_image_path(p) {
@@ -3631,6 +3639,23 @@ impl MarkdownEditor {
             return;
         }
         let doc_path = self.doc.path.clone();
+        if !self.config.copy_image_on_drop {
+            let (refs, snippet) =
+                build_direct_drop_image_snippet(&image_paths, doc_path.as_deref());
+            if refs.is_empty() {
+                return;
+            }
+            self.doc.insert_text(&snippet);
+            let msg = if refs.len() == 1 {
+                "已插入图片引用".to_string()
+            } else {
+                format!("已插入 {} 张图片引用", refs.len())
+            };
+            cx.emit(EditorEvent::Notify(msg));
+            self.emit_changed(cx);
+            return;
+        }
+
         let folder = self.config.image_save_folder.clone();
         cx.spawn(async move |this, cx| {
             let imported = crate::io_pool::run_blocking_io(move || {
@@ -3649,6 +3674,9 @@ impl MarkdownEditor {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                if this.doc.is_loading_full {
+                    return;
+                }
                 let mut snippet = String::new();
                 for md_ref in &imported {
                     snippet.push_str(md_ref);
@@ -3656,9 +3684,9 @@ impl MarkdownEditor {
                 }
                 this.doc.insert_text(&snippet);
                 let msg = if imported.len() == 1 {
-                    format!("Inserted image: {}", imported[0])
+                    format!("已插入图片：{}", imported[0])
                 } else {
-                    format!("Inserted {} images", imported.len())
+                    format!("已插入 {} 张图片", imported.len())
                 };
                 cx.emit(EditorEvent::Notify(msg));
                 this.emit_changed(cx);
@@ -5172,6 +5200,7 @@ impl MarkdownEditor {
                             self.doc.path.as_deref(),
                             block_ix,
                             &self.toggled_html_details,
+                            &mut pending.remote_images,
                             cx,
                             |this, key| {
                                 if !this.toggled_html_details.insert(key) {
@@ -5267,125 +5296,436 @@ impl MarkdownEditor {
 
             BlockKind::ImageBlock { alt, url, .. } => {
                 let line_idx = block.line_range.start;
-                let local_state =
-                    resolve_cached_local_image(self.doc.path.as_deref(), url, &mut pending.probes);
+                let is_editing = is_active || self.active_source_block == Some(block_ix);
 
-                if is_active
-                    || self.active_source_block == Some(block_ix)
-                    || matches!(local_state, LocalImageState::Missing)
-                {
-                    let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
-                    col = col.child(self.make_raw_line(
-                        line_idx,
-                        mono_font,
-                        base_sz * 0.9,
-                        self.theme.colors.link.gpui(),
-                        None,
-                        None,
-                        cx,
-                    ));
-                    if let LocalImageState::Ready {
-                        path: local_path,
-                        size,
-                    } = local_state
-                    {
-                        let (img_w, img_h) = fitted_image_box(size, base_sz * 26.0, 220.0);
-                        let mut img_el = fast_local_img(local_path).rounded_md();
-                        if let Some(w) = img_w {
-                            img_el = img_el.w(px(w));
-                        }
-                        if let Some(h) = img_h {
-                            img_el = img_el.h(px(h));
-                        }
-                        col = col.child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(self.theme.colors.code_bg.gpui())
-                                .child(img_el),
+                match classify_image_source(url) {
+                    ImageSourceKind::Local => {
+                        let local_state = resolve_cached_local_image(
+                            self.doc.path.as_deref(),
+                            url,
+                            &mut pending.probes,
                         );
+
+                        if is_editing || matches!(local_state, LocalImageState::Missing) {
+                            let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
+                            col = col.child(self.make_raw_line(
+                                line_idx,
+                                mono_font,
+                                base_sz * 0.9,
+                                self.theme.colors.link.gpui(),
+                                None,
+                                None,
+                                cx,
+                            ));
+                            if let LocalImageState::Ready {
+                                path: local_path,
+                                size,
+                            } = local_state
+                            {
+                                let (img_w, img_h) = fitted_image_box(size, base_sz * 26.0, 220.0);
+                                let mut img_el = fast_local_img(local_path).rounded_md();
+                                if let Some(w) = img_w {
+                                    img_el = img_el.w(px(w));
+                                }
+                                if let Some(h) = img_h {
+                                    img_el = img_el.h(px(h));
+                                }
+                                col = col.child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(self.theme.colors.code_bg.gpui())
+                                        .child(img_el),
+                                );
+                            }
+                            col.into_any_element()
+                        } else {
+                            match local_state {
+                                LocalImageState::Ready {
+                                    path: local_path,
+                                    size,
+                                } => {
+                                    let jump_offset = block.range.start;
+                                    let caption = alt.clone();
+                                    // 图片按真实可用宽度适配，窗口收窄时不会溢出。
+                                    let content_w = self.effective_content_width(
+                                        self.config.content_max_width.clamp(560.0, 1400.0),
+                                    );
+                                    let max_w = content_w - 4.0;
+                                    let (img_w, img_h) = fitted_image_box(size, max_w, 460.0);
+                                    let mut img_el = fast_local_img(local_path).rounded(px(6.0));
+                                    if let Some(w) = img_w {
+                                        img_el = img_el.w(px(w));
+                                    }
+                                    if let Some(h) = img_h {
+                                        img_el = img_el.h(px(h));
+                                    }
+                                    div()
+                                        .id(("img-block", block_ix))
+                                        .w_full()
+                                        .min_w_0()
+                                        .my_3()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_1()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.doc.set_cursor(jump_offset, false);
+                                            cx.notify();
+                                        }))
+                                        .child(img_el)
+                                        .when(!caption.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(self.theme.colors.text_muted.gpui())
+                                                    .child(caption),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                LocalImageState::Loading => {
+                                    let jump_offset = block.range.start;
+                                    let caption = if alt.is_empty() {
+                                        "正在加载图片…".to_string()
+                                    } else {
+                                        format!("正在加载图片：{alt}…")
+                                    };
+                                    div()
+                                        .id(("img-block-loading", block_ix))
+                                        .w_full()
+                                        .min_w_0()
+                                        .my_3()
+                                        .py_4()
+                                        .px_3()
+                                        .rounded(px(6.0))
+                                        .bg(self.theme.colors.code_bg.gpui())
+                                        .border_1()
+                                        .border_color(self.theme.colors.border_subtle.gpui())
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(self.theme.colors.text_muted.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.doc.set_cursor(jump_offset, false);
+                                            cx.notify();
+                                        }))
+                                        .child(caption)
+                                        .into_any_element()
+                                }
+                                LocalImageState::Missing => div().into_any_element(),
+                            }
+                        }
                     }
-                    col.into_any_element()
-                } else {
-                    match local_state {
-                        LocalImageState::Ready {
-                            path: local_path,
-                            size,
-                        } => {
+                    source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
+                        let remote_state =
+                            resolve_cached_remote_or_data_image(url, &mut pending.remote_images);
+                        let remote_http_url = match &source_kind {
+                            ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
+                            _ => None,
+                        };
+
+                        if is_editing {
+                            let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
+                            col = col.child(self.make_raw_line(
+                                line_idx,
+                                mono_font,
+                                base_sz * 0.9,
+                                self.theme.colors.link.gpui(),
+                                None,
+                                None,
+                                cx,
+                            ));
+                            if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
+                                let mut img_el = gpui::img(render_img).rounded_md();
+                                if let Some((w, h)) =
+                                    fitted_image_box_f32((sz.width, sz.height), base_sz * 26.0, 220.0)
+                                {
+                                    img_el = img_el.w(px(w)).h(px(h));
+                                }
+                                col = col.child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(self.theme.colors.code_bg.gpui())
+                                        .child(img_el),
+                                );
+                            }
+                            col.into_any_element()
+                        } else {
                             let jump_offset = block.range.start;
-                            let caption = alt.clone();
-                            // 图片按真实可用宽度适配，窗口收窄时不会溢出。
-                            let content_w = self.effective_content_width(
-                                self.config.content_max_width.clamp(560.0, 1400.0),
-                            );
-                            let max_w = content_w - 4.0;
-                            let (img_w, img_h) = fitted_image_box(size, max_w, 460.0);
-                            let mut img_el = fast_local_img(local_path).rounded(px(6.0));
-                            if let Some(w) = img_w {
-                                img_el = img_el.w(px(w));
-                            }
-                            if let Some(h) = img_h {
-                                img_el = img_el.h(px(h));
-                            }
-                            div()
-                                .id(("img-block", block_ix))
-                                .w_full()
-                                .min_w_0()
-                                .my_3()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle);
-                                    this.doc.set_cursor(jump_offset, false);
-                                    cx.notify();
-                                }))
-                                .child(img_el)
-                                .when(!caption.is_empty(), |d| {
-                                    d.child(
+                            match remote_state {
+                                RemoteOrDataImageState::Ready(render_img, sz) => {
+                                    let caption = alt.clone();
+                                    let content_w = self.effective_content_width(
+                                        self.config.content_max_width.clamp(560.0, 1400.0),
+                                    );
+                                    let max_w = content_w - 4.0;
+                                    let mut img_el = gpui::img(render_img).rounded(px(6.0));
+                                    if let Some((w, h)) =
+                                        fitted_image_box_f32((sz.width, sz.height), max_w, 460.0)
+                                    {
+                                        img_el = img_el.w(px(w)).h(px(h));
+                                    }
+                                    div()
+                                        .id(("img-block-remote", block_ix))
+                                        .w_full()
+                                        .min_w_0()
+                                        .my_3()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_1()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.doc.set_cursor(jump_offset, false);
+                                            cx.notify();
+                                        }))
+                                        .child(img_el)
+                                        .when(!caption.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(self.theme.colors.text_muted.gpui())
+                                                    .child(caption),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                RemoteOrDataImageState::Loading => {
+                                    if let Some(badge) = remote_http_url
+                                        .and_then(|u| parse_shields_badge_fallback(u, alt))
+                                    {
                                         div()
-                                            .text_xs()
-                                            .text_color(self.theme.colors.text_muted.gpui())
-                                            .child(caption),
-                                    )
-                                })
-                                .into_any_element()
+                                            .id(("img-block-shields-loading", block_ix))
+                                            .w_full()
+                                            .min_w_0()
+                                            .my_2()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                window.focus(&this.focus_handle);
+                                                this.doc.set_cursor(jump_offset, false);
+                                                cx.notify();
+                                            }))
+                                            .child(render_shields_badge_pill(
+                                                &badge,
+                                                &self.theme,
+                                                base_sz,
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        let label = if alt.is_empty() {
+                                            "正在加载图片…".to_string()
+                                        } else {
+                                            format!("正在加载图片：{alt}…")
+                                        };
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .my_3()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .id(("img-block-remote-loading", block_ix))
+                                                    .px_4()
+                                                    .py_2p5()
+                                                    .rounded(px(6.0))
+                                                    .bg(self.theme.colors.code_bg.gpui())
+                                                    .border_1()
+                                                    .border_color(
+                                                        self.theme.colors.border_subtle.gpui(),
+                                                    )
+                                                    .text_xs()
+                                                    .text_color(
+                                                        self.theme.colors.text_muted.gpui(),
+                                                    )
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            window.focus(&this.focus_handle);
+                                                            this.doc.set_cursor(jump_offset, false);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(label),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }
+                                RemoteOrDataImageState::Failed(reason) => {
+                                    if let Some(badge) = remote_http_url
+                                        .and_then(|u| parse_shields_badge_fallback(u, alt))
+                                    {
+                                        div()
+                                            .id(("img-block-shields-fallback", block_ix))
+                                            .w_full()
+                                            .min_w_0()
+                                            .my_2()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                window.focus(&this.focus_handle);
+                                                this.doc.set_cursor(jump_offset, false);
+                                                cx.notify();
+                                            }))
+                                            .child(render_shields_badge_pill(
+                                                &badge,
+                                                &self.theme,
+                                                base_sz,
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        let retry_url = url.clone();
+                                        let headline = if alt.is_empty() {
+                                            format!("图片加载失败：{reason}")
+                                        } else {
+                                            format!("{alt} 加载失败：{reason}")
+                                        };
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .my_3()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .px_3p5()
+                                                    .py_2()
+                                                    .rounded(px(6.0))
+                                                    .bg(self.theme.colors.code_bg.gpui())
+                                                    .border_1()
+                                                    .border_color(
+                                                        self.theme.colors.border_subtle.gpui(),
+                                                    )
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .text_color(
+                                                        self.theme.colors.text_muted.gpui(),
+                                                    )
+                                                    .child(headline)
+                                                    .child(
+                                                        div()
+                                                            .id(("img-block-retry", block_ix))
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(
+                                                                self.theme.colors.border.gpui(),
+                                                            )
+                                                            .bg(self.theme.colors.editor_bg.gpui())
+                                                            .text_color(
+                                                                self.theme
+                                                                    .colors
+                                                                    .text_secondary
+                                                                    .gpui(),
+                                                            )
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(self
+                                                                    .theme
+                                                                    .colors
+                                                                    .accent_soft
+                                                                    .gpui())
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |_this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    retry_remote_image(&retry_url);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("重试"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("img-block-edit-src", block_ix))
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(
+                                                                self.theme.colors.border.gpui(),
+                                                            )
+                                                            .bg(self.theme.colors.editor_bg.gpui())
+                                                            .text_color(
+                                                                self.theme
+                                                                    .colors
+                                                                    .text_secondary
+                                                                    .gpui(),
+                                                            )
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(self
+                                                                    .theme
+                                                                    .colors
+                                                                    .accent_soft
+                                                                    .gpui())
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    window.focus(
+                                                                        &this.focus_handle,
+                                                                    );
+                                                                    this.doc.set_cursor(
+                                                                        jump_offset,
+                                                                        false,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("编辑源码"),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }
+                            }
                         }
-                        LocalImageState::Loading => {
-                            let jump_offset = block.range.start;
-                            let caption = if alt.is_empty() {
-                                format!("加载图片中: {url}")
-                            } else {
-                                format!("加载图片中: {alt}")
-                            };
-                            div()
-                                .id(("img-block-loading", block_ix))
-                                .w_full()
-                                .min_w_0()
-                                .my_3()
-                                .py_4()
-                                .px_3()
-                                .rounded(px(6.0))
-                                .bg(self.theme.colors.code_bg.gpui())
-                                .border_1()
-                                .border_color(self.theme.colors.border_subtle.gpui())
-                                .flex()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(self.theme.colors.text_muted.gpui())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle);
-                                    this.doc.set_cursor(jump_offset, false);
-                                    cx.notify();
-                                }))
-                                .child(caption)
-                                .into_any_element()
-                        }
-                        LocalImageState::Missing => div().into_any_element(),
                     }
                 }
             }
@@ -7080,6 +7420,44 @@ fn apply_pending_mode_anchor(
     (desired_y - cur_y).abs() > 0.5
 }
 
+/// 当 `copy_image_on_drop == false` 时，直接按拖入的本地图片路径构造 Markdown 图片引用片段（不复制任何文件）。
+fn build_direct_drop_image_snippet(
+    image_paths: &[PathBuf],
+    doc_path: Option<&Path>,
+) -> (Vec<String>, String) {
+    let mut refs = Vec::with_capacity(image_paths.len());
+    let mut snippet = String::new();
+    for path in image_paths {
+        let alt = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let md_ref = format_image_ref(path, doc_path, alt);
+        snippet.push_str(&md_ref);
+        snippet.push('\n');
+        refs.push(md_ref);
+    }
+    (refs, snippet)
+}
+
+/// 按图片浮点原始宽高比适配到 `max_w` × `max_h` 的容器（供本地与远程/`data:` 图片复用，纯计算无 I/O）。
+fn fitted_image_box_f32(intrinsic: (f32, f32), max_w: f32, max_h: f32) -> Option<(f32, f32)> {
+    let (iw, ih) = intrinsic;
+    if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+    let safe_max_w = max_w.max(80.0);
+    let safe_max_h = max_h.max(40.0);
+    let mut w = iw.min(safe_max_w);
+    let mut h = w * ih / iw;
+    if h > safe_max_h {
+        h = safe_max_h;
+        w = h * iw / ih;
+    }
+    Some((w.max(1.0), h.max(1.0)))
+}
+
 /// 按图片原始宽高比适配到 `max_w` × `max_h` 的容器，返回显式宽高（纯计算，无磁盘 I/O）。
 /// 只给上限时 GPUI 会按自然尺寸占位高度，缩放后出现大片留白。
 fn fitted_image_box(
@@ -7090,16 +7468,10 @@ fn fitted_image_box(
     let Some((iw, ih)) = intrinsic else {
         return (None, None);
     };
-    if iw == 0 || ih == 0 {
-        return (None, None);
+    match fitted_image_box_f32((iw as f32, ih as f32), max_w, max_h) {
+        Some((w, h)) => (Some(w), Some(h)),
+        None => (None, None),
     }
-    let mut w = (iw as f32).min(max_w.max(80.0));
-    let mut h = w * ih as f32 / iw as f32;
-    if h > max_h {
-        h = max_h;
-        w = h * iw as f32 / ih as f32;
-    }
-    (Some(w), Some(h))
 }
 
 /// Centers a block within a full-width flex row so the content column width is
@@ -7340,6 +7712,9 @@ impl Render for MarkdownEditor {
             scroll_children.push(wrap_scroll_block(estimate_w, block_el));
         }
         spawn_image_probes(pending.probes, cx);
+        if !pending.remote_images.is_empty() {
+            spawn_remote_image_loads(pending.remote_images, cx);
+        }
         spawn_highlight_jobs(pending.highlights, cx);
         spawn_mermaid_renders(pending.mermaid, cx);
         {
@@ -10258,5 +10633,59 @@ mod tests {
         );
         assert_eq!(strict_link_at_display_offset(&proj, end), None);
         assert_eq!(strict_link_at_display_offset(&proj, 0), None);
+    }
+
+    #[test]
+    fn copy_image_on_drop_false_builds_direct_refs_without_copying_files() {
+        use super::build_direct_drop_image_snippet;
+
+        let root = std::env::temp_dir().join(format!("zv_drop_no_copy_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let doc_dir = root.join("docs");
+        let assets_dir = doc_dir.join("assets");
+        let doc_path = doc_dir.join("note.md");
+        let src_dir = root.join("pics");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let img1 = src_dir.join("my chart.png");
+        let img2 = doc_dir.join("banner[v1].png");
+        std::fs::write(&img1, b"fake-png-1").unwrap();
+        std::fs::write(&img2, b"fake-png-2").unwrap();
+
+        let (refs, snippet) =
+            build_direct_drop_image_snippet(&[img1.clone(), img2.clone()], Some(&doc_path));
+
+        // 绝不创建 assets 复制目录，也不移动或复制源文件
+        assert!(!assets_dir.exists(), "copy_image_on_drop=false 不应创建 assets 目录");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0], "![my chart](<../pics/my chart.png>)");
+        assert_eq!(refs[1], "![banner\\[v1\\]](banner[v1].png)");
+        assert_eq!(
+            snippet,
+            "![my chart](<../pics/my chart.png>)\n![banner\\[v1\\]](banner[v1].png)\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fitted_image_box_f32_scales_wide_tall_and_rejects_invalid_sizes() {
+        use super::fitted_image_box_f32;
+
+        // 宽图按 max_w 缩放
+        let (w1, h1) = fitted_image_box_f32((1600.0, 800.0), 800.0, 460.0).unwrap();
+        assert!((w1 - 800.0).abs() < 0.5);
+        assert!((h1 - 400.0).abs() < 0.5);
+
+        // 竖图触及 max_h 后再等比缩宽
+        let (w2, h2) = fitted_image_box_f32((400.0, 1200.0), 800.0, 460.0).unwrap();
+        assert!((h2 - 460.0).abs() < 0.5);
+        assert!((w2 - 460.0 / 3.0).abs() < 0.5);
+
+        // 零/负/NaN 固有尺寸返回 None
+        assert_eq!(fitted_image_box_f32((0.0, 100.0), 800.0, 460.0), None);
+        assert_eq!(fitted_image_box_f32((-10.0, 100.0), 800.0, 460.0), None);
+        assert_eq!(fitted_image_box_f32((f32::NAN, 100.0), 800.0, 460.0), None);
     }
 }
