@@ -42,9 +42,9 @@ use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
     HtmlAlign, HtmlNode, INLINE_PARSE_MAX_BYTES, InlineSpanKind, InlineStyle, MarkdownBlock,
-    ParsedDiskSnapshot, ProjectedLine, ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode,
-    VirtualHeightIndex, html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans,
-    strip_markdown_to_plain_text, visible_line_content_start,
+    OutlineDropPosition, OutlineMoveOutcome, ParsedDiskSnapshot, ProjectedLine, ReloadOutcome,
+    TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex, html_to_markdown_if_rich,
+    parse_html_nodes, parse_inline_spans, strip_markdown_to_plain_text, visible_line_content_start,
 };
 use zeroview_export::{
     ImageSourceKind, classify_image_source, format_image_ref, import_image_file, is_image_path,
@@ -3801,6 +3801,43 @@ impl MarkdownEditor {
         } else if had_table_cell {
             cx.notify();
         }
+    }
+
+    /// 开始大纲拖动前收口编辑器内临时交互态并提交活跃 IME 预编辑，防止偏移漂移。
+    pub fn prepare_for_outline_drag(&mut self, cx: &mut Context<Self>) {
+        let was_composing = self.commit_active_composition(false, cx);
+        let had_transient = self.active_table_cell.take().is_some()
+            || self.table_drag.take().is_some()
+            || self.active_source_block.take().is_some()
+            || self.active_table_source.take().is_some()
+            || self.mermaid_active.take().is_some()
+            || self.mermaid_pan.take().is_some()
+            || self.is_selecting
+            || self.link_press.take().is_some()
+            || self.pending_link_click.take().is_some();
+        self.is_selecting = false;
+        if was_composing {
+            self.emit_document_changed(false, cx);
+        } else if had_transient {
+            cx.notify();
+        }
+    }
+
+    /// 执行大纲章节原子搬移，同步刷新文档变更事件并将光标与视口定位至搬移后的标题。
+    pub fn move_outline_section(
+        &mut self,
+        src_idx: usize,
+        drop: OutlineDropPosition,
+        cx: &mut Context<Self>,
+    ) -> Option<OutlineMoveOutcome> {
+        if self.doc.is_loading_full {
+            return None;
+        }
+        self.prepare_for_outline_drag(cx);
+        let outcome = self.doc.move_outline_section(src_idx, drop)?;
+        self.emit_document_changed(false, cx);
+        self.jump_to_byte(outcome.new_heading_byte_offset, cx);
+        Some(outcome)
     }
 
     // --- Mouse Handlers ---

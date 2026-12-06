@@ -22,6 +22,100 @@ pub(crate) struct VisibleOutlineRow {
     pub show_toggle: bool,
 }
 
+/// 侧边栏大纲单行基础高度（经 `ui_scale::metric` 缩放后与 `uniform_list` 行高严格一致）。
+pub(crate) const OUTLINE_ROW_BASE_HEIGHT: f32 = 25.0;
+/// 侧边栏大纲外层上下留白（放置在 `uniform_list` 外层容器上，避免 GPUI 0.2.2 双重叠加内边距）。
+pub(crate) const OUTLINE_LIST_PAD_Y: f32 = 8.0;
+
+/// 大纲单行内的三段纵向命中区。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutlineRowHitZone {
+    Before,
+    Inside,
+    After,
+}
+
+/// 纯函数：根据指针坐标、大纲视口几何与滚动偏移，计算命中的可见行及三段投放区。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_outline_drop_zone(
+    pointer_x: f32,
+    pointer_y: f32,
+    list_left: f32,
+    list_right: f32,
+    list_top: f32,
+    list_bottom: f32,
+    scroll_offset_y: f32,
+    pad_top: f32,
+    row_height: f32,
+    visible_row_count: usize,
+    row_level_at: impl Fn(usize) -> u8,
+) -> Option<(usize, OutlineRowHitZone)> {
+    if visible_row_count == 0 || row_height <= 0.0 || list_right <= list_left || list_bottom <= list_top
+    {
+        return None;
+    }
+    // 允许适度左右/上下晃动容差，超出范围视为取消区域。
+    if pointer_x < list_left - 24.0 || pointer_x > list_right + 48.0 {
+        return None;
+    }
+    if pointer_y < list_top - 40.0 || pointer_y > list_bottom + 40.0 {
+        return None;
+    }
+
+    let content_y = (pointer_y - list_top) - scroll_offset_y - pad_top;
+    if content_y < 0.0 {
+        return Some((0, OutlineRowHitZone::Before));
+    }
+    let total_height = row_height * (visible_row_count as f32);
+    if content_y >= total_height {
+        return Some((visible_row_count - 1, OutlineRowHitZone::After));
+    }
+
+    let row_ix = ((content_y / row_height).floor() as usize).min(visible_row_count - 1);
+    let frac = ((content_y - (row_ix as f32) * row_height) / row_height).clamp(0.0, 1.0);
+    let zone = if row_level_at(row_ix) >= 6 {
+        // H6 在 Markdown 中无法继续嵌套子标题，仅保留上下二分排序。
+        if frac < 0.5 {
+            OutlineRowHitZone::Before
+        } else {
+            OutlineRowHitZone::After
+        }
+    } else if frac < 0.28 {
+        OutlineRowHitZone::Before
+    } else if frac <= 0.72 {
+        OutlineRowHitZone::Inside
+    } else {
+        OutlineRowHitZone::After
+    };
+    Some((row_ix, zone))
+}
+
+/// 纯函数：计算大纲拖动靠近视口顶/底边缘时的单帧垂直滚动增量（GPUI 滚动偏移向上为正、向下为负）。
+pub(crate) fn compute_outline_autoscroll_delta(
+    pointer_y: f32,
+    list_top: f32,
+    list_bottom: f32,
+    scroll_offset_y: f32,
+    max_scroll_y: f32,
+) -> f32 {
+    const EDGE_ZONE: f32 = 28.0;
+    const MIN_SPEED: f32 = 3.0;
+    const MAX_SPEED: f32 = 12.0;
+
+    if max_scroll_y <= 0.5 || list_bottom <= list_top {
+        return 0.0;
+    }
+    if pointer_y < list_top + EDGE_ZONE && scroll_offset_y < -0.5 {
+        let ratio = ((list_top + EDGE_ZONE - pointer_y) / EDGE_ZONE).clamp(0.0, 1.0);
+        MIN_SPEED + (MAX_SPEED - MIN_SPEED) * ratio
+    } else if pointer_y > list_bottom - EDGE_ZONE && scroll_offset_y > -max_scroll_y + 0.5 {
+        let ratio = ((pointer_y - (list_bottom - EDGE_ZONE)) / EDGE_ZONE).clamp(0.0, 1.0);
+        -(MIN_SPEED + (MAX_SPEED - MIN_SPEED) * ratio)
+    } else {
+        0.0
+    }
+}
+
 /// 侧边栏「搜索」页签虚拟列表的轻量行描述。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalSearchRow {
@@ -1185,7 +1279,7 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let c = &self.theme.colors;
-        let row_h = ui_scale::metric(25.0);
+        let row_h = ui_scale::metric(OUTLINE_ROW_BASE_HEIGHT);
         let accent = c.accent.gpui();
         let text_primary = c.text_primary.gpui();
         let text_secondary = c.text_secondary.gpui();
@@ -2236,6 +2330,87 @@ mod tests {
         assert_eq!(
             split_rel_path_name_and_dir("docs/guide/intro.md"),
             ("intro.md", Some("docs/guide"))
+        );
+    }
+
+    #[test]
+    fn hit_test_outline_drop_zone_splits_three_zones_clamps_h6_and_checks_bounds() {
+        let levels = [1u8, 2, 6];
+        let level_at = |ix: usize| levels[ix];
+        // list_x: 0..240, list_y: 100..300, row_h = 25.0, pad_top = 0.0, scroll_y = 0.0
+        // 第 0 行 (H1, y: 100..125)：上 28% (<107) -> Before，中 44% (107..118) -> Inside，下 28% (>118) -> After
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 103.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::Before))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::Inside))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 122.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::After))
+        );
+
+        // 第 2 行 (H6, y: 150..175)：二分无 Inside
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 160.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((2, OutlineRowHitZone::Before))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 164.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((2, OutlineRowHitZone::After))
+        );
+
+        // 末尾空白区 (y = 220) 吸附至最后一行 After；顶部容差负偏移 (y = 90) 吸附至第 0 行 Before
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 220.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((2, OutlineRowHitZone::After))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 90.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::Before))
+        );
+
+        // 向下滚动 25px (scroll_offset_y = -25.0) 后，y = 112 应命中第 1 行 (H2) 的 Inside
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, -25.0, 0.0, 25.0, 3, level_at),
+            Some((1, OutlineRowHitZone::Inside))
+        );
+
+        // 超出水平容差 (x > 240 + 48) 或垂直容差 (y > 300 + 40) -> 返回 None（松手取消）
+        assert_eq!(
+            hit_test_outline_drop_zone(300.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            None
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 350.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_outline_autoscroll_delta_scales_near_edges_and_stops_at_limits() {
+        // list_y: 100..400, max_scroll_y = 200.0, 当前滚动位置 scroll_offset_y = -50.0
+        // 顶部热区内 (y = 105) -> 正值（向 0 方向回滚）
+        let up = compute_outline_autoscroll_delta(105.0, 100.0, 400.0, -50.0, 200.0);
+        assert!(up > 3.0 && up <= 12.0);
+        // 底部热区内 (y = 395) -> 负值（向 -max_scroll_y 方向下滚）
+        let down = compute_outline_autoscroll_delta(395.0, 100.0, 400.0, -50.0, 200.0);
+        assert!((-12.0..-3.0).contains(&down));
+        // 中间静默区 -> 0.0
+        assert_eq!(
+            compute_outline_autoscroll_delta(250.0, 100.0, 400.0, -50.0, 200.0),
+            0.0
+        );
+        // 已滚到顶 (scroll_offset_y = 0.0) 或已滚到底 (-200.0) -> 停止滚动
+        assert_eq!(
+            compute_outline_autoscroll_delta(102.0, 100.0, 400.0, 0.0, 200.0),
+            0.0
+        );
+        assert_eq!(
+            compute_outline_autoscroll_delta(398.0, 100.0, 400.0, -200.0, 200.0),
+            0.0
         );
     }
 }
