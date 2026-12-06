@@ -2981,7 +2981,11 @@ fn a() {}
                 .slice_string(out.new_start_byte..out.new_end_byte)
                 .starts_with("```rust")
         );
-        assert!(out.new_block_start < out.new_block_end);
+        assert_eq!(out.new_block_start..out.new_block_end, 4..5);
+        assert!(matches!(
+            doc.blocks[out.new_block_start].kind,
+            BlockKind::CodeBlock { .. }
+        ));
         assert_eq!(doc.blocks, parse_blocks(&doc.buffer));
         assert_eq!(doc.outline, extract_outline(&doc.blocks));
 
@@ -3010,6 +3014,14 @@ fn a() {}
             .slice_string(multi_out.new_start_byte..multi_out.new_end_byte);
         assert!(moved_slice.starts_with("```rust"));
         assert!(moved_slice.ends_with("段落一第二行"));
+        assert_eq!(multi_out.new_block_start..multi_out.new_block_end, 6..10);
+        assert!(matches!(
+            doc.blocks[6].kind,
+            BlockKind::CodeBlock { .. }
+        ));
+        assert!(matches!(doc.blocks[7].kind, BlockKind::BlankLine));
+        assert!(matches!(doc.blocks[8].kind, BlockKind::Paragraph { .. }));
+        assert!(matches!(doc.blocks[9].kind, BlockKind::Paragraph { .. }));
         assert_eq!(doc.blocks, parse_blocks(&doc.buffer));
 
         // 单步 Undo/Redo 精确还原多块选区
@@ -3067,6 +3079,7 @@ fn a() {}
             doc.blocks[h_out.new_block_start].kind,
             BlockKind::Heading { level: 3, .. }
         ));
+        assert_eq!(h_out.new_block_start..h_out.new_block_end, 0..1);
 
         // 3. 将 `2. 第二项`（行 5..6）移到 `1. 第一项`（行 4）之前：绝不自动改写列表标号
         let list_out = doc
@@ -3077,6 +3090,16 @@ fn a() {}
                 .slice_string(list_out.new_start_byte..list_out.new_end_byte),
             "2. 第二项"
         );
+        assert_eq!(doc.selection, Selection::collapsed(list_out.new_start_byte));
+        assert_eq!(list_out.new_block_start..list_out.new_block_end, 4..5);
+        assert!(matches!(
+            doc.blocks[list_out.new_block_start].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                number: Some(2),
+                ..
+            }
+        ));
         assert!(doc.buffer.text().contains("2. 第二项\n1. 第一项\n- [ ] 待办项"));
 
         // 连续两次 Undo 完整回到初始原文与未脏状态
@@ -3084,5 +3107,127 @@ fn a() {}
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), src);
         assert!(!doc.dirty);
+    }
+
+    #[test]
+    fn document_move_editor_block_range_normalizes_blank_boundaries_frontmatter_and_eof_without_newline()
+    {
+        // 1. Frontmatter 后紧跟空行时，外部直接传入 insert_line == fm_end 必须规范化到首块正文前，绝不生成 `\n\n\n`
+        let fm_blank_src = "\
+---
+title: demo
+---
+
+# 标题
+
+段落一
+
+段落二
+";
+        let mut doc = Document::new(1, fm_blank_src, None);
+        let fm_end = frontmatter_end_line(&doc.blocks);
+        assert_eq!(fm_end, 3);
+        assert!(preview_editor_block_move(&doc.buffer, &doc.blocks, 8..9, fm_end));
+        let out_fm_blank = doc
+            .move_editor_block_range(8..9, fm_end, false)
+            .expect("insert_line == fm_end 应规范化并成功上移");
+        let expected_after_fm_blank = "\
+---
+title: demo
+---
+
+段落二
+
+# 标题
+
+段落一
+";
+        assert_eq!(doc.buffer.text(), expected_after_fm_blank);
+        assert!(!doc.buffer.text().contains("\n\n\n"));
+        assert_eq!(
+            doc.buffer
+                .slice_string(out_fm_blank.new_start_byte..out_fm_blank.new_end_byte),
+            "段落二"
+        );
+        assert_eq!(out_fm_blank.new_block_start..out_fm_blank.new_block_end, 2..3);
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), fm_blank_src);
+
+        // 2. Frontmatter 后无空行时，insert_line == fm_end 紧贴 Frontmatter 之后放置
+        let fm_tight_src = "---\ntitle: demo\n---\n# 标题\n\n段落一\n";
+        let mut tight_doc = Document::new(2, fm_tight_src, None);
+        let tight_fm_end = frontmatter_end_line(&tight_doc.blocks);
+        assert_eq!(tight_fm_end, 3);
+        assert!(preview_editor_block_move(
+            &tight_doc.buffer,
+            &tight_doc.blocks,
+            5..6,
+            tight_fm_end
+        ));
+        tight_doc
+            .move_editor_block_range(5..6, tight_fm_end, false)
+            .expect("无空行 Frontmatter 后应紧贴搬移");
+        assert_eq!(
+            tight_doc.buffer.text(),
+            "---\ntitle: demo\n---\n段落一\n\n# 标题\n"
+        );
+
+        // 3. 部分跨 Frontmatter（2..5）与纯空行源区间必须拒绝
+        let rev_before = doc.edit_revision;
+        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 2..5, 8));
+        assert!(doc.move_editor_block_range(2..5, 8, false).is_none());
+        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 3..4, 8));
+        assert!(doc.move_editor_block_range(3..4, 8, false).is_none());
+        // Frontmatter 后首个空行向紧随其后的首块（4..5）传入 insert_line == fm_end 规范化后属于原位 no-op
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            4..5,
+            fm_end
+        ));
+        assert!(doc.move_editor_block_range(4..5, fm_end, false).is_none());
+        assert_eq!(doc.edit_revision, rev_before);
+        assert!(!doc.dirty);
+
+        // 4. 带前导空行的 src_line_range（7..9）与落在中间空行上的 insert_line（5）均规范化，不出现 `\n\n\n`
+        let out_leading = doc
+            .move_editor_block_range(7..9, 5, false)
+            .expect("带前导空行搬移到中间空行位置应自动规范化");
+        assert_eq!(
+            doc.buffer.text(),
+            "---\ntitle: demo\n---\n\n# 标题\n\n段落二\n\n段落一\n"
+        );
+        assert!(!doc.buffer.text().contains("\n\n\n"));
+        assert_eq!(
+            doc.buffer
+                .slice_string(out_leading.new_start_byte..out_leading.new_end_byte),
+            "段落二"
+        );
+
+        // 5. 无尾随 `\n` 文档向 EOF 搬移保持无尾随换行并精确返回末尾块区间
+        let no_nl_src = "---\nk: v\n---\n\n段落A\n\n段落B";
+        let mut no_nl_doc = Document::new(3, no_nl_src, None);
+        assert!(preview_editor_block_move(
+            &no_nl_doc.buffer,
+            &no_nl_doc.blocks,
+            4..5,
+            7
+        ));
+        let eof_out = no_nl_doc
+            .move_editor_block_range(4..5, 7, false)
+            .expect("无尾随换行文档向 EOF 搬移应成功");
+        assert_eq!(no_nl_doc.buffer.text(), "---\nk: v\n---\n\n段落B\n\n段落A");
+        assert_eq!(
+            no_nl_doc
+                .buffer
+                .slice_string(eof_out.new_start_byte..eof_out.new_end_byte),
+            "段落A"
+        );
+        assert_eq!(
+            eof_out.new_block_start..eof_out.new_block_end,
+            (no_nl_doc.blocks.len() - 1)..no_nl_doc.blocks.len()
+        );
+        assert!(no_nl_doc.undo());
+        assert_eq!(no_nl_doc.buffer.text(), no_nl_src);
     }
 }

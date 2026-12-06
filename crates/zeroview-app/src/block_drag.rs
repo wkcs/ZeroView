@@ -483,8 +483,11 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
         BlockKind::Heading { text, .. } => {
             truncate_summary_chars(strip_leading_markdown_markers(text), BLOCK_DRAG_SUMMARY_MAX_CHARS)
         }
-        BlockKind::Paragraph { content_range }
-        | BlockKind::Blockquote { content_range, .. }
+        BlockKind::Paragraph { content_range } => {
+            let raw = slice_summary_prefix(buffer, content_range);
+            truncate_summary_chars(&raw, BLOCK_DRAG_SUMMARY_MAX_CHARS)
+        }
+        BlockKind::Blockquote { content_range, .. }
         | BlockKind::ListItem { content_range, .. } => {
             let raw = slice_summary_prefix(buffer, content_range);
             truncate_summary_chars(
@@ -1511,5 +1514,180 @@ let x = 1;
         drag.target = None;
         let _ghost_noop = render_block_drag_ghost(&drag, false, vp, colors);
         let _ghost_cancel = render_block_drag_ghost(&drag, true, vp, colors);
+    }
+
+    #[test]
+    fn paragraph_summary_preserves_numbered_text_emoticon_negative_and_long_utf8() {
+        // 1. 直接验证 BlockKind::Paragraph 不误剥离 `"2026. 年度总结"` 与 `">_<"`
+        for sample in ["2026. 年度总结", ">_<", "-100", "[ ] 非任务段落"] {
+            let buf = TextBuffer::from_str(sample);
+            let block = MarkdownBlock {
+                id: 0,
+                line_range: 0..1,
+                range: 0..sample.len(),
+                kind: BlockKind::Paragraph {
+                    content_range: 0..sample.len(),
+                },
+            };
+            assert_eq!(
+                extract_block_drag_summary(&buf, &block),
+                sample,
+                "Paragraph 不应剥离 `{sample}` 的首字符"
+            );
+        }
+
+        // 2. 通过 Document::new 验证真实解析出的 Paragraph（含缩进 >_<、超长数字序号、-100 及 >512B 中文截断）
+        let long_cn = format!("a{}", "汉".repeat(200)); // 1 + 600 = 601 字节，512B 边界落在中文多字节字符内部
+        let src = format!("-100\n\n    >_<\n\n1234567890. 年度总结\n\n{long_cn}\n");
+        let doc = Document::new(9, &src, None);
+        let para_summaries: Vec<String> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Paragraph { .. }))
+            .map(|b| extract_block_drag_summary(&doc.buffer, b))
+            .collect();
+        assert_eq!(para_summaries.len(), 4);
+        assert_eq!(para_summaries[0], "-100");
+        assert_eq!(para_summaries[1], ">_<");
+        assert_eq!(para_summaries[2], "1234567890. 年度总结");
+        assert_eq!(para_summaries[3].chars().count(), 28);
+        assert!(para_summaries[3].ends_with('…'));
+        assert!(para_summaries[3].starts_with("a汉"));
+    }
+
+    #[test]
+    fn hit_test_autoscroll_and_ghost_handle_nan_empty_slices_and_narrow_viewports() {
+        let doc = Document::new(1, "第一段\n\n第二段\n", None);
+        let drop_items = build_editor_drop_items(&doc.blocks, 0);
+        let geom = [VisibleDropItemGeometry {
+            item_ix: 0,
+            block_start: drop_items[0].block_range.start,
+            screen_top: 100.0,
+            screen_bottom: 150.0,
+        }];
+
+        // 1. NaN / Inf 坐标安全拦截
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                hit_test_editor_block_drop(
+                    bad,
+                    120.0,
+                    100.0,
+                    700.0,
+                    50.0,
+                    500.0,
+                    &geom,
+                    &drop_items,
+                    &BlockGapAnim::default(),
+                    &doc.buffer,
+                    |_| true,
+                ),
+                BlockDropHit {
+                    target: None,
+                    in_cancel_zone: true,
+                }
+            );
+            assert_eq!(
+                hit_test_editor_block_drop(
+                    200.0,
+                    bad,
+                    100.0,
+                    700.0,
+                    50.0,
+                    500.0,
+                    &geom,
+                    &drop_items,
+                    &BlockGapAnim::default(),
+                    &doc.buffer,
+                    |_| true,
+                ),
+                BlockDropHit {
+                    target: None,
+                    in_cancel_zone: true,
+                }
+            );
+            assert_eq!(
+                compute_block_drag_autoscroll_delta(
+                    bad, 70.0, 100.0, 700.0, 50.0, 500.0, -50.0, 200.0
+                ),
+                0.0
+            );
+            assert_eq!(
+                compute_block_drag_autoscroll_delta(
+                    200.0, bad, 100.0, 700.0, 50.0, 500.0, -50.0, 200.0
+                ),
+                0.0
+            );
+        }
+
+        // 2. 空切片（空 visible_items / 空 drop_items）不越界 panic 且视为视口内无目标
+        assert_eq!(
+            hit_test_editor_block_drop(
+                200.0,
+                120.0,
+                100.0,
+                700.0,
+                50.0,
+                500.0,
+                &[],
+                &drop_items,
+                &BlockGapAnim::default(),
+                &doc.buffer,
+                |_| true,
+            ),
+            BlockDropHit {
+                target: None,
+                in_cancel_zone: false,
+            }
+        );
+        assert_eq!(
+            hit_test_editor_block_drop(
+                200.0,
+                120.0,
+                100.0,
+                700.0,
+                50.0,
+                500.0,
+                &geom,
+                &[],
+                &BlockGapAnim::default(),
+                &doc.buffer,
+                |_| true,
+            ),
+            BlockDropHit {
+                target: None,
+                in_cancel_zone: false,
+            }
+        );
+
+        // 3. 窄视口（高度 < 88px，上下热区重叠）按中线正确切换滚向；超窄视口绘制悬浮条不 panic
+        let narrow_top =
+            compute_block_drag_autoscroll_delta(200.0, 20.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0);
+        assert!(narrow_top > 0.0);
+        let narrow_bot =
+            compute_block_drag_autoscroll_delta(200.0, 40.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0);
+        assert!(narrow_bot < 0.0);
+
+        let colors = &zeroview_theme::builtin_themes()[0].colors;
+        let source = resolve_editor_drag_source(
+            &doc.buffer,
+            &doc.blocks,
+            drop_items[0].block_range.start,
+            &Selection::collapsed(0),
+        )
+        .unwrap();
+        let drag = BlockDrag {
+            doc_id: 1,
+            edit_revision: 0,
+            source,
+            drop_items,
+            summary: "窄视口摘要".to_string(),
+            press: point(px(10.0), px(10.0)),
+            pointer: point(px(20.0), px(20.0)),
+            activated: true,
+            target: None,
+            gap_anim: BlockGapAnim::default(),
+        };
+        let _narrow_ghost = render_block_drag_ghost(&drag, false, gpui::size(px(64.0), px(40.0)), colors);
     }
 }

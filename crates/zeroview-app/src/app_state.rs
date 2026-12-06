@@ -1417,9 +1417,15 @@ impl ZeroViewApp {
 
     /// 统一取消大纲拖动与当前活动编辑器的正文块拖动状态（供切/关标签页、弹窗及退出清理）。
     fn clear_all_drag_sessions(&mut self, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        if self.outline_drag.take().is_some() {
+            cx.notify();
+        }
         if let Some(ed) = self.active_editor() {
-            ed.update(cx, |e, _| e.clear_block_drag_state());
+            ed.update(cx, |e, cx| {
+                if e.clear_block_drag_state() {
+                    cx.notify();
+                }
+            });
         }
     }
 
@@ -2701,7 +2707,8 @@ impl ZeroViewApp {
         self.set_active_popover(None, cx);
     }
 
-    /// 仅当当前活动浮层为文档绑定型选择器（代码语言 / 标题级别）且匹配可选 `doc_id` 时关闭之。
+    /// 仅当当前活动浮层为文档绑定型选择器（代码语言 / 标题级别）且匹配可选 `doc_id` 时关闭之，
+    /// 并同步清理关联文档已失效的拖动会话状态。
     fn dismiss_doc_bound_picker_if_matches(&mut self, doc_id: Option<u64>, cx: &mut Context<Self>) {
         if self
             .outline_drag
@@ -2710,6 +2717,16 @@ impl ZeroViewApp {
         {
             self.outline_drag = None;
             cx.notify();
+        }
+        for tab in &self.tabs {
+            let matches = doc_id.is_none_or(|id| tab.read(cx).doc.id == id);
+            if matches {
+                tab.update(cx, |e, cx| {
+                    if e.clear_stale_block_drag() {
+                        cx.notify();
+                    }
+                });
+            }
         }
         let should_dismiss = match &self.active_popover {
             Some(ActivePopover::CodeLangPicker(req)) => {
@@ -4195,6 +4212,7 @@ impl ZeroViewApp {
                     .doc
                     .replace_current_in_matches(&matches_snapshot, &opts, &rep);
                 if matches!(res, Ok(Some(_))) {
+                    e.clear_stale_block_drag();
                     cx.notify();
                 }
                 res
@@ -4231,6 +4249,7 @@ impl ZeroViewApp {
         let replaced = ed.update(cx, |e, cx| {
             let ok = e.doc.replace_current_match(&opts, &rep);
             if ok {
+                e.clear_stale_block_drag();
                 cx.notify();
             }
             ok
@@ -4276,6 +4295,7 @@ impl ZeroViewApp {
             let count = ed.update(cx, |e, cx| {
                 let c = e.doc.replace_all_matches(&opts, &rep);
                 if c > 0 {
+                    e.clear_stale_block_drag();
                     cx.notify();
                 }
                 c
@@ -4300,6 +4320,7 @@ impl ZeroViewApp {
                         }
                         let ok = e.doc.apply_replaced_full_text(doc_rev, &replaced);
                         if ok {
+                            e.clear_stale_block_drag();
                             cx.notify();
                         }
                         ok
@@ -5336,7 +5357,11 @@ impl ZeroViewApp {
         else {
             return;
         };
-        ed.update(cx, |e, _| e.clear_block_drag_state());
+        ed.update(cx, |e, cx| {
+            if e.clear_block_drag_state() {
+                cx.notify();
+            }
+        });
         let (path, title) = {
             let doc = &ed.read(cx).doc;
             let Some(path) = doc.path.clone() else {
@@ -5612,7 +5637,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);
@@ -5667,7 +5692,7 @@ impl ZeroViewApp {
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.show_quick_open = true;
         self.quick_open_selected = 0;
@@ -5761,7 +5786,7 @@ impl ZeroViewApp {
         }
     }
     pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         self.schedule_config_save(cx);
@@ -5778,7 +5803,7 @@ impl ZeroViewApp {
         cx.notify();
     }
     pub fn on_show_search(&mut self, _: &ShowSearchTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);

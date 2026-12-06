@@ -2631,7 +2631,8 @@ impl MarkdownEditor {
     fn emit_document_changed(&mut self, follow_cursor: bool, cx: &mut Context<Self>) {
         // 任何文档编辑都与底层缓冲的组合态严格同步，避免残留过期下划线区间。
         self.marked_range = self.doc.composition_range();
-        self.clear_block_hover_state();
+        // 文档发生结构或内容变更时立即收口激活态拖动与悬停预览，保留已提交后的 `block_settle`。
+        self.clear_active_block_drag_fields();
         self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
@@ -4064,6 +4065,7 @@ impl MarkdownEditor {
             && !self.doc.is_loading_full
             && self.table_drag.is_none()
             && self.active_table_source.is_none()
+            && self.mermaid_pan.is_none()
         {
             self.drag_unit_head_at_point(event.position)
         } else {
@@ -5488,6 +5490,7 @@ impl MarkdownEditor {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                this.clear_block_hover_state();
                                 // Cmd/Ctrl + 点击：回到围栏源码编辑。
                                 if link_modifier_held(&event.modifiers) {
                                     window.focus(&this.focus_handle);
@@ -8160,15 +8163,48 @@ impl MarkdownEditor {
         *self.rendered_block_gap_anim.borrow_mut() = BlockGapAnim::default();
     }
 
-    /// 彻底清理正文块拖动、落位缓出高亮及悬停状态（供切标签页、重载、切模式、大纲拖动、Undo/Redo 调用）。
-    pub fn clear_block_drag_state(&mut self) {
+    /// 彻底清理正文块拖动、落位缓出高亮及悬停状态，返回是否实际清除了任意状态（供切标签页、重载、切模式、大纲拖动、Undo/Redo 调用）。
+    pub fn clear_block_drag_state(&mut self) -> bool {
+        let had_state = self.has_any_block_drag_state();
         self.clear_active_block_drag_fields();
         self.block_settle = None;
+        had_state
     }
 
-    /// 是否存在已跨过激活阈值、正在拖动中的正文内容块。
+    /// 仅当当前正文块拖动与最新文档状态（`doc_id` / `edit_revision` / 加载态 / 视图模式）不一致时清理活跃拖动字段，
+    /// 保留激活阶段提交 IME 后的有效拖动及已提交后的 `block_settle` 缓出高亮。
+    pub fn clear_stale_block_drag(&mut self) -> bool {
+        let is_stale = self.block_drag.as_ref().is_some_and(|d| {
+            !should_commit_block_drag(
+                d.doc_id,
+                d.edit_revision,
+                self.doc.id,
+                self.doc.edit_revision,
+                self.doc.is_loading_full,
+                self.doc.view_mode,
+            )
+        });
+        if is_stale {
+            self.clear_active_block_drag_fields();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 是否存在已跨过激活阈值、正在拖动中的正文内容块（同时校验会话未过期）。
     pub(crate) fn has_active_block_drag(&self) -> bool {
-        self.block_drag.as_ref().is_some_and(|d| d.activated)
+        self.block_drag.as_ref().is_some_and(|d| {
+            d.activated
+                && should_commit_block_drag(
+                    d.doc_id,
+                    d.edit_revision,
+                    self.doc.id,
+                    self.doc.edit_revision,
+                    self.doc.is_loading_full,
+                    self.doc.view_mode,
+                )
+        })
     }
 
     /// 返回当前正文块拖动会话实际抓握的手柄块下标（跨块选区从非首块手柄起拖时保持该手柄可见）。
@@ -8233,7 +8269,10 @@ impl MarkdownEditor {
         &self,
         window: &Window,
     ) -> Option<gpui::AnyElement> {
-        let drag = self.block_drag.as_ref().filter(|d| d.activated)?;
+        if !self.has_active_block_drag() {
+            return None;
+        }
+        let drag = self.block_drag.as_ref()?;
         Some(render_block_drag_ghost(
             drag,
             self.block_drag_in_cancel_zone,
@@ -8279,6 +8318,7 @@ impl MarkdownEditor {
             || self.scrollbar_drag.is_some()
             || self.is_selecting
             || self.active_table_source.is_some()
+            || self.mermaid_pan.is_some()
         {
             return;
         }
@@ -8343,6 +8383,7 @@ impl MarkdownEditor {
             || self.scrollbar_drag.is_some()
             || self.is_selecting
             || self.active_table_source.is_some()
+            || self.mermaid_pan.is_some()
         {
             return;
         }
@@ -8661,6 +8702,8 @@ impl MarkdownEditor {
                 if was_composing {
                     self.emit_document_changed(false, cx);
                 } else {
+                    self.preferred_x = None;
+                    self.sync_viewport_outline_with_cursor(cx);
                     cx.notify();
                 }
             } else {
@@ -9147,6 +9190,7 @@ struct BlockHandleGate {
     has_scrollbar_drag: bool,
     is_selecting: bool,
     has_active_table_source: bool,
+    mermaid_pan_active: bool,
     active_source_block: Option<usize>,
     active_drag_head: Option<usize>,
 }
@@ -9163,6 +9207,7 @@ fn block_drag_handle_allowed(
         || gate.has_scrollbar_drag
         || gate.is_selecting
         || gate.has_active_table_source
+        || gate.mermaid_pan_active
     {
         return false;
     }
@@ -9191,6 +9236,25 @@ fn resolve_block_tap_selection_range(
     let start = blocks.get(unit.block_range.start)?.range.start;
     let end = blocks.get(unit.block_range.end.checked_sub(1)?)?.range.end;
     Some(start..end.max(start))
+}
+
+/// 查询并记录渲染窗口锚点 `anchor_ix` 处实际推入布局的 `(closing_h, opening_h)`（仅高度 `> 0.1` 的可见槽位），
+/// 保证 `rendered_block_gap_anim` 与真实渲染到 `scroll_children` 中的空槽严格一致。
+fn visible_gap_slots_at(
+    frame_gap_anim: &BlockGapAnim,
+    anchor_ix: usize,
+    pushed_gap_anim: &mut BlockGapAnim,
+) -> (Option<f32>, Option<f32>) {
+    let (closing_h, opening_h) = frame_gap_anim.slots_at(anchor_ix);
+    let closing = closing_h.filter(|&h| h > 0.1);
+    let opening = opening_h.filter(|&h| h > 0.1);
+    if let Some(ch) = closing {
+        pushed_gap_anim.closing = Some((anchor_ix, ch));
+    }
+    if let Some(oh) = opening {
+        pushed_gap_anim.opening = Some((anchor_ix, oh));
+    }
+    (closing, opening)
 }
 
 /// 按渲染窗口 `win_range` 在 O(log N + K) 内收集可视投放单元的屏幕纵坐标快照。
@@ -9514,6 +9578,8 @@ impl Render for MarkdownEditor {
             let mut btc = self.last_block_to_child.borrow_mut();
             btc.reset(win_first, win_last.saturating_sub(win_first));
         }
+        // 若文档已被查找替换等绕过 emit_document_changed 的路径改写或切换模式/加载态，渲染前先清理过期拖动，绝不按旧块下标绘制。
+        self.clear_stale_block_drag();
         let block_drag_active = self.block_drag.as_ref().is_some_and(|d| d.activated);
         let frame_gap_anim = if block_drag_active {
             self.block_drag
@@ -9535,17 +9601,19 @@ impl Render for MarkdownEditor {
             has_scrollbar_drag: self.scrollbar_drag.is_some(),
             is_selecting: self.is_selecting,
             has_active_table_source: self.active_table_source.is_some(),
+            mermaid_pan_active: self.mermaid_pan.is_some(),
             active_source_block: self.active_source_block,
             active_drag_head: self.active_block_drag_handle_ix(),
         };
-        let push_gap_slots_at = |anchor_ix: usize, children: &mut Vec<gpui::AnyElement>| {
+        let mut pushed_gap_anim = BlockGapAnim::default();
+        let push_gap_slots_at = |anchor_ix: usize,
+                                 children: &mut Vec<gpui::AnyElement>,
+                                 pushed: &mut BlockGapAnim| {
             if !block_drag_active {
                 return;
             }
-            let (closing_h, opening_h) = frame_gap_anim.slots_at(anchor_ix);
-            if let Some(ch) = closing_h
-                && ch > 0.1
-            {
+            let (closing_h, opening_h) = visible_gap_slots_at(&frame_gap_anim, anchor_ix, pushed);
+            if let Some(ch) = closing_h {
                 children.push(render_block_drag_gap_slot(
                     estimate_w,
                     ch,
@@ -9553,9 +9621,7 @@ impl Render for MarkdownEditor {
                     &self.theme.colors,
                 ));
             }
-            if let Some(oh) = opening_h
-                && oh > 0.1
-            {
+            if let Some(oh) = opening_h {
                 children.push(render_block_drag_gap_slot(
                     estimate_w,
                     oh,
@@ -9599,7 +9665,7 @@ impl Render for MarkdownEditor {
                     continue;
                 }
             }
-            push_gap_slots_at(ix, &mut scroll_children);
+            push_gap_slots_at(ix, &mut scroll_children, &mut pushed_gap_anim);
             self.last_block_to_child
                 .borrow_mut()
                 .set(ix, scroll_children.len());
@@ -9642,7 +9708,11 @@ impl Render for MarkdownEditor {
             ));
         }
         if win_last == self.doc.blocks.len() {
-            push_gap_slots_at(self.doc.blocks.len(), &mut scroll_children);
+            push_gap_slots_at(
+                self.doc.blocks.len(),
+                &mut scroll_children,
+                &mut pushed_gap_anim,
+            );
         }
         spawn_image_probes(pending.probes, cx);
         if !pending.remote_images.is_empty() {
@@ -9856,7 +9926,7 @@ impl Render for MarkdownEditor {
             .child(
                 div()
                     .on_children_prepainted(move |_, window, _| {
-                        *rendered_gap_anim_ref.borrow_mut() = frame_gap_anim.clone();
+                        *rendered_gap_anim_ref.borrow_mut() = pushed_gap_anim.clone();
                         let anchor_moved = mode_anchor_ref.take().is_some_and(|anchor| {
                             let records = line_records_ref.borrow();
                             let btc = block_to_child_ref.borrow();
@@ -11613,14 +11683,16 @@ fn expand_image_save_folder(folder: &str, doc_path: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveTableCell, BlockHandleGate, MarkdownEditor, ScrollbarGeometry, TableDrag,
-        TableDragAxis, block_drag_handle_allowed, block_fraction_for_line,
+        ActiveTableCell, BlockGapAnim, BlockHandleGate, MarkdownEditor, ScrollbarGeometry,
+        TableDrag, TableDragAxis, block_drag_handle_allowed, block_fraction_for_line,
         clamp_offset_out_of_hidden_prefix, collect_visible_drop_items_bounds,
-        expand_image_save_folder, has_url_scheme, heading_slug, link_modifier_held, loose_slug,
-        percent_decode, point, px, resolve_active_block_drag_handle_ix,
-        resolve_anchor_scroll_offset, resolve_block_tap_selection_range, table_cell_fraction,
-        table_row_line_index,
+        expand_image_save_folder, has_url_scheme, heading_slug, hit_test_editor_block_drop,
+        link_modifier_held, loose_slug, percent_decode, point, px,
+        resolve_active_block_drag_handle_ix, resolve_anchor_scroll_offset,
+        resolve_block_tap_selection_range, table_cell_fraction, table_row_line_index,
+        visible_gap_slots_at,
     };
+    use crate::block_drag::VisibleDropItemGeometry;
     use gpui::Modifiers;
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
 
@@ -13534,6 +13606,7 @@ title: test
             has_scrollbar_drag: false,
             is_selecting: false,
             has_active_table_source: false,
+            mermaid_pan_active: false,
             active_source_block: None,
             active_drag_head: None,
         };
@@ -13608,6 +13681,14 @@ title: test
             2,
             BlockHandleGate {
                 has_active_table_source: true,
+                ..base_gate
+            }
+        ));
+        assert!(!block_drag_handle_allowed(
+            &doc.blocks,
+            2,
+            BlockHandleGate {
+                mermaid_pan_active: true,
                 ..base_gate
             }
         ));
@@ -13742,11 +13823,128 @@ title: test
             has_scrollbar_drag: false,
             is_selecting: false,
             has_active_table_source: false,
+            mermaid_pan_active: false,
             active_source_block: None,
             active_drag_head: active_head,
         };
         assert!(block_drag_handle_allowed(&doc.blocks, 4, gate));
         assert!(!block_drag_handle_allowed(&doc.blocks, 0, gate));
         assert!(!block_drag_handle_allowed(&doc.blocks, 2, gate));
+    }
+
+    #[test]
+    fn visible_gap_slots_only_records_rendered_slots_in_window_for_debias() {
+        let src = "段落零\n\n段落一\n\n段落二\n\n段落三\n";
+        let doc = zeroview_core::Document::new(1, src, None);
+        let drop_items = zeroview_core::build_editor_drop_items(&doc.blocks, 0);
+        assert_eq!(drop_items.len(), 4);
+
+        // 模拟：closing 在窗口上方（anchor 0 < win_first = 2）未渲染；opening 在窗口内（anchor 4）已渲染 14px
+        let frame_gap_anim = BlockGapAnim {
+            closing: Some((drop_items[0].block_range.start, 20.0)),
+            opening: Some((drop_items[2].block_range.start, 14.0)),
+        };
+        let win_first = 2usize;
+        let win_last = 6usize; // < doc.blocks.len()
+        let mut pushed_gap_anim = BlockGapAnim::default();
+        for ix in win_first..win_last {
+            let _ = visible_gap_slots_at(&frame_gap_anim, ix, &mut pushed_gap_anim);
+        }
+        if win_last == doc.blocks.len() {
+            let _ = visible_gap_slots_at(&frame_gap_anim, doc.blocks.len(), &mut pushed_gap_anim);
+        }
+
+        // 未进入渲染窗口的 closing 不得被记录，仅记录实际推入的 opening
+        assert_eq!(pushed_gap_anim.closing, None);
+        assert_eq!(
+            pushed_gap_anim.opening,
+            Some((drop_items[2].block_range.start, 14.0))
+        );
+        assert_eq!(pushed_gap_anim.height_before(drop_items[1].block_range.start), 0.0);
+        assert_eq!(pushed_gap_anim.height_before(drop_items[2].block_range.start), 14.0);
+
+        // 屏幕坐标仅叠加实际推入的 opening (14px)，未推入的 closing (20px) 不产生偏移
+        // 基准坐标：item 1 (100..150), item 2 (160..210) -> item 2 实际屏上在 174..224
+        let vis_geom = [
+            VisibleDropItemGeometry {
+                item_ix: 1,
+                block_start: drop_items[1].block_range.start,
+                screen_top: 100.0,
+                screen_bottom: 150.0,
+            },
+            VisibleDropItemGeometry {
+                item_ix: 2,
+                block_start: drop_items[2].block_range.start,
+                screen_top: 174.0,
+                screen_bottom: 224.0,
+            },
+        ];
+        // 指针在 115.0（位于 item 1 上半部 100..125 -> 应命中 Before(1)）；
+        // 若错误使用未过滤的 frame_gap_anim，会多扣未渲染的 20px closing 槽（把 item 1 误判成 80..130, mid=105），导致错判为 After(1)=Before(2)！
+        let is_valid_from_last = |ins: usize| {
+            zeroview_core::preview_editor_block_move(
+                &doc.buffer,
+                &doc.blocks,
+                drop_items[3].line_range.clone(),
+                ins,
+            )
+        };
+        let hit_item1_top = hit_test_editor_block_drop(
+            300.0,
+            115.0,
+            100.0,
+            700.0,
+            50.0,
+            500.0,
+            &vis_geom,
+            &drop_items,
+            &pushed_gap_anim,
+            &doc.buffer,
+            is_valid_from_last,
+        );
+        assert_eq!(
+            hit_item1_top.target,
+            Some(zeroview_core::EditorBlockDropTarget {
+                insert_line: drop_items[1].line_range.start,
+                gap_before_block: drop_items[1].block_range.start,
+            })
+        );
+        // 指针在 180.0（位于 item 2 真实 174..224 的上半部 -> Before(2)）
+        let hit_item2_top = hit_test_editor_block_drop(
+            300.0,
+            180.0,
+            100.0,
+            700.0,
+            50.0,
+            500.0,
+            &vis_geom,
+            &drop_items,
+            &pushed_gap_anim,
+            &doc.buffer,
+            is_valid_from_last,
+        );
+        assert_eq!(
+            hit_item2_top.target,
+            Some(zeroview_core::EditorBlockDropTarget {
+                insert_line: drop_items[2].line_range.start,
+                gap_before_block: drop_items[2].block_range.start,
+            })
+        );
+
+        // 高度 <= 0.1 的微小残影与未覆盖文末时的 blocks.len() 锚点均不应记录
+        let sub_pixel_anim = BlockGapAnim {
+            closing: Some((2, 0.08)),
+            opening: Some((doc.blocks.len(), 34.0)),
+        };
+        let mut pushed_sub = BlockGapAnim::default();
+        for ix in win_first..win_last {
+            let _ = visible_gap_slots_at(&sub_pixel_anim, ix, &mut pushed_sub);
+        }
+        assert_eq!(pushed_sub, BlockGapAnim::default());
+
+        // 当 win_last == doc.blocks.len() 时，文末锚点应被正常记录
+        let _ = visible_gap_slots_at(&sub_pixel_anim, doc.blocks.len(), &mut pushed_sub);
+        assert_eq!(pushed_sub.closing, None);
+        assert_eq!(pushed_sub.opening, Some((doc.blocks.len(), 34.0)));
     }
 }

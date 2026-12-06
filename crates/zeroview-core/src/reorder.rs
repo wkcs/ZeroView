@@ -854,16 +854,22 @@ pub fn resolve_editor_drag_source(
         }
     }
 
+    let unit_count = unit_count.max(1);
+    let single_list_indent = if unit_count == 1 {
+        editor_drag_unit_at_block(blocks, union_start).and_then(|u| u.list_indent)
+    } else {
+        None
+    };
     let lead_kind = block_drag_kind(&blocks[union_start].kind).unwrap_or(base.kind);
     let line_range =
         blocks[union_start].line_range.start..blocks[union_end - 1].line_range.end;
     Some(EditorDragSource {
         block_range: union_start..union_end,
         line_range,
-        unit_count: unit_count.max(1),
+        unit_count,
         from_selection: true,
         lead_kind,
-        single_list_indent: None,
+        single_list_indent,
     })
 }
 
@@ -925,6 +931,53 @@ pub fn normalize_editor_drop_target(
     }
 }
 
+/// 规范化正文内容块搬移的源行区间与目标插入行，并统一校验 Frontmatter 边界、块对齐与有效性。
+///
+/// 先守卫 `src_line_range` 与 `insert_line` 不侵入 `Frontmatter`，再剥离源区间前后外部空行并将落在
+/// `BlankLine` 上的 `insert_line` 前进对齐到紧随其后的非空内容行起点（或文档末尾 `content_line_count`）。
+pub(crate) fn normalize_editor_block_move_range(
+    buffer: &TextBuffer,
+    blocks: &[MarkdownBlock],
+    src_line_range: Range<usize>,
+    insert_line: usize,
+) -> Option<(Range<usize>, usize)> {
+    let n = content_line_count(buffer);
+    let raw_src_start = src_line_range.start;
+    let raw_src_end = src_line_range.end;
+    if n == 0 || raw_src_start >= raw_src_end || raw_src_end > n || insert_line > n {
+        return None;
+    }
+    let fm_end = frontmatter_end_line(blocks);
+    if raw_src_start < fm_end || insert_line < fm_end {
+        return None;
+    }
+    if !is_block_aligned_line(blocks, raw_src_start)
+        || !is_block_aligned_line(blocks, raw_src_end)
+        || !is_block_aligned_line(blocks, insert_line)
+    {
+        return None;
+    }
+    let core_end = trim_trailing_blank_lines(blocks, raw_src_start, raw_src_end);
+    let src_start = skip_leading_blank_lines(blocks, raw_src_start, core_end);
+    if src_start >= core_end {
+        return None;
+    }
+    let norm_insert = skip_leading_blank_lines(blocks, insert_line, n);
+    if !is_block_aligned_line(blocks, src_start)
+        || !is_block_aligned_line(blocks, core_end)
+        || !is_block_aligned_line(blocks, norm_insert)
+    {
+        return None;
+    }
+    if norm_insert >= src_start && norm_insert < core_end {
+        return None;
+    }
+    if !line_move_changes_position(blocks, src_start, core_end, norm_insert) {
+        return None;
+    }
+    Some((src_start..core_end, norm_insert))
+}
+
 /// 零字符串拷贝校验正文内容块搬移的合法性与有效性（拒绝 `Frontmatter` 上方、源内部、跨块切分及原位 no-op）。
 pub fn preview_editor_block_move(
     buffer: &TextBuffer,
@@ -932,30 +985,7 @@ pub fn preview_editor_block_move(
     src_line_range: Range<usize>,
     insert_line: usize,
 ) -> bool {
-    let n = content_line_count(buffer);
-    let src_start = src_line_range.start;
-    let src_end = src_line_range.end;
-    if n == 0 || src_start >= src_end || src_end > n || insert_line > n {
-        return false;
-    }
-    let fm_end = frontmatter_end_line(blocks);
-    if src_start < fm_end || insert_line < fm_end {
-        return false;
-    }
-    if !is_block_aligned_line(blocks, src_start)
-        || !is_block_aligned_line(blocks, src_end)
-        || !is_block_aligned_line(blocks, insert_line)
-    {
-        return false;
-    }
-    let core_end = trim_trailing_blank_lines(blocks, src_start, src_end);
-    if core_end <= src_start {
-        return false;
-    }
-    if insert_line >= src_start && insert_line < src_end {
-        return false;
-    }
-    line_move_changes_position(blocks, src_start, core_end, insert_line)
+    normalize_editor_block_move_range(buffer, blocks, src_line_range, insert_line).is_some()
 }
 
 #[cfg(test)]
@@ -1486,6 +1516,34 @@ k: v
         assert_eq!(two_children.unit_count, 2);
         assert_eq!(two_children.block_range, 1..3);
         assert_eq!(two_children.single_list_indent, None);
+
+        // 6. 跨选区扩展后恰收敛为单棵缩进列表子树时，保留其 single_list_indent 以允许同级重排
+        let deep_list_doc =
+            Document::new(3, "- 父\n  - 子1\n    - 孙1\n  - 子2\n", None);
+        let child1_start = deep_list_doc.blocks[1].range.start;
+        let grand1_end = deep_list_doc.blocks[2].range.end;
+        let expanded_single_subtree = resolve_editor_drag_source(
+            &deep_list_doc.buffer,
+            &deep_list_doc.blocks,
+            2,
+            &crate::Selection::new(child1_start, grand1_end),
+        )
+        .unwrap();
+        assert!(expanded_single_subtree.from_selection);
+        assert_eq!(expanded_single_subtree.unit_count, 1);
+        assert_eq!(expanded_single_subtree.block_range, 1..3);
+        assert_eq!(expanded_single_subtree.single_list_indent, Some(1));
+        let sibling_items = build_editor_drop_items(
+            &deep_list_doc.blocks,
+            expanded_single_subtree.single_list_indent.unwrap_or(0),
+        );
+        assert_eq!(sibling_items.len(), 3); // 父、子1+孙1、子2
+        assert!(preview_editor_block_move(
+            &deep_list_doc.buffer,
+            &deep_list_doc.blocks,
+            expanded_single_subtree.line_range,
+            4
+        ));
     }
 
     #[test]

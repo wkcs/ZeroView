@@ -5,8 +5,9 @@ use crate::outline::{
     shift_collapsed_offsets, update_outline_incremental,
 };
 use crate::reorder::{
-    EditorBlockMoveOutcome, OutlineDropPosition, OutlineMoveOutcome, frontmatter_end_line,
-    permute_outline_index, plan_move_line_range, plan_outline_section_move,
+    EditorBlockMoveOutcome, OutlineDropPosition, OutlineMoveOutcome,
+    normalize_editor_block_move_range, permute_outline_index, plan_move_line_range,
+    plan_outline_section_move,
 };
 use crate::search::{
     FindMatch, FindOptions, find_matches, is_literal_match_at, next_match_index, prev_match_index,
@@ -1826,12 +1827,19 @@ impl Document {
         if self.is_loading_full {
             return None;
         }
-        let fm_end = frontmatter_end_line(&self.blocks);
-        if src_line_range.start < fm_end || insert_line < fm_end {
-            return None;
-        }
-        let plan =
-            plan_move_line_range(&self.buffer, &self.blocks, src_line_range, insert_line, None)?;
+        let (norm_src_range, norm_insert_line) = normalize_editor_block_move_range(
+            &self.buffer,
+            &self.blocks,
+            src_line_range,
+            insert_line,
+        )?;
+        let plan = plan_move_line_range(
+            &self.buffer,
+            &self.blocks,
+            norm_src_range,
+            norm_insert_line,
+            None,
+        )?;
         let new_start_byte = plan.new_moved_start_byte;
         let new_end_byte = plan.new_moved_end_byte;
         let next_sel = if preserve_selection && new_end_byte > new_start_byte {
