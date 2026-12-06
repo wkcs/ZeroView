@@ -2810,4 +2810,86 @@ mod tests {
             "远端光标"
         );
     }
+
+    #[test]
+    fn document_move_outline_section_supports_single_step_undo_redo_and_preserves_collapsed() {
+        let src = "\
+# 重复标题
+
+## 子项 A
+
+# 重复标题
+
+## 子项 B
+
+# 目标章节
+
+## 目标子项
+";
+        let mut doc = Document::new(1, src, None);
+        // outline: 0:# 重复标题(A), 1:## 子项 A, 2:# 重复标题(B), 3:## 子项 B, 4:# 目标章节, 5:## 目标子项
+        let init_cursor = doc.buffer.text().find("子项 B").unwrap();
+        doc.selection = Selection::collapsed(init_cursor);
+        // 折叠第 0 项（第一个「重复标题」）与第 4 项（「目标章节」）
+        doc.toggle_outline_collapsed(doc.outline[0].byte_offset);
+        doc.toggle_outline_collapsed(doc.outline[4].byte_offset);
+        assert_eq!(doc.outline_collapsed.len(), 2);
+
+        // 1. 将第 2 项（第二个「重复标题」含「子项 B」）拖入已折叠的「目标章节」(idx=4) 中间
+        let outcome = doc
+            .move_outline_section(2, OutlineDropPosition::Inside(4))
+            .expect("搬移应成功");
+        assert_eq!(outcome.new_root_level, 2);
+        assert_eq!(outcome.new_outline_idx, 4);
+        assert!(doc.dirty);
+        assert_eq!(
+            doc.selection,
+            Selection::collapsed(outcome.new_heading_byte_offset)
+        );
+        assert!(doc.buffer.text()[outcome.new_heading_byte_offset..].starts_with("## 重复标题"));
+        assert!(doc.buffer.text().contains("### 子项 B"));
+
+        // 原第 0 项折叠态应精确保持；目标父级「目标章节」(新 idx=2) 因 Inside 投放自动展开
+        assert!(doc.outline_collapsed.contains(&doc.outline[0].byte_offset));
+        assert!(!doc.outline_collapsed.contains(&doc.outline[2].byte_offset));
+
+        // 2. 单步 Undo 完整还原原文、标题级别与原光标
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), src);
+        assert_eq!(doc.selection, Selection::collapsed(init_cursor));
+
+        // 3. 单步 Redo 完整复现搬移结果与目标光标
+        assert!(doc.redo());
+        assert!(doc.buffer.text().contains("### 子项 B"));
+        assert_eq!(
+            doc.selection,
+            Selection::collapsed(outcome.new_heading_byte_offset)
+        );
+    }
+
+    #[test]
+    fn document_move_outline_section_respects_loading_guard_and_noop() {
+        let src = "# A\n\n# B\n";
+        let mut doc = Document::new(1, src, None);
+        let rev0 = doc.edit_revision;
+
+        // 1. 同级原位 no-op：返回 None，不标脏、不写撤销栈
+        assert!(
+            doc.move_outline_section(0, OutlineDropPosition::Before(1))
+                .is_none()
+        );
+        assert!(!doc.dirty);
+        assert_eq!(doc.edit_revision, rev0);
+        assert!(!doc.buffer.can_undo());
+
+        // 2. 大文件首屏只读加载态严格拒绝
+        doc.is_loading_full = true;
+        assert!(
+            doc.move_outline_section(1, OutlineDropPosition::Before(0))
+                .is_none()
+        );
+        assert!(doc.move_line_range(2..3, 0).is_none());
+        assert_eq!(doc.buffer.text(), src);
+        assert_eq!(doc.edit_revision, rev0);
+    }
 }

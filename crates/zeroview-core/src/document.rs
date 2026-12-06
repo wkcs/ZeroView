@@ -4,6 +4,10 @@ use crate::outline::{
     OutlineItem, active_outline_index, extract_outline, remap_collapsed_offsets,
     shift_collapsed_offsets, update_outline_incremental,
 };
+use crate::reorder::{
+    OutlineDropPosition, OutlineMoveOutcome, permute_outline_index, plan_move_line_range,
+    plan_outline_section_move,
+};
 use crate::search::{
     FindMatch, FindOptions, find_matches, is_literal_match_at, next_match_index, prev_match_index,
     replace_all_with_options, try_expand_replacement_for_match, validate_find_options,
@@ -1786,6 +1790,100 @@ impl Document {
         );
         self.replace_range_with_selection(marker_range, &replacement, adjusted_selection);
         true
+    }
+
+    /// 原子搬移块对齐的行区间 `src_line_range` 至逻辑行边界 `insert_line`（支持单步撤销）。
+    ///
+    /// 返回搬移后源内容在新文档中的起始字节偏移；处于只读首屏加载态、越界、切开多行块或无实际变化时返回 `None`。
+    pub fn move_line_range(
+        &mut self,
+        src_line_range: Range<usize>,
+        insert_line: usize,
+    ) -> Option<usize> {
+        if self.is_loading_full {
+            return None;
+        }
+        let plan =
+            plan_move_line_range(&self.buffer, &self.blocks, src_line_range, insert_line, None)?;
+        let new_start = plan.new_moved_start_byte;
+        self.replace_range_with_selection(
+            plan.replace_byte_range,
+            &plan.replacement,
+            Selection::collapsed(new_start),
+        );
+        Some(new_start)
+    }
+
+    /// 原子搬移大纲指定章节（含其正文与全部子标题）到目标投放位置，自动同步调整子树标题级别与折叠态。
+    ///
+    /// 整个搬移与级别重写合并为单条撤销记录；若目标处于折叠态且执行 `Inside` 嵌套，自动展开该目标标题。
+    pub fn move_outline_section(
+        &mut self,
+        src_idx: usize,
+        drop: OutlineDropPosition,
+    ) -> Option<OutlineMoveOutcome> {
+        if self.is_loading_full {
+            return None;
+        }
+        let plan = plan_outline_section_move(
+            &self.buffer,
+            &self.blocks,
+            &self.outline,
+            src_idx,
+            drop,
+        )?;
+
+        // 搬移前按旧大纲下标快照折叠状态，确保跨区搬移和存在重复标题时均无损保真。
+        let old_outline = self.outline.clone();
+        let old_collapsed_indices: Vec<usize> = old_outline
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| self.outline_collapsed.contains(&item.byte_offset).then_some(ix))
+            .collect();
+
+        let new_heading_byte_offset = plan.line_plan.new_moved_start_byte;
+        self.replace_range_with_selection(
+            plan.line_plan.replace_byte_range,
+            &plan.line_plan.replacement,
+            Selection::collapsed(new_heading_byte_offset),
+        );
+
+        let src_range = plan.src_outline_range;
+        let insert_idx = plan.insert_outline_idx;
+        if self.outline.len() == old_outline.len() {
+            self.outline_collapsed.clear();
+            for old_ix in old_collapsed_indices {
+                let new_ix = permute_outline_index(old_ix, src_range.clone(), insert_idx);
+                if let Some(item) = self.outline.get(new_ix) {
+                    self.outline_collapsed.insert(item.byte_offset);
+                }
+            }
+            if let Some(old_target_ix) = plan.auto_expand_old_target_idx {
+                let new_target_ix =
+                    permute_outline_index(old_target_ix, src_range.clone(), insert_idx);
+                if let Some(target_item) = self.outline.get(new_target_ix) {
+                    self.outline_collapsed.remove(&target_item.byte_offset);
+                }
+            }
+        } else {
+            let mut restored: HashSet<usize> = old_collapsed_indices
+                .into_iter()
+                .filter_map(|ix| old_outline.get(ix).map(|item| item.byte_offset))
+                .collect();
+            remap_collapsed_offsets(&mut restored, &old_outline, &self.outline);
+            self.outline_collapsed = restored;
+        }
+
+        let new_outline_idx = self
+            .outline
+            .binary_search_by_key(&new_heading_byte_offset, |item| item.byte_offset)
+            .unwrap_or_else(|_| permute_outline_index(src_idx, src_range, insert_idx));
+
+        Some(OutlineMoveOutcome {
+            new_heading_byte_offset,
+            new_outline_idx,
+            new_root_level: plan.new_root_level,
+        })
     }
 
     pub fn toggle_line_prefix(&mut self, prefix: &str) {
