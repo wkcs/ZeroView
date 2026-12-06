@@ -2631,6 +2631,7 @@ impl MarkdownEditor {
     fn emit_document_changed(&mut self, follow_cursor: bool, cx: &mut Context<Self>) {
         // 任何文档编辑都与底层缓冲的组合态严格同步，避免残留过期下划线区间。
         self.marked_range = self.doc.composition_range();
+        self.clear_block_hover_state();
         self.sync_active_table_source_lines();
         self.preferred_x = None;
         cx.emit(EditorEvent::DocumentChanged);
@@ -6778,10 +6779,18 @@ impl MarkdownEditor {
         press: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let had_block_state = self.has_any_block_drag_state();
+        self.clear_block_drag_state();
         let Some(block) = self.doc.blocks.get(block_ix) else {
+            if had_block_state {
+                cx.notify();
+            }
             return;
         };
         let BlockKind::Table { model, .. } = &block.kind else {
+            if had_block_state {
+                cx.notify();
+            }
             return;
         };
         let info = self
@@ -6795,6 +6804,9 @@ impl MarkdownEditor {
             TableDragAxis::Col => (info.col_slots(model.col_count()), model.col_count()),
         };
         if count < 2 || ix >= slots.len() || slots.len() < count {
+            if had_block_state {
+                cx.notify();
+            }
             return;
         }
         let extent = slots[ix].1;
@@ -8159,6 +8171,42 @@ impl MarkdownEditor {
         self.block_drag.as_ref().is_some_and(|d| d.activated)
     }
 
+    /// 返回当前正文块拖动会话实际抓握的手柄块下标（跨块选区从非首块手柄起拖时保持该手柄可见）。
+    fn active_block_drag_handle_ix(&self) -> Option<usize> {
+        resolve_active_block_drag_handle_ix(
+            self.block_drag.as_ref().map(|d| d.source.block_range.start),
+            self.block_drag_grabbed_ix,
+        )
+    }
+
+    /// 滚轮滚动时清理失效的手柄悬停预览，并在激活拖动期按新视口刷新落点与空槽状态。
+    fn handle_block_drag_on_scroll_wheel(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_drag.as_ref().is_some_and(|d| d.activated) {
+            self.last_mouse_pos = Some(pointer);
+            if let Some(drag) = self.block_drag.as_mut() {
+                drag.pointer = pointer;
+            }
+            self.recompute_block_drag_target(Some(window), cx);
+            self.block_drag_did_autoscroll = true;
+            self.schedule_block_drag_frames(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.block_drag.is_none()
+            && (self.hovered_drag_unit_head.is_some()
+                || self.hovered_grip_head.is_some()
+                || self.hovered_grip_range.is_some())
+        {
+            self.clear_block_hover_state();
+            cx.notify();
+        }
+    }
+
     /// 当光标移出编辑器视口外（例如进入侧边栏或标题栏）且无活跃拖动时，清理残留悬停高亮。
     pub(crate) fn clear_block_hover_if_outside(
         &mut self,
@@ -8293,6 +8341,7 @@ impl MarkdownEditor {
             || self.doc.is_loading_full
             || self.table_drag.is_some()
             || self.scrollbar_drag.is_some()
+            || self.is_selecting
             || self.active_table_source.is_some()
         {
             return;
@@ -8690,14 +8739,9 @@ impl MarkdownEditor {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let layout = block_handle_layout(block, base_sz, self.config.line_height);
-        let is_dragging_this = self
-            .block_drag
-            .as_ref()
-            .is_some_and(|d| d.source.block_range.start == block_ix);
-        let is_activated_this = self
-            .block_drag
-            .as_ref()
-            .is_some_and(|d| d.activated && d.source.block_range.start == block_ix);
+        let active_handle_ix = self.active_block_drag_handle_ix();
+        let is_dragging_this = active_handle_ix == Some(block_ix);
+        let is_activated_this = self.has_active_block_drag() && active_handle_ix == Some(block_ix);
         let is_hovered_grip = self.hovered_grip_head == Some(block_ix);
         let always_visible = is_dragging_this
             || is_hovered_grip
@@ -9084,6 +9128,14 @@ fn fitted_image_box(
         Some((w, h)) => (Some(w), Some(h)),
         None => (None, None),
     }
+}
+
+/// 计算当前块拖动会话应保持高亮/可见的唯一左槽手柄下标（优先保留实际按下的手柄下标）。
+fn resolve_active_block_drag_handle_ix(
+    source_start: Option<usize>,
+    grabbed_ix: Option<usize>,
+) -> Option<usize> {
+    source_start.map(|start| grabbed_ix.unwrap_or(start))
 }
 
 /// 块左侧 `⋮⋮` 手柄挂载门禁参数包。
@@ -9484,10 +9536,7 @@ impl Render for MarkdownEditor {
             is_selecting: self.is_selecting,
             has_active_table_source: self.active_table_source.is_some(),
             active_source_block: self.active_source_block,
-            active_drag_head: self
-                .block_drag
-                .as_ref()
-                .map(|d| d.source.block_range.start),
+            active_drag_head: self.active_block_drag_handle_ix(),
         };
         let push_gap_slots_at = |anchor_ix: usize, children: &mut Vec<gpui::AnyElement>| {
             if !block_drag_active {
@@ -9964,10 +10013,11 @@ impl Render for MarkdownEditor {
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .track_scroll(&self.scroll_handle)
-                    .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
                         // 滚轮自由阅读时立即取消待执行的打字机居中，确保画面绝不回弹。
                         this.set_pending_typewriter_center(false);
                         this.schedule_scroll_spy_check(window, cx);
+                        this.handle_block_drag_on_scroll_wheel(event.position, window, cx);
                     }))
                     // 水平 `48px` 内边距下沉至 `wrap_scroll_block` 外层全宽行，保证整行悬停分组命中盒覆盖左侧 `Hx` 槽区。
                     .flex()
@@ -11567,8 +11617,9 @@ mod tests {
         TableDragAxis, block_drag_handle_allowed, block_fraction_for_line,
         clamp_offset_out_of_hidden_prefix, collect_visible_drop_items_bounds,
         expand_image_save_folder, has_url_scheme, heading_slug, link_modifier_held, loose_slug,
-        percent_decode, point, px, resolve_anchor_scroll_offset, resolve_block_tap_selection_range,
-        table_cell_fraction, table_row_line_index,
+        percent_decode, point, px, resolve_active_block_drag_handle_ix,
+        resolve_anchor_scroll_offset, resolve_block_tap_selection_range, table_cell_fraction,
+        table_row_line_index,
     };
     use gpui::Modifiers;
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
@@ -13663,5 +13714,39 @@ title: test
         let safe = clamp_offset_out_of_hidden_prefix(&doc, doc.cursor_byte());
         assert_eq!(safe, "## ".len());
         assert_eq!(doc.buffer.slice_string(safe..outcome.new_end_byte), "目标标题");
+    }
+
+    #[test]
+    fn cross_block_selection_from_non_lead_handle_keeps_grabbed_handle_visible() {
+        let src = "第一段\n\n第二段\n\n第三段\n";
+        let doc = zeroview_core::Document::new(1, src, None);
+        // 选中跨三段的区间，并从末尾第三段（block 4）手柄起拖
+        let end_byte = doc.buffer.len_bytes();
+        let sel = zeroview_core::Selection::new(0, end_byte);
+        let source = zeroview_core::resolve_editor_drag_source(&doc.buffer, &doc.blocks, 4, &sel)
+            .expect("跨块选区应解析成功");
+        assert_eq!(source.block_range, 0..5);
+
+        let active_head = resolve_active_block_drag_handle_ix(Some(source.block_range.start), Some(4));
+        assert_eq!(active_head, Some(4));
+        assert_eq!(
+            resolve_active_block_drag_handle_ix(Some(source.block_range.start), None),
+            Some(0)
+        );
+        assert_eq!(resolve_active_block_drag_handle_ix(None, Some(4)), None);
+
+        let gate = BlockHandleGate {
+            view_mode: zeroview_core::ViewMode::LivePreview,
+            is_loading_full: false,
+            has_table_drag: false,
+            has_scrollbar_drag: false,
+            is_selecting: false,
+            has_active_table_source: false,
+            active_source_block: None,
+            active_drag_head: active_head,
+        };
+        assert!(block_drag_handle_allowed(&doc.blocks, 4, gate));
+        assert!(!block_drag_handle_allowed(&doc.blocks, 0, gate));
+        assert!(!block_drag_handle_allowed(&doc.blocks, 2, gate));
     }
 }
