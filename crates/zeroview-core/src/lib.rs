@@ -42,10 +42,13 @@ pub use outline::{
     update_outline_incremental,
 };
 pub use reorder::{
-    LineRangeMovePlan, OutlineDropPosition, OutlineMoveOutcome, OutlineMovePreview,
-    OutlineSectionMovePlan, is_block_aligned_line, is_outline_item_draggable, outline_subtree_end,
-    permute_outline_index, plan_move_line_range, plan_outline_section_move,
-    preview_outline_section_move,
+    EditorBlockDropTarget, EditorBlockMoveOutcome, EditorDragKind, EditorDragSource,
+    EditorDragUnit, EditorDropItem, LineRangeMovePlan, OutlineDropPosition, OutlineMoveOutcome,
+    OutlineMovePreview, OutlineSectionMovePlan, build_editor_drop_items, editor_drag_unit_at_block,
+    frontmatter_end_line, is_block_aligned_line, is_outline_item_draggable,
+    normalize_editor_drop_target, outline_subtree_end, permute_outline_index, plan_move_line_range,
+    plan_outline_section_move, preview_editor_block_move, preview_outline_section_move,
+    resolve_editor_drag_source,
 };
 pub use search::{
     FindMatch, FindOptions, FuzzyMatch, QuickOpenCandidate, compile_find_regex,
