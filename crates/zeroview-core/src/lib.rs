@@ -7,6 +7,7 @@ pub mod layout_index;
 pub mod markdown;
 pub mod math;
 pub mod outline;
+pub mod reorder;
 pub mod search;
 pub mod smart_edit;
 pub mod stats;
@@ -39,6 +40,12 @@ pub use outline::{
     OutlineFilterRow, OutlineItem, active_outline_index, extract_outline, filter_outline_indices,
     remap_collapsed_offsets, shift_collapsed_offsets, strip_inline_markdown,
     update_outline_incremental,
+};
+pub use reorder::{
+    LineRangeMovePlan, OutlineDropPosition, OutlineMoveOutcome, OutlineMovePreview,
+    OutlineSectionMovePlan, is_block_aligned_line, is_outline_item_draggable, outline_subtree_end,
+    permute_outline_index, plan_move_line_range, plan_outline_section_move,
+    preview_outline_section_move,
 };
 pub use search::{
     FindMatch, FindOptions, FuzzyMatch, QuickOpenCandidate, compile_find_regex,
