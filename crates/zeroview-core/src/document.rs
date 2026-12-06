@@ -5,8 +5,8 @@ use crate::outline::{
     shift_collapsed_offsets, update_outline_incremental,
 };
 use crate::reorder::{
-    OutlineDropPosition, OutlineMoveOutcome, permute_outline_index, plan_move_line_range,
-    plan_outline_section_move,
+    EditorBlockMoveOutcome, OutlineDropPosition, OutlineMoveOutcome, frontmatter_end_line,
+    permute_outline_index, plan_move_line_range, plan_outline_section_move,
 };
 use crate::search::{
     FindMatch, FindOptions, find_matches, is_literal_match_at, next_match_index, prev_match_index,
@@ -1812,6 +1812,58 @@ impl Document {
             Selection::collapsed(new_start),
         );
         Some(new_start)
+    }
+
+    /// 原子搬移正文语义内容块区间 `src_line_range` 至逻辑行边界 `insert_line`（支持单步撤销与选区保真）。
+    ///
+    /// 严格保护文首 `Frontmatter` 与只读首屏加载态；当 `preserve_selection` 为 `true` 时保留搬移后的整段选区。
+    pub fn move_editor_block_range(
+        &mut self,
+        src_line_range: Range<usize>,
+        insert_line: usize,
+        preserve_selection: bool,
+    ) -> Option<EditorBlockMoveOutcome> {
+        if self.is_loading_full {
+            return None;
+        }
+        let fm_end = frontmatter_end_line(&self.blocks);
+        if src_line_range.start < fm_end || insert_line < fm_end {
+            return None;
+        }
+        let plan =
+            plan_move_line_range(&self.buffer, &self.blocks, src_line_range, insert_line, None)?;
+        let new_start_byte = plan.new_moved_start_byte;
+        let new_end_byte = plan.new_moved_end_byte;
+        let next_sel = if preserve_selection && new_end_byte > new_start_byte {
+            Selection::new(new_start_byte, new_end_byte)
+        } else {
+            Selection::collapsed(new_start_byte)
+        };
+        self.replace_range_with_selection(plan.replace_byte_range, &plan.replacement, next_sel);
+
+        let start_line = self.buffer.byte_to_line(new_start_byte);
+        let end_probe = if new_end_byte > new_start_byte {
+            self.buffer.prev_grapheme(new_end_byte)
+        } else {
+            new_start_byte
+        };
+        let end_line = self.buffer.byte_to_line(end_probe);
+        let new_block_start = self
+            .blocks
+            .partition_point(|b| b.line_range.end <= start_line)
+            .min(self.blocks.len().saturating_sub(1));
+        let new_block_end = self
+            .blocks
+            .partition_point(|b| b.line_range.start <= end_line)
+            .max(new_block_start.saturating_add(1))
+            .min(self.blocks.len());
+
+        Some(EditorBlockMoveOutcome {
+            new_start_byte,
+            new_end_byte,
+            new_block_start,
+            new_block_end,
+        })
     }
 
     /// 原子搬移大纲指定章节（含其正文与全部子标题）到目标投放位置，自动同步调整子树标题级别与折叠态。

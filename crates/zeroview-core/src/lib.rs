@@ -2942,4 +2942,147 @@ mod tests {
         assert_eq!(doc.buffer.text(), expected_down);
         assert_eq!(doc.selection, Selection::collapsed(down_start));
     }
+
+    #[test]
+    fn document_move_editor_block_range_handles_single_multi_undo_redo_and_guards() {
+        let src = "\
+---
+title: demo
+---
+
+# 标题
+
+段落一第一行
+段落一第二行
+
+```rust
+fn a() {}
+```
+
+段落二
+";
+        let mut doc = Document::new(1, src, None);
+        let init_cursor = doc.buffer.text().find("段落二").unwrap();
+        doc.selection = Selection::collapsed(init_cursor);
+
+        // 1. 禁止拖入 Frontmatter 上方或拖动 Frontmatter 自身
+        assert!(doc.move_editor_block_range(6..8, 0, false).is_none());
+        assert!(doc.move_editor_block_range(0..3, 6, false).is_none());
+        assert!(!doc.dirty);
+
+        // 2. 单块搬移：将代码块（行 9..12）移到段落一之前（行 6）
+        let out = doc
+            .move_editor_block_range(9..12, 6, false)
+            .expect("代码块上移应成功");
+        assert!(doc.dirty);
+        assert_eq!(doc.selection, Selection::collapsed(out.new_start_byte));
+        assert!(
+            doc.buffer
+                .slice_string(out.new_start_byte..out.new_end_byte)
+                .starts_with("```rust")
+        );
+        assert!(out.new_block_start < out.new_block_end);
+        assert_eq!(doc.blocks, parse_blocks(&doc.buffer));
+        assert_eq!(doc.outline, extract_outline(&doc.blocks));
+
+        // 单步 Undo 完整还原原文、原光标并清 dirty；Redo 完整复现
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), src);
+        assert_eq!(doc.selection, Selection::collapsed(init_cursor));
+        assert!(!doc.dirty);
+        assert_eq!(doc.blocks, parse_blocks(&doc.buffer));
+        assert!(doc.redo());
+        assert!(doc.dirty);
+        assert_eq!(doc.selection, Selection::collapsed(out.new_start_byte));
+
+        // 3. 多块选区搬移（preserve_selection = true）：搬移代码块 + 段落一（行 6..12）至段落二之后（文末行 14）
+        let before_multi = doc.buffer.text();
+        let before_sel = doc.selection.clone();
+        let multi_out = doc
+            .move_editor_block_range(6..12, 14, true)
+            .expect("多块下移应成功");
+        assert_eq!(
+            doc.selection,
+            Selection::new(multi_out.new_start_byte, multi_out.new_end_byte)
+        );
+        let moved_slice = doc
+            .buffer
+            .slice_string(multi_out.new_start_byte..multi_out.new_end_byte);
+        assert!(moved_slice.starts_with("```rust"));
+        assert!(moved_slice.ends_with("段落一第二行"));
+        assert_eq!(doc.blocks, parse_blocks(&doc.buffer));
+
+        // 单步 Undo/Redo 精确还原多块选区
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), before_multi);
+        assert_eq!(doc.selection, before_sel);
+        assert!(doc.redo());
+        assert_eq!(
+            doc.selection,
+            Selection::new(multi_out.new_start_byte, multi_out.new_end_byte)
+        );
+
+        // 4. 首屏只读加载态严格拒绝
+        doc.is_loading_full = true;
+        let rev = doc.edit_revision;
+        assert!(doc.move_editor_block_range(4..5, 14, false).is_none());
+        assert_eq!(doc.edit_revision, rev);
+    }
+
+    #[test]
+    fn document_move_editor_block_range_preserves_heading_levels_list_markers_and_noop() {
+        let src = "\
+# 一级标题
+
+### 三级标题
+
+1. 第一项
+2. 第二项
+- [ ] 待办项
+";
+        let mut doc = Document::new(1, src, None);
+        let rev0 = doc.edit_revision;
+
+        // 1. 原位 / 落点落在源区间内部属于 no-op：不标脏、不推进修订号、不压撤销栈
+        assert!(doc.move_editor_block_range(2..3, 2, false).is_none());
+        assert!(doc.move_editor_block_range(2..3, 4, false).is_none());
+        assert!(doc.move_editor_block_range(4..7, 5, false).is_none());
+        assert!(!doc.dirty);
+        assert_eq!(doc.edit_revision, rev0);
+        assert!(!doc.buffer.can_undo());
+
+        // 2. 将 `### 三级标题`（行 2..3）移到 `# 一级标题`（行 0）之前：绝不自动改写标题级别
+        let h_out = doc
+            .move_editor_block_range(2..3, 0, true)
+            .expect("标题上移应成功");
+        assert_eq!(
+            doc.buffer.slice_string(h_out.new_start_byte..h_out.new_end_byte),
+            "### 三级标题"
+        );
+        assert_eq!(
+            doc.selection,
+            Selection::new(h_out.new_start_byte, h_out.new_end_byte)
+        );
+        assert!(matches!(
+            doc.blocks[h_out.new_block_start].kind,
+            BlockKind::Heading { level: 3, .. }
+        ));
+
+        // 3. 将 `2. 第二项`（行 5..6）移到 `1. 第一项`（行 4）之前：绝不自动改写列表标号
+        let list_out = doc
+            .move_editor_block_range(5..6, 4, false)
+            .expect("列表项上移应成功");
+        assert_eq!(
+            doc.buffer
+                .slice_string(list_out.new_start_byte..list_out.new_end_byte),
+            "2. 第二项"
+        );
+        assert!(doc.buffer.text().contains("2. 第二项\n1. 第一项\n- [ ] 待办项"));
+
+        // 连续两次 Undo 完整回到初始原文与未脏状态
+        assert!(doc.undo());
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), src);
+        assert!(!doc.dirty);
+    }
 }
