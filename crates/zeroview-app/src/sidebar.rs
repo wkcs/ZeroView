@@ -5,13 +5,16 @@ use crate::panels::build_highlighted_styled_text;
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Stateful, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, CursorStyle, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, SharedString, Stateful, Window, div, prelude::*, px, uniform_list,
 };
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use zeroview_core::{FindOptions, OutlineItem, filter_outline_indices};
+use zeroview_core::{
+    FindOptions, OutlineDropPosition, OutlineItem, filter_outline_indices,
+    is_outline_item_draggable,
+};
 use zeroview_workspace::{SidebarTab, WorkspaceSearchOutcome, can_move_entry};
 
 /// 侧边栏大纲树在未过滤状态下的可视行索引条目。
@@ -282,6 +285,62 @@ impl gpui::Render for DragEntryPreview {
     }
 }
 
+/// 未过滤大纲单行的拖动交互与视觉反馈状态。
+#[derive(Clone, Copy, Debug)]
+struct OutlineRowDragState {
+    draggable: bool,
+    is_drag_source_root: bool,
+    in_drag_subtree: bool,
+    any_drag_active: bool,
+    drop_before_level: Option<u8>,
+    drop_after_level: Option<u8>,
+    drop_inside_level: Option<u8>,
+}
+
+/// 构造大纲行左侧 2×3 六点把手（与表格行拖动手柄视觉一致）。
+fn build_outline_grip_dots(dot_color: Hsla) -> Div {
+    let mut dots = div().flex().flex_col().gap(px(2.0)).items_center();
+    for _ in 0..3 {
+        dots = dots.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(2.0))
+                .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color))
+                .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color)),
+        );
+    }
+    dots
+}
+
+/// 构造对齐目标新层级缩进的水平插入线（含左侧实心圆点）。
+fn render_outline_drop_line(is_top: bool, target_level: u8, accent: Hsla) -> AnyElement {
+    let left_offset = 6.0 + 14.0 + (target_level.saturating_sub(1) as f32) * 12.0 + 2.0;
+    let mut line = div()
+        .absolute()
+        .left(px(left_offset))
+        .right(px(6.0))
+        .h(px(2.0))
+        .bg(accent)
+        .rounded_full()
+        .child(
+            div()
+                .absolute()
+                .left(px(-3.0))
+                .top(px(-2.0))
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(accent),
+        );
+    line = if is_top {
+        line.top(px(0.0))
+    } else {
+        line.bottom(px(0.0))
+    };
+    line.into_any_element()
+}
+
 impl ZeroViewApp {
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
@@ -341,6 +400,7 @@ impl ZeroViewApp {
                     .child(ui_icon(UiIcon::Folder, 12.5, files_fg))
                     .child("文件")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_outline_drag(cx);
                         this.config.sidebar_tab = SidebarTab::Files;
                         this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
@@ -407,6 +467,7 @@ impl ZeroViewApp {
                     .child(ui_icon(UiIcon::Search, 12.5, search_fg))
                     .child("搜索")
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_outline_drag(cx);
                         this.config.sidebar_tab = SidebarTab::Search;
                         this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
@@ -1276,18 +1337,67 @@ impl ZeroViewApp {
         is_direct: bool,
         left_slot: AnyElement,
         title_el: AnyElement,
+        drag_state: Option<OutlineRowDragState>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let c = &self.theme.colors;
         let row_h = ui_scale::metric(OUTLINE_ROW_BASE_HEIGHT);
         let accent = c.accent.gpui();
+        let accent_soft = c.accent_soft.gpui();
         let text_primary = c.text_primary.gpui();
         let text_secondary = c.text_secondary.gpui();
         let text_muted = c.text_muted.gpui();
         let border_subtle = c.border_subtle.gpui();
-        let indent = px((level.saturating_sub(1) as f32) * 12.0 + 6.0);
+        let row_group = SharedString::from(format!("{id_prefix}-{ix}"));
+        let indent = if drag_state.is_some() {
+            px((level.saturating_sub(1) as f32) * 12.0 + 2.0)
+        } else {
+            px((level.saturating_sub(1) as f32) * 12.0 + 6.0)
+        };
+
+        let grip_slot: Option<AnyElement> = drag_state.map(|ds| {
+            let show_grip = ds.draggable && (!ds.any_drag_active || ds.is_drag_source_root);
+            let mut slot = div()
+                .id(("sb-outline-grip", ix))
+                .w(px(14.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0));
+            if show_grip {
+                if ds.is_drag_source_root {
+                    slot = slot
+                        .cursor(CursorStyle::ClosedHand)
+                        .child(div().w(px(3.0)).h(px(14.0)).rounded_full().bg(accent));
+                } else {
+                    slot = slot
+                        .cursor(CursorStyle::OpenHand)
+                        .opacity(0.0)
+                        .hover(|s| s.opacity(1.0))
+                        .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.begin_outline_drag(ix, ev.position, cx);
+                            }),
+                        )
+                        .child(build_outline_grip_dots(text_muted));
+                }
+            }
+            slot.into_any_element()
+        });
+
+        let any_drag_active = drag_state.is_some_and(|ds| ds.any_drag_active);
+        let in_drag_subtree = drag_state.is_some_and(|ds| ds.in_drag_subtree);
+        let drop_inside_level = drag_state.and_then(|ds| ds.drop_inside_level);
+        let drop_before_level = drag_state.and_then(|ds| ds.drop_before_level);
+        let drop_after_level = drag_state.and_then(|ds| ds.drop_after_level);
 
         div()
+            .relative()
             .w_full()
             .h(row_h)
             .px_1p5()
@@ -1295,33 +1405,59 @@ impl ZeroViewApp {
             .child(
                 div()
                     .id((id_prefix, ix))
+                    .group(row_group)
                     .w_full()
                     .h_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .pl(indent)
                     .pr_2()
                     .rounded(px(4.0))
-                    .cursor_pointer()
+                    .when(!any_drag_active, |d| d.cursor_pointer())
                     .text_xs()
+                    .when(in_drag_subtree, |d| d.opacity(0.42))
+                    .when(drop_inside_level.is_some(), |d| {
+                        d.bg(accent_soft).border_1().border_color(accent)
+                    })
                     .font_weight(if is_direct && (active || level == 1) {
                         FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
                     })
-                    .when(active, |d| d.border_l_2().border_color(accent))
-                    .text_color(if active {
+                    .when(active && drop_inside_level.is_none(), |d| {
+                        d.border_l_2().border_color(accent)
+                    })
+                    .text_color(if active || drop_inside_level.is_some() {
                         accent
                     } else if is_direct {
                         text_secondary
                     } else {
                         text_muted
                     })
-                    .hover(move |s| s.bg(border_subtle).text_color(text_primary))
+                    .when(!any_drag_active, |d| {
+                        d.hover(move |s| s.bg(border_subtle).text_color(text_primary))
+                    })
+                    .children(grip_slot)
+                    .child(div().w(indent).flex_shrink_0())
                     .child(left_slot)
                     .child(div().flex_1().min_w_0().truncate().child(title_el))
+                    .when_some(drop_inside_level, |d, new_lvl| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .ml_1()
+                                .px_1()
+                                .rounded(px(3.0))
+                                .bg(accent)
+                                .text_color(c.editor_bg.gpui())
+                                .text_xs()
+                                .child(format!("→ H{new_lvl}")),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.outline_drag.is_some() {
+                            return;
+                        }
                         if let Some(ed) = this.active_editor() {
                             ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
                             this.focus_active_editor(window, cx);
@@ -1329,6 +1465,12 @@ impl ZeroViewApp {
                         }
                     })),
             )
+            .when_some(drop_before_level, |d, lvl| {
+                d.child(render_outline_drop_line(true, lvl, accent))
+            })
+            .when_some(drop_after_level, |d, lvl| {
+                d.child(render_outline_drop_line(false, lvl, accent))
+            })
             .into_any_element()
     }
 
@@ -1528,6 +1670,7 @@ impl ZeroViewApp {
                                     is_direct,
                                     left_slot,
                                     title_el,
+                                    None,
                                     cx,
                                 )
                             },
@@ -1542,103 +1685,191 @@ impl ZeroViewApp {
             .into_any_element()
         } else {
             let row_count = normal_rows.len();
-            uniform_list(
-                "sb-outline-scroll",
-                row_count,
-                cx.processor(move |this, range: Range<usize>, _window, cx| {
-                    let Some(ed_handle) = this.active_editor() else {
-                        return Vec::new();
-                    };
-                    let c = &this.theme.colors;
-                    let text_muted = c.text_muted.gpui();
-                    let border_subtle = c.border_subtle.gpui();
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .py(px(OUTLINE_LIST_PAD_Y))
+                .child(
+                    uniform_list(
+                        "sb-outline-scroll",
+                        row_count,
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                            let Some(ed_handle) = this.active_editor() else {
+                                return Vec::new();
+                            };
+                            let c = &this.theme.colors;
+                            let text_muted = c.text_muted.gpui();
+                            let border_subtle = c.border_subtle.gpui();
+                            let drag_snapshot = this.outline_drag.as_ref().map(|d| {
+                                (d.src_outline_idx, d.src_subtree_end_idx, d.target)
+                            });
 
-                    // 先只克隆可视窗口内（约 20~40 条）标题字段，避免整份大纲克隆。
-                    let visible_slice: Vec<(usize, bool, bool, u8, usize, String)> = {
-                        let ed = ed_handle.read(cx);
-                        range
-                            .filter_map(|row_ix| {
-                                let row = normal_rows.get(row_ix)?;
-                                let item = ed.doc.outline.get(row.outline_index)?;
-                                Some((
-                                    row.outline_index,
-                                    row.is_collapsed,
-                                    row.show_toggle,
-                                    item.level,
-                                    item.byte_offset,
-                                    item.title.clone(),
-                                ))
-                            })
-                            .collect()
-                    };
+                            /// 未过滤大纲可视窗口内单行渲染快照，避免复杂元组类型并尽早释放编辑器读借用。
+                            struct VisibleOutlineSliceItem {
+                                row_ix: usize,
+                                ix: usize,
+                                draggable: bool,
+                                is_collapsed: bool,
+                                show_toggle: bool,
+                                level: u8,
+                                byte_offset: usize,
+                                title: String,
+                            }
 
-                    visible_slice
-                        .into_iter()
-                        .map(
-                            |(ix, is_collapsed, show_toggle, level, byte_offset, title)| {
-                                let active = active_outline_idx == Some(ix);
-                                let left_slot = div()
-                                    .id(("sb-outline-toggle", ix))
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(3.0))
-                                    .when(show_toggle, |d| {
-                                        d.cursor_pointer().hover(move |s| s.bg(border_subtle))
+                            // 先只克隆可视窗口内（约 20~40 条）标题字段，避免整份大纲克隆。
+                            let visible_slice: Vec<VisibleOutlineSliceItem> = {
+                                let ed = ed_handle.read(cx);
+                                let allow_drag = !ed.doc.is_loading_full;
+                                range
+                                    .filter_map(|row_ix| {
+                                        let row = normal_rows.get(row_ix)?;
+                                        let item = ed.doc.outline.get(row.outline_index)?;
+                                        let draggable = allow_drag
+                                            && is_outline_item_draggable(
+                                                &ed.doc.blocks,
+                                                &ed.doc.outline,
+                                                row.outline_index,
+                                            );
+                                        Some(VisibleOutlineSliceItem {
+                                            row_ix,
+                                            ix: row.outline_index,
+                                            draggable,
+                                            is_collapsed: row.is_collapsed,
+                                            show_toggle: row.show_toggle,
+                                            level: item.level,
+                                            byte_offset: item.byte_offset,
+                                            title: item.title.clone(),
+                                        })
                                     })
-                                    .child(if show_toggle {
-                                        ui_icon(
-                                            if is_collapsed {
-                                                UiIcon::ChevronRight
-                                            } else {
-                                                UiIcon::ChevronDown
-                                            },
-                                            11.0,
-                                            text_muted,
-                                        )
-                                        .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    })
-                                    .when(show_toggle, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(ed) = this.active_editor() {
-                                                ed.update(cx, |e, cx| {
-                                                    e.toggle_outline_collapsed(byte_offset);
-                                                    cx.notify();
-                                                });
-                                                cx.notify();
+                                    .collect()
+                            };
+
+                            visible_slice
+                                .into_iter()
+                                .map(
+                                    |VisibleOutlineSliceItem {
+                                         row_ix,
+                                         ix,
+                                         draggable,
+                                         is_collapsed,
+                                         show_toggle,
+                                         level,
+                                         byte_offset,
+                                         title,
+                                     }| {
+                                        let active = active_outline_idx == Some(ix);
+                                        let drag_state = match drag_snapshot {
+                                            Some((src_idx, src_end, target)) => {
+                                                let mut drop_before_level = None;
+                                                let mut drop_after_level = None;
+                                                let mut drop_inside_level = None;
+                                                if let Some(t) = target
+                                                    && t.visible_row_ix == row_ix
+                                                {
+                                                    match t.position {
+                                                        OutlineDropPosition::Before(_) => {
+                                                            drop_before_level =
+                                                                Some(t.new_root_level)
+                                                        }
+                                                        OutlineDropPosition::After(_) => {
+                                                            drop_after_level =
+                                                                Some(t.new_root_level)
+                                                        }
+                                                        OutlineDropPosition::Inside(_) => {
+                                                            drop_inside_level =
+                                                                Some(t.new_root_level)
+                                                        }
+                                                    }
+                                                }
+                                                OutlineRowDragState {
+                                                    draggable,
+                                                    is_drag_source_root: ix == src_idx,
+                                                    in_drag_subtree: ix >= src_idx && ix < src_end,
+                                                    any_drag_active: true,
+                                                    drop_before_level,
+                                                    drop_after_level,
+                                                    drop_inside_level,
+                                                }
                                             }
-                                        }))
-                                    })
-                                    .into_any_element();
-                                // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
-                                let title_el = SharedString::from(title).into_any_element();
-                                this.render_outline_row(
-                                    "sb-outline-item",
-                                    ix,
-                                    level,
-                                    byte_offset,
-                                    active,
-                                    true,
-                                    left_slot,
-                                    title_el,
-                                    cx,
+                                            None => OutlineRowDragState {
+                                                draggable,
+                                                is_drag_source_root: false,
+                                                in_drag_subtree: false,
+                                                any_drag_active: false,
+                                                drop_before_level: None,
+                                                drop_after_level: None,
+                                                drop_inside_level: None,
+                                            },
+                                        };
+                                        let left_slot = div()
+                                            .id(("sb-outline-toggle", ix))
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(3.0))
+                                            .when(show_toggle && !drag_state.any_drag_active, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(move |s| s.bg(border_subtle))
+                                            })
+                                            .child(if show_toggle {
+                                                ui_icon(
+                                                    if is_collapsed {
+                                                        UiIcon::ChevronRight
+                                                    } else {
+                                                        UiIcon::ChevronDown
+                                                    },
+                                                    11.0,
+                                                    text_muted,
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            })
+                                            .when(show_toggle, |d| {
+                                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.outline_drag.is_some() {
+                                                        return;
+                                                    }
+                                                    cx.stop_propagation();
+                                                    if let Some(ed) = this.active_editor() {
+                                                        ed.update(cx, |e, cx| {
+                                                            e.toggle_outline_collapsed(byte_offset);
+                                                            cx.notify();
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                            })
+                                            .into_any_element();
+                                        // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
+                                        let title_el = SharedString::from(title).into_any_element();
+                                        this.render_outline_row(
+                                            "sb-outline-item",
+                                            ix,
+                                            level,
+                                            byte_offset,
+                                            active,
+                                            true,
+                                            left_slot,
+                                            title_el,
+                                            Some(drag_state),
+                                            cx,
+                                        )
+                                    },
                                 )
-                            },
-                        )
-                        .collect()
-                }),
-            )
-            .flex_1()
-            .h_full()
-            .py_2()
-            .track_scroll(self.sidebar_outline_scroll.clone())
-            .into_any_element()
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .h_full()
+                    .track_scroll(self.sidebar_outline_scroll.clone()),
+                )
+                .into_any_element()
         };
 
         div()

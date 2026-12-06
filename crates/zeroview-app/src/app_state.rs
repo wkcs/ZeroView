@@ -13,7 +13,7 @@ use gpui::{
     Action, AnyView, App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer, UniformListScrollHandle,
-    Window, div, prelude::*, px,
+    Window, deferred, div, point, prelude::*, px,
 };
 use std::cell::Cell;
 #[cfg(not(target_os = "macos"))]
@@ -25,9 +25,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::search::{next_match_index, prev_match_index};
 use zeroview_core::{
-    Document, FindMatch, FindOptions, QuickOpenCandidate, ReloadOutcome,
+    Document, FindMatch, FindOptions, OutlineDropPosition, QuickOpenCandidate, ReloadOutcome,
     STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode, find_matches_rope, format_open_error,
-    parse_disk_snapshot_bytes, probe_external_file_change, rank_quick_open_paths,
+    is_outline_item_draggable, outline_subtree_end, parse_disk_snapshot_bytes,
+    preview_outline_section_move, probe_external_file_change, rank_quick_open_paths,
     read_disk_bytes_with_stamp, replace_all_in_rope, save_rope_to_disk, validate_find_options,
 };
 use zeroview_export::{
@@ -173,6 +174,43 @@ pub struct SidebarDragEntry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+}
+
+/// 当前计算出的有效大纲投放目标（携带渲染所需的可见行下标、语义投放位置与新级别）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineDropTarget {
+    pub visible_row_ix: usize,
+    pub position: OutlineDropPosition,
+    pub new_root_level: u8,
+}
+
+/// 正在进行中的大纲栏章节拖动会话。
+#[derive(Clone, Debug)]
+pub(crate) struct OutlineDrag {
+    pub doc_id: u64,
+    pub edit_revision: u64,
+    pub src_outline_idx: usize,
+    pub src_subtree_end_idx: usize,
+    pub src_level: u8,
+    pub title: String,
+    pub child_count: usize,
+    pub pointer: Point<Pixels>,
+    pub target: Option<OutlineDropTarget>,
+}
+
+/// 落盘前校验大纲拖动会话是否仍与当前文档、修订号及交互模式一致。
+pub(crate) fn should_commit_outline_drag(
+    drag_doc_id: u64,
+    drag_edit_revision: u64,
+    active_doc_id: u64,
+    active_edit_revision: u64,
+    is_loading_full: bool,
+    is_filtering: bool,
+) -> bool {
+    !is_loading_full
+        && !is_filtering
+        && drag_doc_id == active_doc_id
+        && drag_edit_revision == active_edit_revision
 }
 
 pub struct AppTooltip {
@@ -327,6 +365,10 @@ pub struct ZeroViewApp {
     /// 侧边栏文件树与大纲的虚拟列表滚动句柄。
     pub sidebar_files_scroll: UniformListScrollHandle,
     pub sidebar_outline_scroll: UniformListScrollHandle,
+    /// 正在进行中的大纲栏章节拖动会话。
+    pub(crate) outline_drag: Option<OutlineDrag>,
+    /// 大纲拖动边缘自动滚动的下一帧回调是否已排期。
+    outline_drag_scroll_pending: bool,
     /// 侧边栏「大纲」标题筛选输入框。
     pub outline_filter_input: Entity<SimpleTextInput>,
     /// 侧边栏「搜索」页签状态（全后台可取消检索 + 防抖 + 虚拟化列表）。
@@ -531,6 +573,7 @@ impl ZeroViewApp {
         });
         let s7 = cx.subscribe(&outline_filter_input, |this, _, event, cx| {
             if let SimpleInputEvent::Changed(_) = event {
+                this.outline_drag = None;
                 this.sidebar_outline_scroll
                     .scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
@@ -703,6 +746,8 @@ impl ZeroViewApp {
             tab_scroll_revealed: Cell::new(None),
             sidebar_files_scroll: UniformListScrollHandle::new(),
             sidebar_outline_scroll: UniformListScrollHandle::new(),
+            outline_drag: None,
+            outline_drag_scroll_pending: false,
             outline_filter_input,
             global_search_input,
             global_search_options: FindOptions::default(),
@@ -1348,6 +1393,7 @@ impl ZeroViewApp {
 
     /// 关闭最后一个文档后的收尾：回到空状态页，不再补一个空白文档。
     fn enter_empty_state(&mut self, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.active_tab = 0;
         self.show_find_bar = false;
@@ -1458,6 +1504,7 @@ impl ZeroViewApp {
                 }
             }
         });
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
@@ -1483,6 +1530,7 @@ impl ZeroViewApp {
         jump_range: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.active_tab = existing;
         if focus_after {
@@ -1508,6 +1556,7 @@ impl ZeroViewApp {
 
     pub fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            self.outline_drag = None;
             self.dismiss_active_popover(cx);
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
@@ -1531,6 +1580,7 @@ impl ZeroViewApp {
         }
         if self.tabs[ix].read(cx).doc.dirty {
             let title = self.tabs[ix].read(cx).doc.title();
+            self.outline_drag = None;
             self.dismiss_active_popover(cx);
             self.pending_close = Some(CloseConfirm {
                 scope: CloseScope::Tab(ix),
@@ -1546,6 +1596,7 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
+        self.outline_drag = None;
         self.remove_tab_at(ix, cx);
         self.focus_active_editor(window, cx);
         cx.notify();
@@ -1579,6 +1630,7 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         let (doc_id, closed_readme) = {
             let r = self.tabs[ix].read(cx);
@@ -1621,6 +1673,7 @@ impl ZeroViewApp {
 
     /// 一次性关闭多个标签页：按下标从后往前移除，避免索引错位。
     fn close_tabs_now(&mut self, indices: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         let mut sorted = indices.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -2544,6 +2597,9 @@ impl ZeroViewApp {
         next: Option<ActivePopover>,
         cx: &mut Context<Self>,
     ) {
+        if next.is_some() {
+            self.outline_drag = None;
+        }
         let prev_heading = match &self.active_popover {
             Some(ActivePopover::HeadingLevelPicker(req)) => Some((req.doc_id, req.line_idx)),
             _ => None,
@@ -2603,6 +2659,14 @@ impl ZeroViewApp {
 
     /// 仅当当前活动浮层为文档绑定型选择器（代码语言 / 标题级别）且匹配可选 `doc_id` 时关闭之。
     fn dismiss_doc_bound_picker_if_matches(&mut self, doc_id: Option<u64>, cx: &mut Context<Self>) {
+        if self
+            .outline_drag
+            .as_ref()
+            .is_some_and(|d| doc_id.is_none_or(|id| d.doc_id == id))
+        {
+            self.outline_drag = None;
+            cx.notify();
+        }
         let should_dismiss = match &self.active_popover {
             Some(ActivePopover::CodeLangPicker(req)) => {
                 doc_id.is_none_or(|id| req.doc_id == id)
@@ -2619,6 +2683,7 @@ impl ZeroViewApp {
 
     /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.show_preferences = true;
         let folder = self.config.image_save_folder.clone();
@@ -4216,6 +4281,343 @@ impl ZeroViewApp {
         self.config.sidebar_width.clamp(160.0, max_w)
     }
 
+    /// 取消当前大纲拖动会话。
+    pub(crate) fn cancel_outline_drag(&mut self, cx: &mut Context<Self>) {
+        if self.outline_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 按住大纲行左侧六点句柄时启动章节拖动。
+    pub(crate) fn begin_outline_drag(
+        &mut self,
+        src_outline_idx: usize,
+        press: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.sidebar_tab != SidebarTab::Outline
+            || !self.outline_filter_input.read(cx).text().trim().is_empty()
+        {
+            return;
+        }
+        self.dismiss_active_popover(cx);
+        let Some(ed) = self.active_editor() else {
+            return;
+        };
+        ed.update(cx, |e, cx| e.prepare_for_outline_drag(cx));
+
+        let drag = {
+            let ed_ref = ed.read(cx);
+            let doc = &ed_ref.doc;
+            if doc.is_loading_full
+                || !is_outline_item_draggable(&doc.blocks, &doc.outline, src_outline_idx)
+            {
+                return;
+            }
+            let item = &doc.outline[src_outline_idx];
+            let subtree_end = outline_subtree_end(&doc.outline, src_outline_idx);
+            OutlineDrag {
+                doc_id: doc.id,
+                edit_revision: doc.edit_revision,
+                src_outline_idx,
+                src_subtree_end_idx: subtree_end,
+                src_level: item.level,
+                title: item.title.clone(),
+                child_count: subtree_end.saturating_sub(src_outline_idx + 1),
+                pointer: press,
+                target: None,
+            }
+        };
+        self.outline_drag = Some(drag);
+        cx.notify();
+    }
+
+    /// 根据当前指针坐标与 `sidebar_outline_scroll` 视口几何实时重算落点目标。
+    fn recompute_outline_drag_target(&mut self, cx: &mut Context<Self>) {
+        let Some(drag_snapshot) = self.outline_drag.as_ref().map(|d| {
+            (
+                d.doc_id,
+                d.edit_revision,
+                d.src_outline_idx,
+                d.pointer,
+            )
+        }) else {
+            return;
+        };
+        let (drag_doc_id, drag_rev, src_outline_idx, pointer) = drag_snapshot;
+        let is_filtering = !self.outline_filter_input.read(cx).text().trim().is_empty();
+        let Some(ed) = self.active_editor() else {
+            self.outline_drag = None;
+            return;
+        };
+        let ed_ref = ed.read(cx);
+        let doc = &ed_ref.doc;
+        if self.config.sidebar_tab != SidebarTab::Outline
+            || !should_commit_outline_drag(
+                drag_doc_id,
+                drag_rev,
+                doc.id,
+                doc.edit_revision,
+                doc.is_loading_full,
+                is_filtering,
+            )
+        {
+            self.outline_drag = None;
+            return;
+        }
+
+        let visible_rows =
+            crate::sidebar::build_visible_outline_rows(&doc.outline, &doc.outline_collapsed);
+        let (list_bounds, scroll_offset) = {
+            let state = self.sidebar_outline_scroll.0.borrow();
+            (state.base_handle.bounds(), state.base_handle.offset())
+        };
+        let row_h = f32::from(crate::ui_scale::metric(
+            crate::sidebar::OUTLINE_ROW_BASE_HEIGHT,
+        ));
+        let hit = crate::sidebar::hit_test_outline_drop_zone(
+            f32::from(pointer.x),
+            f32::from(pointer.y),
+            f32::from(list_bounds.left()),
+            f32::from(list_bounds.right()),
+            f32::from(list_bounds.top()),
+            f32::from(list_bounds.bottom()),
+            f32::from(scroll_offset.y),
+            0.0,
+            row_h,
+            visible_rows.len(),
+            |row_ix| {
+                visible_rows
+                    .get(row_ix)
+                    .and_then(|r| doc.outline.get(r.outline_index))
+                    .map(|item| item.level)
+                    .unwrap_or(1)
+            },
+        );
+
+        let next_target = hit.and_then(|(visible_row_ix, zone)| {
+            let target_outline_idx = visible_rows.get(visible_row_ix)?.outline_index;
+            let position = match zone {
+                crate::sidebar::OutlineRowHitZone::Before => {
+                    OutlineDropPosition::Before(target_outline_idx)
+                }
+                crate::sidebar::OutlineRowHitZone::Inside => {
+                    OutlineDropPosition::Inside(target_outline_idx)
+                }
+                crate::sidebar::OutlineRowHitZone::After => {
+                    OutlineDropPosition::After(target_outline_idx)
+                }
+            };
+            let preview = preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                src_outline_idx,
+                position,
+            )?;
+            Some(OutlineDropTarget {
+                visible_row_ix,
+                position,
+                new_root_level: preview.new_root_level,
+            })
+        });
+
+        if let Some(drag) = self.outline_drag.as_mut() {
+            drag.target = next_target;
+        }
+    }
+
+    /// 计算当前大纲拖动的边缘自动滚动单帧增量（不处于水平容差内或未到热区时返回 `0.0`）。
+    fn current_outline_drag_autoscroll_delta(&self) -> f32 {
+        let Some(drag) = self.outline_drag.as_ref() else {
+            return 0.0;
+        };
+        let (list_bounds, scroll_offset, max_offset) = {
+            let state = self.sidebar_outline_scroll.0.borrow();
+            (
+                state.base_handle.bounds(),
+                state.base_handle.offset(),
+                state.base_handle.max_offset(),
+            )
+        };
+        let px_x = f32::from(drag.pointer.x);
+        if px_x < f32::from(list_bounds.left()) - 24.0
+            || px_x > f32::from(list_bounds.right()) + 48.0
+        {
+            return 0.0;
+        }
+        crate::sidebar::compute_outline_autoscroll_delta(
+            f32::from(drag.pointer.y),
+            f32::from(list_bounds.top()),
+            f32::from(list_bounds.bottom()),
+            f32::from(scroll_offset.y),
+            f32::from(max_offset.height),
+        )
+    }
+
+    /// 排期下一帧推进大纲边缘自动滚动并重算落点。
+    fn schedule_outline_drag_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outline_drag_scroll_pending || self.outline_drag.is_none() {
+            return;
+        }
+        self.outline_drag_scroll_pending = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.outline_drag_scroll_pending = false;
+            let delta = this.current_outline_drag_autoscroll_delta();
+            if delta.abs() < 0.01 {
+                return;
+            }
+            {
+                let state = this.sidebar_outline_scroll.0.borrow();
+                let cur = state.base_handle.offset();
+                let max_y = f32::from(state.base_handle.max_offset().height).max(0.0);
+                let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
+                state.base_handle.set_offset(point(cur.x, px(next_y)));
+            }
+            this.recompute_outline_drag_target(cx);
+            cx.notify();
+            if this.current_outline_drag_autoscroll_delta().abs() >= 0.01 {
+                this.schedule_outline_drag_autoscroll(window, cx);
+            }
+        });
+    }
+
+    /// 鼠标松手结束大纲拖动：校验通过则提交原子搬移，否则静默取消。
+    fn finish_outline_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.outline_drag.take() else {
+            return;
+        };
+        let is_filtering = !self.outline_filter_input.read(cx).text().trim().is_empty();
+        if let (Some(target), Some(ed)) = (drag.target, self.active_editor()) {
+            let can_commit = {
+                let doc = &ed.read(cx).doc;
+                self.config.sidebar_tab == SidebarTab::Outline
+                    && should_commit_outline_drag(
+                        drag.doc_id,
+                        drag.edit_revision,
+                        doc.id,
+                        doc.edit_revision,
+                        doc.is_loading_full,
+                        is_filtering,
+                    )
+            };
+            if can_commit {
+                let outcome = ed.update(cx, |e, cx| {
+                    e.move_outline_section(drag.src_outline_idx, target.position, cx)
+                });
+                if outcome.is_some() {
+                    self.scroll_outline_to_active(cx);
+                    self.focus_active_editor(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 渲染跟随鼠标的大纲拖动浮动预览卡片（顶层绝对定位，不拦截鼠标事件）。
+    fn render_outline_drag_ghost(&self, drag: &OutlineDrag, window: &Window) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - 260.0).max(8.0);
+        let max_y = (f32::from(vp.height) - 44.0).max(8.0);
+        let gx = (f32::from(drag.pointer.x) + 14.0).clamp(8.0, max_x);
+        let gy = (f32::from(drag.pointer.y) + 12.0).clamp(8.0, max_y);
+        let dot_col = c.accent.gpui();
+
+        let mut dots = div().flex().flex_col().gap(px(2.0)).flex_shrink_0();
+        for _ in 0..3 {
+            dots = dots.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_col))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_col)),
+            );
+        }
+
+        let (badge_text, badge_bg, badge_fg, badge_border) = match drag.target {
+            Some(t) if t.new_root_level != drag.src_level => (
+                format!("H{} → H{}", drag.src_level, t.new_root_level),
+                c.accent_soft.gpui(),
+                c.accent.gpui(),
+                c.accent.gpui(),
+            ),
+            Some(t) => (
+                format!("H{}", t.new_root_level),
+                c.border_subtle.gpui(),
+                c.text_secondary.gpui(),
+                c.border.gpui(),
+            ),
+            None => (
+                "松手取消".to_string(),
+                c.border_subtle.gpui(),
+                c.text_muted.gpui(),
+                c.border.gpui(),
+            ),
+        };
+
+        deferred(
+            div()
+                .absolute()
+                .left(px(gx))
+                .top(px(gy))
+                .max_w(px(252.0))
+                .px_2p5()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(c.popup_bg.gpui())
+                .border_1()
+                .border_color(if drag.target.is_some() {
+                    c.accent.gpui()
+                } else {
+                    c.border.gpui()
+                })
+                .shadow_md()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(c.text_primary.gpui())
+                .child(dots)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(drag.title.clone()),
+                )
+                .when(drag.child_count > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(c.border_subtle.gpui())
+                            .text_color(c.text_muted.gpui())
+                            .child(format!("+{} 节", drag.child_count)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .text_color(badge_fg)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(badge_text),
+                ),
+        )
+        .with_priority(2)
+    }
+
     fn on_app_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -4229,6 +4631,17 @@ impl ZeroViewApp {
             cx.notify();
             return;
         }
+        if self.outline_drag.is_some() {
+            if let Some(drag) = self.outline_drag.as_mut() {
+                drag.pointer = event.position;
+            }
+            self.recompute_outline_drag_target(cx);
+            if self.current_outline_drag_autoscroll_delta().abs() >= 0.01 {
+                self.schedule_outline_drag_autoscroll(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(ed) = self.active_editor() {
             ed.update(cx, |e, cx| {
                 let _ = e.handle_scrollbar_drag_move(event.position.y, cx);
@@ -4236,11 +4649,14 @@ impl ZeroViewApp {
         }
     }
 
-    fn on_app_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_app_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_resizing_sidebar {
             self.is_resizing_sidebar = false;
             self.schedule_config_save(cx);
             cx.notify();
+        }
+        if self.outline_drag.is_some() {
+            self.finish_outline_drag(window, cx);
         }
         if let Some(ed) = self.active_editor() {
             ed.update(cx, |e, cx| e.end_scrollbar_drag(cx));
@@ -4258,6 +4674,9 @@ impl ZeroViewApp {
     }
 
     fn set_sidebar_open(&mut self, open: bool) {
+        if !open {
+            self.outline_drag = None;
+        }
         let cur = self.current_sidebar_progress();
         self.sidebar_open = open;
         self.config.show_sidebar = open;
@@ -4448,6 +4867,7 @@ impl ZeroViewApp {
     }
     fn on_toggle_about(&mut self, _: &ToggleAbout, _: &mut Window, cx: &mut Context<Self>) {
         if !self.show_about {
+            self.outline_drag = None;
             self.dismiss_active_popover(cx);
         }
         self.show_about = !self.show_about;
@@ -4839,6 +5259,7 @@ impl ZeroViewApp {
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.show_quick_open = true;
         self.quick_open_selected = 0;
@@ -4932,6 +5353,7 @@ impl ZeroViewApp {
         }
     }
     pub fn on_show_files(&mut self, _: &ShowFilesTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Files;
         self.schedule_config_save(cx);
@@ -4948,6 +5370,7 @@ impl ZeroViewApp {
         cx.notify();
     }
     pub fn on_show_search(&mut self, _: &ShowSearchTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);
@@ -4988,6 +5411,10 @@ impl ZeroViewApp {
         }
     }
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outline_drag.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.pending_reload.is_some() {
             self.pending_reload = None;
             self.focus_active_editor(window, cx);
@@ -5184,6 +5611,9 @@ impl Render for ZeroViewApp {
             .flex()
             .flex_col()
             .relative()
+            .when(self.outline_drag.is_some(), |d| {
+                d.cursor(CursorStyle::ClosedHand)
+            })
             .on_mouse_move(cx.listener(Self::on_app_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
@@ -5321,6 +5751,9 @@ impl Render for ZeroViewApp {
             )
             .when(self.has_active_overlay(), |d| {
                 d.child(self.render_popovers_and_modals(window, cx))
+            })
+            .when_some(self.outline_drag.as_ref(), |d, drag| {
+                d.child(self.render_outline_drag_ghost(drag, window))
             })
             .when_some(self.toast.as_ref(), |d, notice| {
                 d.child(self.render_toast(notice, cx))
@@ -5545,7 +5978,8 @@ mod tests {
         adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
         find_match_index_for_selection, is_valid_find_seed, normalize_image_save_folder,
         should_apply_code_lang_picker_choice, should_apply_heading_level_picker_choice,
-        should_skip_auto_save, stale_inline_edit_notice, step_cyclic_selection,
+        should_commit_outline_drag, should_skip_auto_save, stale_inline_edit_notice,
+        step_cyclic_selection,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -5793,5 +6227,18 @@ mod tests {
         assert!(!should_apply_heading_level_picker_choice(
             42, 7, 42, 7, true
         ));
+    }
+
+    #[test]
+    fn outline_drag_commit_guard_rejects_stale_doc_revision_loading_or_filtering() {
+        assert!(should_commit_outline_drag(42, 7, 42, 7, false, false));
+        // 切换文档后拒绝提交
+        assert!(!should_commit_outline_drag(42, 7, 43, 7, false, false));
+        // 文档修订号漂移（外部重载或编辑）后拒绝提交
+        assert!(!should_commit_outline_drag(42, 7, 42, 8, false, false));
+        // 大文件首屏只读加载态拒绝提交
+        assert!(!should_commit_outline_drag(42, 7, 42, 7, true, false));
+        // 大纲处于搜索过滤态拒绝提交
+        assert!(!should_commit_outline_drag(42, 7, 42, 7, false, true));
     }
 }
