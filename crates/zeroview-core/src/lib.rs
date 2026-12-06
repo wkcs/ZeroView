@@ -2849,7 +2849,8 @@ mod tests {
         assert!(doc.buffer.text()[outcome.new_heading_byte_offset..].starts_with("## 重复标题"));
         assert!(doc.buffer.text().contains("### 子项 B"));
 
-        // 原第 0 项折叠态应精确保持；目标父级「目标章节」(新 idx=2) 因 Inside 投放自动展开
+        // 原第 0 项折叠态应精确保持；目标父级「目标章节」(新 idx=2) 因 Inside 投放自动展开，且被搬移的重复标题未被误折叠
+        assert_eq!(doc.outline_collapsed.len(), 1);
         assert!(doc.outline_collapsed.contains(&doc.outline[0].byte_offset));
         assert!(!doc.outline_collapsed.contains(&doc.outline[2].byte_offset));
 
@@ -2891,5 +2892,51 @@ mod tests {
         assert!(doc.move_line_range(2..3, 0).is_none());
         assert_eq!(doc.buffer.text(), src);
         assert_eq!(doc.edit_revision, rev0);
+    }
+
+    #[test]
+    fn document_move_line_range_supports_single_step_undo_redo_and_noop() {
+        let src = "第一段\n\n第二段\n\n第三段\n";
+        let mut doc = Document::new(1, src, None);
+        let rev0 = doc.edit_revision;
+        let init_cursor = doc.buffer.text().find("第二段").unwrap();
+        doc.selection = Selection::collapsed(init_cursor);
+
+        // 1. 原位 no-op：返回 None，不标脏、不推进修订号、不写入撤销栈
+        assert!(doc.move_line_range(0..2, 0).is_none());
+        assert!(doc.move_line_range(0..2, 2).is_none());
+        assert!(!doc.dirty);
+        assert_eq!(doc.edit_revision, rev0);
+        assert!(!doc.buffer.can_undo());
+
+        // 2. 向上搬移第 4..5 行（「第三段」）至第 0 行：验证起始字节、光标与单步 Undo/Redo
+        let up_start = doc.move_line_range(4..5, 0).expect("向上搬移行区间应成功");
+        assert_eq!(up_start, 0);
+        assert_eq!(doc.buffer.text(), "第三段\n\n第一段\n\n第二段\n");
+        assert_eq!(doc.selection, Selection::collapsed(up_start));
+        assert!(doc.dirty);
+
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), src);
+        assert_eq!(doc.selection, Selection::collapsed(init_cursor));
+
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.text(), "第三段\n\n第一段\n\n第二段\n");
+        assert_eq!(doc.selection, Selection::collapsed(up_start));
+
+        // 3. 向下搬移第 0..2 行（「第三段」）至末尾（第 5 行）：验证目标起始字节、光标与单步 Undo/Redo
+        let down_start = doc.move_line_range(0..2, 5).expect("向下搬移行区间应成功");
+        let expected_down = "第一段\n\n第二段\n\n第三段\n";
+        assert_eq!(doc.buffer.text(), expected_down);
+        assert_eq!(down_start, expected_down.find("第三段").unwrap());
+        assert_eq!(doc.selection, Selection::collapsed(down_start));
+
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.text(), "第三段\n\n第一段\n\n第二段\n");
+        assert_eq!(doc.selection, Selection::collapsed(up_start));
+
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.text(), expected_down);
+        assert_eq!(doc.selection, Selection::collapsed(down_start));
     }
 }

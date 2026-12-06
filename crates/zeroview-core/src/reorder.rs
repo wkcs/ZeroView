@@ -99,6 +99,7 @@ fn content_line_start_byte(buffer: &TextBuffer, line: usize, n: usize) -> usize 
 
 /// 返回覆盖 `[start_line, end_line)` 的纯正文切片字节范围（不含最后一行末尾 `\n`）。
 fn lines_content_byte_range(buffer: &TextBuffer, start_line: usize, end_line: usize) -> Range<usize> {
+    debug_assert!(start_line < end_line);
     let start = buffer.line_to_byte(start_line);
     let end = buffer.line_byte_range(end_line - 1).end;
     start..end
@@ -222,6 +223,8 @@ fn skip_leading_blank_lines(
 }
 
 /// 规划通用块对齐行区间的原子搬移（供大纲章节重排与正文内容块重排共同复用）。
+///
+/// 要求传入的 `TextBuffer` 已按 LF（`\n`）归一化行尾（与 `Document` 的标准不变量一致）。
 pub fn plan_move_line_range(
     buffer: &TextBuffer,
     blocks: &[MarkdownBlock],
@@ -708,6 +711,59 @@ print(1)
         .unwrap();
         let moved_top = apply_line_plan(src, &plan_top.line_plan);
         assert!(moved_top.starts_with("---\ntitle: ZeroView\n---\n\n导语段落\n\n# 第二章\n\n第二章正文\n\n# 第一章"));
+    }
+
+    #[test]
+    fn outline_move_after_crosses_target_subtree_and_aligns_level() {
+        let src = "\
+# 序章
+
+## 序章子节
+
+# 第一章
+
+## 1.1 子节
+
+### 1.1.1 孙节
+
+# 第二章
+";
+        let doc = Document::new(1, src, None);
+        // outline: 0:# 序章, 1:## 序章子节, 2:# 第一章, 3:## 1.1 子节, 4:### 1.1.1 孙节, 5:# 第二章
+
+        // 1. 将「## 1.1 子节」（含孙节 ### 1.1.1）向上拖至「# 序章」(idx=0) 之后：
+        // 必须越过「## 序章子节」落入「# 序章」整棵子树之后，并对齐目标级别为 H1 / H2
+        let plan_up = plan_outline_section_move(
+            &doc.buffer,
+            &doc.blocks,
+            &doc.outline,
+            3,
+            OutlineDropPosition::After(0),
+        )
+        .unwrap();
+        assert_eq!(plan_up.new_root_level, 1);
+        let moved_up = apply_line_plan(src, &plan_up.line_plan);
+        assert_eq!(
+            moved_up,
+            "# 序章\n\n## 序章子节\n\n# 1.1 子节\n\n## 1.1.1 孙节\n\n# 第一章\n\n# 第二章\n"
+        );
+
+        // 2. 将「## 序章子节」(idx=1) 向下拖至「# 第一章」(idx=2) 之后：
+        // 必须越过「## 1.1 子节」与「### 1.1.1 孙节」整棵子树，落在「# 第二章」之前，并升级为 H1
+        let plan_down = plan_outline_section_move(
+            &doc.buffer,
+            &doc.blocks,
+            &doc.outline,
+            1,
+            OutlineDropPosition::After(2),
+        )
+        .unwrap();
+        assert_eq!(plan_down.new_root_level, 1);
+        let moved_down = apply_line_plan(src, &plan_down.line_plan);
+        assert_eq!(
+            moved_down,
+            "# 序章\n\n# 第一章\n\n## 1.1 子节\n\n### 1.1.1 孙节\n\n# 序章子节\n\n# 第二章\n"
+        );
     }
 
     #[test]

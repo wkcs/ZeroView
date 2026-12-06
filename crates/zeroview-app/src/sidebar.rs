@@ -2623,14 +2623,76 @@ mod tests {
             Some((1, OutlineRowHitZone::Inside))
         );
 
-        // 超出水平容差 (x > 240 + 48) 或垂直容差 (y > 300 + 40) -> 返回 None（松手取消）
+        // 超出水平容差 (x < list_left - 24 或 x > list_right + 48) 或垂直容差 (y < list_top - 40 或 y > list_bottom + 40) -> 返回 None（松手取消）
+        assert_eq!(
+            hit_test_outline_drop_zone(-25.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            None
+        );
         assert_eq!(
             hit_test_outline_drop_zone(300.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
             None
         );
         assert_eq!(
+            hit_test_outline_drop_zone(60.0, 59.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            None
+        );
+        assert_eq!(
             hit_test_outline_drop_zone(60.0, 350.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
             None
+        );
+
+        // 空大纲列表 (visible_row_count == 0) 始终返回 None
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 0, level_at),
+            None
+        );
+
+        // 精确比例边界（0.28 / 0.72 / H6 0.5）
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 100.0 + 25.0 * 0.28, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::Inside))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 100.0 + 25.0 * 0.72, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((0, OutlineRowHitZone::Inside))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(60.0, 150.0 + 25.0 * 0.5, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            Some((2, OutlineRowHitZone::After))
+        );
+
+        // 非零外层上留白 pad_top = OUTLINE_LIST_PAD_Y (8.0)
+        assert_eq!(
+            hit_test_outline_drop_zone(
+                60.0,
+                107.0,
+                0.0,
+                240.0,
+                100.0,
+                300.0,
+                0.0,
+                OUTLINE_LIST_PAD_Y,
+                25.0,
+                3,
+                level_at,
+            ),
+            Some((0, OutlineRowHitZone::Before))
+        );
+        assert_eq!(
+            hit_test_outline_drop_zone(
+                60.0,
+                120.0,
+                0.0,
+                240.0,
+                100.0,
+                300.0,
+                0.0,
+                OUTLINE_LIST_PAD_Y,
+                25.0,
+                3,
+                level_at,
+            ),
+            Some((0, OutlineRowHitZone::Inside))
         );
     }
 

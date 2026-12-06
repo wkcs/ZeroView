@@ -1691,6 +1691,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.outline_drag = None;
         let mut targets: Vec<usize> = targets
             .into_iter()
             .filter(|ix| *ix < self.tabs.len())
@@ -1827,6 +1828,7 @@ impl ZeroViewApp {
 
     /// 退出整个应用（菜单 / Cmd+Q / Ctrl+Q）：有未保存修改时先询问。
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        self.outline_drag = None;
         if self.pending_close.is_some() {
             return;
         }
@@ -1842,6 +1844,7 @@ impl ZeroViewApp {
 
     /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
     pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.outline_drag = None;
         if self.pending_close.is_some() {
             return false;
         }
@@ -5217,6 +5220,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.outline_drag = None;
         self.dismiss_active_popover(cx);
         self.close_quick_open();
         self.set_sidebar_open(true);

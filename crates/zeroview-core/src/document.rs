@@ -1868,6 +1868,7 @@ impl Document {
         } else {
             let mut restored: HashSet<usize> = old_collapsed_indices
                 .into_iter()
+                .filter(|ix| plan.auto_expand_old_target_idx != Some(*ix))
                 .filter_map(|ix| old_outline.get(ix).map(|item| item.byte_offset))
                 .collect();
             remap_collapsed_offsets(&mut restored, &old_outline, &self.outline);
