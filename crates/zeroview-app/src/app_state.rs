@@ -1415,6 +1415,14 @@ impl ZeroViewApp {
         self.tabs.get(self.active_tab).cloned()
     }
 
+    /// 统一取消大纲拖动与当前活动编辑器的正文块拖动状态（供切/关标签页、弹窗及退出清理）。
+    fn clear_all_drag_sessions(&mut self, cx: &mut Context<Self>) {
+        self.outline_drag = None;
+        if let Some(ed) = self.active_editor() {
+            ed.update(cx, |e, _| e.clear_block_drag_state());
+        }
+    }
+
     pub fn focus_active_editor(&self, window: &mut Window, cx: &App) {
         match self.active_editor() {
             Some(ed) => window.focus(&ed.read(cx).focus_handle),
@@ -1536,7 +1544,7 @@ impl ZeroViewApp {
                 }
             }
         });
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
@@ -1562,7 +1570,7 @@ impl ZeroViewApp {
         jump_range: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.active_tab = existing;
         if focus_after {
@@ -1588,7 +1596,7 @@ impl ZeroViewApp {
 
     pub fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
-            self.outline_drag = None;
+            self.clear_all_drag_sessions(cx);
             self.dismiss_active_popover(cx);
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
@@ -1612,7 +1620,7 @@ impl ZeroViewApp {
         }
         if self.tabs[ix].read(cx).doc.dirty {
             let title = self.tabs[ix].read(cx).doc.title();
-            self.outline_drag = None;
+            self.clear_all_drag_sessions(cx);
             self.dismiss_active_popover(cx);
             self.pending_close = Some(CloseConfirm {
                 scope: CloseScope::Tab(ix),
@@ -1628,7 +1636,7 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.remove_tab_at(ix, cx);
         self.focus_active_editor(window, cx);
         cx.notify();
@@ -1662,7 +1670,8 @@ impl ZeroViewApp {
         if ix >= self.tabs.len() {
             return;
         }
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
+        self.tabs[ix].update(cx, |e, _| e.clear_block_drag_state());
         self.dismiss_active_popover(cx);
         let (doc_id, closed_readme) = {
             let r = self.tabs[ix].read(cx);
@@ -1705,7 +1714,7 @@ impl ZeroViewApp {
 
     /// 一次性关闭多个标签页：按下标从后往前移除，避免索引错位。
     fn close_tabs_now(&mut self, indices: &[usize], window: &mut Window, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         let mut sorted = indices.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -1723,7 +1732,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         let mut targets: Vec<usize> = targets
             .into_iter()
             .filter(|ix| *ix < self.tabs.len())
@@ -1860,7 +1869,7 @@ impl ZeroViewApp {
 
     /// 退出整个应用（菜单 / Cmd+Q / Ctrl+Q）：有未保存修改时先询问。
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         if self.pending_close.is_some() {
             return;
         }
@@ -1876,7 +1885,7 @@ impl ZeroViewApp {
 
     /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
     pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         if self.pending_close.is_some() {
             return false;
         }
@@ -2633,7 +2642,7 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         if next.is_some() {
-            self.outline_drag = None;
+            self.clear_all_drag_sessions(cx);
         }
         let prev_heading = match &self.active_popover {
             Some(ActivePopover::HeadingLevelPicker(req)) => Some((req.doc_id, req.line_idx)),
@@ -2718,7 +2727,7 @@ impl ZeroViewApp {
 
     /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.show_preferences = true;
         let folder = self.config.image_save_folder.clone();
@@ -4343,6 +4352,9 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
+        if ed.read(cx).has_active_block_drag() {
+            return;
+        }
 
         let (list_bounds, scroll_offset) = {
             let state = self.sidebar_outline_scroll.0.borrow();
@@ -5011,7 +5023,14 @@ impl ZeroViewApp {
             return;
         }
         if let Some(ed) = self.active_editor() {
+            let block_drag_handled = ed.update(cx, |e, cx| {
+                e.handle_block_drag_move(event.position, window, cx)
+            });
+            if block_drag_handled {
+                return;
+            }
             ed.update(cx, |e, cx| {
+                e.clear_block_hover_if_outside(event.position, cx);
                 let _ = e.handle_scrollbar_drag_move(event.position.y, cx);
             });
         }
@@ -5039,7 +5058,10 @@ impl ZeroViewApp {
             self.finish_outline_drag(window, cx);
         }
         if let Some(ed) = self.active_editor() {
-            ed.update(cx, |e, cx| e.end_scrollbar_drag(cx));
+            ed.update(cx, |e, cx| {
+                e.finish_block_drag(event.position, window, cx);
+                e.end_scrollbar_drag(cx);
+            });
         }
     }
 
@@ -5247,7 +5269,7 @@ impl ZeroViewApp {
     }
     fn on_toggle_about(&mut self, _: &ToggleAbout, _: &mut Window, cx: &mut Context<Self>) {
         if !self.show_about {
-            self.outline_drag = None;
+            self.clear_all_drag_sessions(cx);
             self.dismiss_active_popover(cx);
         }
         self.show_about = !self.show_about;
@@ -5286,7 +5308,7 @@ impl ZeroViewApp {
             return;
         }
         if dirty {
-            self.outline_drag = None;
+            self.clear_all_drag_sessions(cx);
             self.dismiss_active_popover(cx);
             self.pending_reload = Some(ReloadConfirm {
                 doc_id,
@@ -5311,6 +5333,7 @@ impl ZeroViewApp {
         else {
             return;
         };
+        ed.update(cx, |e, _| e.clear_block_drag_state());
         let (path, title) = {
             let doc = &ed.read(cx).doc;
             let Some(path) = doc.path.clone() else {
@@ -5799,6 +5822,11 @@ impl ZeroViewApp {
             cx.notify();
             return;
         }
+        if let Some(ed) = self.active_editor()
+            && ed.update(cx, |e, cx| e.cancel_block_drag(cx))
+        {
+            return;
+        }
         if self.pending_reload.is_some() {
             self.pending_reload = None;
             self.focus_active_editor(window, cx);
@@ -5987,6 +6015,10 @@ impl Render for ZeroViewApp {
             None
         };
 
+        let block_drag_active = self
+            .active_editor()
+            .is_some_and(|ed| ed.read(cx).has_active_block_drag());
+
         div()
             .id("zeroview-app")
             .size_full()
@@ -5996,7 +6028,7 @@ impl Render for ZeroViewApp {
             .flex_col()
             .relative()
             .when(
-                self.outline_drag.as_ref().is_some_and(|d| d.activated),
+                self.outline_drag.as_ref().is_some_and(|d| d.activated) || block_drag_active,
                 |d| d.cursor(CursorStyle::ClosedHand),
             )
             .on_mouse_move(cx.listener(Self::on_app_mouse_move))
@@ -6140,6 +6172,11 @@ impl Render for ZeroViewApp {
             .when_some(
                 self.outline_drag.as_ref().filter(|d| d.activated),
                 |d, drag| d.child(self.render_outline_drag_ghost(drag, window)),
+            )
+            .when_some(
+                self.active_editor()
+                    .and_then(|ed| ed.read(cx).render_block_drag_ghost_overlay(window)),
+                |d, ghost| d.child(ghost),
             )
             .when_some(self.toast.as_ref(), |d, notice| {
                 d.child(self.render_toast(notice, cx))
