@@ -108,6 +108,10 @@ pub(crate) fn compute_outline_autoscroll_delta(
     if max_scroll_y <= 0.5 || list_bottom <= list_top {
         return 0.0;
     }
+    // 与 `hit_test_outline_drop_zone` 的纵向取消区保持一致：指针进入上方工具栏或下方状态栏时立即停滚。
+    if pointer_y < list_top - 40.0 || pointer_y > list_bottom + 40.0 {
+        return 0.0;
+    }
     if pointer_y < list_top + EDGE_ZONE && scroll_offset_y < -0.5 {
         let ratio = ((list_top + EDGE_ZONE - pointer_y) / EDGE_ZONE).clamp(0.0, 1.0);
         MIN_SPEED + (MAX_SPEED - MIN_SPEED) * ratio
@@ -1604,85 +1608,95 @@ impl ZeroViewApp {
                 .into_any_element()
         } else if is_filtering {
             let row_count = filter_rows.len();
-            uniform_list(
-                "sb-outline-scroll",
-                row_count,
-                cx.processor(move |this, range: Range<usize>, window, cx| {
-                    let Some(ed_handle) = this.active_editor() else {
-                        return Vec::new();
-                    };
-                    let c = &this.theme.colors;
-                    let base_font = window.text_style().font();
-                    let accent = c.accent.gpui();
-                    let text_secondary = c.text_secondary.gpui();
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .py(px(OUTLINE_LIST_PAD_Y))
+                .child(
+                    uniform_list(
+                        "sb-outline-scroll",
+                        row_count,
+                        cx.processor(move |this, range: Range<usize>, window, cx| {
+                            let Some(ed_handle) = this.active_editor() else {
+                                return Vec::new();
+                            };
+                            let c = &this.theme.colors;
+                            let base_font = window.text_style().font();
+                            let accent = c.accent.gpui();
+                            let text_secondary = c.text_secondary.gpui();
 
-                    let slice: Vec<(usize, bool, Vec<usize>, u8, usize, String)> = {
-                        let ed = ed_handle.read(cx);
-                        range
-                            .filter_map(|row_ix| {
-                                let row = filter_rows.get(row_ix)?;
-                                let item = ed.doc.outline.get(row.outline_index)?;
-                                Some((
-                                    row.outline_index,
-                                    row.is_direct_match,
-                                    row.matched_char_indices.clone(),
-                                    item.level,
-                                    item.byte_offset,
-                                    item.title.clone(),
-                                ))
-                            })
-                            .collect()
-                    };
+                            let slice: Vec<(usize, bool, Vec<usize>, u8, usize, String)> = {
+                                let ed = ed_handle.read(cx);
+                                range
+                                    .filter_map(|row_ix| {
+                                        let row = filter_rows.get(row_ix)?;
+                                        let item = ed.doc.outline.get(row.outline_index)?;
+                                        Some((
+                                            row.outline_index,
+                                            row.is_direct_match,
+                                            row.matched_char_indices.clone(),
+                                            item.level,
+                                            item.byte_offset,
+                                            item.title.clone(),
+                                        ))
+                                    })
+                                    .collect()
+                            };
 
-                    slice
-                        .into_iter()
-                        .map(
-                            |(ix, is_direct, matched_chars, level, byte_offset, title)| {
-                                let active = active_outline_idx == Some(ix);
-                                let title_el: AnyElement = if is_direct {
-                                    let base_col = if active { accent } else { text_secondary };
-                                    let base_weight = if active || level == 1 {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    };
-                                    build_highlighted_styled_text(
-                                        &title,
-                                        &matched_chars,
-                                        &base_font,
-                                        base_col,
-                                        base_weight,
-                                        accent,
-                                    )
-                                    .into_any_element()
-                                } else {
-                                    // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
-                                    SharedString::from(title).into_any_element()
-                                };
-                                let left_slot =
-                                    div().w(px(14.0)).h(px(14.0)).flex_shrink_0().into_any_element();
-                                this.render_outline_row(
-                                    "sb-outline-filter-item",
-                                    ix,
-                                    level,
-                                    byte_offset,
-                                    active,
-                                    is_direct,
-                                    left_slot,
-                                    title_el,
-                                    None,
-                                    cx,
+                            slice
+                                .into_iter()
+                                .map(
+                                    |(ix, is_direct, matched_chars, level, byte_offset, title)| {
+                                        let active = active_outline_idx == Some(ix);
+                                        let title_el: AnyElement = if is_direct {
+                                            let base_col = if active { accent } else { text_secondary };
+                                            let base_weight = if active || level == 1 {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            };
+                                            build_highlighted_styled_text(
+                                                &title,
+                                                &matched_chars,
+                                                &base_font,
+                                                base_col,
+                                                base_weight,
+                                                accent,
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            // 直接传递文本元素以继承外层 `.flex_1().min_w_0().truncate()` 单行省略号约束。
+                                            SharedString::from(title).into_any_element()
+                                        };
+                                        let left_slot = div()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .flex_shrink_0()
+                                            .into_any_element();
+                                        this.render_outline_row(
+                                            "sb-outline-filter-item",
+                                            ix,
+                                            level,
+                                            byte_offset,
+                                            active,
+                                            is_direct,
+                                            left_slot,
+                                            title_el,
+                                            None,
+                                            cx,
+                                        )
+                                    },
                                 )
-                            },
-                        )
-                        .collect()
-                }),
-            )
-            .flex_1()
-            .h_full()
-            .py_2()
-            .track_scroll(self.sidebar_outline_scroll.clone())
-            .into_any_element()
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .h_full()
+                    .track_scroll(self.sidebar_outline_scroll.clone()),
+                )
+                .into_any_element()
         } else {
             let row_count = normal_rows.len();
             div()
@@ -2641,6 +2655,24 @@ mod tests {
         );
         assert_eq!(
             compute_outline_autoscroll_delta(398.0, 100.0, 400.0, -200.0, 200.0),
+            0.0
+        );
+        // 垂直容差边沿以内（list_top - 40..list_top 与 list_bottom..list_bottom + 40）仍按极限速度滚动
+        assert_eq!(
+            compute_outline_autoscroll_delta(70.0, 100.0, 400.0, -50.0, 200.0),
+            12.0
+        );
+        assert_eq!(
+            compute_outline_autoscroll_delta(430.0, 100.0, 400.0, -50.0, 200.0),
+            -12.0
+        );
+        // 越出纵向取消区（< list_top - 40.0 或 > list_bottom + 40.0）必须停止滚动
+        assert_eq!(
+            compute_outline_autoscroll_delta(59.0, 100.0, 400.0, -50.0, 200.0),
+            0.0
+        );
+        assert_eq!(
+            compute_outline_autoscroll_delta(441.0, 100.0, 400.0, -50.0, 200.0),
             0.0
         );
     }

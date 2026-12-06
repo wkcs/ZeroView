@@ -4649,13 +4649,24 @@ impl ZeroViewApp {
         }
     }
 
-    fn on_app_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_app_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_resizing_sidebar {
             self.is_resizing_sidebar = false;
             self.schedule_config_save(cx);
             cx.notify();
         }
         if self.outline_drag.is_some() {
+            if let Some(drag) = self.outline_drag.as_mut()
+                && drag.target.is_some()
+            {
+                drag.pointer = event.position;
+                self.recompute_outline_drag_target(cx);
+            }
             self.finish_outline_drag(window, cx);
         }
         if let Some(ed) = self.active_editor() {
@@ -4906,6 +4917,7 @@ impl ZeroViewApp {
             return;
         }
         if dirty {
+            self.outline_drag = None;
             self.dismiss_active_popover(cx);
             self.pending_reload = Some(ReloadConfirm {
                 doc_id,
