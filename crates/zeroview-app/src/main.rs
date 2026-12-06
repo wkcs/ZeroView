@@ -2,6 +2,7 @@
 
 mod actions;
 mod app_state;
+mod block_drag;
 mod editor_view;
 mod fonts;
 mod html_render;
