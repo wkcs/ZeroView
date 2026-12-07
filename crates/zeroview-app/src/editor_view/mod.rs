@@ -1,5 +1,12 @@
+mod live_line;
 mod state;
+mod viewport;
 
+use live_line::{
+    FifoMap, LiveLineElement, LiveLineSpec, locate_wrapped_segment,
+    wrapped_lines_index_for_position, wrapped_lines_index_for_visual_row,
+    wrapped_lines_position_for_index, wrapped_lines_visual_row_count, wrapped_segment_metrics,
+};
 use state::{
     BlockDragState, FindHighlightState, LinkState, MermaidState, RenderCacheState,
     RenderPendingJobs, TableState, ViewportState,
@@ -8,6 +15,8 @@ pub use state::{
     CodeLangPickerRequest, DocumentChangeMeta, EditorContextMenuRequest, EditorEvent,
     HeadingLevelPickerRequest,
 };
+pub(crate) use viewport::blank_line_height_px;
+pub use viewport::{LineLayoutRecord, PendingScroll, compute_code_gutter_width};
 
 use crate::actions::*;
 use crate::block_drag::{
@@ -27,37 +36,33 @@ use crate::image_fast::{
     resolve_cached_remote_or_data_image, retry_remote_image, spawn_image_probes,
     spawn_remote_image_loads,
 };
-use crate::math_render::{MathElement, math_serif_font};
+use crate::math_render::MathElement;
 use crate::mermaid::{MermaidCacheState, lookup_cached_mermaid, spawn_mermaid_renders};
 use crate::syntax::{SyntaxEngine, spawn_highlight_jobs};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, AvailableSpace, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle,
-    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    App, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element,
+    ElementId, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font,
+    FontWeight, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
-    StrikethroughStyle, Style, Subscription, TextAlign, TextRun, Timer, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, div, fill, hsla, point, prelude::*, px, relative, size,
+    Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString, Style, Subscription, Timer,
+    UTF16Selection, Window, div, hsla, point, prelude::*, px, relative, size,
 };
-use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
-    HtmlAlign, HtmlNode, INLINE_PARSE_MAX_BYTES, InlineSpanKind, InlineStyle, LineProjectionOpts,
-    MarkdownBlock, OutlineDropPosition, OutlineMoveOutcome, ParsedDiskSnapshot, ProjectedLine,
-    ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex,
+    BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch, HtmlAlign, HtmlNode,
+    INLINE_PARSE_MAX_BYTES, InlineSpanKind, MarkdownBlock, OutlineDropPosition, OutlineMoveOutcome,
+    ParsedDiskSnapshot, ProjectedLine, ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode,
     build_editor_drop_items, editor_drag_unit_at_block, html_to_markdown_if_rich, parse_html_nodes,
     parse_inline_spans, preview_editor_block_move, resolve_editor_drag_source,
     strip_markdown_to_plain_text, visible_line_content_start,
@@ -328,39 +333,6 @@ pub(in crate::editor_view) struct MermaidPan {
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
 
-#[derive(Clone)]
-pub struct LineLayoutRecord {
-    pub line_index: usize,
-    pub buffer_range: Range<usize>,
-    pub projected: ProjectedLine,
-    pub bounds: Bounds<Pixels>,
-    pub line_height: Pixels,
-    pub wrapped_lines: SmallVec<[WrappedLine; 1]>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingScroll {
-    TopOfBlock(usize),
-    EnsureBlockVisible(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::editor_view) enum ModeSwitchAnchor {
-    Top,
-    Bottom,
-    CursorLine {
-        line_idx: usize,
-        block_ix: usize,
-        rel_y: f32,
-        frac_in_block: f32,
-    },
-    ViewportTop {
-        block_ix: usize,
-        frac_in_block: f32,
-        top_line_idx: Option<(usize, f32)>,
-    },
-}
-
 /// 将字节偏移钳位至合法 UTF-8 字符边界，并在 `LivePreview` 下避让标题/列表/引用的隐藏前缀区间
 /// `[line_start..content_start)`，防止光标落入 `# ` / `- ` / `> ` 内部造成“隐身”或输入错位；
 /// `ViewMode::Source` 下 `visible_line_content_start` 返回 `line_start`，保持原位不变。
@@ -373,7 +345,7 @@ pub(crate) fn clamp_offset_out_of_hidden_prefix(doc: &Document, offset: usize) -
 
 /// 切换视图模式后，若已回到 `LivePreview` 且当前选区处于折叠态，则将光标钳位出隐藏前缀，
 /// 避免在源码模式下光标位于 `#` / `-` / `>` 前切回实时预览后隐身。
-fn clamp_collapsed_cursor_after_mode_switch(doc: &mut Document) {
+pub(in crate::editor_view) fn clamp_collapsed_cursor_after_mode_switch(doc: &mut Document) {
     if doc.view_mode == ViewMode::LivePreview && doc.selection.is_collapsed() {
         let cur = doc.cursor_byte();
         let safe = clamp_offset_out_of_hidden_prefix(doc, cur);
@@ -520,111 +492,6 @@ fn doc_table_delete_col_at(doc: &mut Document, cell: ActiveTableCell) -> bool {
     doc.update_table_block(cell.block_ix, &model)
 }
 
-/// Computes the clamped negative `offset.y` placing `target_unscrolled_y` at `vp_top + rel_y`.
-fn resolve_anchor_scroll_offset(
-    target_unscrolled_y: f32,
-    vp_top: f32,
-    rel_y: f32,
-    max_scroll: f32,
-) -> f32 {
-    let desired_scrolled = (target_unscrolled_y - vp_top - rel_y).clamp(0.0, max_scroll.max(0.0));
-    -desired_scrolled
-}
-
-/// 根据视口高度与行高计算编辑器动态上下留白 `(top_pad, bottom_pad)`。
-/// 打字机模式开启时按视口半高留白，确保文档首行与末行均可平稳滚动到视口垂直中线；
-/// 首次布局尚未知视口高度（`<= 40px`）时安全回退默认留白。
-pub(crate) fn compute_typewriter_padding(
-    viewport_height: f32,
-    line_height: f32,
-    enabled: bool,
-) -> (f32, f32) {
-    if !enabled {
-        return (32.0, 140.0);
-    }
-    if viewport_height > 40.0 {
-        let top = (viewport_height * 0.5 - line_height * 0.5).max(80.0);
-        let bottom = top + 40.0;
-        (top, bottom)
-    } else {
-        (260.0, 340.0)
-    }
-}
-
-/// 计算打字机模式下将当前视觉行 `(line_top, line_bot)`（屏幕坐标）居中至视口中线所需的滚动偏移。
-/// 带 `1.5px` 死区防微抖，并将目标偏移钳位在 `[-max_scroll.max(0.0), 0.0]` 内。
-pub(crate) fn compute_typewriter_scroll_offset(
-    cur_offset_y: f32,
-    line_top: f32,
-    line_bot: f32,
-    vp_top: f32,
-    vp_h: f32,
-    max_scroll: f32,
-) -> Option<f32> {
-    if vp_h <= 1.0 {
-        return None;
-    }
-    let cursor_mid = (line_top + line_bot) * 0.5;
-    let vp_mid = vp_top + vp_h * 0.5;
-    let delta = vp_mid - cursor_mid;
-    if delta.abs() <= 1.5 {
-        return None;
-    }
-    let next_y = (cur_offset_y + delta).clamp(-max_scroll.max(0.0), 0.0);
-    if (next_y - cur_offset_y).abs() > 0.5 {
-        Some(next_y)
-    } else {
-        None
-    }
-}
-
-/// 计算空行恒定像素高度（固定 `1.0x` 行高，下限 `16px`），
-/// 保证估算高度与渲染高度完全一致，消除光标经过空行时的垂直跳变。
-pub(crate) fn blank_line_height_px(base_font_size: f32, line_height_mult: f32) -> f32 {
-    (base_font_size * line_height_mult).max(16.0)
-}
-
-/// 判断 `PendingScroll::EnsureBlockVisible` 在构建虚拟滚动窗口前是否需要跨屏预滚动，
-/// 并返回预滚动后的目标 `scrolled`（非负滚动量）。
-///
-/// - 目标块已完全落在当前视口内（或超高块已部分覆盖视口）时返回 `None`，保留常规同屏微调逻辑；
-/// - 目标块落在当前视口外时，在构建 `(win_first, win_last)` 前提前推进滚动偏移，
-///   确保目标块首帧即被挂载，防止旧窗口触发 `snap_viewport_to_blocks` 将视口拉回原处：
-///   - 打字机模式开启时预居中至 `(block_top + block_h * 0.5 - vp_h * 0.5)`；
-///   - 未开启打字机模式时预滚至 `block_top`；均钳位到 `[0.0, max_scroll.max(0.0)]`。
-pub(crate) fn compute_ensure_visible_prescroll(
-    scrolled: f32,
-    vp_h: f32,
-    block_top: f32,
-    block_h: f32,
-    max_scroll: f32,
-    typewriter_mode: bool,
-) -> Option<f32> {
-    if vp_h <= 1.0 {
-        return None;
-    }
-    let h = block_h.max(0.0);
-    let block_bot = block_top + h;
-    let vp_bot = scrolled + vp_h;
-    let fully_visible = block_top >= scrolled - 1.0 && block_bot <= vp_bot + 1.0;
-    let tall_block_partially_visible =
-        h > vp_h - 16.0 && block_bot > scrolled + 1.0 && block_top < vp_bot - 1.0;
-    if fully_visible || tall_block_partially_visible {
-        return None;
-    }
-    let raw_target = if typewriter_mode {
-        block_top + h * 0.5 - vp_h * 0.5
-    } else {
-        block_top
-    };
-    let target = raw_target.clamp(0.0, max_scroll.max(0.0));
-    if (target - scrolled).abs() > 0.5 {
-        Some(target)
-    } else {
-        None
-    }
-}
-
 /// 查找跳转落点所在块的自动展开策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockRevealTarget {
@@ -656,179 +523,6 @@ fn resolve_block_reveal_target(blocks: &[MarkdownBlock], line: usize) -> BlockRe
         },
         _ => BlockRevealTarget::None,
     }
-}
-
-/// 结合视口顶部标题与光标所在标题计算 Scroll Spy 大纲焦点：
-/// 已滚到底部且光标落在更靠后标题时保留光标标题，否则跟随视口顶部标题。
-fn resolve_scroll_spy_outline_idx(
-    top_idx: Option<usize>,
-    cursor_idx: Option<usize>,
-    at_bottom: bool,
-) -> Option<usize> {
-    if at_bottom {
-        match (top_idx, cursor_idx) {
-            (Some(t), Some(c)) => Some(t.max(c)),
-            (None, c) => c,
-            (t, None) => t,
-        }
-    } else {
-        top_idx
-    }
-}
-
-fn table_row_line_index(block: &MarkdownBlock, cell: ActiveTableCell) -> usize {
-    if cell.is_header {
-        block.line_range.start
-    } else {
-        (block.line_range.start + 2 + cell.row_ix).min(block.line_range.end.saturating_sub(1))
-    }
-}
-
-fn table_cell_fraction(block: &MarkdownBlock, cell: ActiveTableCell) -> f32 {
-    let total_visual = match &block.kind {
-        BlockKind::Table { model, .. } => (model.rows.len() + 1).max(1),
-        _ => block.line_range.len().max(1),
-    };
-    let visual_ix = if cell.is_header { 0 } else { cell.row_ix + 1 };
-    (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0)
-}
-
-fn block_fraction_for_line(block: &MarkdownBlock, line_idx: usize) -> f32 {
-    if let BlockKind::Table { model, .. } = &block.kind {
-        let total_visual = (model.rows.len() + 1).max(1);
-        let visual_ix = if line_idx <= block.line_range.start + 1 {
-            0
-        } else {
-            (line_idx - (block.line_range.start + 2) + 1).min(model.rows.len())
-        };
-        return (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0);
-    }
-    let len = block.line_range.len().max(1);
-    ((line_idx.saturating_sub(block.line_range.start)) as f32 / len as f32).clamp(0.0, 1.0)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(in crate::editor_view) struct ScrollbarDrag {
-    grab_offset_in_thumb: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScrollbarGeometry {
-    view_h: f32,
-    max_scroll: f32,
-    offset_y: f32,
-    track_pad_y: f32,
-    track_h: f32,
-    thumb_top: f32,
-    thumb_h: f32,
-    thumb_travel: f32,
-}
-
-impl ScrollbarGeometry {
-    /// Computes thumb size and vertical offset metrics for a scrollable viewport.
-    fn compute(view_h: f32, max_scroll: f32, offset_y: f32) -> Option<Self> {
-        if view_h <= 1.0 || max_scroll <= 1.0 {
-            return None;
-        }
-        let track_pad_y = 6.0_f32;
-        let track_h = (view_h - track_pad_y * 2.0).max(1.0);
-        let total_h = view_h + max_scroll;
-        let thumb_h = ((view_h / total_h) * track_h).clamp(28.0_f32.min(track_h), track_h);
-        let thumb_travel = (track_h - thumb_h).max(0.0);
-        let scrolled = (-offset_y).clamp(0.0, max_scroll);
-        let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
-        let thumb_top = ratio * thumb_travel;
-        Some(Self {
-            view_h,
-            max_scroll,
-            offset_y,
-            track_pad_y,
-            track_h,
-            thumb_top,
-            thumb_h,
-            thumb_travel,
-        })
-    }
-
-    fn from_scroll_handle(handle: &ScrollHandle) -> Option<Self> {
-        Self::compute(
-            f32::from(handle.bounds().size.height),
-            f32::from(handle.max_offset().height),
-            f32::from(handle.offset().y),
-        )
-    }
-
-    fn snapshot(&self) -> (f32, f32, f32) {
-        let scrolled = (-self.offset_y).clamp(0.0, self.max_scroll);
-        (self.view_h, self.max_scroll, -scrolled)
-    }
-
-    fn snapshot_of(handle: &ScrollHandle) -> (f32, f32, f32) {
-        Self::from_scroll_handle(handle)
-            .map(|g| g.snapshot())
-            .unwrap_or((0.0, 0.0, 0.0))
-    }
-
-    fn contains_thumb_y(&self, local_y: f32) -> bool {
-        local_y >= self.thumb_top && local_y <= self.thumb_top + self.thumb_h
-    }
-
-    fn scroll_offset_for_pointer_y(&self, local_y: f32, grab_offset: f32) -> f32 {
-        if self.thumb_travel <= 0.0 || self.max_scroll <= 0.0 {
-            return 0.0;
-        }
-        let new_thumb_top = (local_y - grab_offset).clamp(0.0, self.thumb_travel);
-        let ratio = (new_thumb_top / self.thumb_travel).clamp(0.0, 1.0);
-        -(ratio * self.max_scroll)
-    }
-}
-
-/// 块的粗略“身份”：类型 + 行数 + 字节长度。
-/// 内容未变时可直接沿用上一帧的高度，避免编辑时全量重估。
-type BlockSig = (u8, u32, u32);
-
-fn block_sig(block: &MarkdownBlock) -> BlockSig {
-    let kind = match &block.kind {
-        BlockKind::Frontmatter { .. } => 0,
-        BlockKind::Heading { .. } => 1,
-        BlockKind::Paragraph { .. } => 2,
-        BlockKind::BlankLine => 3,
-        BlockKind::Blockquote { .. } => 4,
-        BlockKind::ListItem { .. } => 5,
-        BlockKind::CodeBlock { .. } => 6,
-        BlockKind::MathBlock { .. } => 7,
-        BlockKind::Table { .. } => 8,
-        BlockKind::ThematicBreak => 9,
-        BlockKind::ImageBlock { .. } => 10,
-        BlockKind::HtmlBlock { .. } => 11,
-    };
-    (
-        kind,
-        block.line_range.len() as u32,
-        block.range.len().min(u32::MAX as usize) as u32,
-    )
-}
-
-/// 计算代码块左侧行号列宽度（像素）：按总行数位数自适应，至少保留 2 位宽度与 34px 下限。
-pub fn compute_code_gutter_width(total_lines: usize, mono_char_w: f32) -> f32 {
-    let digits = total_lines.max(1).to_string().len().max(2);
-    let char_w = if mono_char_w.is_finite() && mono_char_w > 0.0 {
-        mono_char_w
-    } else {
-        0.0
-    };
-    (digits as f32 * char_w + 18.0).max(34.0)
-}
-
-/// 估算块高度所需的版面参数。
-#[derive(Clone, Copy)]
-struct HeightEstimateCtx {
-    content_w: f32,
-    base_sz: f32,
-    line_height_mult: f32,
-    line_h: f32,
-    source_mode: bool,
-    show_line_numbers_in_code: bool,
 }
 
 /// 在字节切片内探测是否含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
@@ -929,7 +623,7 @@ where
 
 /// 零堆分配检测缓冲指定行（可选跳过块前缀 `prefix_len`）是否含行内图片特征：
 /// 与 `zeroview_core::parse_inline_spans` 对齐，行正文超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝返回 `false`。
-fn buffer_line_has_inline_image_hint_with_prefix(
+pub(in crate::editor_view) fn buffer_line_has_inline_image_hint_with_prefix(
     buffer: &TextBuffer,
     line_idx: usize,
     prefix_len: usize,
@@ -958,335 +652,12 @@ fn buffer_line_has_inline_image_hint_with_prefix(
 }
 
 /// 零拷贝检测缓冲指定行是否含行内图片特征，超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝。
-fn buffer_line_has_inline_image_hint(buffer: &TextBuffer, line_idx: usize) -> bool {
+pub(in crate::editor_view) fn buffer_line_has_inline_image_hint(
+    buffer: &TextBuffer,
+    line_idx: usize,
+) -> bool {
     buffer_line_has_inline_image_hint_with_prefix(buffer, line_idx, 0)
 }
-
-/// 保守估算一个块的高度（像素）。仅用于未上屏块占位，上屏后会以实测值修正。
-fn estimate_block_height(
-    block: &MarkdownBlock,
-    buffer: Option<&TextBuffer>,
-    ctx: HeightEstimateCtx,
-) -> f32 {
-    let line_count = block.line_range.len().max(1);
-    let lines = line_count as f32;
-    let lh = ctx.line_h.max(1.0);
-    if ctx.source_mode {
-        return (lines * lh * 0.92).max(lh * 0.92);
-    }
-    let body_cpr = (ctx.content_w / (ctx.base_sz * 0.52)).max(8.0);
-    let mono_char_w = ctx.base_sz * 0.60;
-    // 按平均每行字节数估算换行行数（UTF-8 下 ASCII≈1 列/字节，CJK≈2/3 列/字节）。
-    let rows = |bytes: usize, count: usize, cpr: f32| -> f32 {
-        let count = count.max(1) as f32;
-        let avg_cols = (bytes as f32 / count) * 0.72;
-        (avg_cols / cpr).ceil().max(1.0) * count
-    };
-    let inline_img_extra = |prefix_len: usize| -> f32 {
-        let body_len = block.range.len().saturating_sub(prefix_len);
-        if (4..=INLINE_PARSE_MAX_BYTES).contains(&body_len)
-            && buffer.is_some_and(|buf| {
-                if prefix_len == 0 {
-                    buffer_line_has_inline_image_hint(buf, block.line_range.start)
-                } else {
-                    buffer_line_has_inline_image_hint_with_prefix(
-                        buf,
-                        block.line_range.start,
-                        prefix_len,
-                    )
-                }
-            })
-        {
-            120.0
-        } else {
-            0.0
-        }
-    };
-    match &block.kind {
-        // 空行始终保持恒定 1.0x 行高，与渲染严格同步，消除光标经过时的垂直硬跳。
-        BlockKind::BlankLine => blank_line_height_px(ctx.base_sz, ctx.line_height_mult),
-        BlockKind::Heading { level, .. } => {
-            let scale = match level {
-                1 => 2.00,
-                2 => 1.50,
-                3 => 1.25,
-                4 => 1.08,
-                5 => 1.00,
-                _ => 0.94,
-            };
-            lh * scale + if *level <= 2 { 26.0 } else { 20.0 }
-        }
-        BlockKind::Paragraph { .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh + 6.0 + inline_img_extra(0)
-        }
-        BlockKind::Blockquote { marker_range, .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh
-                + 14.0
-                + inline_img_extra(marker_range.len())
-        }
-        BlockKind::ListItem { content_range, .. } => {
-            let prefix_len = content_range.start.saturating_sub(block.range.start);
-            (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
-                + inline_img_extra(prefix_len)
-        }
-        BlockKind::CodeBlock { closed, .. } => {
-            let inner = if *closed {
-                line_count.saturating_sub(2).max(1)
-            } else {
-                line_count.saturating_sub(1).max(1)
-            };
-            let code_w = if ctx.show_line_numbers_in_code {
-                (ctx.content_w - compute_code_gutter_width(inner, mono_char_w)).max(80.0)
-            } else {
-                ctx.content_w
-            };
-            let mono_cpr = (code_w / mono_char_w).max(8.0);
-            rows(block.range.len(), inner, mono_cpr) * lh * 0.92 + 84.0
-        }
-        BlockKind::MathBlock { .. } => lines * lh * 1.35 + 48.0,
-        BlockKind::Table { model, .. } => (model.rows.len() + 1) as f32 * 34.0 + 20.0,
-        BlockKind::ThematicBreak => 26.0,
-        BlockKind::ImageBlock { .. } => 220.0,
-        BlockKind::HtmlBlock { raw } => {
-            // `<details>` 默认折叠渲染，高度只取决于摘要行，与内部正文长度无关。
-            // 若按行数估算，内嵌大段 JSON 的折叠块会被严重高估，导致虚拟窗口与真实布局
-            // 脱节（滚动后出现整屏空白）。展开后的真实高度由 observe_height 修正。
-            let details = raw.matches("<details").count();
-            if details > 0 {
-                let cards = details as f32;
-                return cards * (lh.max(20.0) + 34.0);
-            }
-            rows(raw.len(), line_count, body_cpr) * lh + 16.0
-        }
-        BlockKind::Frontmatter { .. } => {
-            if line_count > 1 {
-                lines * lh * 0.85 + 28.0
-            } else {
-                36.0
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct VirtualKey {
-    font_bits: u32,
-    line_h_bits: u32,
-    width_q: u32,
-    source_mode: bool,
-    show_line_numbers_in_code: bool,
-}
-
-/// 定容 FIFO 缓存：达到上限时仅按插入顺序淘汰最旧条目，
-/// 彻底消除 `HashMap::clear()` 整表清空造成的视口内全行重新排版掉帧。
-pub(in crate::editor_view) struct FifoMap<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
-    limit: usize,
-}
-
-impl<K: Eq + Hash + Clone, V> FifoMap<K, V> {
-    pub(in crate::editor_view) fn new(limit: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            limit: limit.max(1),
-        }
-    }
-
-    #[inline]
-    fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if !self.map.contains_key(&key) {
-            while self.map.len() >= self.limit {
-                let Some(old) = self.order.pop_front() else {
-                    self.map.clear();
-                    break;
-                };
-                self.map.remove(&old);
-            }
-            self.order.push_back(key.clone());
-        }
-        self.map.insert(key, value);
-    }
-}
-
-/// 大文档的纵向虚拟化模型：只渲染视口附近的块，未上屏的块用估算高度占位。
-/// 底层借助 `VirtualHeightIndex`（树状数组）将单点高度修正和视口查找控制在 O(log N)，
-/// 并按 `(VirtualKey, doc_revision, last_block_edit)` 在滚动帧 O(1) 跳过扫描、
-/// 在普通单块编辑帧 O(log N) 局部更新估算高度。
-#[derive(Default)]
-pub(in crate::editor_view) struct VirtualScrollModel {
-    key: Option<VirtualKey>,
-    doc_revision: u64,
-    measured: Vec<bool>,
-    sigs: Vec<BlockSig>,
-    index: VirtualHeightIndex,
-}
-
-impl VirtualScrollModel {
-    #[allow(clippy::too_many_arguments)]
-    fn ensure(
-        &mut self,
-        key: VirtualKey,
-        doc_revision: u64,
-        last_block_edit: Option<BlockEditDelta>,
-        blocks: &[MarkdownBlock],
-        buffer: &TextBuffer,
-        ctx: HeightEstimateCtx,
-        top_pad: f32,
-    ) {
-        if self.key == Some(key)
-            && self.doc_revision == doc_revision
-            && self.sigs.len() == blocks.len()
-        {
-            self.index.set_top_pad(top_pad);
-            return;
-        }
-
-        // 高频编辑快路径：单次增量编辑且块数量未增减时，仅 O(log N) 修正受影响的局部 1~3 个块
-        if self.key == Some(key)
-            && self.sigs.len() == blocks.len()
-            && self.doc_revision.wrapping_add(1) == doc_revision
-            && let Some(delta) = last_block_edit
-            && delta.revision == doc_revision
-            && delta.old_len == delta.new_len
-            && delta.start_block + delta.new_len <= blocks.len()
-        {
-            for i in delta.start_block..(delta.start_block + delta.new_len) {
-                let sig = block_sig(&blocks[i]);
-                if self.sigs[i] != sig {
-                    self.sigs[i] = sig;
-                    self.measured[i] = false;
-                    let est = estimate_block_height(&blocks[i], Some(buffer), ctx);
-                    self.index.set_height(i, est);
-                }
-            }
-            self.index.set_top_pad(top_pad);
-            self.doc_revision = doc_revision;
-            return;
-        }
-
-        let same_shape = self.key == Some(key) && self.sigs.len() == blocks.len();
-        let needs_rebuild = !same_shape
-            || blocks
-                .iter()
-                .enumerate()
-                .any(|(i, b)| self.sigs[i] != block_sig(b));
-
-        if needs_rebuild {
-            let carry = self.key == Some(key) && self.sigs.len() == blocks.len();
-            let prev_sigs = std::mem::take(&mut self.sigs);
-            let prev_measured = std::mem::take(&mut self.measured);
-            let mut heights = Vec::with_capacity(blocks.len());
-            self.measured = Vec::with_capacity(blocks.len());
-            self.sigs = Vec::with_capacity(blocks.len());
-            for (i, block) in blocks.iter().enumerate() {
-                let sig = block_sig(block);
-                let keep = carry && prev_sigs.get(i) == Some(&sig);
-                heights.push(if keep {
-                    self.index.height_of(i)
-                } else {
-                    estimate_block_height(block, Some(buffer), ctx)
-                });
-                self.measured.push(keep && prev_measured[i]);
-                self.sigs.push(sig);
-            }
-            self.index.rebuild(heights, top_pad);
-            self.key = Some(key);
-        } else {
-            self.index.set_top_pad(top_pad);
-        }
-        self.doc_revision = doc_revision;
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    #[inline]
-    fn content_height(&self) -> f32 {
-        self.index.content_height()
-    }
-
-    #[inline]
-    fn top_of(&self, block_ix: usize) -> f32 {
-        self.index.top_of(block_ix)
-    }
-
-    #[inline]
-    fn height_of(&self, block_ix: usize) -> f32 {
-        self.index.height_of(block_ix)
-    }
-
-    /// 返回与 `[win_top, win_bottom]` 相交的块区间（O(log N)）。
-    #[inline]
-    fn block_window(&self, win_top: f32, win_bottom: f32) -> (usize, usize) {
-        self.index.block_window(win_top, win_bottom)
-    }
-
-    /// 用实际布局高度 O(log N) 单点修正估算值，返回是否发生变化。
-    fn observe_height(&mut self, block_ix: usize, height: f32) -> bool {
-        if block_ix >= self.index.len() {
-            return false;
-        }
-        let height = height.max(1.0);
-        if self.measured[block_ix] && (self.index.height_of(block_ix) - height).abs() <= 0.5 {
-            return false;
-        }
-        self.index.set_height(block_ix, height);
-        self.measured[block_ix] = true;
-        true
-    }
-}
-
-/// 仅覆盖当前渲染窗口 `[start, start + slots.len())` 的块索引到子元素下标映射，
-/// 避免超大文档每帧为数万个块分配/清零整张映射表。
-#[derive(Default)]
-pub(in crate::editor_view) struct WindowBlockMap {
-    start: usize,
-    slots: Vec<usize>,
-}
-
-impl WindowBlockMap {
-    pub(in crate::editor_view) fn reset(&mut self, start: usize, len: usize) {
-        self.start = start;
-        self.slots.clear();
-        self.slots.resize(len, usize::MAX);
-    }
-
-    #[inline]
-    fn set(&mut self, block_ix: usize, child_ix: usize) {
-        if let Some(rel) = block_ix.checked_sub(self.start)
-            && let Some(slot) = self.slots.get_mut(rel)
-        {
-            *slot = child_ix;
-        }
-    }
-
-    #[inline]
-    fn get(&self, block_ix: usize) -> Option<usize> {
-        let rel = block_ix.checked_sub(self.start)?;
-        self.slots.get(rel).copied().filter(|&v| v != usize::MAX)
-    }
-
-    #[inline]
-    fn block_range(&self) -> Range<usize> {
-        self.start..(self.start + self.slots.len())
-    }
-}
-
-/// 单个围栏代码块超过该行数时启用块内可视区虚拟化，仅渲染视口附近行。
-const CODE_BLOCK_VIRTUAL_THRESHOLD: usize = 120;
-/// 单个围栏代码块超过该行数时跳过全块语法高亮，避免数万行日志块撑爆计算池与缓存。
-const MAX_HIGHLIGHT_BLOCK_LINES: usize = 2000;
-/// 单个 Markdown 表格超过该数据行数时启用块内行虚拟化与列宽抽样估算。
-const TABLE_VIRTUAL_ROW_THRESHOLD: usize = 80;
-const TABLE_WIDTH_SAMPLE_ROWS: usize = 64;
 
 /// 推算单个超巨型块（代码块/表格）内部位于当前视口附近的可见行区间 `[start, end)`。
 #[allow(clippy::too_many_arguments)]
@@ -1326,6 +697,14 @@ fn compute_inner_row_window(
     }
     (start, end)
 }
+
+/// 单个围栏代码块超过该行数时启用块内可视区虚拟化，仅渲染视口附近行。
+const CODE_BLOCK_VIRTUAL_THRESHOLD: usize = 120;
+/// 单个围栏代码块超过该行数时跳过全块语法高亮，避免数万行日志块撑爆计算池与缓存。
+const MAX_HIGHLIGHT_BLOCK_LINES: usize = 2000;
+/// 单个 Markdown 表格超过该数据行数时启用块内行虚拟化与列宽抽样估算。
+const TABLE_VIRTUAL_ROW_THRESHOLD: usize = 80;
+const TABLE_WIDTH_SAMPLE_ROWS: usize = 64;
 
 /// 链接跳转修饰键：macOS 只用 Cmd（platform），其他平台只用 Ctrl。
 fn link_modifier_held(modifiers: &Modifiers) -> bool {
@@ -1766,33 +1145,6 @@ impl MarkdownEditor {
         }
     }
 
-    /// 按当前光标位置同步视口大纲焦点及记录的滚动基线，避免光标移动后误被视口反推覆盖。
-    fn sync_viewport_outline_with_cursor(&mut self, cx: &mut Context<Self>) {
-        let next_idx = self.doc.active_outline();
-        if next_idx != self.viewport.active_outline_idx {
-            self.viewport.active_outline_idx = next_idx;
-            cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
-        }
-        self.viewport
-            .last_scroll_spy_y
-            .set((-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0));
-    }
-
-    /// 登记下一帧的滚动偏移检查，确保轻滚或惯性滚动末帧也能实时刷新 Scroll Spy。
-    fn schedule_scroll_spy_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewport.scroll_spy_frame_pending.get() {
-            return;
-        }
-        self.viewport.scroll_spy_frame_pending.set(true);
-        cx.on_next_frame(window, |this, _window, cx| {
-            this.viewport.scroll_spy_frame_pending.set(false);
-            let scrolled = (-f32::from(this.viewport.scroll_handle.offset().y)).max(0.0);
-            if (scrolled - this.viewport.last_scroll_spy_y.get()).abs() > 1.0 {
-                cx.notify();
-            }
-        });
-    }
-
     pub fn jump_to_byte(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
         self.table.active_cell = None;
         self.table.active_source = None;
@@ -2012,393 +1364,19 @@ impl MarkdownEditor {
         true
     }
 
-    /// 统一设置或清空打字机居中待执行标记，并同步重置跨帧挂载重试计数。
-    fn set_pending_typewriter_center(&self, pending: bool) {
-        self.viewport.set_pending_typewriter_center(pending);
-    }
-
-    /// 请求在下一帧布局完成后将当前光标所在视觉行居中（仅打字机模式开启时生效）。
-    pub fn request_typewriter_center(&mut self, cx: &mut Context<Self>) {
-        if !self.config.typewriter_mode {
-            return;
-        }
-        self.set_pending_typewriter_center(true);
-        self.scroll_to_cursor();
-        cx.notify();
-    }
-
-    pub fn scroll_to_cursor(&mut self) {
-        if let Some(block_ix) = self.doc.active_block_index() {
-            self.viewport.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
-        }
-        if self.config.typewriter_mode {
-            self.set_pending_typewriter_center(true);
-        }
-    }
-
-    fn bounds_for_block(&self, block_ix: usize) -> Option<Bounds<Pixels>> {
-        let child_ix = self.viewport.last_block_to_child.borrow().get(block_ix)?;
-        self.viewport.scroll_handle.bounds_for_item(child_ix)
-    }
-
-    fn height_estimate_ctx(&self, content_w: f32, base_sz: f32) -> HeightEstimateCtx {
-        HeightEstimateCtx {
-            content_w,
-            base_sz,
-            line_height_mult: self.config.line_height,
-            line_h: base_sz * self.config.line_height,
-            source_mode: self.doc.view_mode == ViewMode::Source,
-            show_line_numbers_in_code: self.config.show_line_numbers_in_code,
-        }
-    }
-
-    /// 重建/同步虚拟滚动高度模型（仅在版面参数或文档修订变化时才检查）。
-    fn sync_virtual_layout(&self, content_w: f32, base_sz: f32, top_pad: f32) {
-        let ctx = self.height_estimate_ctx(content_w, base_sz);
-        let key = VirtualKey {
-            font_bits: base_sz.to_bits(),
-            line_h_bits: ctx.line_h.to_bits(),
-            width_q: (content_w * 4.0).round() as u32,
-            source_mode: ctx.source_mode,
-            show_line_numbers_in_code: ctx.show_line_numbers_in_code,
-        };
-        self.viewport.vlayout.borrow_mut().ensure(
-            key,
-            self.doc.edit_revision,
-            self.doc.last_block_edit,
-            &self.doc.blocks,
-            &self.doc.buffer,
-            ctx,
-            top_pad,
-        );
-    }
-
-    /// 块的内容顶部坐标（未上屏时回退到高度模型的 O(log N) 查询）。
-    fn block_content_top(&self, block_ix: usize) -> Option<f32> {
-        if let Some(child_ix) = self.viewport.last_block_to_child.borrow().get(block_ix)
-            && let Some(item_b) = self.viewport.scroll_handle.bounds_for_item(child_ix)
-        {
-            return Some(f32::from(item_b.top()));
-        }
-        let vlayout = self.viewport.vlayout.borrow();
-        if block_ix < vlayout.len() {
-            Some(vlayout.top_of(block_ix))
-        } else {
-            None
-        }
-    }
-
-    /// 正文实际可用宽度：窗口比「阅读栏宽」窄时按视口收窄（减去滚动区左右内边距）。
-    /// 百分比宽度图片必须按这个值换算，否则窄窗口下会横向溢出。
-    fn effective_content_width(&self, max_w: f32) -> f32 {
-        const SCROLL_PAD_X: f32 = 96.0;
-        let vp_w = f32::from(self.viewport.scroll_handle.bounds().size.width);
-        if vp_w > SCROLL_PAD_X + 160.0 {
-            max_w.min(vp_w - SCROLL_PAD_X)
-        } else {
-            max_w
-        }
-    }
-
-    fn block_height(&self, block_ix: usize) -> f32 {
-        if let Some(child_ix) = self.viewport.last_block_to_child.borrow().get(block_ix)
-            && let Some(item_b) = self.viewport.scroll_handle.bounds_for_item(child_ix)
-        {
-            return f32::from(item_b.size.height);
-        }
-        self.viewport.vlayout.borrow().height_of(block_ix)
-    }
-
-    fn scroll_block_to_top(&self, block_ix: usize) {
-        let Some(top) = self.block_content_top(block_ix) else {
-            return;
-        };
-        let cur = self.viewport.scroll_handle.offset();
-        let target_y = top.max(0.0);
-        self.viewport
-            .scroll_handle
-            .set_offset(point(cur.x, px(-target_y)));
-        self.viewport.last_scroll_spy_y.set(target_y);
-    }
-
-    /// Snapshots the visible viewport anchor (preferring the on-screen cursor line,
-    /// otherwise the topmost visible block/line) so toggling Source <-> LivePreview
-    /// lands at the matching document position.
-    fn capture_mode_switch_anchor(&self) -> Option<ModeSwitchAnchor> {
-        let vp = self.viewport.scroll_handle.bounds();
-        let vp_h = f32::from(vp.size.height);
-        if vp_h <= 1.0 {
-            return None;
-        }
-        let vp_top = f32::from(vp.top());
-        let vp_bot = vp_top + vp_h;
-        let max_scroll = f32::from(self.viewport.scroll_handle.max_offset().height);
-        let offset_y = f32::from(self.viewport.scroll_handle.offset().y);
-        let scrolled = (-offset_y).clamp(0.0, max_scroll);
-        let max_rel_y = (vp_h - 24.0).max(0.0);
-
-        if let Some(cell) = self.table.active_cell {
-            if let Some(block) = self.doc.blocks.get(cell.block_ix) {
-                let line_idx = table_row_line_index(block, cell);
-                let frac_in_block = table_cell_fraction(block, cell);
-                if let Some(item_b) = self.bounds_for_block(cell.block_ix) {
-                    let est_y = f32::from(item_b.top())
-                        + offset_y
-                        + frac_in_block * f32::from(item_b.size.height);
-                    if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
-                        return Some(ModeSwitchAnchor::CursorLine {
-                            line_idx,
-                            block_ix: cell.block_ix,
-                            rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
-                            frac_in_block,
-                        });
-                    }
-                }
-            }
-        } else if let Some((line_top, line_bot)) = self.current_cursor_line_band() {
-            let t = f32::from(line_top);
-            let b = f32::from(line_bot);
-            if b >= vp_top && t <= vp_bot {
-                let line_idx = self.doc.cursor_line();
-                let block_ix = self.doc.active_block_index().unwrap_or(0);
-                let frac_in_block = self
-                    .doc
-                    .blocks
-                    .get(block_ix)
-                    .map(|blk| block_fraction_for_line(blk, line_idx))
-                    .unwrap_or(0.0);
-                return Some(ModeSwitchAnchor::CursorLine {
-                    line_idx,
-                    block_ix,
-                    rel_y: (t - vp_top).clamp(0.0, max_rel_y),
-                    frac_in_block,
-                });
-            }
-        } else if let Some(block_ix) = self.doc.active_block_index()
-            && let (Some(block), Some(item_b)) = (
-                self.doc.blocks.get(block_ix),
-                self.bounds_for_block(block_ix),
-            )
-        {
-            let screen_top = f32::from(item_b.top()) + offset_y;
-            let screen_bot = f32::from(item_b.bottom()) + offset_y;
-            if screen_bot >= vp_top && screen_top <= vp_bot {
-                let line_idx = self.doc.cursor_line();
-                let frac_in_block = block_fraction_for_line(block, line_idx);
-                let est_y = screen_top + frac_in_block * f32::from(item_b.size.height);
-                if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
-                    return Some(ModeSwitchAnchor::CursorLine {
-                        line_idx,
-                        block_ix,
-                        rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
-                        frac_in_block,
-                    });
-                }
-            }
-        }
-
-        if scrolled <= 1.0 {
-            return Some(ModeSwitchAnchor::Top);
-        }
-        if max_scroll > 1.0 && scrolled >= max_scroll - 2.0 {
-            return Some(ModeSwitchAnchor::Bottom);
-        }
-
-        let records = self.cache.line_records.borrow();
-        let window_range = self.viewport.last_block_to_child.borrow().block_range();
-        for block_ix in window_range {
-            let Some(block) = self.doc.blocks.get(block_ix) else {
-                break;
-            };
-            let Some(item_b) = self.bounds_for_block(block_ix) else {
-                continue;
-            };
-            let screen_top = f32::from(item_b.top()) + offset_y;
-            let screen_bot = f32::from(item_b.bottom()) + offset_y;
-            if screen_bot > vp_top + 2.0 {
-                let item_h = f32::from(item_b.size.height).max(1.0);
-                let frac_in_block = ((vp_top - screen_top) / item_h).clamp(0.0, 1.0);
-                let top_line_idx = records
-                    .iter()
-                    .find(|r| {
-                        r.line_index >= block.line_range.start
-                            && r.line_index < block.line_range.end
-                            && f32::from(r.bounds.bottom()) > vp_top + 2.0
-                    })
-                    .map(|r| {
-                        let lh = f32::from(r.bounds.size.height).max(1.0);
-                        let fl = ((vp_top - f32::from(r.bounds.top())) / lh).clamp(0.0, 1.0);
-                        (r.line_index, fl)
-                    });
-                return Some(ModeSwitchAnchor::ViewportTop {
-                    block_ix,
-                    frac_in_block,
-                    top_line_idx,
-                });
-            }
-        }
-
-        Some(ModeSwitchAnchor::Bottom)
-    }
-
-    pub fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let anchor = self.capture_mode_switch_anchor();
-        if let Some(cell) = self.table.active_cell.take() {
-            if let Some(block) = self.doc.blocks.get(cell.block_ix) {
-                let target_line = table_row_line_index(block, cell);
-                let line_start = self.doc.buffer.line_byte_range(target_line).start;
-                self.doc.set_cursor(line_start, false);
-            }
-            window.focus(&self.focus_handle);
-        }
-        self.table.active_source = None;
-        self.active_source_block = None;
-        self.clear_block_drag_state();
-        self.doc.toggle_view_mode();
-        clamp_collapsed_cursor_after_mode_switch(&mut self.doc);
-        self.viewport.pending_scroll = None;
-        self.set_pending_typewriter_center(false);
-        self.viewport.pending_mode_anchor.set(anchor);
-        cx.notify();
-    }
-
-    fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
-        ScrollbarGeometry::from_scroll_handle(&self.viewport.scroll_handle)
-    }
-
-    pub fn handle_scrollbar_drag_move(
-        &mut self,
-        pointer_y: Pixels,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(drag) = self.viewport.scrollbar_drag else {
-            return false;
-        };
-        if let Some(geom) = self.scrollbar_geometry() {
-            self.apply_scrollbar_drag(pointer_y, &geom, drag.grab_offset_in_thumb);
-            cx.notify();
-        }
-        true
-    }
-
-    pub fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
-        if self.viewport.scrollbar_drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn scrollbar_local_y(&self, pointer_y: Pixels, geom: &ScrollbarGeometry) -> f32 {
-        let vp_top = self.viewport.scroll_handle.bounds().top();
-        f32::from(pointer_y - vp_top) - geom.track_pad_y
-    }
-
-    fn apply_scrollbar_drag(&self, pointer_y: Pixels, geom: &ScrollbarGeometry, grab_offset: f32) {
-        // 手动拖拽滚动条属于自由浏览，清空待执行的打字机居中标记避免画面回弹。
-        self.set_pending_typewriter_center(false);
-        let local_y = self.scrollbar_local_y(pointer_y, geom);
-        let new_y = geom.scroll_offset_for_pointer_y(local_y, grab_offset);
-        let cur_x = self.viewport.scroll_handle.offset().x;
-        self.viewport
-            .scroll_handle
-            .set_offset(point(cur_x, px(new_y)));
-    }
-
-    fn current_cursor_line_band(&self) -> Option<(Pixels, Pixels)> {
-        let cur_line = self.doc.cursor_line();
-        let records = self.cache.line_records.borrow();
-        let rec = records.iter().find(|r| r.line_index == cur_line)?;
-        let disp = rec.projected.buffer_to_display(self.doc.cursor_byte());
-        if let Some(pt) =
-            wrapped_lines_position_for_index(&rec.wrapped_lines, disp, rec.line_height)
-        {
-            let top = rec.bounds.top() + pt.y;
-            return Some((top, top + rec.line_height));
-        }
-        Some((rec.bounds.top(), rec.bounds.bottom()))
-    }
-
-    fn ensure_block_or_cursor_visible(
-        &self,
-        block_ix: usize,
-        prev_cursor_band: Option<(Pixels, Pixels)>,
-    ) {
-        let vp = self.viewport.scroll_handle.bounds();
-        let vp_h = f32::from(vp.size.height);
-        let offset = self.viewport.scroll_handle.offset();
-        let offset_y = f32::from(offset.y);
-        let Some(content_top) = self.block_content_top(block_ix) else {
-            return;
-        };
-        let block_h = self.block_height(block_ix);
-        let screen_top = content_top + offset_y;
-        let screen_bottom = screen_top + block_h;
-
-        if vp_h > 1.0 && block_h > vp_h - 16.0 {
-            if let Some((line_top, line_bot)) = prev_cursor_band {
-                let margin = px(18.0);
-                if line_top < vp.top() + margin {
-                    let delta = (vp.top() + margin) - line_top;
-                    let next_y = offset.y + delta;
-                    self.viewport
-                        .scroll_handle
-                        .set_offset(point(offset.x, next_y));
-                    self.viewport
-                        .last_scroll_spy_y
-                        .set((-f32::from(next_y)).max(0.0));
-                } else if line_bot > vp.bottom() - margin {
-                    let delta = (vp.bottom() - margin) - line_bot;
-                    let next_y = offset.y + delta;
-                    self.viewport
-                        .scroll_handle
-                        .set_offset(point(offset.x, next_y));
-                    self.viewport
-                        .last_scroll_spy_y
-                        .set((-f32::from(next_y)).max(0.0));
-                }
-                return;
-            }
-            // 大块（如大型代码块/长行）已部分可见时不要硬拉回顶部
-            if screen_bottom > f32::from(vp.top()) && screen_top < f32::from(vp.bottom()) {
-                return;
-            }
-        }
-
-        if screen_top < f32::from(vp.top()) - 1.0 || screen_bottom > f32::from(vp.bottom()) + 1.0 {
-            let target_y = content_top.max(0.0);
-            self.viewport
-                .scroll_handle
-                .set_offset(point(offset.x, px(-target_y)));
-            self.viewport.last_scroll_spy_y.set(target_y);
-        }
-    }
-
-    fn base_font_size(&self) -> f32 {
+    pub(in crate::editor_view) fn base_font_size(&self) -> f32 {
         (self.config.font_size * self.zoom_scale).clamp(11.0, 32.0)
     }
 
-    /// 计算当前视口下的动态上下留白 `(top_pad, bottom_pad)`（与 `VirtualHeightIndex` 共用同一份 `base_font_size()`）。
-    fn typewriter_padding(&self) -> (f32, f32) {
-        compute_typewriter_padding(
-            f32::from(self.viewport.scroll_handle.bounds().size.height),
-            self.base_font_size() * self.config.line_height,
-            self.config.typewriter_mode,
-        )
-    }
-
-    /// 返回当前编辑器的顶部留白像素值。
-    fn editor_top_pad(&self) -> f32 {
-        self.typewriter_padding().0
-    }
-
-    fn body_font(&self) -> Font {
+    pub(in crate::editor_view) fn body_font(&self) -> Font {
         self.cache.body_font.clone()
     }
 
-    fn mono_font(&self) -> Font {
+    pub(in crate::editor_view) fn mono_font(&self) -> Font {
         self.cache.mono_font.clone()
     }
 
-    fn italic_for_font(&self, font: &Font, cx: &Context<Self>) -> Font {
+    pub(in crate::editor_view) fn italic_for_font(&self, font: &Font, cx: &Context<Self>) -> Font {
         if font.family == self.cache.body_font.family && font.weight == self.cache.body_font.weight
         {
             self.cache.italic_body_font.clone()
@@ -4000,168 +2978,6 @@ impl MarkdownEditor {
 
     // --- Rendering helpers ---
 
-    #[allow(clippy::too_many_arguments)]
-    fn make_live_line(
-        &self,
-        line_index: usize,
-        prefix_len: usize,
-        hide_prefix: bool,
-        inline_parse_rel: usize,
-        font: Font,
-        font_size: f32,
-        base_color: Hsla,
-        code_hl: Option<Vec<(Range<usize>, Hsla)>>,
-        placeholder: Option<SharedString>,
-        cx: &Context<Self>,
-    ) -> LiveLineElement {
-        self.make_live_line_opts(
-            line_index,
-            prefix_len,
-            hide_prefix,
-            inline_parse_rel,
-            font,
-            font_size,
-            base_color,
-            code_hl,
-            placeholder,
-            false,
-            true,
-            false,
-            cx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_raw_line(
-        &self,
-        line_index: usize,
-        font: Font,
-        font_size: f32,
-        base_color: Hsla,
-        code_hl: Option<Vec<(Range<usize>, Hsla)>>,
-        placeholder: Option<SharedString>,
-        cx: &Context<Self>,
-    ) -> LiveLineElement {
-        self.make_live_line_opts(
-            line_index,
-            0,
-            false,
-            0,
-            font,
-            font_size,
-            base_color,
-            code_hl,
-            placeholder,
-            false,
-            false,
-            true,
-            cx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_live_line_opts(
-        &self,
-        line_index: usize,
-        prefix_len: usize,
-        hide_prefix: bool,
-        inline_parse_rel: usize,
-        font: Font,
-        font_size: f32,
-        base_color: Hsla,
-        code_hl: Option<Vec<(Range<usize>, Hsla)>>,
-        placeholder: Option<SharedString>,
-        reveal_prefix_on_cursor: bool,
-        reveal_inline_on_cursor: bool,
-        force_source: bool,
-        cx: &Context<Self>,
-    ) -> LiveLineElement {
-        let line_range = self.doc.buffer.line_byte_range(line_index);
-        let line_text = self.doc.buffer.line_text(line_index);
-        let source_mode = force_source || self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project_with_options(
-            &line_text,
-            line_range.start,
-            &self.doc.selection,
-            LineProjectionOpts {
-                prefix_marker_len: prefix_len,
-                hide_prefix_when_inactive: hide_prefix,
-                source_mode,
-                inline_parse_start_rel: inline_parse_rel,
-                reveal_prefix_on_cursor,
-                reveal_inline_on_cursor,
-            },
-        );
-        let caret_offset = self.doc.cursor_byte();
-        let is_caret_line = self.doc.cursor_line() == line_index;
-        // 异步查找 60ms 窗口期内 `find_matches` 可能暂时滞后于最新编辑，必须钳位到合法 UTF-8 字符边界。
-        let clamp_match_to_line = |range: &Range<usize>| -> Option<Range<usize>> {
-            let s = self
-                .doc
-                .buffer
-                .clamp_byte_to_char_boundary(range.start.max(line_range.start));
-            let e = self
-                .doc
-                .buffer
-                .clamp_byte_to_char_boundary(range.end.min(line_range.end));
-            (s < e).then_some(s..e)
-        };
-        let find_highlights = if self.find.matches().is_empty() {
-            Vec::new()
-        } else {
-            let matches = self.find.matches();
-            let start_ix = matches.partition_point(|m| m.range.end <= line_range.start);
-            let mut hits = Vec::new();
-            for m in &matches[start_ix..] {
-                if m.range.start >= line_range.end {
-                    break;
-                }
-                if let Some(clamped) = clamp_match_to_line(&m.range) {
-                    hits.push(clamped);
-                }
-            }
-            hits
-        };
-        let active_find_range = self
-            .find
-            .active_idx()
-            .and_then(|i| self.find.matches().get(i))
-            .and_then(|m| clamp_match_to_line(&m.range));
-        let italic_font = self.italic_for_font(&font, cx);
-
-        LiveLineElement {
-            editor: cx.entity(),
-            line_index,
-            projected,
-            selection_range: self.doc.selection.range(),
-            marked_range: self.marked_range.clone(),
-            caret_offset,
-            is_caret_line,
-            font_size: px(font_size),
-            line_height: px(font_size * self.config.line_height),
-            italic_font,
-            font,
-            mono_font: self.mono_font(),
-            base_color,
-            marker_color: self.theme.colors.syntax_marker.gpui(),
-            link_color: self.theme.colors.link.gpui(),
-            subsup_color: self.theme.colors.quote_text.gpui(),
-            inline_code_bg: self.theme.colors.code_inline_bg.gpui(),
-            highlight_bg: self.theme.colors.highlight_bg.gpui(),
-            selection_bg: self.theme.colors.selection_bg.gpui(),
-            caret_color: self.theme.colors.accent.gpui(),
-            muted_color: self.theme.colors.text_muted.gpui(),
-            find_highlight_bg: self.theme.colors.highlight_bg.gpui(),
-            active_find_highlight_bg: self.theme.colors.accent.gpui().opacity(0.36),
-            code_syntax_highlights: code_hl,
-            find_highlights,
-            active_find_range,
-            placeholder,
-            records: self.cache.line_records.clone(),
-            shape_cache: self.cache.live_shape_cache.clone(),
-        }
-    }
-
     /// 从单行正文（可选跳过隐藏块前缀 `prefix_len`）提取行内图片列表；
     /// 超过 `INLINE_PARSE_MAX_BYTES` 或无图片特征时零堆分配快速返回。
     fn extract_line_inline_images(
@@ -4476,18 +3292,18 @@ impl MarkdownEditor {
                         .when(self.doc.cursor_line() == line_idx, |d| {
                             d.bg(self.theme.colors.active_line_bg.gpui())
                         })
-                        .child(self.make_live_line(
-                            line_idx,
-                            0,
-                            false,
-                            0,
-                            mono_font.clone(),
-                            base_sz * 0.92,
-                            text_primary,
-                            None,
-                            placeholder,
-                            cx,
-                        )),
+                        .child(
+                            self.make_live_line(
+                                LiveLineSpec::plain(
+                                    line_idx,
+                                    mono_font.clone(),
+                                    base_sz * 0.92,
+                                    text_primary,
+                                )
+                                .with_placeholder(placeholder),
+                                cx,
+                            ),
+                        ),
                 );
             }
             return container.into_any_element();
@@ -4500,15 +3316,7 @@ impl MarkdownEditor {
                 // 与高度估算严格一致，彻底消除光标经过空行时的垂直跳变。
                 let row_h = blank_line_height_px(base_sz, self.config.line_height);
                 let mut line = self.make_live_line(
-                    line_idx,
-                    0,
-                    false,
-                    0,
-                    body_font,
-                    base_sz,
-                    text_primary,
-                    None,
-                    None,
+                    LiveLineSpec::plain(line_idx, body_font, base_sz, text_primary),
                     cx,
                 );
                 line.line_height = px(row_h);
@@ -4563,13 +3371,13 @@ impl MarkdownEditor {
                                 ),
                         );
                     for line_idx in block.line_range.clone() {
-                        box_el = box_el.child(self.make_raw_line(
-                            line_idx,
-                            mono_font.clone(),
-                            base_sz * 0.85,
-                            self.theme.colors.text_secondary.gpui(),
-                            None,
-                            None,
+                        box_el = box_el.child(self.make_live_line(
+                            LiveLineSpec::raw(
+                                line_idx,
+                                mono_font.clone(),
+                                base_sz * 0.85,
+                                self.theme.colors.text_secondary.gpui(),
+                            ),
                             cx,
                         ));
                     }
@@ -4716,25 +3524,22 @@ impl MarkdownEditor {
                                 .child(format!("H{level}")),
                         )
                     })
-                    .child(self.make_live_line_opts(
-                        line_idx,
-                        prefix_len,
-                        true,
-                        prefix_len,
-                        heading_font,
-                        base_sz * scale,
-                        if *level == 6 {
-                            self.theme.colors.quote_text.gpui()
-                        } else {
-                            text_primary
-                        },
-                        None,
-                        None,
-                        false,
-                        true,
-                        false,
-                        cx,
-                    ))
+                    .child(
+                        self.make_live_line(
+                            LiveLineSpec::plain(
+                                line_idx,
+                                heading_font,
+                                base_sz * scale,
+                                if *level == 6 {
+                                    self.theme.colors.quote_text.gpui()
+                                } else {
+                                    text_primary
+                                },
+                            )
+                            .with_hidden_prefix(prefix_len),
+                            cx,
+                        ),
+                    )
                     .into_any_element()
             }
 
@@ -4765,18 +3570,13 @@ impl MarkdownEditor {
                     .flex_col()
                     .py(px(2.0))
                     .mb(px(2.0))
-                    .child(self.make_live_line(
-                        line_idx,
-                        0,
-                        false,
-                        0,
-                        body_font,
-                        base_sz,
-                        text_primary,
-                        None,
-                        placeholder,
-                        cx,
-                    ))
+                    .child(
+                        self.make_live_line(
+                            LiveLineSpec::plain(line_idx, body_font, base_sz, text_primary)
+                                .with_placeholder(placeholder),
+                            cx,
+                        ),
+                    )
                     .when_some(strip_el, |d, strip| d.child(strip))
                     .into_any_element()
             }
@@ -4808,18 +3608,18 @@ impl MarkdownEditor {
                     .py(px(2.0))
                     .border_l_4()
                     .border_color(self.theme.colors.quote_border.gpui())
-                    .child(self.make_live_line(
-                        line_idx,
-                        prefix_len,
-                        true,
-                        prefix_len,
-                        body_font,
-                        base_sz,
-                        self.theme.colors.quote_text.gpui(),
-                        None,
-                        None,
-                        cx,
-                    ))
+                    .child(
+                        self.make_live_line(
+                            LiveLineSpec::plain(
+                                line_idx,
+                                body_font,
+                                base_sz,
+                                self.theme.colors.quote_text.gpui(),
+                            )
+                            .with_hidden_prefix(prefix_len),
+                            cx,
+                        ),
+                    )
                     .when_some(strip_el, |d, strip| d.child(strip))
                     .into_any_element()
             }
@@ -4919,10 +3719,13 @@ impl MarkdownEditor {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(self.make_live_line(
-                                line_idx, prefix_len, true, prefix_len, body_font, base_sz,
-                                text_col, None, None, cx,
-                            ))
+                            .child(
+                                self.make_live_line(
+                                    LiveLineSpec::plain(line_idx, body_font, base_sz, text_col)
+                                        .with_hidden_prefix(prefix_len),
+                                    cx,
+                                ),
+                            )
                             .when_some(strip_el, |d, strip| d.child(strip)),
                     )
                     .into_any_element()
@@ -5460,13 +4263,13 @@ impl MarkdownEditor {
                 } else if show_fences {
                     body = body.child(wrap_code_line(
                         None,
-                        self.make_raw_line(
-                            start_line,
-                            mono_font.clone(),
-                            base_sz * 0.86,
-                            self.theme.colors.syntax_marker.gpui(),
-                            None,
-                            None,
+                        self.make_live_line(
+                            LiveLineSpec::raw(
+                                start_line,
+                                mono_font.clone(),
+                                base_sz * 0.86,
+                                self.theme.colors.syntax_marker.gpui(),
+                            ),
                             cx,
                         ),
                     ));
@@ -5477,13 +4280,14 @@ impl MarkdownEditor {
                         let placeholder = Some(SharedString::from(" "));
                         body = body.child(wrap_code_line(
                             None,
-                            self.make_raw_line(
-                                start_line,
-                                mono_font.clone(),
-                                code_sz,
-                                text_primary,
-                                None,
-                                placeholder,
+                            self.make_live_line(
+                                LiveLineSpec::raw(
+                                    start_line,
+                                    mono_font.clone(),
+                                    code_sz,
+                                    text_primary,
+                                )
+                                .with_placeholder(placeholder),
                                 cx,
                             ),
                         ));
@@ -5520,13 +4324,9 @@ impl MarkdownEditor {
                             let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
                             body = body.child(wrap_code_line(
                                 Some(offset + 1),
-                                self.make_raw_line(
-                                    li,
-                                    mono_font.clone(),
-                                    code_sz,
-                                    text_primary,
-                                    hl,
-                                    None,
+                                self.make_live_line(
+                                    LiveLineSpec::raw(li, mono_font.clone(), code_sz, text_primary)
+                                        .with_code_hl(hl),
                                     cx,
                                 ),
                             ));
@@ -5545,13 +4345,9 @@ impl MarkdownEditor {
                             let hl = highlights.as_ref().and_then(|h| h.get(offset)).cloned();
                             body = body.child(wrap_code_line(
                                 Some(offset + 1),
-                                self.make_raw_line(
-                                    li,
-                                    mono_font.clone(),
-                                    code_sz,
-                                    text_primary,
-                                    hl,
-                                    None,
+                                self.make_live_line(
+                                    LiveLineSpec::raw(li, mono_font.clone(), code_sz, text_primary)
+                                        .with_code_hl(hl),
                                     cx,
                                 ),
                             ));
@@ -5562,13 +4358,13 @@ impl MarkdownEditor {
                 if show_fences && *closed && end_line > inner_start {
                     body = body.child(wrap_code_line(
                         None,
-                        self.make_raw_line(
-                            end_line - 1,
-                            mono_font.clone(),
-                            base_sz * 0.86,
-                            self.theme.colors.syntax_marker.gpui(),
-                            None,
-                            None,
+                        self.make_live_line(
+                            LiveLineSpec::raw(
+                                end_line - 1,
+                                mono_font.clone(),
+                                base_sz * 0.86,
+                                self.theme.colors.syntax_marker.gpui(),
+                            ),
                             cx,
                         ),
                     ));
@@ -5596,13 +4392,8 @@ impl MarkdownEditor {
                         .flex_col()
                         .gap_1();
                     for li in block.line_range.clone() {
-                        box_el = box_el.child(self.make_raw_line(
-                            li,
-                            mono_font.clone(),
-                            base_sz * 0.9,
-                            text_primary,
-                            None,
-                            None,
+                        box_el = box_el.child(self.make_live_line(
+                            LiveLineSpec::raw(li, mono_font.clone(), base_sz * 0.9, text_primary),
                             cx,
                         ));
                     }
@@ -5951,13 +4742,8 @@ impl MarkdownEditor {
                                 ),
                         );
                     for li in block.line_range.clone() {
-                        container = container.child(self.make_raw_line(
-                            li,
-                            mono_font.clone(),
-                            base_sz * 0.88,
-                            text_primary,
-                            None,
-                            None,
+                        container = container.child(self.make_live_line(
+                            LiveLineSpec::raw(li, mono_font.clone(), base_sz * 0.88, text_primary),
                             cx,
                         ));
                     }
@@ -6044,13 +4830,13 @@ impl MarkdownEditor {
                         .flex()
                         .flex_col()
                         .py_1()
-                        .child(self.make_raw_line(
-                            line_idx,
-                            mono_font,
-                            base_sz,
-                            self.theme.colors.syntax_marker.gpui(),
-                            None,
-                            None,
+                        .child(self.make_live_line(
+                            LiveLineSpec::raw(
+                                line_idx,
+                                mono_font,
+                                base_sz,
+                                self.theme.colors.syntax_marker.gpui(),
+                            ),
                             cx,
                         ))
                         .into_any_element()
@@ -6090,13 +4876,13 @@ impl MarkdownEditor {
 
                         if is_editing || matches!(local_state, LocalImageState::Missing) {
                             let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
-                            col = col.child(self.make_raw_line(
-                                line_idx,
-                                mono_font,
-                                base_sz * 0.9,
-                                self.theme.colors.link.gpui(),
-                                None,
-                                None,
+                            col = col.child(self.make_live_line(
+                                LiveLineSpec::raw(
+                                    line_idx,
+                                    mono_font,
+                                    base_sz * 0.9,
+                                    self.theme.colors.link.gpui(),
+                                ),
                                 cx,
                             ));
                             if let LocalImageState::Ready {
@@ -6216,13 +5002,13 @@ impl MarkdownEditor {
 
                         if is_editing {
                             let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
-                            col = col.child(self.make_raw_line(
-                                line_idx,
-                                mono_font,
-                                base_sz * 0.9,
-                                self.theme.colors.link.gpui(),
-                                None,
-                                None,
+                            col = col.child(self.make_live_line(
+                                LiveLineSpec::raw(
+                                    line_idx,
+                                    mono_font,
+                                    base_sz * 0.9,
+                                    self.theme.colors.link.gpui(),
+                                ),
                                 cx,
                             ));
                             if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
@@ -7905,13 +6691,8 @@ impl MarkdownEditor {
             );
 
         for li in start_line..clamped_end {
-            container = container.child(self.make_raw_line(
-                li,
-                mono_font.clone(),
-                base_sz * 0.88,
-                text_primary,
-                None,
-                None,
+            container = container.child(self.make_live_line(
+                LiveLineSpec::raw(li, mono_font.clone(), base_sz * 0.88, text_primary),
                 cx,
             ));
         }
@@ -8635,281 +7416,6 @@ impl MarkdownEditor {
             .child(build_block_grip_dots(dot_color))
             .into_any_element()
     }
-
-    fn render_vertical_scrollbar(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        let geom = self.scrollbar_geometry()?;
-        let dragging = self.viewport.scrollbar_drag.is_some();
-        let muted = self.theme.colors.text_muted.gpui();
-        let accent = self.theme.colors.accent.gpui();
-        let track_bg = self.theme.colors.border_subtle.gpui().opacity(0.35);
-        let thumb_color = if dragging {
-            accent.opacity(0.85)
-        } else {
-            muted.opacity(0.45)
-        };
-        let thumb_hover_color = accent.opacity(0.78);
-
-        Some(
-            div()
-                .id("editor-scrollbar")
-                .group("ed-sb")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(14.0))
-                .cursor_default()
-                .when(dragging, |d| d.bg(track_bg))
-                .hover(move |s| s.bg(track_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.clear_block_drag_state();
-                        if let Some(g) = this.scrollbar_geometry() {
-                            let local_y = this.scrollbar_local_y(ev.position.y, &g);
-                            let grab_offset = if g.contains_thumb_y(local_y) {
-                                local_y - g.thumb_top
-                            } else {
-                                g.thumb_h * 0.5
-                            };
-                            this.apply_scrollbar_drag(ev.position.y, &g, grab_offset);
-                            this.viewport.scrollbar_drag = Some(ScrollbarDrag {
-                                grab_offset_in_thumb: grab_offset,
-                            });
-                            cx.notify();
-                        }
-                    }),
-                )
-                .child(
-                    div()
-                        .id("editor-scrollbar-thumb")
-                        .absolute()
-                        .top(px(geom.track_pad_y + geom.thumb_top))
-                        .right(px(3.0))
-                        .w(px(if dragging { 7.0 } else { 5.0 }))
-                        .h(px(geom.thumb_h))
-                        .rounded(px(4.0))
-                        .bg(thumb_color)
-                        .group_hover("ed-sb", move |s| s.w(px(7.0)).bg(thumb_hover_color)),
-                )
-                .into_any_element(),
-        )
-    }
-}
-
-/// 本帧已上屏块的实际内容与视口的关系（屏幕坐标）。
-#[derive(Clone, Copy, Default)]
-struct WindowCoverage {
-    /// 实际内容顶部 - 视口顶部；>0 表示视口上方出现空白。
-    top_slack: f32,
-    /// 视口底部 - 实际内容底部；>0 表示视口下方出现空白。
-    bot_slack: f32,
-    /// 内容整体在视口之外（完全看不到任何内容）。
-    outside: bool,
-    /// 是否拿到了有效的实测几何。
-    valid: bool,
-}
-
-/// 校验本帧已上屏块的实际内容是否盖住视口。
-///
-/// 高度模型只能估算未上屏的块，当实测高度与估算差得多时窗口会与真实布局脱节，
-/// 靠这两个松弛量在下一帧拉宽预取区或直接贴回内容。
-fn window_coverage(
-    sb: &ScrollHandle,
-    block_to_child: &WindowBlockMap,
-    window: (usize, usize),
-) -> WindowCoverage {
-    let vp = sb.bounds();
-    if f32::from(vp.size.height) <= 1.0 {
-        return WindowCoverage::default();
-    }
-    let vp_top = f32::from(vp.top());
-    let vp_bot = vp_top + f32::from(vp.size.height);
-    let offset_y = f32::from(sb.offset().y);
-    let child_count = sb.children_count();
-    let mut min_top = f32::MAX;
-    let mut max_bot = f32::MIN;
-    let mut prev_child = usize::MAX;
-    for block_ix in window.0..window.1 {
-        let Some(child_ix) = block_to_child.get(block_ix) else {
-            continue;
-        };
-        if child_ix >= child_count || child_ix == prev_child {
-            continue;
-        }
-        prev_child = child_ix;
-        let Some(item_b) = sb.bounds_for_item(child_ix) else {
-            continue;
-        };
-        min_top = min_top.min(f32::from(item_b.top()));
-        max_bot = max_bot.max(f32::from(item_b.bottom()));
-    }
-    if min_top == f32::MAX {
-        return WindowCoverage::default();
-    }
-    let top_screen = min_top + offset_y;
-    let bot_screen = max_bot + offset_y;
-    WindowCoverage {
-        top_slack: top_screen - vp_top,
-        bot_slack: vp_bot - bot_screen,
-        outside: top_screen > vp_bot || bot_screen < vp_top,
-        valid: true,
-    }
-}
-
-/// 已上屏内容整体落在视口之外（整屏空白）时，把最近的块贴回视口顶部。
-fn snap_viewport_to_blocks(
-    sb: &ScrollHandle,
-    block_to_child: &WindowBlockMap,
-    window: (usize, usize),
-) -> bool {
-    let vp = sb.bounds();
-    if f32::from(vp.size.height) <= 1.0 {
-        return false;
-    }
-    let vp_top = f32::from(vp.top());
-    let vp_bot = vp_top + f32::from(vp.size.height);
-    let offset = sb.offset();
-    let offset_y = f32::from(offset.y);
-    let child_count = sb.children_count();
-    let mut prev_child = usize::MAX;
-    let mut last_top: Option<f32> = None;
-    for block_ix in window.0..window.1 {
-        let Some(child_ix) = block_to_child.get(block_ix) else {
-            continue;
-        };
-        if child_ix >= child_count || child_ix == prev_child {
-            continue;
-        }
-        prev_child = child_ix;
-        let Some(item_b) = sb.bounds_for_item(child_ix) else {
-            continue;
-        };
-        let top_screen = f32::from(item_b.top()) + offset_y;
-        let bot_screen = f32::from(item_b.bottom()) + offset_y;
-        last_top = Some(top_screen);
-        // 第一个与视口相交或位于视口下方的块
-        if bot_screen > vp_top + 2.0 {
-            sb.set_offset(point(offset.x, offset.y + px(vp_top - top_screen)));
-            return true;
-        }
-    }
-    // 全部在视口上方：把最后一个块的顶部贴到视口底部附近
-    let cur = sb.offset();
-    if let Some(top_screen) = last_top {
-        sb.set_offset(point(cur.x, cur.y + px(vp_bot - top_screen - 24.0)));
-        return true;
-    }
-    false
-}
-
-/// 用本帧实际布局高度修正虚拟滚动高度模型。
-/// 只修正当前视口及其下方的块，避免视口上方高度变化引起画面跳动。
-///
-/// 注意：`ScrollHandle::bounds_for_item` 返回的是**内容坐标**（未叠加滚动偏移）。
-fn measure_blocks(
-    sb: &ScrollHandle,
-    block_to_child: &WindowBlockMap,
-    model: &Rc<RefCell<VirtualScrollModel>>,
-    window: (usize, usize),
-) -> bool {
-    let vp = sb.bounds();
-    if f32::from(vp.size.height) <= 1.0 {
-        return false;
-    }
-    let vp_top = f32::from(vp.top());
-    let offset_y = f32::from(sb.offset().y);
-    let child_count = sb.children_count();
-    let mut model = model.borrow_mut();
-    let mut changed = false;
-    let mut prev_child = usize::MAX;
-    for block_ix in window.0..window.1 {
-        let Some(child_ix) = block_to_child.get(block_ix) else {
-            continue;
-        };
-        if child_ix >= child_count || child_ix == prev_child {
-            continue;
-        }
-        prev_child = child_ix;
-        let Some(item_b) = sb.bounds_for_item(child_ix) else {
-            continue;
-        };
-        // 视口上方（可能是预取区）的块不参与修正
-        if f32::from(item_b.top()) + offset_y < vp_top - 2.0 {
-            continue;
-        }
-        if model.observe_height(block_ix, f32::from(item_b.size.height)) {
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// Adjusts `scroll_handle` after layout prepaint so toggling between Source and
-/// Live Preview mode lands at the exact matching line/block position.
-fn apply_pending_mode_anchor(
-    anchor: ModeSwitchAnchor,
-    sb: &ScrollHandle,
-    line_records: &[LineLayoutRecord],
-    block_to_child: &WindowBlockMap,
-) -> bool {
-    let vp = sb.bounds();
-    let vp_top = f32::from(vp.top());
-    let max_scroll = f32::from(sb.max_offset().height);
-    let cur_off = sb.offset();
-    let cur_y = f32::from(cur_off.y);
-
-    let block_unscrolled_y = |block_ix: usize, frac: f32| -> Option<f32> {
-        let child_ix = block_to_child.get(block_ix)?;
-        let item_b = sb.bounds_for_item(child_ix)?;
-        Some(f32::from(item_b.top()) + frac * f32::from(item_b.size.height))
-    };
-
-    let desired_y = match anchor {
-        ModeSwitchAnchor::Top => 0.0,
-        ModeSwitchAnchor::Bottom => -max_scroll.max(0.0),
-        ModeSwitchAnchor::CursorLine {
-            line_idx,
-            block_ix,
-            rel_y,
-            frac_in_block,
-        } => {
-            if let Some(rec) = line_records.iter().find(|r| r.line_index == line_idx) {
-                let unscrolled_top = f32::from(rec.bounds.top()) - cur_y;
-                resolve_anchor_scroll_offset(unscrolled_top, vp_top, rel_y, max_scroll)
-            } else if let Some(unscrolled_top) = block_unscrolled_y(block_ix, frac_in_block) {
-                resolve_anchor_scroll_offset(unscrolled_top, vp_top, rel_y, max_scroll)
-            } else {
-                cur_y
-            }
-        }
-        ModeSwitchAnchor::ViewportTop {
-            block_ix,
-            frac_in_block,
-            top_line_idx,
-        } => {
-            let line_unscrolled = top_line_idx.and_then(|(line_idx, frac_in_line)| {
-                line_records
-                    .iter()
-                    .find(|r| r.line_index == line_idx)
-                    .map(|rec| {
-                        f32::from(rec.bounds.top()) - cur_y
-                            + frac_in_line * f32::from(rec.bounds.size.height)
-                    })
-            });
-            if let Some(unscrolled_top) =
-                line_unscrolled.or_else(|| block_unscrolled_y(block_ix, frac_in_block))
-            {
-                resolve_anchor_scroll_offset(unscrolled_top, vp_top, 0.0, max_scroll)
-            } else {
-                cur_y
-            }
-        }
-    };
-
-    sb.set_offset(point(cur_off.x, px(desired_y)));
-    (desired_y - cur_y).abs() > 0.5
 }
 
 /// 当 `copy_image_on_drop == false` 时，直接按拖入的本地图片路径构造 Markdown 图片引用片段（不复制任何文件）。
@@ -9263,116 +7769,16 @@ impl Render for MarkdownEditor {
         let base_sz = self.base_font_size();
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
         let (top_pad_px, bottom_pad_px) = self.typewriter_padding();
-        let typewriter_pad = px(top_pad_px);
         let bottom_pad = px(bottom_pad_px);
 
         // 虚拟滚动：只构建视口（加预取缓冲区）内的块，其余用占位高度撑开滚动条。
         let estimate_w = self.effective_content_width(max_w);
-        self.sync_virtual_layout(estimate_w, base_sz, f32::from(typewriter_pad));
-        let vp = self.viewport.scroll_handle.bounds();
-        let real_vp_h = f32::from(vp.size.height);
-        let vp_h = if real_vp_h > 1.0 { real_vp_h } else { 1200.0 };
-        let cur_off = self.viewport.scroll_handle.offset();
-        let mut scrolled = (-f32::from(cur_off.y)).max(0.0);
-        // 高度模型是滚动位置的唯一依据：实测内容可能比模型更高，使 gpui 允许的偏移越过模型范围，
-        // 此时窗口会整屏落到已渲染内容之外（空白）。按模型截断并写回，让两者始终一致。
-        //
-        // 例外：视口顶部仍落在模型内容之内时，窗口已覆盖到文档末尾（底部 spacer 为 0），
-        // 所有块都已按实测高度渲染，无需截断。若一律截到模型末尾，模型略小于实测的累积误差
-        // 会让最后几个块永远滚不到（表现为末尾内容缺失）。
-        if real_vp_h > 1.0 {
-            let model_h = self.viewport.vlayout.borrow().content_height();
-            let model_max = (model_h + f32::from(bottom_pad) - vp_h).max(0.0);
-            if scrolled > model_max + 1.0 && scrolled > model_h {
-                scrolled = model_max;
-                self.viewport
-                    .scroll_handle
-                    .set_offset(point(cur_off.x, px(-model_max)));
-            }
-        }
-        // 预取区：基础值 + 实测几何不足时自适应加大的补偿量（见窗口覆盖校验）。
-        // 大纲/跳转与跨屏光标追踪请求先按高度模型的估算值把滚动位置推到目标块，
-        // 保证目标块本帧立刻进入渲染窗口，避免 `window_range` 滞后而被误拉回旧窗口。
-        let mut prescrolled_ensure_visible = false;
-        match self.viewport.pending_scroll {
-            Some(PendingScroll::TopOfBlock(block_ix)) if block_ix < self.doc.blocks.len() => {
-                let target = self.viewport.vlayout.borrow().top_of(block_ix).max(0.0);
-                if (target - scrolled).abs() > 0.5 {
-                    self.viewport
-                        .scroll_handle
-                        .set_offset(point(cur_off.x, px(-target)));
-                    scrolled = target;
-                    self.viewport.last_scroll_spy_y.set(target);
-                }
-            }
-            Some(PendingScroll::EnsureBlockVisible(block_ix))
-                if block_ix < self.doc.blocks.len() =>
-            {
-                let (block_top, block_h, model_max) = {
-                    let model = self.viewport.vlayout.borrow();
-                    let top = model.top_of(block_ix);
-                    let h = model.height_of(block_ix);
-                    let max_s = (model.content_height() + f32::from(bottom_pad) - vp_h).max(0.0);
-                    (top, h, max_s)
-                };
-                if let Some(target) = compute_ensure_visible_prescroll(
-                    scrolled,
-                    vp_h,
-                    block_top,
-                    block_h,
-                    model_max,
-                    self.config.typewriter_mode,
-                ) {
-                    self.viewport
-                        .scroll_handle
-                        .set_offset(point(cur_off.x, px(-target)));
-                    scrolled = target;
-                    self.viewport.last_scroll_spy_y.set(target);
-                    prescrolled_ensure_visible = true;
-                }
-            }
-            _ => {}
-        }
-        // Scroll Spy：滚动偏移变化超过 1px 时根据视口顶部 24px 处所在块推算大纲焦点
-        if (scrolled - self.viewport.last_scroll_spy_y.get()).abs() > 1.0 {
-            self.viewport.last_scroll_spy_y.set(scrolled);
-            let probe_y = scrolled + 24.0;
-            let top_block_ix = self
-                .viewport
-                .vlayout
-                .borrow()
-                .block_window(probe_y, probe_y)
-                .0;
-            let top_idx = self.doc.blocks.get(top_block_ix).and_then(|block| {
-                zeroview_core::active_outline_index(&self.doc.outline, block.range.start)
-            });
-            let gpui_max = f32::from(self.viewport.scroll_handle.max_offset().height);
-            let model_max =
-                (self.viewport.vlayout.borrow().content_height() + f32::from(bottom_pad) - vp_h)
-                    .max(0.0);
-            let effective_max = if gpui_max > 1.0 { gpui_max } else { model_max };
-            let at_bottom = effective_max > 1.0 && scrolled >= effective_max - 2.0;
-            let next_idx =
-                resolve_scroll_spy_outline_idx(top_idx, self.doc.active_outline(), at_bottom);
-            if next_idx != self.viewport.active_outline_idx {
-                self.viewport.active_outline_idx = next_idx;
-                cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
-            }
-        }
-        let cover = self.viewport.vscroll_cover.get();
-        let base_overscan = (vp_h * 0.75).max(360.0);
-        let overscan_top = base_overscan + cover.0;
-        let overscan_bottom = base_overscan + cover.1;
-        let (win_first, win_last) = self.viewport.vlayout.borrow().block_window(
-            (scrolled - overscan_top).max(0.0),
-            scrolled + vp_h + overscan_bottom,
-        );
-        let (top_spacer_h, bottom_spacer_h) = {
-            let model = self.viewport.vlayout.borrow();
-            let top = model.top_of(win_first);
-            let bottom = (model.content_height() - model.top_of(win_last)).max(0.0);
-            (top, bottom)
-        };
+        let frame = self.prepare_viewport_frame(estimate_w, base_sz, top_pad_px, bottom_pad_px, cx);
+        let win_first = frame.win_first;
+        let win_last = frame.win_last;
+        let top_spacer_h = frame.top_spacer_h;
+        let bottom_spacer_h = frame.bottom_spacer_h;
+        let prescrolled_ensure_visible = frame.prescrolled_ensure_visible;
         let mut scroll_children: Vec<gpui::AnyElement> =
             Vec::with_capacity(win_last.saturating_sub(win_first) + 2);
         if top_spacer_h > 0.5 {
@@ -9545,82 +7951,18 @@ impl Render for MarkdownEditor {
             );
         }
 
-        let mut ensure_visible_jumped_out = false;
-        if let Some(pending) = self.viewport.pending_scroll.take() {
-            match pending {
-                PendingScroll::TopOfBlock(block_ix) => {
-                    // 用本帧的真实布局几何贴顶（scroll_to_top_of_item 在 prepaint 阶段生效），
-                    // 上一帧的 bounds/高度估算会让跳转落点偏移。
-                    match self.viewport.last_block_to_child.borrow().get(block_ix) {
-                        Some(child_ix) => {
-                            self.viewport.scroll_handle.scroll_to_top_of_item(child_ix);
-                        }
-                        None => self.scroll_block_to_top(block_ix),
-                    }
-                }
-                PendingScroll::EnsureBlockVisible(block_ix) => {
-                    // 若前面已按高度模型跨屏预滚动，避免用上一帧残留的 `bounds_for_item` 覆盖新偏移。
-                    if !prescrolled_ensure_visible {
-                        let before_y = f32::from(self.viewport.scroll_handle.offset().y);
-                        self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
-                        let after_y = f32::from(self.viewport.scroll_handle.offset().y);
-                        if (after_y - before_y).abs() > 0.5
-                            && self
-                                .viewport
-                                .last_block_to_child
-                                .borrow()
-                                .get(block_ix)
-                                .is_none()
-                        {
-                            ensure_visible_jumped_out = true;
-                        }
-                    }
-                }
-            }
-        } else if let Some(anchor) = self.viewport.pending_mode_anchor.get() {
-            match anchor {
-                ModeSwitchAnchor::Top => {
-                    self.viewport.pending_mode_anchor.set(None);
-                    let cur_x = self.viewport.scroll_handle.offset().x;
-                    self.viewport
-                        .scroll_handle
-                        .set_offset(point(cur_x, px(0.0)));
-                }
-                ModeSwitchAnchor::Bottom => {
-                    self.viewport.pending_mode_anchor.set(None);
-                    self.viewport.scroll_handle.scroll_to_bottom();
-                }
-                ModeSwitchAnchor::ViewportTop { block_ix, .. } => {
-                    self.scroll_block_to_top(block_ix);
-                }
-                ModeSwitchAnchor::CursorLine { block_ix, .. } => {
-                    self.ensure_block_or_cursor_visible(block_ix, None);
-                }
-            }
-        }
+        let ensure_visible_jumped_out =
+            self.finish_pending_scroll_or_anchor(prescrolled_ensure_visible, prev_cursor_band);
 
-        let cur_metrics = ScrollbarGeometry::snapshot_of(&self.viewport.scroll_handle);
-        self.viewport.rendered_scroll_metrics.set(cur_metrics);
-
-        let sb_for_sync = self.viewport.scroll_handle.clone();
-        let metrics_ref = self.viewport.rendered_scroll_metrics.clone();
-        let mode_anchor_ref = self.viewport.pending_mode_anchor.clone();
-        let typewriter_enabled = self.config.typewriter_mode;
-        let pending_typewriter_center_ref = self.viewport.pending_typewriter_center.clone();
-        let typewriter_mount_retries_ref = self.viewport.typewriter_mount_retries.clone();
-        let last_scroll_spy_y_ref = self.viewport.last_scroll_spy_y.clone();
-        let cur_line = self.doc.cursor_line();
-        let cur_byte = self.doc.cursor_byte();
-        let cur_block_ix = active_block;
-        let line_records_ref = self.cache.line_records.clone();
-        let block_to_child_ref = self.viewport.last_block_to_child.clone();
-        let vlayout_ref = self.viewport.vlayout.clone();
-        let vscroll_cover_ref = self.viewport.vscroll_cover.clone();
-        let window_range = (win_first, win_last);
-        let blocks_total = self.doc.blocks.len();
         let observe_heights = self.table.active_source.is_none() && !block_drag_active;
+        let prepaint_sync = self.prepare_viewport_prepaint_sync(
+            (win_first, win_last),
+            active_block,
+            observe_heights,
+            ensure_visible_jumped_out,
+            cx,
+        );
         let rendered_gap_anim_ref = self.block_drag.rendered_gap_anim.clone();
-        let self_entity = cx.entity().downgrade();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
 
         let loading_banner = if self.doc.is_loading_full {
@@ -9747,157 +8089,7 @@ impl Render for MarkdownEditor {
                 div()
                     .on_children_prepainted(move |_, window, _| {
                         *rendered_gap_anim_ref.borrow_mut() = pushed_gap_anim.clone();
-                        let anchor_moved = mode_anchor_ref.take().is_some_and(|anchor| {
-                            let records = line_records_ref.borrow();
-                            let btc = block_to_child_ref.borrow();
-                            apply_pending_mode_anchor(anchor, &sb_for_sync, &records, &btc)
-                        });
-                        let heights_changed = if observe_heights {
-                            let btc = block_to_child_ref.borrow();
-                            measure_blocks(&sb_for_sync, &btc, &vlayout_ref, window_range)
-                        } else {
-                            false
-                        };
-                        // 帧末布局就绪后执行打字机精准像素居中（优先取软换行后的视觉行边界，未命中行记录时回退块边界）。
-                        let (typewriter_moved, awaiting_typewriter_mount) = if !anchor_moved
-                            && typewriter_enabled
-                            && pending_typewriter_center_ref.get()
-                        {
-                            let offset = sb_for_sync.offset();
-                            let offset_y = f32::from(offset.y);
-                            let target_band: Option<(f32, f32)> = {
-                                let records = line_records_ref.borrow();
-                                records
-                                    .iter()
-                                    .find(|r| r.line_index == cur_line)
-                                    .map(|rec| {
-                                        let disp = rec.projected.buffer_to_display(cur_byte);
-                                        if let Some(pt) = wrapped_lines_position_for_index(
-                                            &rec.wrapped_lines,
-                                            disp,
-                                            rec.line_height,
-                                        ) {
-                                            let top = f32::from(rec.bounds.top() + pt.y);
-                                            return (top, top + f32::from(rec.line_height));
-                                        }
-                                        (
-                                            f32::from(rec.bounds.top()),
-                                            f32::from(rec.bounds.bottom()),
-                                        )
-                                    })
-                            }
-                            .or_else(|| {
-                                // `bounds_for_item` 返回未叠加滚动偏移的窗口坐标（已含 `vp.top()`），叠加 `offset_y` 即为屏幕坐标。
-                                let block_ix = cur_block_ix?;
-                                let child_ix = block_to_child_ref.borrow().get(block_ix)?;
-                                let item_b = sb_for_sync.bounds_for_item(child_ix)?;
-                                Some((
-                                    f32::from(item_b.top()) + offset_y,
-                                    f32::from(item_b.bottom()) + offset_y,
-                                ))
-                            });
-
-                            if let Some((line_top, line_bot)) = target_band {
-                                pending_typewriter_center_ref.set(false);
-                                typewriter_mount_retries_ref.set(0);
-                                let vp = sb_for_sync.bounds();
-                                let max_scroll = f32::from(sb_for_sync.max_offset().height);
-                                if let Some(next_y) = compute_typewriter_scroll_offset(
-                                    offset_y,
-                                    line_top,
-                                    line_bot,
-                                    f32::from(vp.top()),
-                                    f32::from(vp.size.height),
-                                    max_scroll,
-                                ) {
-                                    sb_for_sync.set_offset(point(offset.x, px(next_y)));
-                                    last_scroll_spy_y_ref.set((-next_y).max(0.0));
-                                    (true, false)
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                // 若目标块已在本帧渲染窗口内仍无几何（或无有效块 / 超过重试上限），清空标志防止死循环；
-                                // 若超大文档跨屏跳转首帧块尚未挂载，则保留标志待下一帧挂载完毕再居中。
-                                let block_in_window = match cur_block_ix {
-                                    Some(ix) if ix < blocks_total => {
-                                        ix >= window_range.0 && ix < window_range.1
-                                    }
-                                    _ => true,
-                                };
-                                let retries = typewriter_mount_retries_ref.get();
-                                if block_in_window || retries >= 2 {
-                                    pending_typewriter_center_ref.set(false);
-                                    typewriter_mount_retries_ref.set(0);
-                                    (false, false)
-                                } else {
-                                    typewriter_mount_retries_ref.set(retries + 1);
-                                    (false, true)
-                                }
-                            }
-                        } else {
-                            (false, false)
-                        };
-                        // 实测几何校验：预取区不够就下一帧拉宽，完全跑出视口则直接贴回。
-                        let cov = if observe_heights {
-                            let btc = block_to_child_ref.borrow();
-                            window_coverage(&sb_for_sync, &btc, window_range)
-                        } else {
-                            WindowCoverage::default()
-                        };
-                        let vp_h = f32::from(sb_for_sync.bounds().size.height);
-                        let mut cover = vscroll_cover_ref.get();
-                        let cover_before = cover;
-                        if vp_h > 1.0 && cov.valid {
-                            let step = vp_h * 0.5;
-                            let cap = vp_h * 8.0;
-                            // 一次补齐缺口；只有富余较多时才回落，避免来回震荡。
-                            if cov.top_slack > 1.0 && window_range.0 > 0 {
-                                cover.0 = (cover.0 + cov.top_slack.max(step)).min(cap);
-                            } else if cov.top_slack < -(step * 2.0) {
-                                cover.0 = (cover.0 * 0.5 - 100.0).max(0.0);
-                            }
-                            if cov.bot_slack > 1.0 && window_range.1 < blocks_total {
-                                cover.1 = (cover.1 + cov.bot_slack.max(step)).min(cap);
-                            } else if cov.bot_slack < -(step * 2.0) {
-                                cover.1 = (cover.1 * 0.5 - 100.0).max(0.0);
-                            }
-                        }
-                        let cover_changed = (cover.0 - cover_before.0).abs() > 0.5
-                            || (cover.1 - cover_before.1).abs() > 0.5;
-                        if cover_changed {
-                            vscroll_cover_ref.set(cover);
-                        }
-                        // 等待目标块跨屏挂载或本帧 EnsureBlockVisible 刚跳出旧窗口时，禁止把视口拉回旧窗口。
-                        let snapped = if cov.outside
-                            && !awaiting_typewriter_mount
-                            && !ensure_visible_jumped_out
-                        {
-                            let btc = block_to_child_ref.borrow();
-                            snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
-                        } else {
-                            false
-                        };
-                        let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
-                        let prev = metrics_ref.get();
-                        let changed = anchor_moved
-                            || heights_changed
-                            || typewriter_moved
-                            || awaiting_typewriter_mount
-                            || ensure_visible_jumped_out
-                            || cover_changed
-                            || snapped
-                            || (new_metrics.0 - prev.0).abs() > 0.5
-                            || (new_metrics.1 - prev.1).abs() > 0.5
-                            || (new_metrics.2 - prev.2).abs() > 0.5;
-                        if changed {
-                            let weak = self_entity.clone();
-                            window.on_next_frame(move |_, cx| {
-                                if let Some(ed) = weak.upgrade() {
-                                    ed.update(cx, |_, cx| cx.notify());
-                                }
-                            });
-                        }
+                        prepaint_sync.run(window);
                     })
                     .id("editor-scroll")
                     .size_full()
@@ -9918,33 +8110,6 @@ impl Render for MarkdownEditor {
             .children(scrollbar_el)
             .children(loading_banner)
     }
-}
-
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(in crate::editor_view) struct LiveShapeKey {
-    text_hash: u64,
-    text_len: usize,
-    runs_sig: u64,
-    runs_len: usize,
-    font_size_bits: u32,
-    line_height_bits: u32,
-    wrap_width_q: Option<u32>,
-}
-
-pub(in crate::editor_view) struct CachedShapedLine {
-    text: SharedString,
-    runs_sig: u64,
-    wrap_width: Option<Pixels>,
-    lines: SmallVec<[WrappedLine; 1]>,
-    size: gpui::Size<Pixels>,
-}
-
-#[inline]
-fn hash_hsla(c: Hsla, h: &mut DefaultHasher) {
-    c.h.to_bits().hash(h);
-    c.s.to_bits().hash(h);
-    c.l.to_bits().hash(h);
-    c.a.to_bits().hash(h);
 }
 
 /// 根据相对 `new_text` 的 UTF-16 选区计算组合区间内的绝对缓冲选区端点与方向标记。
@@ -10103,208 +8268,6 @@ fn visual_row_entry_for_line_move(
     }
 }
 
-/// 代码块单行在叠加查找命中后的背景层级类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CodeFindHighlight {
-    None,
-    Match,
-    Active,
-}
-
-/// 代码块单行经语法高亮、查找命中与 IME 组合切分后的归一化渲染片段。
-#[derive(Clone, Debug, PartialEq)]
-struct CodeLineRun {
-    range: Range<usize>,
-    color: Hsla,
-    find_kind: CodeFindHighlight,
-    is_marked: bool,
-}
-
-/// 将代码块单行的语法高亮区间、查找命中区间与可选 IME 组合区间（均为展示坐标 `0..text_len`）
-/// 归一化为不重叠、无缝覆盖 `0..text_len` 的 `CodeLineRun` 列表。
-fn split_code_line_highlight_runs(
-    text_len: usize,
-    highlights: &[(Range<usize>, Hsla)],
-    base_color: Hsla,
-    find_disp_ranges: &[Range<usize>],
-    active_find_disp: Option<Range<usize>>,
-    marked_display_range: Option<Range<usize>>,
-) -> Vec<CodeLineRun> {
-    if text_len == 0 {
-        return Vec::new();
-    }
-    let mut colored: Vec<(Range<usize>, Hsla)> = Vec::with_capacity(highlights.len() + 2);
-    let mut cursor = 0usize;
-    for (range, color) in highlights {
-        let s = range.start.clamp(cursor, text_len);
-        let e = range.end.clamp(s, text_len);
-        if s > cursor {
-            colored.push((cursor..s, base_color));
-        }
-        if e > s {
-            colored.push((s..e, *color));
-            cursor = e;
-        }
-    }
-    if cursor < text_len {
-        colored.push((cursor..text_len, base_color));
-    }
-
-    let active_r = active_find_disp.and_then(|r| {
-        let s = r.start.min(text_len);
-        let e = r.end.min(text_len);
-        (s < e).then_some(s..e)
-    });
-    let marked_r = marked_display_range.and_then(|r| {
-        let s = r.start.min(text_len);
-        let e = r.end.min(text_len);
-        (s < e).then_some(s..e)
-    });
-    let has_find_overlay = find_disp_ranges
-        .iter()
-        .any(|r| r.start.min(text_len) < r.end.min(text_len));
-
-    if !has_find_overlay && active_r.is_none() && marked_r.is_none() {
-        return colored
-            .into_iter()
-            .map(|(range, color)| CodeLineRun {
-                range,
-                color,
-                find_kind: CodeFindHighlight::None,
-                is_marked: false,
-            })
-            .collect();
-    }
-
-    let mut out = Vec::with_capacity(colored.len() + 4);
-    for (seg, color) in colored {
-        let mut cuts: SmallVec<[usize; 8]> = SmallVec::new();
-        cuts.push(seg.start);
-        cuts.push(seg.end);
-        for fr in find_disp_ranges {
-            let fs = fr.start.min(text_len);
-            let fe = fr.end.min(text_len);
-            if fs < fe {
-                if fs > seg.start && fs < seg.end {
-                    cuts.push(fs);
-                }
-                if fe > seg.start && fe < seg.end {
-                    cuts.push(fe);
-                }
-            }
-        }
-        if let Some(ar) = &active_r {
-            if ar.start > seg.start && ar.start < seg.end {
-                cuts.push(ar.start);
-            }
-            if ar.end > seg.start && ar.end < seg.end {
-                cuts.push(ar.end);
-            }
-        }
-        if let Some(mr) = &marked_r {
-            if mr.start > seg.start && mr.start < seg.end {
-                cuts.push(mr.start);
-            }
-            if mr.end > seg.start && mr.end < seg.end {
-                cuts.push(mr.end);
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        for win in cuts.windows(2) {
-            let s = win[0];
-            let e = win[1];
-            if s >= e {
-                continue;
-            }
-            // 优先级：当前激活命中 > 普通命中 > 无查找高亮
-            let find_kind = if active_r
-                .as_ref()
-                .is_some_and(|ar| s >= ar.start && e <= ar.end)
-            {
-                CodeFindHighlight::Active
-            } else if find_disp_ranges.iter().any(|fr| {
-                let fs = fr.start.min(text_len);
-                let fe = fr.end.min(text_len);
-                fs < fe && s >= fs && e <= fe
-            }) {
-                CodeFindHighlight::Match
-            } else {
-                CodeFindHighlight::None
-            };
-            let is_marked = marked_r
-                .as_ref()
-                .is_some_and(|mr| s >= mr.start && e <= mr.end);
-            out.push(CodeLineRun {
-                range: s..e,
-                color,
-                find_kind,
-                is_marked,
-            });
-        }
-    }
-    out
-}
-
-/// 将字符串内的字节偏移向下对齐到合法 UTF-8 字符边界。
-#[inline]
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// 将行内缓冲字节偏移钳位到当前 `ProjectedLine` 1:1 映射切片的合法 UTF-8 字符边界。
-fn clamp_buf_offset_in_projected(projected: &ProjectedLine, buf_off: usize) -> usize {
-    let b = buf_off.clamp(projected.buffer_range.start, projected.buffer_range.end);
-    for run in &projected.runs {
-        let buf_len = run.buffer_range.len();
-        let disp_len = run.display_range.len();
-        if run.style.is_replaced || buf_len == 0 || disp_len == 0 || buf_len != disp_len {
-            continue;
-        }
-        if b > run.buffer_range.start && b < run.buffer_range.end {
-            let mut cur = b;
-            while cur > run.buffer_range.start {
-                let d = run.display_range.start + (cur - run.buffer_range.start);
-                if projected.display_text.is_char_boundary(d) {
-                    return cur;
-                }
-                cur -= 1;
-            }
-            return run.buffer_range.start;
-        }
-    }
-    b
-}
-
-/// 将缓冲覆盖区间裁剪并对齐到当前行合法 UTF-8 字符边界。
-fn clamp_projected_buf_range(projected: &ProjectedLine, r: &Range<usize>) -> Option<Range<usize>> {
-    if r.start < projected.buffer_range.end && r.end > projected.buffer_range.start {
-        let s = clamp_buf_offset_in_projected(projected, r.start.max(projected.buffer_range.start));
-        let e = clamp_buf_offset_in_projected(projected, r.end.min(projected.buffer_range.end));
-        (s < e).then_some(s..e)
-    } else {
-        None
-    }
-}
-
-/// 将全局缓冲字节区间按当前行的投影映射转换为行内展示字节区间，并兜底对齐到合法 UTF-8 边界。
-fn map_buf_range_to_display(projected: &ProjectedLine, r: &Range<usize>) -> Option<Range<usize>> {
-    let clamped = clamp_projected_buf_range(projected, r)?;
-    let d_start = floor_char_boundary(
-        &projected.display_text,
-        projected.buffer_to_display(clamped.start),
-    );
-    let d_end = floor_char_boundary(
-        &projected.display_text,
-        projected.buffer_to_display(clamped.end),
-    );
-    (d_start < d_end).then_some(d_start..d_end)
-}
-
 /// 正文行内图片预览带单图最大显示高度（px），超出时同步等比缩宽防止变形。
 const MAX_INLINE_STRIP_IMG_HEIGHT: f32 = 240.0;
 
@@ -10401,937 +8364,6 @@ fn compute_inline_strip_img_size(
         w = (w * scale).max(1.0);
     }
     (w.max(1.0), h.max(1.0))
-}
-
-/// 将展示文本中的全局字节索引映射到多段 `WrappedLine`（段间由 1 字节 `'\n'` 隔开）：
-/// `segs` 每项为 `(seg_byte_len, seg_height)`，返回 `(seg_ix, local_idx, y_offset)`。
-fn locate_wrapped_segment(segs: &[(usize, f32)], disp_idx: usize) -> (usize, usize, f32) {
-    if segs.is_empty() {
-        return (0, 0, 0.0);
-    }
-    let mut seg_start = 0usize;
-    let mut y_acc = 0.0f32;
-    let mut last_y = 0.0f32;
-    for (seg_ix, &(seg_len, seg_h)) in segs.iter().enumerate() {
-        let seg_end = seg_start + seg_len;
-        if disp_idx <= seg_end {
-            return (seg_ix, disp_idx - seg_start, y_acc);
-        }
-        last_y = y_acc;
-        y_acc += seg_h;
-        // 段间间隔 1 字节的 `'\n'`
-        seg_start = seg_end + 1;
-    }
-    let last_ix = segs.len() - 1;
-    (last_ix, segs[last_ix].0, last_y)
-}
-
-/// 按局部 Y 坐标在多段 `WrappedLine` 中定位命中的分段，返回 `(seg_ix, seg_start_byte, y_offset)`。
-/// `strict == true` 时越界（`< 0` 或 `>= total_height`）返回 `None`；`strict == false` 时钳位到首/末段。
-fn hit_wrapped_segment_by_y(
-    segs: &[(usize, f32)],
-    local_y: f32,
-    strict: bool,
-) -> Option<(usize, usize, f32)> {
-    if segs.is_empty() || !local_y.is_finite() {
-        return None;
-    }
-    if local_y < 0.0 {
-        return if strict { None } else { Some((0, 0, 0.0)) };
-    }
-    let mut seg_start = 0usize;
-    let mut y_acc = 0.0f32;
-    let mut last_seg_start = 0usize;
-    let mut last_y = 0.0f32;
-    for (seg_ix, &(seg_len, seg_h)) in segs.iter().enumerate() {
-        let y_end = y_acc + seg_h;
-        if local_y < y_end {
-            return Some((seg_ix, seg_start, y_acc));
-        }
-        last_seg_start = seg_start;
-        last_y = y_acc;
-        y_acc = y_end;
-        seg_start += seg_len + 1;
-    }
-    if strict {
-        None
-    } else {
-        Some((segs.len() - 1, last_seg_start, last_y))
-    }
-}
-
-/// 将跨 `<br>` 多分段的全局视觉行号映射回 `(seg_ix, seg_start_byte, row_in_seg)`。
-/// `segs` 每项为 `(seg_byte_len, seg_visual_rows)`。
-fn locate_visual_row_segment(
-    segs: &[(usize, usize)],
-    visual_row: usize,
-) -> Option<(usize, usize, usize)> {
-    let mut seg_start = 0usize;
-    let mut row_acc = 0usize;
-    for (seg_ix, &(seg_len, seg_rows)) in segs.iter().enumerate() {
-        let rows = seg_rows.max(1);
-        if visual_row < row_acc + rows {
-            return Some((seg_ix, seg_start, visual_row - row_acc));
-        }
-        row_acc += rows;
-        seg_start += seg_len + 1;
-    }
-    None
-}
-
-/// 提取多段 `WrappedLine` 的 `(字节长度, 段像素高度)` 元数据列表（栈上优先，零堆分配）。
-fn wrapped_segment_metrics(wrapped: &[WrappedLine], lh: Pixels) -> SmallVec<[(usize, f32); 4]> {
-    let mut out = SmallVec::with_capacity(wrapped.len());
-    for wl in wrapped {
-        out.push((wl.len(), f32::from(wl.size(lh).height)));
-    }
-    out
-}
-
-/// 计算多段 `WrappedLine` 垂直堆叠后的总高度（至少保持 1 行高度）。
-fn wrapped_lines_total_height(wrapped: &[WrappedLine], lh: Pixels) -> Pixels {
-    let mut total_h = px(0.0);
-    for wl in wrapped {
-        total_h += wl.size(lh).height;
-    }
-    total_h.max(lh)
-}
-
-/// 统计多段 `WrappedLine` 展开后的总视觉行数（各段内软折行数累加）。
-fn wrapped_lines_visual_row_count(wrapped: &[WrappedLine]) -> usize {
-    wrapped.iter().map(|wl| wl.wrap_boundaries.len() + 1).sum()
-}
-
-/// 将投影展示文本中的全局字节偏移映射到多段 `WrappedLine` 布局下的局部像素坐标。
-fn wrapped_lines_position_for_index(
-    wrapped: &[WrappedLine],
-    disp_idx: usize,
-    lh: Pixels,
-) -> Option<Point<Pixels>> {
-    if wrapped.is_empty() {
-        return None;
-    }
-    let segs = wrapped_segment_metrics(wrapped, lh);
-    let (seg_ix, local_idx, y_offset) = locate_wrapped_segment(&segs, disp_idx);
-    let wl = wrapped.get(seg_ix)?;
-    let local_pos = wl.position_for_index(local_idx, lh).unwrap_or_default();
-    Some(point(local_pos.x, px(y_offset) + local_pos.y))
-}
-
-/// 将多段 `WrappedLine` 布局下的局部像素坐标命中转换为展示文本的全局字节偏移。
-/// `strict == true` 时严格要求命中某段真实字形区间；`strict == false` 时越界钳位至首/末段。
-fn wrapped_lines_index_for_position(
-    wrapped: &[WrappedLine],
-    local: Point<Pixels>,
-    lh: Pixels,
-    strict: bool,
-) -> Option<usize> {
-    if wrapped.is_empty() {
-        return None;
-    }
-    if strict && f32::from(local.x) < 0.0 {
-        return None;
-    }
-    let segs = wrapped_segment_metrics(wrapped, lh);
-    let (seg_ix, seg_start, y_offset) =
-        hit_wrapped_segment_by_y(&segs, f32::from(local.y), strict)?;
-    let wl = wrapped.get(seg_ix)?;
-    if strict {
-        let seg_h = segs[seg_ix].1;
-        let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.01).max(0.0));
-        let seg_local = point(local.x, px(seg_local_y));
-        let in_seg = wl.index_for_position(seg_local, lh).ok()?;
-        Some(seg_start + in_seg.min(wl.len()))
-    } else {
-        let seg_h = segs[seg_ix].1;
-        let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.5).max(0.0));
-        let seg_local = point(local.x.max(px(0.0)), px(seg_local_y));
-        let in_seg = match wl.closest_index_for_position(seg_local, lh) {
-            Ok(i) | Err(i) => i.min(wl.len()),
-        };
-        Some(seg_start + in_seg)
-    }
-}
-
-/// 将全局视觉行号与水平坐标 `local_x` 映射到多段 `WrappedLine` 对应的全局展示字节偏移。
-fn wrapped_lines_index_for_visual_row(
-    wrapped: &[WrappedLine],
-    visual_row: usize,
-    local_x: Pixels,
-    lh: Pixels,
-) -> Option<usize> {
-    if wrapped.is_empty() {
-        return None;
-    }
-    let mut row_segs: SmallVec<[(usize, usize); 4]> = SmallVec::with_capacity(wrapped.len());
-    for wl in wrapped {
-        row_segs.push((wl.len(), wl.wrap_boundaries.len() + 1));
-    }
-    let (seg_ix, seg_start, row_in_seg) = locate_visual_row_segment(&row_segs, visual_row)?;
-    let wl = wrapped.get(seg_ix)?;
-    let lh_f = f32::from(lh).max(1.0);
-    let local_y = px(lh_f * (row_in_seg as f32 + 0.5));
-    let in_seg = match wl.closest_index_for_position(point(local_x.max(px(0.0)), local_y), lh) {
-        Ok(i) | Err(i) => i.min(wl.len()),
-    };
-    Some(seg_start + in_seg)
-}
-
-/// 为多段 `WrappedLine` 构建选区高亮矩形列表：
-/// 逐段与 `sel` 求交集，支持单段内软折多行；当跨段选中包含段尾 `'\n'` 或跨逻辑行延展时画至段右缘，
-/// 空段被选中时提供合理最小宽度反馈。
-fn wrapped_lines_selection_quads(
-    wrapped: &[WrappedLine],
-    sel: Range<usize>,
-    extends_past_eol: bool,
-    bounds: Bounds<Pixels>,
-    lh: Pixels,
-    bg: Hsla,
-) -> Vec<PaintQuad> {
-    let mut quads = Vec::new();
-    if wrapped.is_empty() {
-        if extends_past_eol {
-            quads.push(fill(Bounds::new(bounds.origin, size(px(10.0), lh)), bg));
-        }
-        return quads;
-    }
-
-    let (sel_start, sel_end) = (sel.start.min(sel.end), sel.start.max(sel.end));
-    let mut seg_start = 0usize;
-    let mut y_acc = px(0.0);
-    let seg_count = wrapped.len();
-    for (seg_ix, wl) in wrapped.iter().enumerate() {
-        let seg_len = wl.len();
-        let seg_end = seg_start + seg_len;
-        let seg_h = wl.size(lh).height;
-        let is_last = seg_ix + 1 == seg_count;
-        let includes_trailing_break =
-            (!is_last && sel_end > seg_end) || (is_last && extends_past_eol);
-
-        if sel_start <= seg_end && sel_end >= seg_start {
-            let loc_s = sel_start.saturating_sub(seg_start).min(seg_len);
-            let loc_e = sel_end.saturating_sub(seg_start).min(seg_len);
-            if loc_s < loc_e || includes_trailing_break {
-                let seg_top = bounds.top() + y_acc;
-                let p1 = wl.position_for_index(loc_s, lh).unwrap_or_default();
-                let p2 = wl.position_for_index(loc_e, lh).unwrap_or(p1);
-                if f32::from(p1.y - p2.y).abs() < 1.0 {
-                    let min_w = if seg_len == 0 { px(10.0) } else { px(4.0) };
-                    let right_x = if includes_trailing_break {
-                        bounds.right().max(bounds.left() + p1.x + min_w)
-                    } else {
-                        (bounds.left() + p2.x).max(bounds.left() + p1.x + min_w)
-                    };
-                    quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p1.x, seg_top + p1.y),
-                            point(right_x, seg_top + p1.y + lh),
-                        ),
-                        bg,
-                    ));
-                } else {
-                    // 段内软折多行选区
-                    quads.push(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p1.x, seg_top + p1.y),
-                            point(bounds.right(), seg_top + p1.y + lh),
-                        ),
-                        bg,
-                    ));
-                    let mut y = p1.y + lh;
-                    while y + px(1.0) < p2.y {
-                        quads.push(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), seg_top + y),
-                                point(bounds.right(), seg_top + y + lh),
-                            ),
-                            bg,
-                        ));
-                        y += lh;
-                    }
-                    let last_right = if includes_trailing_break {
-                        bounds.right()
-                    } else {
-                        bounds.left() + p2.x
-                    };
-                    if last_right > bounds.left() {
-                        quads.push(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), seg_top + p2.y),
-                                point(last_right, seg_top + p2.y + lh),
-                            ),
-                            bg,
-                        ));
-                    }
-                }
-            }
-        }
-
-        y_acc += seg_h;
-        seg_start = seg_end + 1;
-    }
-
-    quads
-}
-
-/// 普通行 `TextRun` 构建所需的字体与四层配色参数。
-struct LiveLineRunStyle<'a> {
-    font: &'a Font,
-    italic_font: &'a Font,
-    mono_font: &'a Font,
-    base_color: Hsla,
-    marker_color: Hsla,
-    link_color: Hsla,
-    subsup_color: Hsla,
-    inline_code_bg: Hsla,
-    highlight_bg: Hsla,
-    caret_color: Hsla,
-    find_highlight_bg: Hsla,
-    active_find_highlight_bg: Hsla,
-}
-
-/// 将实时预览投影行按查找命中、当前激活查找与 IME 组合区间精确切分为 `TextRun`。
-fn build_projected_line_runs(
-    projected: &ProjectedLine,
-    find_highlights: &[Range<usize>],
-    active_find_range: Option<&Range<usize>>,
-    marked_range: Option<&Range<usize>>,
-    style: &LiveLineRunStyle<'_>,
-) -> Vec<TextRun> {
-    let text_len = projected.display_text.len();
-    if text_len == 0 {
-        return Vec::new();
-    }
-    let clamped_marked = marked_range.and_then(|mr| clamp_projected_buf_range(projected, mr));
-    let clamped_active = active_find_range.and_then(|ar| clamp_projected_buf_range(projected, ar));
-    let mut clamped_finds: SmallVec<[Range<usize>; 8]> = SmallVec::new();
-    for fr in find_highlights {
-        if let Some(cr) = clamp_projected_buf_range(projected, fr) {
-            clamped_finds.push(cr);
-        }
-    }
-
-    // 无任何查找命中且当前行无 IME 组合区间时直接复用原生切片，零堆分配。
-    let split_runs_owned: Vec<zeroview_core::StyledRun>;
-    let split_runs: &[zeroview_core::StyledRun] =
-        if clamped_finds.is_empty() && clamped_active.is_none() && clamped_marked.is_none() {
-            &projected.runs
-        } else {
-            let mut overlays: SmallVec<[Range<usize>; 8]> =
-                SmallVec::with_capacity(clamped_finds.len() + 2);
-            overlays.extend(clamped_finds.iter().cloned());
-            if let Some(ar) = &clamped_active {
-                overlays.push(ar.clone());
-            }
-            if let Some(mr) = &clamped_marked {
-                overlays.push(mr.clone());
-            }
-            split_runs_owned = zeroview_core::split_styled_runs(&projected.runs, &overlays);
-            &split_runs_owned
-        };
-
-    let mut runs = Vec::with_capacity(split_runs.len().max(1));
-    for prun in split_runs {
-        let len = prun.display_range.len();
-        if len == 0 {
-            continue;
-        }
-        let st: &InlineStyle = &prun.style;
-        let mut font = if st.code {
-            style.mono_font.clone()
-        } else if st.math {
-            let mut mf = math_serif_font();
-            mf.style = FontStyle::Italic;
-            mf
-        } else {
-            style.font.clone()
-        };
-        if st.bold {
-            font.weight = FontWeight::BOLD;
-        }
-        if st.italic && !st.code && !st.math {
-            font = style.italic_font.clone();
-            if st.bold {
-                font.weight = FontWeight::BOLD;
-            }
-        } else if st.italic {
-            font.style = FontStyle::Italic;
-        }
-        // Unicode 缺字降级态（如中文 `<sup>注</sup>`、`<sub>说明</sub>`、含 `q`）：
-        // 附加 OpenType `sups`/`subs` 特性（保留既有其他 features）并辅以柔和主题色区分。
-        let is_degraded_subsup =
-            (st.subscript || st.superscript) && !st.is_replaced && !st.is_marker;
-        if is_degraded_subsup {
-            let tag = if st.superscript { "sups" } else { "subs" };
-            let mut feats = (*font.features.0).clone();
-            if let Some((_, val)) = feats.iter_mut().find(|(t, _)| t == tag) {
-                *val = 1;
-            } else {
-                feats.push((tag.to_string(), 1));
-            }
-            font.features = FontFeatures(Arc::new(feats));
-        }
-        let color = if st.is_marker {
-            style.marker_color
-        } else if st.link_url.is_some() || st.inline_image {
-            style.link_color
-        } else if is_degraded_subsup {
-            style.subsup_color
-        } else {
-            style.base_color
-        };
-        let non_empty_buf = !prun.buffer_range.is_empty();
-        // 普通 1:1 子 Run 已按边界切分，使用严格包含判定；折叠替换型 Run（如行内公式）未切分，放宽为区间相交。
-        let matches_run = |r: &Range<usize>| -> bool {
-            if st.is_replaced {
-                prun.buffer_range.start < r.end && prun.buffer_range.end > r.start
-            } else {
-                prun.buffer_range.start >= r.start && prun.buffer_range.end <= r.end
-            }
-        };
-        // 背景优先级：当前激活查找 > 普通查找 > 行内高亮 > 行内代码 > 行内图片芯片
-        let is_active_find = non_empty_buf && clamped_active.as_ref().is_some_and(&matches_run);
-        let has_find = non_empty_buf && clamped_finds.iter().any(&matches_run);
-        let bg = if is_active_find {
-            Some(style.active_find_highlight_bg)
-        } else if has_find {
-            Some(style.find_highlight_bg)
-        } else if st.highlight {
-            Some(style.highlight_bg)
-        } else if st.code {
-            Some(style.inline_code_bg)
-        } else if st.inline_image && !st.is_marker {
-            Some(style.inline_code_bg.opacity(0.75))
-        } else {
-            None
-        };
-        let is_marked = non_empty_buf
-            && clamped_marked.as_ref().is_some_and(|mr| {
-                prun.buffer_range.start >= mr.start && prun.buffer_range.end <= mr.end
-            });
-        let underline = if is_marked {
-            Some(UnderlineStyle {
-                thickness: px(1.5),
-                color: Some(style.caret_color),
-                wavy: false,
-            })
-        } else if st.link_url.is_some() {
-            Some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(style.link_color),
-                wavy: false,
-            })
-        } else if st.underline {
-            Some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(color),
-                wavy: false,
-            })
-        } else {
-            None
-        };
-        let strikethrough = if st.strikethrough {
-            Some(StrikethroughStyle {
-                thickness: px(1.2),
-                color: None,
-            })
-        } else {
-            None
-        };
-        runs.push(TextRun {
-            len,
-            font,
-            color,
-            background_color: bg,
-            underline,
-            strikethrough,
-        });
-    }
-
-    if runs.is_empty() {
-        runs.push(TextRun {
-            len: text_len,
-            font: style.font.clone(),
-            color: style.base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-    runs
-}
-
-fn runs_signature(runs: &[TextRun]) -> u64 {
-    let mut h = DefaultHasher::new();
-    runs.len().hash(&mut h);
-    for r in runs {
-        r.len.hash(&mut h);
-        r.font.family.as_ref().hash(&mut h);
-        r.font.weight.0.to_bits().hash(&mut h);
-        (r.font.style as u8).hash(&mut h);
-        r.font.features.0.len().hash(&mut h);
-        for (tag, value) in r.font.features.0.iter() {
-            tag.hash(&mut h);
-            value.hash(&mut h);
-        }
-        hash_hsla(r.color, &mut h);
-        match r.background_color {
-            Some(bg) => {
-                1u8.hash(&mut h);
-                hash_hsla(bg, &mut h);
-            }
-            None => 0u8.hash(&mut h),
-        }
-        match &r.underline {
-            Some(u) => {
-                1u8.hash(&mut h);
-                f32::from(u.thickness).to_bits().hash(&mut h);
-                if let Some(c) = u.color {
-                    1u8.hash(&mut h);
-                    hash_hsla(c, &mut h);
-                } else {
-                    0u8.hash(&mut h);
-                }
-            }
-            None => 0u8.hash(&mut h),
-        }
-        r.strikethrough.is_some().hash(&mut h);
-    }
-    h.finish()
-}
-
-#[derive(Default)]
-struct LiveLineShared {
-    lines: SmallVec<[WrappedLine; 1]>,
-    wrap_width: Option<Pixels>,
-}
-
-struct LiveLineElement {
-    editor: Entity<MarkdownEditor>,
-    line_index: usize,
-    projected: ProjectedLine,
-    selection_range: Range<usize>,
-    marked_range: Option<Range<usize>>,
-    caret_offset: usize,
-    is_caret_line: bool,
-    font_size: Pixels,
-    line_height: Pixels,
-    font: Font,
-    /// 斜体显示的替代字体（原字族缺少斜体字面时换成带斜体的字族）。
-    italic_font: Font,
-    mono_font: Font,
-    base_color: Hsla,
-    marker_color: Hsla,
-    link_color: Hsla,
-    subsup_color: Hsla,
-    inline_code_bg: Hsla,
-    highlight_bg: Hsla,
-    selection_bg: Hsla,
-    caret_color: Hsla,
-    muted_color: Hsla,
-    find_highlight_bg: Hsla,
-    active_find_highlight_bg: Hsla,
-    code_syntax_highlights: Option<Vec<(Range<usize>, Hsla)>>,
-    find_highlights: Vec<Range<usize>>,
-    active_find_range: Option<Range<usize>>,
-    placeholder: Option<SharedString>,
-    records: Rc<RefCell<Vec<LineLayoutRecord>>>,
-    shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
-}
-
-struct LiveLineLayoutState {
-    shared: Rc<RefCell<LiveLineShared>>,
-    is_placeholder: bool,
-}
-
-struct LiveLinePrepaintState {
-    wrapped_lines: SmallVec<[WrappedLine; 1]>,
-    selection_quads: Vec<PaintQuad>,
-    caret_quad: Option<PaintQuad>,
-}
-
-impl IntoElement for LiveLineElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl LiveLineElement {
-    fn build_runs(&self, text: &str) -> Vec<TextRun> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        if let Some(hl) = &self.code_syntax_highlights {
-            let marked_disp = self
-                .marked_range
-                .as_ref()
-                .and_then(|mr| map_buf_range_to_display(&self.projected, mr));
-            let active_find_disp = self
-                .active_find_range
-                .as_ref()
-                .and_then(|ar| map_buf_range_to_display(&self.projected, ar));
-            let mut find_disp: SmallVec<[Range<usize>; 8]> = SmallVec::new();
-            for fr in &self.find_highlights {
-                if let Some(dr) = map_buf_range_to_display(&self.projected, fr) {
-                    find_disp.push(dr);
-                }
-            }
-            let segments = split_code_line_highlight_runs(
-                text.len(),
-                hl,
-                self.base_color,
-                &find_disp,
-                active_find_disp,
-                marked_disp,
-            );
-            let mut runs = Vec::with_capacity(segments.len());
-            for seg in segments {
-                let bg = match seg.find_kind {
-                    CodeFindHighlight::Active => Some(self.active_find_highlight_bg),
-                    CodeFindHighlight::Match => Some(self.find_highlight_bg),
-                    CodeFindHighlight::None => None,
-                };
-                runs.push(TextRun {
-                    len: seg.range.len(),
-                    font: self.mono_font.clone(),
-                    color: seg.color,
-                    background_color: bg,
-                    underline: seg.is_marked.then(|| UnderlineStyle {
-                        thickness: px(1.5),
-                        color: Some(self.caret_color),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                });
-            }
-            return runs;
-        }
-
-        let style = LiveLineRunStyle {
-            font: &self.font,
-            italic_font: &self.italic_font,
-            mono_font: &self.mono_font,
-            base_color: self.base_color,
-            marker_color: self.marker_color,
-            link_color: self.link_color,
-            subsup_color: self.subsup_color,
-            inline_code_bg: self.inline_code_bg,
-            highlight_bg: self.highlight_bg,
-            caret_color: self.caret_color,
-            find_highlight_bg: self.find_highlight_bg,
-            active_find_highlight_bg: self.active_find_highlight_bg,
-        };
-        build_projected_line_runs(
-            &self.projected,
-            &self.find_highlights,
-            self.active_find_range.as_ref(),
-            self.marked_range.as_ref(),
-            &style,
-        )
-    }
-}
-
-impl Element for LiveLineElement {
-    type RequestLayoutState = LiveLineLayoutState;
-    type PrepaintState = LiveLinePrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        _: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.min_size.width = relative(0.).into();
-
-        let (text, runs, is_placeholder) = if self.projected.display_text.is_empty() {
-            if let Some(ph) = &self.placeholder {
-                (
-                    ph.clone(),
-                    vec![TextRun {
-                        len: ph.len(),
-                        font: self.font.clone(),
-                        color: self.muted_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    true,
-                )
-            } else {
-                (SharedString::from(""), Vec::new(), false)
-            }
-        } else {
-            let t = SharedString::from(self.projected.display_text.clone());
-            let r = self.build_runs(&self.projected.display_text);
-            (t, r, false)
-        };
-
-        let line_height = self.line_height;
-        let font_size = self.font_size;
-        let shared = Rc::new(RefCell::new(LiveLineShared::default()));
-        let shared_clone = shared.clone();
-        let shape_cache = self.shape_cache.clone();
-        let runs_sig = runs_signature(&runs);
-        let mut text_hasher = DefaultHasher::new();
-        text.as_ref().hash(&mut text_hasher);
-        let text_hash = text_hasher.finish();
-
-        let layout_id = window.request_measured_layout(
-            style,
-            move |known_dims, available, window, _| {
-                // Skip Taffy zero-width / min-content probes without shaping at 1px width
-                if known_dims.width.is_some_and(|w| w <= px(2.0))
-                    || (known_dims.width.is_none()
-                        && (available.width == AvailableSpace::MinContent
-                            || matches!(available.width, AvailableSpace::Definite(w) if w <= px(2.0))))
-                {
-                    return size(px(1.0), line_height);
-                }
-
-                let wrap_width = known_dims
-                    .width
-                    .or(match available.width {
-                        AvailableSpace::Definite(w) => Some(w),
-                        _ => None,
-                    })
-                    .map(|w| w.max(px(1.0)));
-
-                if text.is_empty() {
-                    return size(wrap_width.unwrap_or(px(1.0)), line_height);
-                }
-
-                let wrap_width_q = wrap_width.map(|w| (f32::from(w) * 4.0).round() as u32);
-                let cache_key = LiveShapeKey {
-                    text_hash,
-                    text_len: text.len(),
-                    runs_sig,
-                    runs_len: runs.len(),
-                    font_size_bits: f32::from(font_size).to_bits(),
-                    line_height_bits: f32::from(line_height).to_bits(),
-                    wrap_width_q,
-                };
-
-                {
-                    let cache = shape_cache.borrow();
-                    if let Some(entry) = cache.get(&cache_key) {
-                        let width_ok = match (entry.wrap_width, wrap_width) {
-                            (Some(a), Some(b)) => (f32::from(a) - f32::from(b)).abs() <= 0.5,
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if width_ok && entry.runs_sig == runs_sig && entry.text.as_ref() == text.as_ref() {
-                            let mut guard = shared_clone.borrow_mut();
-                            guard.lines = entry.lines.clone();
-                            guard.wrap_width = wrap_width;
-                            return entry.size;
-                        }
-                    }
-                }
-
-                let wrapped = window
-                    .text_system()
-                    .shape_text(text.clone(), font_size, &runs, wrap_width, None)
-                    .unwrap_or_default();
-                let final_h = wrapped_lines_total_height(&wrapped, line_height);
-                let out_w = wrap_width.unwrap_or_else(|| {
-                    wrapped
-                        .iter()
-                        .map(|wl| wl.size(line_height).width)
-                        .fold(px(1.0), |acc, w| acc.max(w))
-                });
-                let out_sz = size(out_w, final_h);
-                {
-                    let mut cache = shape_cache.borrow_mut();
-                    // 虚拟滚动下每帧只需为视口内的行做 shaping，FIFO 淘汰保证视口热行不被误清。
-                    cache.insert(
-                        cache_key,
-                        CachedShapedLine {
-                            text: text.clone(),
-                            runs_sig,
-                            wrap_width,
-                            lines: wrapped.clone(),
-                            size: out_sz,
-                        },
-                    );
-                }
-                {
-                    let mut guard = shared_clone.borrow_mut();
-                    guard.lines = wrapped;
-                    guard.wrap_width = wrap_width;
-                }
-                out_sz
-            },
-        );
-
-        (
-            layout_id,
-            LiveLineLayoutState {
-                shared,
-                is_placeholder,
-            },
-        )
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout_state: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let target_w = bounds.size.width.max(px(1.0));
-        let (mut wrapped_lines, cached_wrap_w) = {
-            let mut guard = layout_state.shared.borrow_mut();
-            (std::mem::take(&mut guard.lines), guard.wrap_width)
-        };
-        let width_matches =
-            cached_wrap_w.is_some_and(|w| (f32::from(w) - f32::from(target_w)).abs() <= 0.5);
-        if wrapped_lines.is_empty() || !width_matches {
-            if layout_state.is_placeholder {
-                if let Some(ph) = &self.placeholder {
-                    let runs = vec![TextRun {
-                        len: ph.len(),
-                        font: self.font.clone(),
-                        color: self.muted_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }];
-                    wrapped_lines = window
-                        .text_system()
-                        .shape_text(ph.clone(), self.font_size, &runs, Some(target_w), None)
-                        .unwrap_or_default();
-                }
-            } else if !self.projected.display_text.is_empty() {
-                let t = SharedString::from(self.projected.display_text.clone());
-                let r = self.build_runs(&self.projected.display_text);
-                wrapped_lines = window
-                    .text_system()
-                    .shape_text(t, self.font_size, &r, Some(target_w), None)
-                    .unwrap_or_default();
-            }
-        }
-        let focus_handle = self.editor.read(cx).focus_handle.clone();
-        let is_focused = focus_handle.is_focused(window);
-
-        self.records.borrow_mut().push(LineLayoutRecord {
-            line_index: self.line_index,
-            buffer_range: self.projected.buffer_range.clone(),
-            projected: self.projected.clone(),
-            bounds,
-            line_height: self.line_height,
-            wrapped_lines: wrapped_lines.clone(),
-        });
-
-        let mut selection_quads = Vec::new();
-        let line_buf = &self.projected.buffer_range;
-        if !self.selection_range.is_empty()
-            && self.selection_range.start <= line_buf.end
-            && self.selection_range.end >= line_buf.start
-        {
-            let sel_s = self.selection_range.start.max(line_buf.start);
-            let sel_e = self.selection_range.end.min(line_buf.end);
-            let ds = self.projected.buffer_to_display(sel_s);
-            let de = self.projected.buffer_to_display(sel_e);
-            let extends_past_eol = self.selection_range.end > line_buf.end;
-            selection_quads = wrapped_lines_selection_quads(
-                &wrapped_lines,
-                ds..de,
-                extends_past_eol,
-                bounds,
-                self.line_height,
-                self.selection_bg,
-            );
-        }
-
-        let caret_quad = if self.is_caret_line && is_focused && self.selection_range.is_empty() {
-            let disp = self.projected.buffer_to_display(self.caret_offset);
-            let pos = if !layout_state.is_placeholder {
-                wrapped_lines_position_for_index(&wrapped_lines, disp, self.line_height)
-                    .unwrap_or_default()
-            } else {
-                Point::default()
-            };
-            Some(fill(
-                Bounds::new(
-                    point(bounds.left() + pos.x, bounds.top() + pos.y + px(2.0)),
-                    size(px(2.0), (self.line_height - px(4.0)).max(px(12.0))),
-                ),
-                self.caret_color,
-            ))
-        } else {
-            None
-        };
-
-        LiveLinePrepaintState {
-            wrapped_lines,
-            selection_quads,
-            caret_quad,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if self.is_caret_line {
-            let focus_handle = self.editor.read(cx).focus_handle.clone();
-            window.handle_input(
-                &focus_handle,
-                ElementInputHandler::new(bounds, self.editor.clone()),
-                cx,
-            );
-        }
-
-        for quad in prepaint.selection_quads.drain(..) {
-            window.paint_quad(quad);
-        }
-
-        let mut origin = bounds.origin;
-        for wl in &prepaint.wrapped_lines {
-            let _ = wl.paint_background(
-                origin,
-                self.line_height,
-                TextAlign::Left,
-                Some(bounds),
-                window,
-                cx,
-            );
-            let _ = wl.paint(
-                origin,
-                self.line_height,
-                TextAlign::Left,
-                Some(bounds),
-                window,
-                cx,
-            );
-            origin.y += wl.size(self.line_height).height;
-        }
-
-        if let Some(caret) = prepaint.caret_quad.take() {
-            window.paint_quad(caret);
-        }
-    }
 }
 
 /// 将 Markdown 表格单元格文本转换为编辑框多行文本：
@@ -11504,13 +8536,11 @@ fn expand_image_save_folder(folder: &str, doc_path: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveTableCell, BlockGapAnim, BlockHandleGate, MarkdownEditor, ScrollbarGeometry,
-        TableDrag, TableDragAxis, block_drag_handle_allowed, block_fraction_for_line,
-        clamp_offset_out_of_hidden_prefix, collect_visible_drop_items_bounds,
-        expand_image_save_folder, has_url_scheme, heading_slug, hit_test_editor_block_drop,
-        link_modifier_held, loose_slug, percent_decode, point, px,
-        resolve_active_block_drag_handle_ix, resolve_anchor_scroll_offset,
-        resolve_block_tap_selection_range, table_cell_fraction, table_row_line_index,
+        ActiveTableCell, BlockGapAnim, BlockHandleGate, MarkdownEditor, TableDrag, TableDragAxis,
+        block_drag_handle_allowed, clamp_offset_out_of_hidden_prefix,
+        collect_visible_drop_items_bounds, expand_image_save_folder, has_url_scheme, heading_slug,
+        hit_test_editor_block_drop, link_modifier_held, loose_slug, percent_decode, point, px,
+        resolve_active_block_drag_handle_ix, resolve_block_tap_selection_range,
         visible_gap_slots_at,
     };
     use crate::block_drag::VisibleDropItemGeometry;
@@ -11567,84 +8597,6 @@ mod tests {
         assert!(has_url_scheme("mailto:a@b.c"));
         assert!(!has_url_scheme("#local-anchor"));
         assert!(!has_url_scheme("./notes/other.md"));
-    }
-
-    #[test]
-    fn scrollbar_hidden_when_content_fits_viewport() {
-        assert!(ScrollbarGeometry::compute(744.0, 0.0, 0.0).is_none());
-        assert!(ScrollbarGeometry::compute(744.0, 0.5, 0.0).is_none());
-        assert!(ScrollbarGeometry::compute(0.0, 500.0, 0.0).is_none());
-    }
-
-    #[test]
-    fn scrollbar_maps_top_bottom_and_drag_accurately() {
-        let top = ScrollbarGeometry::compute(800.0, 1600.0, 0.0).expect("scrollable");
-        assert!((top.thumb_top - 0.0).abs() < 1e-4);
-        assert!(top.thumb_h >= 28.0 && top.thumb_h < top.track_h);
-
-        let bot = ScrollbarGeometry::compute(800.0, 1600.0, -1600.0).expect("scrollable");
-        assert!((bot.thumb_top - bot.thumb_travel).abs() < 1e-4);
-
-        let mid_y = top.scroll_offset_for_pointer_y(top.thumb_travel * 0.5, 0.0);
-        assert!((mid_y - (-800.0)).abs() < 1e-3);
-
-        let bottom_y = top.scroll_offset_for_pointer_y(top.track_h, top.thumb_h * 0.5);
-        assert!((bottom_y - (-1600.0)).abs() < 1e-3);
-    }
-
-    #[test]
-    fn mode_switch_anchor_scroll_offset_clamps_cleanly() {
-        // Placing unscrolled item at y=1200 to viewport top=32 + rel_y=200 => scroll 968px down (-968).
-        let off = resolve_anchor_scroll_offset(1200.0, 32.0, 200.0, 1500.0);
-        assert!((off - (-968.0)).abs() < 1e-4);
-
-        // Above document top clamps cleanly to 0.
-        let top = resolve_anchor_scroll_offset(100.0, 32.0, 200.0, 1500.0);
-        assert!((top - 0.0).abs() < 1e-4);
-
-        // Past max_scroll clamps cleanly to -max_scroll.
-        let bot = resolve_anchor_scroll_offset(2000.0, 32.0, 100.0, 1500.0);
-        assert!((bot - (-1500.0)).abs() < 1e-4);
-    }
-
-    #[test]
-    fn mode_switch_table_mapping_matches_source_lines_and_visual_rows() {
-        let block = MarkdownBlock {
-            id: 0,
-            range: 0..200,
-            line_range: 34..40, // header=34, sep=35, rows=36..39 (4 data rows)
-            kind: BlockKind::Table {
-                model: TableModel {
-                    headers: vec!["A".into(), "B".into()],
-                    alignments: vec![],
-                    rows: vec![
-                        vec!["1".into(), "a".into()],
-                        vec!["2".into(), "b".into()],
-                        vec!["3".into(), "c".into()],
-                        vec!["4".into(), "d".into()],
-                    ],
-                },
-                alignments: vec![],
-            },
-        };
-        let hdr = ActiveTableCell {
-            block_ix: 5,
-            is_header: true,
-            row_ix: 0,
-            col_ix: 0,
-        };
-        assert_eq!(table_row_line_index(&block, hdr), 34);
-        assert!((table_cell_fraction(&block, hdr) - 0.0).abs() < 1e-4);
-
-        let row2 = ActiveTableCell {
-            block_ix: 5,
-            is_header: false,
-            row_ix: 2,
-            col_ix: 1,
-        };
-        assert_eq!(table_row_line_index(&block, row2), 38);
-        assert!((table_cell_fraction(&block, row2) - 0.6).abs() < 1e-4);
-        assert!((block_fraction_for_line(&block, 38) - 0.6).abs() < 1e-4);
     }
 
     /// 构造一份行方向拖动的槽位快照：`press` 落在第 `from` 行的中线上。
@@ -11751,90 +8703,6 @@ mod tests {
     }
 
     #[test]
-    fn inner_row_window_virtualizes_huge_code_block_and_table_accurately() {
-        use super::compute_inner_row_window;
-        // 3000 行巨型代码块：块顶 y=100、头高 28px、行高 20px、滚动到 y=2000、视口高 800px、上下缓冲 10 行
-        let (start, end) =
-            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, None);
-        assert!(start > 70 && end < 160);
-        assert!(end - start <= 70, "块内虚拟化每帧渲染行数应严格有界");
-
-        // 当光标停留在第 140 行时，该行必须被强制纳入窗口
-        let (s2, e2) =
-            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, Some(140));
-        assert!(s2 <= 140 && 140 < e2);
-
-        // 视口远超表格末尾时仍安全夹逼在合法范围
-        let (s3, e3) = compute_inner_row_window(500, 0.0, 36.0, 32.0, 99999.0, 800.0, 12, None);
-        assert!(s3 <= e3 && e3 <= 500);
-    }
-
-    #[test]
-    fn code_line_highlight_runs_split_only_underlines_ime_marked_substring() {
-        use super::{CodeFindHighlight, CodeLineRun, split_code_line_highlight_runs};
-        use gpui::rgba;
-
-        let base = rgba(0x24292FFF).into();
-        let kw = rgba(0xCF222EFF).into();
-        let ident = rgba(0x0550AEFF).into();
-        // 模拟代码行 `let foo中文bar = 1;`（长度 18）：`let` 0..3，`foo中文bar` 4..14
-        let highlights = vec![(0..3, kw), (4..14, ident)];
-        let run = |range, color, is_marked| CodeLineRun {
-            range,
-            color,
-            find_kind: CodeFindHighlight::None,
-            is_marked,
-        };
-
-        // 组合区间仅覆盖 `中文`（6..12），跨入高亮标识符内部
-        let runs = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(6..12));
-        assert_eq!(
-            runs,
-            vec![
-                run(0..3, kw, false),
-                run(3..4, base, false),
-                run(4..6, ident, false),
-                run(6..12, ident, true),
-                run(12..14, ident, false),
-                run(14..18, base, false),
-            ]
-        );
-
-        // 组合区间横跨普通间隔与高亮段（2..8）时分别切分且均仅命中组合区
-        let cross = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(2..8));
-        assert_eq!(
-            cross,
-            vec![
-                run(0..2, kw, false),
-                run(2..3, kw, true),
-                run(3..4, base, true),
-                run(4..8, ident, true),
-                run(8..14, ident, false),
-                run(14..18, base, false),
-            ]
-        );
-
-        // 无语法高亮且存在组合区间时，仅组合区间带下划线，绝不整行下划线
-        let plain = split_code_line_highlight_runs(10, &[], base, &[], None, Some(3..7));
-        assert_eq!(
-            plain,
-            vec![
-                run(0..3, base, false),
-                run(3..7, base, true),
-                run(7..10, base, false),
-            ]
-        );
-
-        // 空组合区间或 None 不触发下划线
-        let none_runs =
-            split_code_line_highlight_runs(10, &[(0..4, kw)], base, &[], None, Some(5..5));
-        assert_eq!(
-            none_runs,
-            vec![run(0..4, kw, false), run(4..10, base, false)]
-        );
-    }
-
-    #[test]
     fn editor_ime_selection_helper_handles_utf16_surrogates_and_reversed_clamping() {
         use super::resolve_editor_ime_selection;
 
@@ -11871,143 +8739,6 @@ mod tests {
         // 首行继续向上停在首视觉行；末行继续向下停在末视觉行，避免原地反转跳转
         assert_eq!(visual_row_entry_for_line_move(0, 0, -1, 4), 0);
         assert_eq!(visual_row_entry_for_line_move(5, 5, 1, 4), 3);
-    }
-
-    #[test]
-    fn code_line_runs_layer_syntax_find_active_find_and_ime_underline() {
-        use super::{CodeFindHighlight, split_code_line_highlight_runs};
-
-        let base = gpui::hsla(0.0, 0.0, 0.9, 1.0);
-        let kw = gpui::hsla(0.6, 0.8, 0.6, 1.0);
-        // "let foo_bar = 1;" (16 bytes): "let" (0..3) 为关键字
-        // 普通查找命中 4..7 ("foo")，当前激活查找命中 8..11 ("bar")，IME 组合 6..9 ("o_b")
-        let runs = split_code_line_highlight_runs(
-            16,
-            &[(0..3, kw)],
-            base,
-            &[4..7, 8..11],
-            Some(8..11),
-            Some(6..9),
-        );
-        assert_eq!(runs.iter().map(|r| r.range.len()).sum::<usize>(), 16);
-        assert!(runs.iter().any(|r| {
-            r.range == (4..6) && r.find_kind == CodeFindHighlight::Match && !r.is_marked
-        }));
-        assert!(runs.iter().any(|r| {
-            r.range == (6..7) && r.find_kind == CodeFindHighlight::Match && r.is_marked
-        }));
-        assert!(runs.iter().any(|r| {
-            r.range == (8..9) && r.find_kind == CodeFindHighlight::Active && r.is_marked
-        }));
-        assert!(runs.iter().any(|r| {
-            r.range == (9..11) && r.find_kind == CodeFindHighlight::Active && !r.is_marked
-        }));
-    }
-
-    #[test]
-    fn scroll_spy_keeps_bottom_heading_when_cursor_is_further_at_doc_bottom() {
-        use super::resolve_scroll_spy_outline_idx;
-
-        // 顶部块在第 1 个标题（idx=0），但已滚到底部且光标在第 2 个标题（idx=1）时保留 idx=1
-        assert_eq!(
-            resolve_scroll_spy_outline_idx(Some(0), Some(1), true),
-            Some(1)
-        );
-        // 未滚到底部时纯滚轮浏览优先跟随视口顶部标题
-        assert_eq!(
-            resolve_scroll_spy_outline_idx(Some(0), Some(1), false),
-            Some(0)
-        );
-        // 已滚到底部且视口顶部标题本身更靠后时，不被上方旧光标拉回
-        assert_eq!(
-            resolve_scroll_spy_outline_idx(Some(2), Some(0), true),
-            Some(2)
-        );
-        // 未滚到底部且视口滚到首个标题之前时返回 None
-        assert_eq!(resolve_scroll_spy_outline_idx(None, Some(1), false), None);
-    }
-
-    #[test]
-    fn normal_line_runs_layer_active_find_over_find_highlight_and_inline_code() {
-        use super::{LiveLineRunStyle, build_projected_line_runs};
-        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
-
-        // 构造包含普通文本、行内高亮 `==mark==`、行内代码 `` `code` `` 的行，光标在 0 保持折叠
-        let line = "ab ==mark== `code` xy";
-        let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_with_options(
-            line,
-            0,
-            &sel,
-            LineProjectionOpts {
-                reveal_prefix_on_cursor: true,
-                reveal_inline_on_cursor: true,
-                ..Default::default()
-            },
-        );
-        // 展示文本为 "ab mark code xy"（去掉了 `==` 与 `` ` ``）
-        // "ab " -> 0..3; "mark" -> 5..9; " " -> 11..12; "code" -> 13..17; " xy" -> 18..21
-        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
-        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
-        let hl_bg = gpui::hsla(0.2, 0.7, 0.7, 0.2);
-        let code_bg = gpui::hsla(0.0, 0.0, 0.2, 1.0);
-        let style_font = gpui::font("Inter");
-        let style_mono = gpui::font("Menlo");
-        let style = LiveLineRunStyle {
-            font: &style_font,
-            italic_font: &style_font,
-            mono_font: &style_mono,
-            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
-            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
-            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
-            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
-            inline_code_bg: code_bg,
-            highlight_bg: hl_bg,
-            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
-            find_highlight_bg: find_bg,
-            active_find_highlight_bg: active_bg,
-        };
-
-        // 普通命中覆盖 "ma" (5..7)，激活命中覆盖 "od" (14..16)，IME 组合覆盖 "ar" (6..8)
-        let runs = build_projected_line_runs(
-            &projected,
-            &[5..7, 14..16],
-            Some(&(14..16)),
-            Some(&(6..8)),
-            &style,
-        );
-        let total_len: usize = runs.iter().map(|r| r.len).sum();
-        assert_eq!(total_len, projected.display_text.len());
-
-        // 查找每段展示偏移对应的背景与下划线：
-        // "m" (disp 3..4): 普通命中 > 行内高亮
-        // "a" (disp 4..5): 普通命中 + IME 下划线
-        // "r" (disp 5..6): 行内高亮 + IME 下划线
-        // "k" (disp 6..7): 行内高亮
-        // "c" (disp 8..9): 行内代码
-        // "od" (disp 9..11): 激活命中 > 行内代码
-        // "e" (disp 11..12): 行内代码
-        let find_at = |pos: usize| -> &gpui::TextRun {
-            let mut off = 0usize;
-            for r in &runs {
-                if pos >= off && pos < off + r.len {
-                    return r;
-                }
-                off += r.len;
-            }
-            panic!("missing run at {pos}");
-        };
-        assert_eq!(find_at(3).background_color, Some(find_bg));
-        assert!(find_at(3).underline.is_none());
-        assert_eq!(find_at(4).background_color, Some(find_bg));
-        assert!(find_at(4).underline.is_some());
-        assert_eq!(find_at(5).background_color, Some(hl_bg));
-        assert!(find_at(5).underline.is_some());
-        assert_eq!(find_at(6).background_color, Some(hl_bg));
-        assert!(find_at(6).underline.is_none());
-        assert_eq!(find_at(8).background_color, Some(code_bg));
-        assert_eq!(find_at(9).background_color, Some(active_bg));
-        assert_eq!(find_at(11).background_color, Some(code_bg));
     }
 
     #[test]
@@ -12068,157 +8799,6 @@ mod tests {
             resolve_block_reveal_target(&doc.blocks, line_of("| 1 | 2 |")),
             BlockRevealTarget::TableSource { .. }
         ));
-    }
-
-    #[test]
-    fn stale_multibyte_find_highlights_clamp_to_valid_utf8_boundaries() {
-        use super::{
-            LiveLineRunStyle, build_projected_line_runs, map_buf_range_to_display,
-            split_code_line_highlight_runs,
-        };
-        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
-
-        // 每个中文字符 3 字节："标题"(0..6) "中文"(6..12) "测试"(12..18)
-        let line = "标题中文测试";
-        let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_with_options(
-            line,
-            100,
-            &sel,
-            LineProjectionOpts {
-                reveal_prefix_on_cursor: true,
-                reveal_inline_on_cursor: true,
-                ..Default::default()
-            },
-        );
-        let style_font = gpui::font("Inter");
-        let style_mono = gpui::font("Menlo");
-        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
-        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
-        let style = LiveLineRunStyle {
-            font: &style_font,
-            italic_font: &style_font,
-            mono_font: &style_mono,
-            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
-            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
-            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
-            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
-            inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
-            highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
-            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
-            find_highlight_bg: find_bg,
-            active_find_highlight_bg: active_bg,
-        };
-
-        // 模拟大文档 60ms 异步查找窗口期内传入落在多字节字符中间的过期偏移
-        let stale_finds = vec![101..107, 108..110, 113..120];
-        let stale_active = 107..113;
-        let runs = build_projected_line_runs(
-            &projected,
-            &stale_finds,
-            Some(&stale_active),
-            Some(&(104..111)),
-            &style,
-        );
-        let total_len: usize = runs.iter().map(|r| r.len).sum();
-        assert_eq!(total_len, projected.display_text.len());
-        let mut off = 0usize;
-        for r in &runs {
-            assert!(
-                projected.display_text.is_char_boundary(off),
-                "run start {off} is not char boundary"
-            );
-            assert!(
-                projected.display_text.is_char_boundary(off + r.len),
-                "run end {} is not char boundary",
-                off + r.len
-            );
-            let _ = &projected.display_text[off..off + r.len];
-            off += r.len;
-        }
-
-        // 代码行映射同样必须对落入多字节字符内部的偏移做安全边界兜底
-        let code_line = "// 中文注释";
-        let code_proj = ProjectedLine::project_with_options(
-            code_line,
-            50,
-            &sel,
-            LineProjectionOpts {
-                source_mode: true,
-                ..Default::default()
-            },
-        );
-        let mapped_find = map_buf_range_to_display(&code_proj, &(54..61)).expect("non-empty");
-        assert!(code_proj.display_text.is_char_boundary(mapped_find.start));
-        assert!(code_proj.display_text.is_char_boundary(mapped_find.end));
-        let code_runs = split_code_line_highlight_runs(
-            code_proj.display_text.len(),
-            &[],
-            gpui::hsla(0.0, 0.0, 0.9, 1.0),
-            &[mapped_find],
-            None,
-            None,
-        );
-        assert_eq!(
-            code_runs.iter().map(|r| r.range.len()).sum::<usize>(),
-            code_proj.display_text.len()
-        );
-        for cr in &code_runs {
-            assert!(code_proj.display_text.is_char_boundary(cr.range.start));
-            assert!(code_proj.display_text.is_char_boundary(cr.range.end));
-        }
-    }
-
-    #[test]
-    fn collapsed_replaced_math_run_highlights_on_partial_find_match() {
-        use super::{LiveLineRunStyle, build_projected_line_runs};
-        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
-
-        // 光标在 0，`$a^2$` (2..7, 内容 3..6) 处于折叠替换态 `a²` (`is_replaced == true`)
-        let line = "x $a^2$ y";
-        let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_with_options(
-            line,
-            0,
-            &sel,
-            LineProjectionOpts {
-                reveal_prefix_on_cursor: true,
-                reveal_inline_on_cursor: true,
-                ..Default::default()
-            },
-        );
-        let style_font = gpui::font("Inter");
-        let style_mono = gpui::font("Menlo");
-        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
-        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
-        let style = LiveLineRunStyle {
-            font: &style_font,
-            italic_font: &style_font,
-            mono_font: &style_mono,
-            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
-            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
-            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
-            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
-            inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
-            highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
-            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
-            find_highlight_bg: find_bg,
-            active_find_highlight_bg: active_bg,
-        };
-
-        // 非激活查找命中公式内部 `a^` (3..5)，与 `3..6` 相交但不完全覆盖
-        let runs = build_projected_line_runs(
-            &projected,
-            std::slice::from_ref(&(3..5)),
-            None,
-            None,
-            &style,
-        );
-        let math_run = runs
-            .iter()
-            .find(|r| r.background_color == Some(find_bg))
-            .expect("collapsed replaced math run should highlight on intersecting find match");
-        assert_eq!(math_run.len, "a²".len());
     }
 
     #[test]
@@ -12652,150 +9232,6 @@ mod tests {
     }
 
     #[test]
-    fn typewriter_padding_and_center_scroll_math_are_accurate() {
-        use super::{compute_typewriter_padding, compute_typewriter_scroll_offset};
-
-        // 关闭打字机模式返回默认留白
-        assert_eq!(
-            compute_typewriter_padding(800.0, 26.0, false),
-            (32.0, 140.0)
-        );
-        // 开启打字机模式按视口半高动态留白
-        let (top, bot) = compute_typewriter_padding(800.0, 26.0, true);
-        assert!((top - 387.0).abs() < 0.5);
-        assert!((bot - 427.0).abs() < 0.5);
-        // 矮视口留白下限钳位（top >= 80, bot = top + 40）
-        assert_eq!(compute_typewriter_padding(120.0, 26.0, true), (80.0, 120.0));
-        // 未知或极小视口尺寸（<= 40px）安全回退
-        assert_eq!(compute_typewriter_padding(0.0, 26.0, true), (260.0, 340.0));
-        assert_eq!(compute_typewriter_padding(40.0, 26.0, true), (260.0, 340.0));
-
-        // 光标在视口偏下（line=600..626, vp=0..800 -> vp_mid=400, cursor_mid=613 -> delta=-213）
-        let next = compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
-        assert_eq!(next, Some(-313.0));
-        // 非零视口顶部偏移同样精准对齐中线（vp=50..850 -> vp_mid=450, cursor_mid=250 -> delta=+200）
-        let shifted = compute_typewriter_scroll_offset(-400.0, 237.0, 263.0, 50.0, 800.0, 2000.0);
-        assert_eq!(shifted, Some(-200.0));
-        // 1.5px 死区内不重复微抖（delta = 0 与 delta = 1.5）
-        assert_eq!(
-            compute_typewriter_scroll_offset(-100.0, 387.0, 413.0, 0.0, 800.0, 2000.0),
-            None
-        );
-        assert_eq!(
-            compute_typewriter_scroll_offset(-100.0, 385.5, 411.5, 0.0, 800.0, 2000.0),
-            None
-        );
-        // 超过滚动上界钳位到 0.0；已在 0.0 时不再重复返回
-        let clamped_top = compute_typewriter_scroll_offset(-50.0, 100.0, 126.0, 0.0, 800.0, 2000.0);
-        assert_eq!(clamped_top, Some(0.0));
-        assert_eq!(
-            compute_typewriter_scroll_offset(0.0, 100.0, 126.0, 0.0, 800.0, 2000.0),
-            None
-        );
-        // 超过滚动下界钳位到 -max_scroll；已在底界不再重复返回
-        let clamped_bot =
-            compute_typewriter_scroll_offset(-1900.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
-        assert_eq!(clamped_bot, Some(-2000.0));
-        assert_eq!(
-            compute_typewriter_scroll_offset(-2000.0, 600.0, 626.0, 0.0, 800.0, 2000.0),
-            None
-        );
-        // max_scroll <= 0 时安全钳位至 0.0，且视口高度 <= 1.0 直接返回 None
-        assert_eq!(
-            compute_typewriter_scroll_offset(0.0, 600.0, 626.0, 0.0, 800.0, 0.0),
-            None
-        );
-        assert_eq!(
-            compute_typewriter_scroll_offset(-12.0, 600.0, 626.0, 0.0, 800.0, -10.0),
-            Some(0.0)
-        );
-        assert_eq!(
-            compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 1.0, 2000.0),
-            None
-        );
-    }
-
-    #[test]
-    fn blank_line_height_matches_full_line_height_without_jump() {
-        use super::{HeightEstimateCtx, blank_line_height_px, estimate_block_height};
-
-        assert!((blank_line_height_px(16.0, 1.6) - 25.6).abs() < 0.01);
-        assert!((blank_line_height_px(10.0, 1.2) - 16.0).abs() < 0.01);
-
-        // 估算高度与空行恒定渲染高度严格一致，不随光标进入/离开而跳变
-        let blank = MarkdownBlock {
-            id: 0,
-            range: 0..0,
-            line_range: 0..1,
-            kind: BlockKind::BlankLine,
-        };
-        let ctx = HeightEstimateCtx {
-            content_w: 760.0,
-            base_sz: 16.0,
-            line_height_mult: 1.6,
-            line_h: 16.0 * 1.6,
-            source_mode: false,
-            show_line_numbers_in_code: true,
-        };
-        assert!(
-            (estimate_block_height(&blank, None, ctx) - blank_line_height_px(16.0, 1.6)).abs()
-                < 1e-4
-        );
-    }
-
-    #[test]
-    fn ensure_visible_prescroll_skips_in_view_and_targets_center_or_top_when_offscreen() {
-        use super::compute_ensure_visible_prescroll;
-
-        // 块已完全在当前视口 [1000, 1800] 内：常规模式与打字机模式均不触发跨屏预滚动
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, false),
-            None
-        );
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, true),
-            None
-        );
-
-        // 超高块已部分覆盖视口时不硬拉回块顶
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 800.0, 600.0, 1500.0, 5000.0, false),
-            None
-        );
-
-        // 跨屏跳回上方离屏块（block=100..140, scrolled=3000）：常规模式预滚至 block_top
-        assert_eq!(
-            compute_ensure_visible_prescroll(3000.0, 800.0, 100.0, 40.0, 5000.0, false),
-            Some(100.0)
-        );
-        // 跨屏跳往下方离屏块（block=4200..4240, scrolled=1000）：
-        // 常规模式预滚至 block_top=4200；打字机模式直接预居中至 4200 + 20 - 400 = 3820
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, false),
-            Some(4200.0)
-        );
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, true),
-            Some(3820.0)
-        );
-
-        // 上下界钳位：靠文档顶部打字机预居中不小于 0，靠文档底部不超过 max_scroll
-        assert_eq!(
-            compute_ensure_visible_prescroll(2000.0, 800.0, 50.0, 40.0, 5000.0, true),
-            Some(0.0)
-        );
-        assert_eq!(
-            compute_ensure_visible_prescroll(0.0, 800.0, 5200.0, 40.0, 5000.0, false),
-            Some(5000.0)
-        );
-        // 无效视口高度直接返回 None
-        assert_eq!(
-            compute_ensure_visible_prescroll(1000.0, 0.0, 4200.0, 40.0, 5000.0, true),
-            None
-        );
-    }
-
-    #[test]
     fn hidden_prefix_clamp_protects_heading_list_quote_and_preserves_source_mode() {
         use super::clamp_offset_out_of_hidden_prefix;
         use zeroview_core::{Document, ViewMode};
@@ -13015,65 +9451,10 @@ mod tests {
     }
 
     #[test]
-    fn multi_segment_display_offset_mapping_handles_br_newlines_accurately() {
-        use super::{hit_wrapped_segment_by_y, locate_visual_row_segment, locate_wrapped_segment};
-
-        // 模拟 "第一行\n\n第三行" 三段（字节长度 9, 0, 9，段高 24, 24, 48，其中第 3 段软折两行）
-        let segs = [(9usize, 24.0f32), (0, 24.0), (9, 48.0)];
-        assert_eq!(locate_wrapped_segment(&segs, 0), (0, 0, 0.0));
-        assert_eq!(locate_wrapped_segment(&segs, 9), (0, 9, 0.0));
-        // 索引 10 位于第 2 段（空行）
-        assert_eq!(locate_wrapped_segment(&segs, 10), (1, 0, 24.0));
-        // 索引 11..=20 位于第 3 段
-        assert_eq!(locate_wrapped_segment(&segs, 11), (2, 0, 48.0));
-        assert_eq!(locate_wrapped_segment(&segs, 20), (2, 9, 48.0));
-        // 越界偏移安全钳位至末段末尾
-        assert_eq!(locate_wrapped_segment(&segs, 99), (2, 9, 48.0));
-        assert_eq!(locate_wrapped_segment(&[], 5), (0, 0, 0.0));
-
-        // Y 坐标命中测试（含非严格钳位与严格越界拒绝）
-        assert_eq!(
-            hit_wrapped_segment_by_y(&segs, 10.0, false),
-            Some((0, 0, 0.0))
-        );
-        assert_eq!(
-            hit_wrapped_segment_by_y(&segs, 30.0, false),
-            Some((1, 10, 24.0))
-        );
-        assert_eq!(
-            hit_wrapped_segment_by_y(&segs, 70.0, false),
-            Some((2, 11, 48.0))
-        );
-        assert_eq!(
-            hit_wrapped_segment_by_y(&segs, -5.0, false),
-            Some((0, 0, 0.0))
-        );
-        assert_eq!(
-            hit_wrapped_segment_by_y(&segs, 120.0, false),
-            Some((2, 11, 48.0))
-        );
-        assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, true), None);
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 96.0, true), None);
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, true), None);
-        assert_eq!(hit_wrapped_segment_by_y(&[], 10.0, false), None);
-
-        // 跨 `<br>` 分段视觉行步进映射：第 0 段折 2 行、第 1 段空行 1 行、第 2 段折 2 行
-        let row_segs = [(12usize, 2usize), (0, 1), (9, 2)];
-        assert_eq!(locate_visual_row_segment(&row_segs, 0), Some((0, 0, 0)));
-        assert_eq!(locate_visual_row_segment(&row_segs, 1), Some((0, 0, 1)));
-        assert_eq!(locate_visual_row_segment(&row_segs, 2), Some((1, 13, 0)));
-        assert_eq!(locate_visual_row_segment(&row_segs, 3), Some((2, 14, 0)));
-        assert_eq!(locate_visual_row_segment(&row_segs, 4), Some((2, 14, 1)));
-        assert_eq!(locate_visual_row_segment(&row_segs, 5), None);
-    }
-
-    #[test]
     fn runs_signature_distinguishes_font_features_and_extracts_inline_images() {
-        use super::{
-            HeightEstimateCtx, LiveLineRunStyle, build_projected_line_runs,
-            compute_inline_strip_img_size, estimate_block_height, extract_inline_images_from_line,
-            runs_signature,
-        };
+        use super::live_line::{LiveLineRunStyle, build_projected_line_runs, runs_signature};
+        use super::viewport::{HeightEstimateCtx, estimate_block_height};
+        use super::{compute_inline_strip_img_size, extract_inline_images_from_line};
         use crate::html_render::ImgStyleHints;
         use gpui::{Font, FontFeatures, TextRun};
         use std::sync::Arc;
@@ -13247,144 +9628,6 @@ mod tests {
                 - estimate_block_height(&doc_plain.blocks[0], Some(&doc_plain.buffer), src_ctx))
             .abs()
                 < 0.01
-        );
-    }
-
-    #[test]
-    fn oversized_line_prunes_inline_image_hint_and_chunk_boundary_scan_is_exact() {
-        use super::{
-            HeightEstimateCtx, buffer_line_has_inline_image_hint, chunks_have_inline_image_hint,
-            estimate_block_height,
-        };
-        use zeroview_core::{Document, INLINE_PARSE_MAX_BYTES};
-
-        // 1. 超过 INLINE_PARSE_MAX_BYTES 的压缩长行即使包含 `![a](b.png)` 也必须 O(1) 剪枝，不误加 120px 预估高
-        let long_with_img = format!("![a](b.png) {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
-        let long_plain = format!("plain_text! {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
-        let doc_long_img = Document::new(10, &long_with_img, None);
-        let doc_long_plain = Document::new(11, &long_plain, None);
-        assert!(
-            !buffer_line_has_inline_image_hint(&doc_long_img.buffer, 0),
-            "超过 INLINE_PARSE_MAX_BYTES 的超长行必须剪枝返回 false"
-        );
-        let ctx = HeightEstimateCtx {
-            content_w: 760.0,
-            base_sz: 16.0,
-            line_height_mult: 1.6,
-            line_h: 25.6,
-            source_mode: false,
-            show_line_numbers_in_code: true,
-        };
-        let h_long_img =
-            estimate_block_height(&doc_long_img.blocks[0], Some(&doc_long_img.buffer), ctx);
-        let h_long_plain =
-            estimate_block_height(&doc_long_plain.blocks[0], Some(&doc_long_plain.buffer), ctx);
-        assert!(
-            (h_long_img - h_long_plain).abs() < 0.01,
-            "超长行不应因行内图片特征误加 120px（实际 {h_long_img} vs {h_long_plain}）"
-        );
-
-        // 2. 跨 chunk 边界（含 1 字节碎片）零拷贝扫描精确命中 `![` 与 `<img` 且不误判 `<imgx`
-        let md_chunks: [&[u8]; 3] = [b"hello !", b"[alt](", b"a.png)"];
-        let md_len: usize = md_chunks.iter().map(|c| c.len()).sum();
-        assert!(chunks_have_inline_image_hint(md_chunks, md_len, 0));
-
-        let html_chunks: [&[u8]; 4] = [b"pre <i", b"m", b"g", b" src=\"a.png\">"];
-        let html_len: usize = html_chunks.iter().map(|c| c.len()).sum();
-        assert!(chunks_have_inline_image_hint(html_chunks, html_len, 0));
-
-        let false_tag: [&[u8]; 2] = [b"pre <img", b"x src=\"a.png\">"];
-        let false_len: usize = false_tag.iter().map(|c| c.len()).sum();
-        assert!(!chunks_have_inline_image_hint(false_tag, false_len, 0));
-
-        // 3. 恰好在 prefix_len 之前的图片标记会被跳过，正文内的正常命中
-        let prefixed: [&[u8]; 2] = [b"> ", b"![ok](x.png)"];
-        let pref_len: usize = prefixed.iter().map(|c| c.len()).sum();
-        assert!(chunks_have_inline_image_hint(prefixed, pref_len, 2));
-    }
-
-    #[test]
-    fn code_gutter_width_scales_with_line_digits_and_has_min_floor() {
-        use super::{
-            HeightEstimateCtx, VirtualKey, VirtualScrollModel, compute_code_gutter_width,
-            estimate_block_height,
-        };
-        use zeroview_core::Document;
-
-        // 1. 1/2/3/4 位行数宽度验证与 34px 最小下限
-        let w_zero = compute_code_gutter_width(0, 8.0);
-        let w_one_digit = compute_code_gutter_width(5, 8.0);
-        let w_two_digits = compute_code_gutter_width(99, 8.0);
-        let w_three_digits = compute_code_gutter_width(150, 8.0);
-        let w_four_digits = compute_code_gutter_width(1200, 8.0);
-        assert!(w_zero >= 34.0);
-        assert!((w_one_digit - 34.0).abs() < 1e-4);
-        assert!((w_two_digits - w_one_digit).abs() < 1e-4);
-        assert!(w_three_digits > w_two_digits);
-        assert!(w_four_digits > w_three_digits);
-        // 极小等宽字宽下仍受 34px 最小下限保护
-        assert!((compute_code_gutter_width(5, 4.0) - 34.0).abs() < 1e-4);
-
-        // 2. 开启/关闭 show_line_numbers_in_code 时，宽代码行因扣除行号列宽度触发额外折行估算
-        let wide_code = format!("```rust\n{}\n```\n", "a".repeat(60));
-        let doc = Document::new(1, &wide_code, None);
-        let ctx_no_ln = HeightEstimateCtx {
-            content_w: 500.0,
-            base_sz: 16.0,
-            line_height_mult: 1.6,
-            line_h: 25.6,
-            source_mode: false,
-            show_line_numbers_in_code: false,
-        };
-        let ctx_with_ln = HeightEstimateCtx {
-            show_line_numbers_in_code: true,
-            ..ctx_no_ln
-        };
-        let h_no_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_no_ln);
-        let h_with_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_with_ln);
-        assert!(
-            h_with_ln > h_no_ln,
-            "开启行号扣除行号列宽度后，临界宽代码行应估算更高（with_ln={h_with_ln}, no_ln={h_no_ln}）"
-        );
-
-        // 3. VirtualScrollModel::ensure 在切换 show_line_numbers_in_code 时必须使旧高度缓存失效并重算
-        let mut vmodel = VirtualScrollModel::default();
-        let key_no_ln = VirtualKey {
-            font_bits: ctx_no_ln.base_sz.to_bits(),
-            line_h_bits: ctx_no_ln.line_h.to_bits(),
-            width_q: (ctx_no_ln.content_w * 4.0).round() as u32,
-            source_mode: false,
-            show_line_numbers_in_code: false,
-        };
-        let key_with_ln = VirtualKey {
-            show_line_numbers_in_code: true,
-            ..key_no_ln
-        };
-        vmodel.ensure(
-            key_no_ln,
-            doc.edit_revision,
-            doc.last_block_edit,
-            &doc.blocks,
-            &doc.buffer,
-            ctx_no_ln,
-            0.0,
-        );
-        let cached_no_ln = vmodel.height_of(0);
-        assert!((cached_no_ln - h_no_ln).abs() < 0.01);
-
-        vmodel.ensure(
-            key_with_ln,
-            doc.edit_revision,
-            doc.last_block_edit,
-            &doc.blocks,
-            &doc.buffer,
-            ctx_with_ln,
-            0.0,
-        );
-        let cached_with_ln = vmodel.height_of(0);
-        assert!(
-            (cached_with_ln - h_with_ln).abs() < 0.01 && cached_with_ln > cached_no_ln,
-            "切换代码块行号开关后虚拟滚动模型必须重算高度（cached_with_ln={cached_with_ln}, cached_no_ln={cached_no_ln}）"
         );
     }
 
@@ -13844,5 +10087,798 @@ title: test
         let _ = visible_gap_slots_at(&sub_pixel_anim, doc.blocks.len(), &mut pushed_sub);
         assert_eq!(pushed_sub.closing, None);
         assert_eq!(pushed_sub.opening, Some((doc.blocks.len(), 34.0)));
+    }
+
+    #[test]
+    fn scrollbar_hidden_when_content_fits_viewport() {
+        use super::viewport::ScrollbarGeometry;
+
+        assert!(ScrollbarGeometry::compute(744.0, 0.0, 0.0).is_none());
+        assert!(ScrollbarGeometry::compute(744.0, 0.5, 0.0).is_none());
+        assert!(ScrollbarGeometry::compute(0.0, 500.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_maps_top_bottom_and_drag_accurately() {
+        use super::viewport::ScrollbarGeometry;
+
+        let top = ScrollbarGeometry::compute(800.0, 1600.0, 0.0).expect("scrollable");
+        assert!((top.thumb_top - 0.0).abs() < 1e-4);
+        assert!(top.thumb_h >= 28.0 && top.thumb_h < top.track_h);
+
+        let bot = ScrollbarGeometry::compute(800.0, 1600.0, -1600.0).expect("scrollable");
+        assert!((bot.thumb_top - bot.thumb_travel).abs() < 1e-4);
+
+        let mid_y = top.scroll_offset_for_pointer_y(top.thumb_travel * 0.5, 0.0);
+        assert!((mid_y - (-800.0)).abs() < 1e-3);
+
+        let bottom_y = top.scroll_offset_for_pointer_y(top.track_h, top.thumb_h * 0.5);
+        assert!((bottom_y - (-1600.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mode_switch_anchor_scroll_offset_clamps_cleanly() {
+        use super::viewport::resolve_anchor_scroll_offset;
+
+        // Placing unscrolled item at y=1200 to viewport top=32 + rel_y=200 => scroll 968px down (-968).
+        let off = resolve_anchor_scroll_offset(1200.0, 32.0, 200.0, 1500.0);
+        assert!((off - (-968.0)).abs() < 1e-4);
+
+        // Above document top clamps cleanly to 0.
+        let top = resolve_anchor_scroll_offset(100.0, 32.0, 200.0, 1500.0);
+        assert!((top - 0.0).abs() < 1e-4);
+
+        // Past max_scroll clamps cleanly to -max_scroll.
+        let bot = resolve_anchor_scroll_offset(2000.0, 32.0, 100.0, 1500.0);
+        assert!((bot - (-1500.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mode_switch_table_mapping_matches_source_lines_and_visual_rows() {
+        use super::viewport::{block_fraction_for_line, table_cell_fraction, table_row_line_index};
+
+        let block = MarkdownBlock {
+            id: 0,
+            range: 0..200,
+            line_range: 34..40, // header=34, sep=35, rows=36..39 (4 data rows)
+            kind: BlockKind::Table {
+                model: TableModel {
+                    headers: vec!["A".into(), "B".into()],
+                    alignments: vec![],
+                    rows: vec![
+                        vec!["1".into(), "a".into()],
+                        vec!["2".into(), "b".into()],
+                        vec!["3".into(), "c".into()],
+                        vec!["4".into(), "d".into()],
+                    ],
+                },
+                alignments: vec![],
+            },
+        };
+        let hdr = ActiveTableCell {
+            block_ix: 5,
+            is_header: true,
+            row_ix: 0,
+            col_ix: 0,
+        };
+        assert_eq!(table_row_line_index(&block, hdr), 34);
+        assert!((table_cell_fraction(&block, hdr) - 0.0).abs() < 1e-4);
+
+        let row2 = ActiveTableCell {
+            block_ix: 5,
+            is_header: false,
+            row_ix: 2,
+            col_ix: 1,
+        };
+        assert_eq!(table_row_line_index(&block, row2), 38);
+        assert!((table_cell_fraction(&block, row2) - 0.6).abs() < 1e-4);
+        assert!((block_fraction_for_line(&block, 38) - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inner_row_window_virtualizes_huge_code_block_and_table_accurately() {
+        use super::compute_inner_row_window;
+        // 3000 行巨型代码块：块顶 y=100、头高 28px、行高 20px、滚动到 y=2000、视口高 800px、上下缓冲 10 行
+        let (start, end) =
+            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, None);
+        assert!(start > 70 && end < 160);
+        assert!(end - start <= 70, "块内虚拟化每帧渲染行数应严格有界");
+
+        // 当光标停留在第 140 行时，该行必须被强制纳入窗口
+        let (s2, e2) =
+            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, Some(140));
+        assert!(s2 <= 140 && 140 < e2);
+
+        // 视口远超表格末尾时仍安全夹逼在合法范围
+        let (s3, e3) = compute_inner_row_window(500, 0.0, 36.0, 32.0, 99999.0, 800.0, 12, None);
+        assert!(s3 <= e3 && e3 <= 500);
+    }
+
+    #[test]
+    fn code_line_highlight_runs_split_only_underlines_ime_marked_substring() {
+        use super::live_line::{CodeFindHighlight, CodeLineRun, split_code_line_highlight_runs};
+        use gpui::rgba;
+
+        let base = rgba(0x24292FFF).into();
+        let kw = rgba(0xCF222EFF).into();
+        let ident = rgba(0x0550AEFF).into();
+        // 模拟代码行 `let foo中文bar = 1;`（长度 18）：`let` 0..3，`foo中文bar` 4..14
+        let highlights = vec![(0..3, kw), (4..14, ident)];
+        let run = |range, color, is_marked| CodeLineRun {
+            range,
+            color,
+            find_kind: CodeFindHighlight::None,
+            is_marked,
+        };
+
+        // 组合区间仅覆盖 `中文`（6..12），跨入高亮标识符内部
+        let runs = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(6..12));
+        assert_eq!(
+            runs,
+            vec![
+                run(0..3, kw, false),
+                run(3..4, base, false),
+                run(4..6, ident, false),
+                run(6..12, ident, true),
+                run(12..14, ident, false),
+                run(14..18, base, false),
+            ]
+        );
+
+        // 组合区间横跨普通间隔与高亮段（2..8）时分别切分且均仅命中组合区
+        let cross = split_code_line_highlight_runs(18, &highlights, base, &[], None, Some(2..8));
+        assert_eq!(
+            cross,
+            vec![
+                run(0..2, kw, false),
+                run(2..3, kw, true),
+                run(3..4, base, true),
+                run(4..8, ident, true),
+                run(8..14, ident, false),
+                run(14..18, base, false),
+            ]
+        );
+
+        // 无语法高亮且存在组合区间时，仅组合区间带下划线，绝不整行下划线
+        let plain = split_code_line_highlight_runs(10, &[], base, &[], None, Some(3..7));
+        assert_eq!(
+            plain,
+            vec![
+                run(0..3, base, false),
+                run(3..7, base, true),
+                run(7..10, base, false),
+            ]
+        );
+
+        // 空组合区间或 None 不触发下划线
+        let none_runs =
+            split_code_line_highlight_runs(10, &[(0..4, kw)], base, &[], None, Some(5..5));
+        assert_eq!(
+            none_runs,
+            vec![run(0..4, kw, false), run(4..10, base, false)]
+        );
+    }
+
+    #[test]
+    fn code_line_runs_layer_syntax_find_active_find_and_ime_underline() {
+        use super::live_line::{CodeFindHighlight, split_code_line_highlight_runs};
+
+        let base = gpui::hsla(0.0, 0.0, 0.9, 1.0);
+        let kw = gpui::hsla(0.6, 0.8, 0.6, 1.0);
+        // "let foo_bar = 1;" (16 bytes): "let" (0..3) 为关键字
+        // 普通查找命中 4..7 ("foo")，当前激活查找命中 8..11 ("bar")，IME 组合 6..9 ("o_b")
+        let runs = split_code_line_highlight_runs(
+            16,
+            &[(0..3, kw)],
+            base,
+            &[4..7, 8..11],
+            Some(8..11),
+            Some(6..9),
+        );
+        assert_eq!(runs.iter().map(|r| r.range.len()).sum::<usize>(), 16);
+        assert!(runs.iter().any(|r| {
+            r.range == (4..6) && r.find_kind == CodeFindHighlight::Match && !r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (6..7) && r.find_kind == CodeFindHighlight::Match && r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (8..9) && r.find_kind == CodeFindHighlight::Active && r.is_marked
+        }));
+        assert!(runs.iter().any(|r| {
+            r.range == (9..11) && r.find_kind == CodeFindHighlight::Active && !r.is_marked
+        }));
+    }
+
+    #[test]
+    fn scroll_spy_keeps_bottom_heading_when_cursor_is_further_at_doc_bottom() {
+        use super::viewport::resolve_scroll_spy_outline_idx;
+
+        // 顶部块在第 1 个标题（idx=0），但已滚到底部且光标在第 2 个标题（idx=1）时保留 idx=1
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(0), Some(1), true),
+            Some(1)
+        );
+        // 未滚到底部时纯滚轮浏览优先跟随视口顶部标题
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(0), Some(1), false),
+            Some(0)
+        );
+        // 已滚到底部且视口顶部标题本身更靠后时，不被上方旧光标拉回
+        assert_eq!(
+            resolve_scroll_spy_outline_idx(Some(2), Some(0), true),
+            Some(2)
+        );
+        // 未滚到底部且视口滚到首个标题之前时返回 None
+        assert_eq!(resolve_scroll_spy_outline_idx(None, Some(1), false), None);
+    }
+
+    #[test]
+    fn normal_line_runs_layer_active_find_over_find_highlight_and_inline_code() {
+        use super::live_line::{LiveLineRunStyle, build_projected_line_runs};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
+
+        // 构造包含普通文本、行内高亮 `==mark==`、行内代码 `` `code` `` 的行，光标在 0 保持折叠
+        let line = "ab ==mark== `code` xy";
+        let sel = Selection::collapsed(0);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            0,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
+        // 展示文本为 "ab mark code xy"（去掉了 `==` 与 `` ` ``）
+        // "ab " -> 0..3; "mark" -> 5..9; " " -> 11..12; "code" -> 13..17; " xy" -> 18..21
+        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
+        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
+        let hl_bg = gpui::hsla(0.2, 0.7, 0.7, 0.2);
+        let code_bg = gpui::hsla(0.0, 0.0, 0.2, 1.0);
+        let style_font = gpui::font("Inter");
+        let style_mono = gpui::font("Menlo");
+        let style = LiveLineRunStyle {
+            font: &style_font,
+            italic_font: &style_font,
+            mono_font: &style_mono,
+            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
+            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
+            inline_code_bg: code_bg,
+            highlight_bg: hl_bg,
+            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
+            find_highlight_bg: find_bg,
+            active_find_highlight_bg: active_bg,
+        };
+
+        // 普通命中覆盖 "ma" (5..7)，激活命中覆盖 "od" (14..16)，IME 组合覆盖 "ar" (6..8)
+        let runs = build_projected_line_runs(
+            &projected,
+            &[5..7, 14..16],
+            Some(&(14..16)),
+            Some(&(6..8)),
+            &style,
+        );
+        let total_len: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, projected.display_text.len());
+
+        // 查找每段展示偏移对应的背景与下划线：
+        // "m" (disp 3..4): 普通命中 > 行内高亮
+        // "a" (disp 4..5): 普通命中 + IME 下划线
+        // "r" (disp 5..6): 行内高亮 + IME 下划线
+        // "k" (disp 6..7): 行内高亮
+        // "c" (disp 8..9): 行内代码
+        // "od" (disp 9..11): 激活命中 > 行内代码
+        // "e" (disp 11..12): 行内代码
+        let find_at = |pos: usize| -> &gpui::TextRun {
+            let mut off = 0usize;
+            for r in &runs {
+                if pos >= off && pos < off + r.len {
+                    return r;
+                }
+                off += r.len;
+            }
+            panic!("missing run at {pos}");
+        };
+        assert_eq!(find_at(3).background_color, Some(find_bg));
+        assert!(find_at(3).underline.is_none());
+        assert_eq!(find_at(4).background_color, Some(find_bg));
+        assert!(find_at(4).underline.is_some());
+        assert_eq!(find_at(5).background_color, Some(hl_bg));
+        assert!(find_at(5).underline.is_some());
+        assert_eq!(find_at(6).background_color, Some(hl_bg));
+        assert!(find_at(6).underline.is_none());
+        assert_eq!(find_at(8).background_color, Some(code_bg));
+        assert_eq!(find_at(9).background_color, Some(active_bg));
+        assert_eq!(find_at(11).background_color, Some(code_bg));
+    }
+
+    #[test]
+    fn stale_multibyte_find_highlights_clamp_to_valid_utf8_boundaries() {
+        use super::live_line::{
+            LiveLineRunStyle, build_projected_line_runs, map_buf_range_to_display,
+            split_code_line_highlight_runs,
+        };
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
+
+        // 每个中文字符 3 字节："标题"(0..6) "中文"(6..12) "测试"(12..18)
+        let line = "标题中文测试";
+        let sel = Selection::collapsed(0);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            100,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
+        let style_font = gpui::font("Inter");
+        let style_mono = gpui::font("Menlo");
+        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
+        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
+        let style = LiveLineRunStyle {
+            font: &style_font,
+            italic_font: &style_font,
+            mono_font: &style_mono,
+            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
+            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
+            inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
+            highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
+            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
+            find_highlight_bg: find_bg,
+            active_find_highlight_bg: active_bg,
+        };
+
+        // 模拟大文档 60ms 异步查找窗口期内传入落在多字节字符中间的过期偏移
+        let stale_finds = vec![101..107, 108..110, 113..120];
+        let stale_active = 107..113;
+        let runs = build_projected_line_runs(
+            &projected,
+            &stale_finds,
+            Some(&stale_active),
+            Some(&(104..111)),
+            &style,
+        );
+        let total_len: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, projected.display_text.len());
+        let mut off = 0usize;
+        for r in &runs {
+            assert!(
+                projected.display_text.is_char_boundary(off),
+                "run start {off} is not char boundary"
+            );
+            assert!(
+                projected.display_text.is_char_boundary(off + r.len),
+                "run end {} is not char boundary",
+                off + r.len
+            );
+            let _ = &projected.display_text[off..off + r.len];
+            off += r.len;
+        }
+
+        // 代码行映射同样必须对落入多字节字符内部的偏移做安全边界兜底
+        let code_line = "// 中文注释";
+        let code_proj = ProjectedLine::project_with_options(
+            code_line,
+            50,
+            &sel,
+            LineProjectionOpts {
+                source_mode: true,
+                ..Default::default()
+            },
+        );
+        let mapped_find = map_buf_range_to_display(&code_proj, &(54..61)).expect("non-empty");
+        assert!(code_proj.display_text.is_char_boundary(mapped_find.start));
+        assert!(code_proj.display_text.is_char_boundary(mapped_find.end));
+        let code_runs = split_code_line_highlight_runs(
+            code_proj.display_text.len(),
+            &[],
+            gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            &[mapped_find],
+            None,
+            None,
+        );
+        assert_eq!(
+            code_runs.iter().map(|r| r.range.len()).sum::<usize>(),
+            code_proj.display_text.len()
+        );
+        for cr in &code_runs {
+            assert!(code_proj.display_text.is_char_boundary(cr.range.start));
+            assert!(code_proj.display_text.is_char_boundary(cr.range.end));
+        }
+    }
+
+    #[test]
+    fn collapsed_replaced_math_run_highlights_on_partial_find_match() {
+        use super::live_line::{LiveLineRunStyle, build_projected_line_runs};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
+
+        // 光标在 0，`$a^2$` (2..7, 内容 3..6) 处于折叠替换态 `a²` (`is_replaced == true`)
+        let line = "x $a^2$ y";
+        let sel = Selection::collapsed(0);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            0,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
+        let style_font = gpui::font("Inter");
+        let style_mono = gpui::font("Menlo");
+        let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
+        let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
+        let style = LiveLineRunStyle {
+            font: &style_font,
+            italic_font: &style_font,
+            mono_font: &style_mono,
+            base_color: gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            marker_color: gpui::hsla(0.0, 0.0, 0.5, 1.0),
+            link_color: gpui::hsla(0.6, 0.8, 0.6, 1.0),
+            subsup_color: gpui::hsla(0.0, 0.0, 0.65, 1.0),
+            inline_code_bg: gpui::hsla(0.0, 0.0, 0.2, 1.0),
+            highlight_bg: gpui::hsla(0.2, 0.7, 0.7, 0.2),
+            caret_color: gpui::hsla(0.6, 0.9, 0.5, 1.0),
+            find_highlight_bg: find_bg,
+            active_find_highlight_bg: active_bg,
+        };
+
+        // 非激活查找命中公式内部 `a^` (3..5)，与 `3..6` 相交但不完全覆盖
+        let runs = build_projected_line_runs(
+            &projected,
+            std::slice::from_ref(&(3..5)),
+            None,
+            None,
+            &style,
+        );
+        let math_run = runs
+            .iter()
+            .find(|r| r.background_color == Some(find_bg))
+            .expect("collapsed replaced math run should highlight on intersecting find match");
+        assert_eq!(math_run.len, "a²".len());
+    }
+
+    #[test]
+    fn typewriter_padding_and_center_scroll_math_are_accurate() {
+        use super::viewport::{compute_typewriter_padding, compute_typewriter_scroll_offset};
+
+        // 关闭打字机模式返回默认留白
+        assert_eq!(
+            compute_typewriter_padding(800.0, 26.0, false),
+            (32.0, 140.0)
+        );
+        // 开启打字机模式按视口半高动态留白
+        let (top, bot) = compute_typewriter_padding(800.0, 26.0, true);
+        assert!((top - 387.0).abs() < 0.5);
+        assert!((bot - 427.0).abs() < 0.5);
+        // 矮视口留白下限钳位（top >= 80, bot = top + 40）
+        assert_eq!(compute_typewriter_padding(120.0, 26.0, true), (80.0, 120.0));
+        // 未知或极小视口尺寸（<= 40px）安全回退
+        assert_eq!(compute_typewriter_padding(0.0, 26.0, true), (260.0, 340.0));
+        assert_eq!(compute_typewriter_padding(40.0, 26.0, true), (260.0, 340.0));
+
+        // 光标在视口偏下（line=600..626, vp=0..800 -> vp_mid=400, cursor_mid=613 -> delta=-213）
+        let next = compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
+        assert_eq!(next, Some(-313.0));
+        // 非零视口顶部偏移同样精准对齐中线（vp=50..850 -> vp_mid=450, cursor_mid=250 -> delta=+200）
+        let shifted = compute_typewriter_scroll_offset(-400.0, 237.0, 263.0, 50.0, 800.0, 2000.0);
+        assert_eq!(shifted, Some(-200.0));
+        // 1.5px 死区内不重复微抖（delta = 0 与 delta = 1.5）
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 387.0, 413.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 385.5, 411.5, 0.0, 800.0, 2000.0),
+            None
+        );
+        // 超过滚动上界钳位到 0.0；已在 0.0 时不再重复返回
+        let clamped_top = compute_typewriter_scroll_offset(-50.0, 100.0, 126.0, 0.0, 800.0, 2000.0);
+        assert_eq!(clamped_top, Some(0.0));
+        assert_eq!(
+            compute_typewriter_scroll_offset(0.0, 100.0, 126.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        // 超过滚动下界钳位到 -max_scroll；已在底界不再重复返回
+        let clamped_bot =
+            compute_typewriter_scroll_offset(-1900.0, 600.0, 626.0, 0.0, 800.0, 2000.0);
+        assert_eq!(clamped_bot, Some(-2000.0));
+        assert_eq!(
+            compute_typewriter_scroll_offset(-2000.0, 600.0, 626.0, 0.0, 800.0, 2000.0),
+            None
+        );
+        // max_scroll <= 0 时安全钳位至 0.0，且视口高度 <= 1.0 直接返回 None
+        assert_eq!(
+            compute_typewriter_scroll_offset(0.0, 600.0, 626.0, 0.0, 800.0, 0.0),
+            None
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-12.0, 600.0, 626.0, 0.0, 800.0, -10.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_typewriter_scroll_offset(-100.0, 600.0, 626.0, 0.0, 1.0, 2000.0),
+            None
+        );
+    }
+
+    #[test]
+    fn blank_line_height_matches_full_line_height_without_jump() {
+        use super::viewport::{HeightEstimateCtx, blank_line_height_px, estimate_block_height};
+
+        assert!((blank_line_height_px(16.0, 1.6) - 25.6).abs() < 0.01);
+        assert!((blank_line_height_px(10.0, 1.2) - 16.0).abs() < 0.01);
+
+        // 估算高度与空行恒定渲染高度严格一致，不随光标进入/离开而跳变
+        let blank = MarkdownBlock {
+            id: 0,
+            range: 0..0,
+            line_range: 0..1,
+            kind: BlockKind::BlankLine,
+        };
+        let ctx = HeightEstimateCtx {
+            content_w: 760.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 16.0 * 1.6,
+            source_mode: false,
+            show_line_numbers_in_code: true,
+        };
+        assert!(
+            (estimate_block_height(&blank, None, ctx) - blank_line_height_px(16.0, 1.6)).abs()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn ensure_visible_prescroll_skips_in_view_and_targets_center_or_top_when_offscreen() {
+        use super::viewport::compute_ensure_visible_prescroll;
+
+        // 块已完全在当前视口 [1000, 1800] 内：常规模式与打字机模式均不触发跨屏预滚动
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, false),
+            None
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 1200.0, 40.0, 5000.0, true),
+            None
+        );
+
+        // 超高块已部分覆盖视口时不硬拉回块顶
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 600.0, 1500.0, 5000.0, false),
+            None
+        );
+
+        // 跨屏跳回上方离屏块（block=100..140, scrolled=3000）：常规模式预滚至 block_top
+        assert_eq!(
+            compute_ensure_visible_prescroll(3000.0, 800.0, 100.0, 40.0, 5000.0, false),
+            Some(100.0)
+        );
+        // 跨屏跳往下方离屏块（block=4200..4240, scrolled=1000）：
+        // 常规模式预滚至 block_top=4200；打字机模式直接预居中至 4200 + 20 - 400 = 3820
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, false),
+            Some(4200.0)
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 800.0, 4200.0, 40.0, 5000.0, true),
+            Some(3820.0)
+        );
+
+        // 上下界钳位：靠文档顶部打字机预居中不小于 0，靠文档底部不超过 max_scroll
+        assert_eq!(
+            compute_ensure_visible_prescroll(2000.0, 800.0, 50.0, 40.0, 5000.0, true),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_ensure_visible_prescroll(0.0, 800.0, 5200.0, 40.0, 5000.0, false),
+            Some(5000.0)
+        );
+        // 无效视口高度直接返回 None
+        assert_eq!(
+            compute_ensure_visible_prescroll(1000.0, 0.0, 4200.0, 40.0, 5000.0, true),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_segment_display_offset_mapping_handles_br_newlines_accurately() {
+        use super::live_line::{
+            hit_wrapped_segment_by_y, locate_visual_row_segment, locate_wrapped_segment,
+        };
+
+        // 模拟 "第一行\n\n第三行" 三段（字节长度 9, 0, 9，段高 24, 24, 48，其中第 3 段软折两行）
+        let segs = [(9usize, 24.0f32), (0, 24.0), (9, 48.0)];
+        assert_eq!(locate_wrapped_segment(&segs, 0), (0, 0, 0.0));
+        assert_eq!(locate_wrapped_segment(&segs, 9), (0, 9, 0.0));
+        // 索引 10 位于第 2 段（空行）
+        assert_eq!(locate_wrapped_segment(&segs, 10), (1, 0, 24.0));
+        // 索引 11..=20 位于第 3 段
+        assert_eq!(locate_wrapped_segment(&segs, 11), (2, 0, 48.0));
+        assert_eq!(locate_wrapped_segment(&segs, 20), (2, 9, 48.0));
+        // 越界偏移安全钳位至末段末尾
+        assert_eq!(locate_wrapped_segment(&segs, 99), (2, 9, 48.0));
+        assert_eq!(locate_wrapped_segment(&[], 5), (0, 0, 0.0));
+
+        // Y 坐标命中测试（含非严格钳位与严格越界拒绝）
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 10.0, false),
+            Some((0, 0, 0.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 30.0, false),
+            Some((1, 10, 24.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 70.0, false),
+            Some((2, 11, 48.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, -5.0, false),
+            Some((0, 0, 0.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 120.0, false),
+            Some((2, 11, 48.0))
+        );
+        assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 96.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, true), None);
+        assert_eq!(hit_wrapped_segment_by_y(&[], 10.0, false), None);
+
+        // 跨 `<br>` 分段视觉行步进映射：第 0 段折 2 行、第 1 段空行 1 行、第 2 段折 2 行
+        let row_segs = [(12usize, 2usize), (0, 1), (9, 2)];
+        assert_eq!(locate_visual_row_segment(&row_segs, 0), Some((0, 0, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 1), Some((0, 0, 1)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 2), Some((1, 13, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 3), Some((2, 14, 0)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 4), Some((2, 14, 1)));
+        assert_eq!(locate_visual_row_segment(&row_segs, 5), None);
+    }
+
+    #[test]
+    fn oversized_line_prunes_inline_image_hint_and_chunk_boundary_scan_is_exact() {
+        use super::viewport::{HeightEstimateCtx, estimate_block_height};
+        use super::{buffer_line_has_inline_image_hint, chunks_have_inline_image_hint};
+        use zeroview_core::{Document, INLINE_PARSE_MAX_BYTES};
+
+        // 1. 超过 INLINE_PARSE_MAX_BYTES 的压缩长行即使包含 `![a](b.png)` 也必须 O(1) 剪枝，不误加 120px 预估高
+        let long_with_img = format!("![a](b.png) {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
+        let long_plain = format!("plain_text! {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
+        let doc_long_img = Document::new(10, &long_with_img, None);
+        let doc_long_plain = Document::new(11, &long_plain, None);
+        assert!(
+            !buffer_line_has_inline_image_hint(&doc_long_img.buffer, 0),
+            "超过 INLINE_PARSE_MAX_BYTES 的超长行必须剪枝返回 false"
+        );
+        let ctx = HeightEstimateCtx {
+            content_w: 760.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+            show_line_numbers_in_code: true,
+        };
+        let h_long_img =
+            estimate_block_height(&doc_long_img.blocks[0], Some(&doc_long_img.buffer), ctx);
+        let h_long_plain =
+            estimate_block_height(&doc_long_plain.blocks[0], Some(&doc_long_plain.buffer), ctx);
+        assert!(
+            (h_long_img - h_long_plain).abs() < 0.01,
+            "超长行不应因行内图片特征误加 120px（实际 {h_long_img} vs {h_long_plain}）"
+        );
+
+        // 2. 跨 chunk 边界（含 1 字节碎片）零拷贝扫描精确命中 `![` 与 `<img` 且不误判 `<imgx`
+        let md_chunks: [&[u8]; 3] = [b"hello !", b"[alt](", b"a.png)"];
+        let md_len: usize = md_chunks.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(md_chunks, md_len, 0));
+
+        let html_chunks: [&[u8]; 4] = [b"pre <i", b"m", b"g", b" src=\"a.png\">"];
+        let html_len: usize = html_chunks.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(html_chunks, html_len, 0));
+
+        let false_tag: [&[u8]; 2] = [b"pre <img", b"x src=\"a.png\">"];
+        let false_len: usize = false_tag.iter().map(|c| c.len()).sum();
+        assert!(!chunks_have_inline_image_hint(false_tag, false_len, 0));
+
+        // 3. 恰好在 prefix_len 之前的图片标记会被跳过，正文内的正常命中
+        let prefixed: [&[u8]; 2] = [b"> ", b"![ok](x.png)"];
+        let pref_len: usize = prefixed.iter().map(|c| c.len()).sum();
+        assert!(chunks_have_inline_image_hint(prefixed, pref_len, 2));
+    }
+
+    #[test]
+    fn code_gutter_width_scales_with_line_digits_and_has_min_floor() {
+        use super::viewport::{
+            HeightEstimateCtx, VirtualKey, VirtualScrollModel, compute_code_gutter_width,
+            estimate_block_height,
+        };
+        use zeroview_core::Document;
+
+        // 1. 1/2/3/4 位行数宽度验证与 34px 最小下限
+        let w_zero = compute_code_gutter_width(0, 8.0);
+        let w_one_digit = compute_code_gutter_width(5, 8.0);
+        let w_two_digits = compute_code_gutter_width(99, 8.0);
+        let w_three_digits = compute_code_gutter_width(150, 8.0);
+        let w_four_digits = compute_code_gutter_width(1200, 8.0);
+        assert!(w_zero >= 34.0);
+        assert!((w_one_digit - 34.0).abs() < 1e-4);
+        assert!((w_two_digits - w_one_digit).abs() < 1e-4);
+        assert!(w_three_digits > w_two_digits);
+        assert!(w_four_digits > w_three_digits);
+        // 极小等宽字宽下仍受 34px 最小下限保护
+        assert!((compute_code_gutter_width(5, 4.0) - 34.0).abs() < 1e-4);
+
+        // 2. 开启/关闭 show_line_numbers_in_code 时，宽代码行因扣除行号列宽度触发额外折行估算
+        let wide_code = format!("```rust\n{}\n```\n", "a".repeat(60));
+        let doc = Document::new(1, &wide_code, None);
+        let ctx_no_ln = HeightEstimateCtx {
+            content_w: 500.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+            show_line_numbers_in_code: false,
+        };
+        let ctx_with_ln = HeightEstimateCtx {
+            show_line_numbers_in_code: true,
+            ..ctx_no_ln
+        };
+        let h_no_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_no_ln);
+        let h_with_ln = estimate_block_height(&doc.blocks[0], Some(&doc.buffer), ctx_with_ln);
+        assert!(
+            h_with_ln > h_no_ln,
+            "开启行号扣除行号列宽度后，临界宽代码行应估算更高（with_ln={h_with_ln}, no_ln={h_no_ln}）"
+        );
+
+        // 3. VirtualScrollModel::ensure 在切换 show_line_numbers_in_code 时必须使旧高度缓存失效并重算
+        let mut vmodel = VirtualScrollModel::default();
+        let key_no_ln = VirtualKey {
+            font_bits: ctx_no_ln.base_sz.to_bits(),
+            line_h_bits: ctx_no_ln.line_h.to_bits(),
+            width_q: (ctx_no_ln.content_w * 4.0).round() as u32,
+            source_mode: false,
+            show_line_numbers_in_code: false,
+        };
+        let key_with_ln = VirtualKey {
+            show_line_numbers_in_code: true,
+            ..key_no_ln
+        };
+        vmodel.ensure(
+            key_no_ln,
+            doc.edit_revision,
+            doc.last_block_edit,
+            &doc.blocks,
+            &doc.buffer,
+            ctx_no_ln,
+            0.0,
+        );
+        let cached_no_ln = vmodel.height_of(0);
+        assert!((cached_no_ln - h_no_ln).abs() < 0.01);
+
+        vmodel.ensure(
+            key_with_ln,
+            doc.edit_revision,
+            doc.last_block_edit,
+            &doc.blocks,
+            &doc.buffer,
+            ctx_with_ln,
+            0.0,
+        );
+        let cached_with_ln = vmodel.height_of(0);
+        assert!(
+            (cached_with_ln - h_with_ln).abs() < 0.01 && cached_with_ln > cached_no_ln,
+            "切换代码块行号开关后虚拟滚动模型必须重算高度（cached_with_ln={cached_with_ln}, cached_no_ln={cached_no_ln}）"
+        );
     }
 }

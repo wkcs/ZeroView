@@ -1,9 +1,13 @@
 //! 编辑器视图内部域子状态、`RenderPendingJobs`、`DocumentChangeMeta` 与浮层事件协议。
 
+use super::live_line::{CachedShapedLine, FifoMap, LiveShapeKey};
+use super::viewport::{
+    LineLayoutRecord, ModeSwitchAnchor, PendingScroll, ScrollbarDrag, VirtualScrollModel,
+    WindowBlockMap,
+};
 use super::{
-    ActiveTableCell, ActiveTableSource, CachedShapedLine, FifoMap, HtmlAstCache, LineLayoutRecord,
-    LiveShapeKey, MermaidPan, MermaidView, ModeSwitchAnchor, PendingScroll, ScrollbarDrag,
-    TableDrag, TableLayoutInfo, TableSettle, VirtualScrollModel, WindowBlockMap,
+    ActiveTableCell, ActiveTableSource, HtmlAstCache, MermaidPan, MermaidView, TableDrag,
+    TableLayoutInfo, TableSettle,
 };
 use crate::block_drag::{BlockDrag, BlockGapAnim, BlockSettle};
 use crate::image_fast::{ImageProbeKey, RemoteImageRequest};
