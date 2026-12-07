@@ -1,7 +1,22 @@
+pub(crate) mod state;
+
+#[cfg(not(target_os = "macos"))]
+pub use state::TopMenuKind;
+pub use state::{
+    ActiveModal, ActivePopover, AppTooltip, CloseConfirm, CloseScope, DeleteConfirm,
+    DeleteConfirmMode, FontPickTarget, ReloadConfirm, SidebarDragEntry, SidebarInlineEdit,
+    ToastNotice,
+};
+pub(crate) use state::{
+    EscapeAction, EscapeContext, FindBarState, GlobalSearchState, OutlineDrag, OutlineDropTarget,
+    OutlineSettle, OverlayState, PendingFocusTarget, QuickOpenState, SaveAfter, SidebarUiState,
+    WorkspaceSyncState, decide_escape_action, should_commit_outline_drag,
+};
+
 use crate::actions::*;
 use crate::editor_view::{
-    CodeLangPickerRequest, DocumentChangeMeta, EditorContextMenuRequest, EditorEvent,
-    HeadingLevelPickerRequest, MarkdownEditor,
+    CodeLangPickerRequest, DocumentChangeMeta, EditorEvent, HeadingLevelPickerRequest,
+    MarkdownEditor,
 };
 use crate::io_pool::{
     CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
@@ -10,26 +25,23 @@ use crate::io_pool::{
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Action, AnyView, App, Bounds, BoxShadow, Context, CursorStyle, Entity, ExternalPaths,
-    FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer,
-    UniformListScrollHandle, Window, deferred, div, hsla, point, prelude::*, px,
+    Action, AnyView, App, BoxShadow, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
+    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer, Window, deferred, div, hsla,
+    point, prelude::*, px,
 };
 use std::cell::Cell;
-#[cfg(not(target_os = "macos"))]
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::search::{next_match_index, prev_match_index};
 use zeroview_core::{
-    Document, FindMatch, FindOptions, OutlineDropPosition, QuickOpenCandidate, ReloadOutcome,
-    STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode, find_matches_rope, format_open_error,
-    is_outline_item_draggable, outline_subtree_end, parse_disk_snapshot_bytes,
-    preview_outline_section_move, probe_external_file_change, rank_quick_open_paths,
-    read_disk_bytes_with_stamp, replace_all_in_rope, save_rope_to_disk, validate_find_options,
+    Document, FindMatch, OutlineDropPosition, ReloadOutcome, STATS_ASYNC_THRESHOLD_BYTES,
+    StagedOpenResult, ViewMode, find_matches_rope, format_open_error, is_outline_item_draggable,
+    outline_subtree_end, parse_disk_snapshot_bytes, preview_outline_section_move,
+    probe_external_file_change, rank_quick_open_paths, read_disk_bytes_with_stamp,
+    replace_all_in_rope, save_rope_to_disk, validate_find_options,
 };
 use zeroview_export::{
     PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, is_image_path,
@@ -38,248 +50,13 @@ use zeroview_export::{
 use zeroview_theme::{Theme, all_themes, builtin_themes};
 use zeroview_workspace::{
     AppConfig, DeleteError, SidebarTab, WatchMode, WatchSignal, WorkspaceSearchConfig,
-    WorkspaceSearchOutcome, WorkspaceTree, collect_markdown_files_cancellable, create_folder,
-    create_markdown_file, is_markdown_file, is_remote_filesystem, move_entry,
-    next_available_folder_name, next_available_markdown_name, permanently_delete_entry,
-    rename_entry, scan_visible_tree, search_workspace_files, trash_entry,
+    WorkspaceTree, collect_markdown_files_cancellable, create_folder, create_markdown_file,
+    is_markdown_file, is_remote_filesystem, move_entry, next_available_folder_name,
+    next_available_markdown_name, permanently_delete_entry, rename_entry, scan_visible_tree,
+    search_workspace_files, trash_entry,
 };
 
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopMenuKind {
-    File,
-    Edit,
-    Paragraph,
-    Format,
-    View,
-    Theme,
-    Help,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl TopMenuKind {
-    pub const ALL: &'static [Self] = &[
-        Self::File,
-        Self::Edit,
-        Self::Paragraph,
-        Self::Format,
-        Self::View,
-        Self::Theme,
-        Self::Help,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::File => "文件",
-            Self::Edit => "编辑",
-            Self::Paragraph => "段落",
-            Self::Format => "格式",
-            Self::View => "视图",
-            Self::Theme => "主题",
-            Self::Help => "帮助",
-        }
-    }
-}
-
-/// 偏好设置中正在展开的字体选择器。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontPickTarget {
-    Body,
-    Code,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ActivePopover {
-    #[cfg(not(target_os = "macos"))]
-    TopMenu(TopMenuKind),
-    TreeContext {
-        target: PathBuf,
-        is_dir: bool,
-        is_root: bool,
-        position: Point<Pixels>,
-    },
-    TabContext {
-        tab_index: usize,
-        path: PathBuf,
-        position: Point<Pixels>,
-    },
-    EditorContext(EditorContextMenuRequest),
-    CodeLangPicker(CodeLangPickerRequest),
-    HeadingLevelPicker(HeadingLevelPickerRequest),
-    Themes,
-    WordCount,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidebarInlineEdit {
-    CreateFile { parent_dir: PathBuf },
-    CreateFolder { parent_dir: PathBuf },
-    Rename { target: PathBuf, is_dir: bool },
-}
-
-/// 删除确认弹窗阶段：优先尝试系统回收站，不支持时降级为永久删除二次确认。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeleteConfirmMode {
-    /// 优先移至系统废纸篓/回收站。
-    Trash,
-    /// 目标位置不支持回收站时的二次永久删除确认。
-    PermanentFallback { reason: String },
-}
-
-#[derive(Debug, Clone)]
-pub struct DeleteConfirm {
-    pub path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
-    pub has_dirty_tab: bool,
-    pub mode: DeleteConfirmMode,
-}
-
-/// 从磁盘强制重新加载前的未保存修改丢失确认信息。
-#[derive(Debug, Clone)]
-pub struct ReloadConfirm {
-    pub doc_id: u64,
-    pub title: String,
-    pub path: PathBuf,
-}
-
-/// 关闭范围：单个标签页、一组标签页、当前窗口或整个应用。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CloseScope {
-    Tab(usize),
-    Tabs(Vec<usize>),
-    Window,
-    Quit,
-}
-
-/// 关闭未保存文档前的确认信息。
-#[derive(Debug, Clone)]
-pub struct CloseConfirm {
-    pub scope: CloseScope,
-    pub titles: Vec<String>,
-}
-
-/// 另存为成功后需要继续执行的收尾动作。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SaveAfter {
-    Nothing,
-    CloseTab,
-    CloseTabs(Vec<usize>),
-    CloseWindow,
-    Quit,
-}
-
-#[derive(Debug, Clone)]
-pub struct SidebarDragEntry {
-    pub path: PathBuf,
-    pub name: String,
-    pub is_dir: bool,
-}
-
-/// 当前计算出的有效大纲投放目标（携带渲染所需的目标父下标、空槽位下标、语义投放位置与新级别）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OutlineDropTarget {
-    /// 目标标题在 `doc.outline` 中的原始下标（用于在 `Inside` 时高亮目标父行）。
-    pub target_outline_idx: usize,
-    /// 腾出的落位空槽在重排槽位表中的下标（`0..drag_rows.len()`）。
-    pub gap_slot: usize,
-    pub position: OutlineDropPosition,
-    pub new_root_level: u8,
-}
-
-/// 正在进行中的大纲栏章节拖动会话（整行按下阈值激活 + 类表格实时挤压让位）。
-#[derive(Clone, Debug)]
-pub(crate) struct OutlineDrag {
-    pub doc_id: u64,
-    pub edit_revision: u64,
-    pub src_outline_idx: usize,
-    pub src_subtree_end_idx: usize,
-    pub src_level: u8,
-    pub title: String,
-    pub child_count: usize,
-    /// 按下左键时的窗口坐标（用于区分轻点跳转与拖动激活）。
-    pub press: Point<Pixels>,
-    /// 指针相对被抓行顶沿的纵向偏移，保证悬浮条紧贴抓点不跳动。
-    pub grab_offset_y: f32,
-    pub pointer: Point<Pixels>,
-    /// 是否已移动超过激活阈值进入真正拖动挤压态。
-    pub activated: bool,
-    /// 起拖激活时冻结的折叠后拖动行快照（已将源子树自身可见子项收拢进悬浮条）。
-    pub drag_rows: Vec<crate::sidebar::VisibleOutlineRow>,
-    /// 源章节在 `drag_rows` 中的原始槽位下标。
-    pub src_drag_row: usize,
-    /// 当前落位空槽在重排槽位表中的下标（无效/取消态回到 `src_drag_row`）。
-    pub gap_slot: usize,
-    pub target: Option<OutlineDropTarget>,
-    /// 其余让位行的实时垂直缓动位移（按 `outline_index` 索引，逐帧衰减归零）。
-    pub row_shifts: HashMap<usize, f32>,
-}
-
-/// 松手后的大纲行平滑落位过渡（与表格 `TableSettle` 同构）。
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OutlineSettle {
-    pub doc_id: u64,
-    pub outline_idx: usize,
-    /// 相对最终槽位的剩余垂直位移（px），逐帧衰减至 0。
-    pub offset: f32,
-}
-
-/// 落盘前校验大纲拖动会话是否仍与当前文档、修订号及交互模式一致。
-pub(crate) fn should_commit_outline_drag(
-    drag_doc_id: u64,
-    drag_edit_revision: u64,
-    active_doc_id: u64,
-    active_edit_revision: u64,
-    is_loading_full: bool,
-    is_filtering: bool,
-) -> bool {
-    !is_loading_full
-        && !is_filtering
-        && drag_doc_id == active_doc_id
-        && drag_edit_revision == active_edit_revision
-}
-
-pub struct AppTooltip {
-    pub text: SharedString,
-    pub bg: Hsla,
-    pub border: Hsla,
-    pub fg: Hsla,
-}
-
-impl gpui::Render for AppTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(4.0))
-            .bg(self.bg)
-            .border_1()
-            .border_color(self.border)
-            .shadow_md()
-            .text_xs()
-            .text_color(self.fg)
-            .child(self.text.clone())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ToastNotice {
-    pub text: String,
-    pub is_error: bool,
-    pub created_at: Instant,
-    pub duration: Duration,
-}
-
-/// 订阅回调无法直接拿到 `Window` 时，通过轻量待聚焦标记在下一帧 `render` 中完成输入框聚焦与全选。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingFocusTarget {
-    Find,
-    Replace,
-    CodeLangPicker,
-    HeadingLevelPicker,
-}
-
-const BUILTIN_README_MD: &str = include_str!("../../../README.md");
+const BUILTIN_README_MD: &str = include_str!("../../../../README.md");
 
 pub struct ZeroViewApp {
     pub tabs: Vec<Entity<MarkdownEditor>>,
@@ -288,134 +65,24 @@ pub struct ZeroViewApp {
     pub active_tab: usize,
     pub next_doc_id: u64,
     pub config: AppConfig,
-    pub theme: Theme,
-    pub workspace_tree: WorkspaceTree,
-    /// 发往后台文件系统监听服务线程的指令通道。
-    watcher_tx: smol::channel::Sender<WatcherCmd>,
-    watcher_mode: WatchMode,
-    watcher_generation: u64,
-    workspace_is_remote: bool,
-    tree_scan_in_flight: bool,
-    tree_scan_pending: bool,
-    tree_scan_generation: u64,
-    last_tree_reconcile_at: Instant,
-    last_tree_scan_duration: Duration,
-    doc_sync_in_flight: bool,
-    last_doc_sync_at: Instant,
-    last_doc_sync_duration: Duration,
-    /// 按 `doc.id` 缓存其所在文件系统是否为远程挂载盘，避免主线程查询。
-    doc_remote_flags: HashMap<u64, bool>,
-    /// 正在异步写盘中的文档 id，防止并发重复保存及外部变更误报。
-    saving_doc_ids: HashSet<u64>,
-    /// 正在异步从磁盘强制重载中的文档 id，防止重入及写盘竞态。
-    reloading_doc_ids: HashSet<u64>,
-    /// 正在异步打开中的文件路径，防止双击/连点重复打开。
-    opening_paths: HashSet<PathBuf>,
-    /// 大文件两阶段加载的在飞取消令牌（按 `doc.id` 索引），关闭标签页时立即中止后台读盘/解析。
-    staged_load_cancels: HashMap<u64, CancelToken>,
-    /// Quick Open 后台扫描索引状态（`render()` 仅做纯内存过滤，不碰磁盘）。
-    pub quick_open_root: Option<PathBuf>,
-    pub quick_open_files: Vec<PathBuf>,
-    pub quick_open_indexing: bool,
-    quick_open_generation: u64,
-    /// Quick Open 在飞后台扫描取消令牌（关闭弹窗或切换工作区时协作中止 Samba 遍历）。
-    quick_open_cancel: Option<CancelToken>,
-    pub quick_open_selected: usize,
-    pub quick_open_candidates: Vec<QuickOpenCandidate>,
-    pub quick_open_scroll: UniformListScrollHandle,
-    pub show_find_bar: bool,
-    pub show_replace_row: bool,
-    pub find_input: Entity<SimpleTextInput>,
-    pub replace_input: Entity<SimpleTextInput>,
-    pub find_options: FindOptions,
-    pub find_matches: Vec<FindMatch>,
-    pub current_match_idx: Option<usize>,
-    pub find_error: Option<String>,
-    /// 异步全文搜索代际号，每次输入变更或清空时递增以丢弃过期后台结果。
-    find_generation: u64,
-    /// 查找替换主动改写文档后记录本次变更元数据，避免 `DocumentChanged` 订阅重复全量重搜或冲掉原地偏移更新。
-    suppress_find_refresh_change: Option<DocumentChangeMeta>,
     /// 防抖异步配置落盘代际号，合并连续配置变更并在专用 I/O 池写盘。
     config_save_generation: u64,
-    pub show_quick_open: bool,
-    pub quick_open_input: Entity<SimpleTextInput>,
-    pub sidebar_inline_edit: Option<SidebarInlineEdit>,
-    pub sidebar_inline_input: Entity<SimpleTextInput>,
-    pub sidebar_inline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub hovered_tree_path: Option<PathBuf>,
-    pub selected_tree_dir: Option<PathBuf>,
-    pub pending_delete: Option<DeleteConfirm>,
-    pub pending_close: Option<CloseConfirm>,
-    pub pending_reload: Option<ReloadConfirm>,
-    pub pending_focus_editor: bool,
-    pub(crate) pending_focus_input: Option<PendingFocusTarget>,
-    pub show_about: bool,
-    pub show_preferences: bool,
-    /// 偏好设置里展开的字体选择器；关闭偏好设置时一并收起。
-    pub font_picker: Option<FontPickTarget>,
-    /// 字体选择器的搜索过滤输入。
-    pub font_filter_input: Entity<SimpleTextInput>,
-    /// 偏好设置中的图片保存目录输入框。
-    pub image_folder_input: Entity<SimpleTextInput>,
-    /// 代码块语言下拉选择器的搜索输入框（启用上下键导航）。
-    pub code_lang_input: Entity<SimpleTextInput>,
-    /// 代码块语言下拉选择器当前键盘高亮项索引。
-    pub code_lang_selected: usize,
-    /// 代码块语言下拉选择器虚拟列表滚动句柄。
-    pub code_lang_scroll: UniformListScrollHandle,
-    /// 标题级别选择器的焦点句柄，用于承接 `1–6`/`0`/`↑`/`↓`/`Enter`/`Space` 键盘快选。
-    pub(crate) heading_picker_focus: FocusHandle,
-    /// 标题级别选择器当前键盘高亮项索引。
-    pub(crate) heading_picker_selected: usize,
-    /// 系统已安装字族，按字典序排序去重，供字体选择器过滤（启动后后台异步填充，零首帧阻塞）。
-    pub font_families: Vec<String>,
+    pub theme: Theme,
     /// 已缓存的内置+自定义主题列表（启动先用内置主题零 I/O 渲染，后台异步加载自定义主题目录）。
     pub available_themes: Vec<Theme>,
-    pub active_popover: Option<ActivePopover>,
-    #[cfg(not(target_os = "macos"))]
-    pub top_menu_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    pub toast: Option<ToastNotice>,
-    pub is_resizing_sidebar: bool,
-    pub sidebar_resize_start_x: Pixels,
-    pub sidebar_resize_start_w: f32,
-    pub sidebar_anim_progress: f32,
-    pub sidebar_anim_start: f32,
-    pub sidebar_anim_target: f32,
-    pub sidebar_anim_started_at: Option<Instant>,
-    /// 当前会话的侧栏开关状态。双击文件启动时为专注阅读而隐藏，
-    /// 但不会覆盖配置里保存的侧栏偏好。
-    pub sidebar_open: bool,
+    /// 系统已安装字族，按字典序排序去重，供字体选择器过滤（启动后后台异步填充，零首帧阻塞）。
+    pub font_families: Vec<String>,
     pub focus_handle: FocusHandle,
     /// 标签栏的横向滚动状态：标签页过多时用来保证当前标签始终可见。
     pub tab_scroll: ScrollHandle,
     /// 上一次已滚动到可视区域的标签索引，避免滚动抢夺用户的手动滚动。
     pub tab_scroll_revealed: Cell<Option<usize>>,
-    /// 侧边栏文件树与大纲的虚拟列表滚动句柄。
-    pub sidebar_files_scroll: UniformListScrollHandle,
-    pub sidebar_outline_scroll: UniformListScrollHandle,
-    /// 正在进行中的大纲栏章节拖动会话。
-    pub(crate) outline_drag: Option<OutlineDrag>,
-    /// 松手后的大纲行平滑落位过渡。
-    pub(crate) outline_settle: Option<OutlineSettle>,
-    /// 大纲拖动挤压缓动、松手滑入与边缘自动滚动的下一帧回调是否已排期。
-    outline_drag_frame_pending: bool,
-    /// 激活拖动刚结束时抑制紧随其后的行点击跳转。
-    pub(crate) suppress_outline_click: bool,
-    /// 侧边栏「大纲」标题筛选输入框。
-    pub outline_filter_input: Entity<SimpleTextInput>,
-    /// 侧边栏「搜索」页签状态（全后台可取消检索 + 防抖 + 虚拟化列表）。
-    pub global_search_input: Entity<SimpleTextInput>,
-    pub global_search_options: FindOptions,
-    pub global_search_error: Option<String>,
-    pub global_search_outcome: Option<WorkspaceSearchOutcome>,
-    pub global_search_in_flight: bool,
-    global_search_generation: u64,
-    global_search_cancel: Option<CancelToken>,
-    pub global_search_collapsed_files: HashSet<PathBuf>,
-    pub sidebar_search_scroll: UniformListScrollHandle,
-    /// 跨文件跳转尚未完成打开/二阶段加载时的待跳字节区间。
-    pending_jump_by_path: HashMap<PathBuf, Range<usize>>,
-    pending_jump_by_doc_id: HashMap<u64, Range<usize>>,
+    pub(crate) workspace: WorkspaceSyncState,
+    pub(crate) find: FindBarState,
+    pub(crate) quick_open: QuickOpenState,
+    pub(crate) global_search: GlobalSearchState,
+    pub(crate) sidebar: SidebarUiState,
+    pub(crate) overlays: OverlayState,
     _subs: Vec<Subscription>,
 }
 
@@ -499,7 +166,7 @@ impl ZeroViewApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.font_families = families;
-                if this.show_preferences {
+                if this.overlays.is_preferences_open() {
                     cx.notify();
                 }
             });
@@ -510,19 +177,19 @@ impl ZeroViewApp {
         let s1 = cx.subscribe(&find_input, |this, _, event, cx| match event {
             SimpleInputEvent::Changed(_) => this.refresh_find(cx),
             SimpleInputEvent::Submitted(text) => {
-                if *text != this.find_options.query {
+                if *text != this.find.options.query {
                     this.refresh_find(cx);
                 }
                 this.find_next(cx);
             }
             SimpleInputEvent::ShiftSubmitted(text) => {
-                if *text != this.find_options.query {
+                if *text != this.find.options.query {
                     this.refresh_find(cx);
                 }
                 this.find_prev(cx);
             }
-            SimpleInputEvent::Tab if this.show_replace_row => {
-                this.pending_focus_input = Some(PendingFocusTarget::Replace);
+            SimpleInputEvent::Tab if this.find.show_replace_row => {
+                this.request_focus(PendingFocusTarget::Replace);
                 cx.notify();
             }
             _ => {}
@@ -530,60 +197,61 @@ impl ZeroViewApp {
         let s2 = cx.subscribe(&replace_input, |this, _, event, cx| match event {
             SimpleInputEvent::Submitted(_) => this.replace_one(cx),
             SimpleInputEvent::ShiftTab => {
-                this.pending_focus_input = Some(PendingFocusTarget::Find);
+                this.request_focus(PendingFocusTarget::Find);
                 cx.notify();
             }
             _ => {}
         });
         let s3 = cx.subscribe(&quick_open_input, |this, _, event, cx| {
-            if !this.show_quick_open {
+            if !this.overlays.is_quick_open() {
                 return;
             }
             match event {
                 SimpleInputEvent::Changed(_) => {
-                    this.quick_open_selected = 0;
+                    this.quick_open.selected = 0;
                     this.refresh_quick_open_candidates(cx);
-                    this.quick_open_scroll
+                    this.quick_open
+                        .scroll
                         .scroll_to_item(0, ScrollStrategy::Top);
                 }
                 SimpleInputEvent::MoveUp => {
                     if let Some((next, wrapped)) = step_cyclic_selection(
-                        this.quick_open_selected,
-                        this.quick_open_candidates.len(),
+                        this.quick_open.selected,
+                        this.quick_open.candidates.len(),
                         false,
                     ) {
-                        this.quick_open_selected = next;
+                        this.quick_open.selected = next;
                         let strategy = if wrapped {
                             ScrollStrategy::Bottom
                         } else {
                             ScrollStrategy::Top
                         };
-                        this.quick_open_scroll.scroll_to_item(next, strategy);
+                        this.quick_open.scroll.scroll_to_item(next, strategy);
                     }
                 }
                 SimpleInputEvent::MoveDown => {
                     if let Some((next, wrapped)) = step_cyclic_selection(
-                        this.quick_open_selected,
-                        this.quick_open_candidates.len(),
+                        this.quick_open.selected,
+                        this.quick_open.candidates.len(),
                         true,
                     ) {
-                        this.quick_open_selected = next;
+                        this.quick_open.selected = next;
                         let strategy = if wrapped {
                             ScrollStrategy::Top
                         } else {
                             ScrollStrategy::Bottom
                         };
-                        this.quick_open_scroll.scroll_to_item(next, strategy);
+                        this.quick_open.scroll.scroll_to_item(next, strategy);
                     }
                 }
                 SimpleInputEvent::Submitted(_) => {
                     if let Some(cand) = this
-                        .quick_open_candidates
-                        .get(this.quick_open_selected)
+                        .quick_open
+                        .candidates
+                        .get(this.quick_open.selected)
                         .cloned()
                     {
-                        this.close_quick_open();
-                        this.pending_focus_editor = true;
+                        this.close_modal(None, cx);
                         this.open_path_impl(cand.path, true, cx);
                     }
                 }
@@ -606,61 +274,71 @@ impl ZeroViewApp {
         });
         let s7 = cx.subscribe(&outline_filter_input, |this, _, event, cx| {
             if let SimpleInputEvent::Changed(_) = event {
-                this.outline_drag = None;
-                this.sidebar_outline_scroll
+                this.sidebar.outline_drag.clear_active();
+                this.sidebar
+                    .outline_scroll
                     .scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
         });
         let s8 = cx.subscribe(&code_lang_input, |this, _, event, cx| {
-            let Some(ActivePopover::CodeLangPicker(req)) = this.active_popover.clone() else {
+            let Some(ActivePopover::CodeLangPicker(req)) = this.overlays.popover.clone() else {
                 return;
             };
             match event {
                 SimpleInputEvent::Changed(_) => {
-                    this.code_lang_selected = 0;
-                    this.code_lang_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.overlays.code_lang_selected = 0;
+                    this.overlays
+                        .code_lang_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
                 SimpleInputEvent::MoveUp => {
-                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let query = this.overlays.code_lang_input.read(cx).text().to_string();
                     let items =
                         crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
                     if let Some((next, wrapped)) =
-                        step_cyclic_selection(this.code_lang_selected, items.len(), false)
+                        step_cyclic_selection(this.overlays.code_lang_selected, items.len(), false)
                     {
-                        this.code_lang_selected = next;
+                        this.overlays.code_lang_selected = next;
                         let strategy = if wrapped {
                             ScrollStrategy::Bottom
                         } else {
                             ScrollStrategy::Top
                         };
-                        this.code_lang_scroll.scroll_to_item(next, strategy);
+                        this.overlays
+                            .code_lang_scroll
+                            .scroll_to_item(next, strategy);
                         cx.notify();
                     }
                 }
                 SimpleInputEvent::MoveDown => {
-                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let query = this.overlays.code_lang_input.read(cx).text().to_string();
                     let items =
                         crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
                     if let Some((next, wrapped)) =
-                        step_cyclic_selection(this.code_lang_selected, items.len(), true)
+                        step_cyclic_selection(this.overlays.code_lang_selected, items.len(), true)
                     {
-                        this.code_lang_selected = next;
+                        this.overlays.code_lang_selected = next;
                         let strategy = if wrapped {
                             ScrollStrategy::Top
                         } else {
                             ScrollStrategy::Bottom
                         };
-                        this.code_lang_scroll.scroll_to_item(next, strategy);
+                        this.overlays
+                            .code_lang_scroll
+                            .scroll_to_item(next, strategy);
                         cx.notify();
                     }
                 }
                 SimpleInputEvent::Submitted(_) => {
-                    let query = this.code_lang_input.read(cx).text().to_string();
+                    let query = this.overlays.code_lang_input.read(cx).text().to_string();
                     let items =
                         crate::panels::build_code_lang_picker_items(&query, &req.current_lang);
-                    let chosen_ix = this.code_lang_selected.min(items.len().saturating_sub(1));
+                    let chosen_ix = this
+                        .overlays
+                        .code_lang_selected
+                        .min(items.len().saturating_sub(1));
                     if let Some(item) = items.get(chosen_ix) {
                         this.apply_code_lang_picker_choice(&req, &item.lang_id, None, cx);
                     }
@@ -701,101 +379,29 @@ impl ZeroViewApp {
             active_tab: 0,
             next_doc_id: 1,
             config,
-            theme,
-            workspace_tree: WorkspaceTree::default(),
-            watcher_tx,
-            watcher_mode: WatchMode::PollingOnly,
-            watcher_generation: 0,
-            workspace_is_remote: false,
-            tree_scan_in_flight: false,
-            tree_scan_pending: false,
-            tree_scan_generation: 0,
-            last_tree_reconcile_at: Instant::now(),
-            last_tree_scan_duration: Duration::ZERO,
-            doc_sync_in_flight: false,
-            last_doc_sync_at: Instant::now(),
-            last_doc_sync_duration: Duration::ZERO,
-            doc_remote_flags: HashMap::new(),
-            saving_doc_ids: HashSet::new(),
-            reloading_doc_ids: HashSet::new(),
-            opening_paths: HashSet::new(),
-            staged_load_cancels: HashMap::new(),
-            quick_open_root: None,
-            quick_open_files: Vec::new(),
-            quick_open_indexing: false,
-            quick_open_generation: 0,
-            quick_open_cancel: None,
-            quick_open_selected: 0,
-            quick_open_candidates: Vec::new(),
-            quick_open_scroll: UniformListScrollHandle::new(),
-            show_find_bar: false,
-            show_replace_row: false,
-            find_input,
-            replace_input,
-            find_options: FindOptions::default(),
-            find_matches: Vec::new(),
-            current_match_idx: None,
-            find_error: None,
-            find_generation: 0,
-            suppress_find_refresh_change: None,
             config_save_generation: 0,
-            show_quick_open: false,
-            quick_open_input,
-            sidebar_inline_edit: None,
-            sidebar_inline_input,
-            sidebar_inline_bounds: Rc::new(Cell::new(None)),
-            hovered_tree_path: None,
-            selected_tree_dir: None,
-            pending_delete: None,
-            pending_close: None,
-            pending_reload: None,
-            pending_focus_editor: false,
-            pending_focus_input: None,
-            show_about: false,
-            show_preferences: false,
-            font_picker: None,
-            font_filter_input,
-            image_folder_input,
-            code_lang_input,
-            code_lang_selected: 0,
-            code_lang_scroll: UniformListScrollHandle::new(),
-            heading_picker_focus: cx.focus_handle(),
-            heading_picker_selected: 0,
-            font_families,
+            theme,
             available_themes,
-            active_popover: None,
-            #[cfg(not(target_os = "macos"))]
-            top_menu_bounds: Rc::new(RefCell::new(Vec::new())),
-            toast: None,
-            is_resizing_sidebar: false,
-            sidebar_resize_start_x: px(0.0),
-            sidebar_resize_start_w: 256.0,
-            sidebar_anim_progress: init_sidebar_progress,
-            sidebar_anim_start: init_sidebar_progress,
-            sidebar_anim_target: init_sidebar_progress,
-            sidebar_anim_started_at: None,
-            sidebar_open: initial_sidebar_open,
+            font_families,
             focus_handle: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             tab_scroll_revealed: Cell::new(None),
-            sidebar_files_scroll: UniformListScrollHandle::new(),
-            sidebar_outline_scroll: UniformListScrollHandle::new(),
-            outline_drag: None,
-            outline_settle: None,
-            outline_drag_frame_pending: false,
-            suppress_outline_click: false,
-            outline_filter_input,
-            global_search_input,
-            global_search_options: FindOptions::default(),
-            global_search_error: None,
-            global_search_outcome: None,
-            global_search_in_flight: false,
-            global_search_generation: 0,
-            global_search_cancel: None,
-            global_search_collapsed_files: HashSet::new(),
-            sidebar_search_scroll: UniformListScrollHandle::new(),
-            pending_jump_by_path: HashMap::new(),
-            pending_jump_by_doc_id: HashMap::new(),
+            workspace: WorkspaceSyncState::new(watcher_tx),
+            find: FindBarState::new(find_input, replace_input),
+            quick_open: QuickOpenState::new(quick_open_input),
+            global_search: GlobalSearchState::new(global_search_input),
+            sidebar: SidebarUiState::new(
+                initial_sidebar_open,
+                init_sidebar_progress,
+                sidebar_inline_input,
+                outline_filter_input,
+            ),
+            overlays: OverlayState::new(
+                font_filter_input,
+                image_folder_input,
+                code_lang_input,
+                cx.focus_handle(),
+            ),
             _subs: vec![s1, s2, s3, s4, s5, s6, s7, s8, s9],
         };
 
@@ -852,9 +458,9 @@ impl ZeroViewApp {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_native_menus(cx);
-                if this.sidebar_open
+                if this.sidebar.open
                     && this.config.sidebar_tab == SidebarTab::Files
-                    && this.workspace_tree.root.is_some()
+                    && this.workspace.tree.root.is_some()
                 {
                     this.request_workspace_refresh_async(cx);
                 }
@@ -938,14 +544,14 @@ impl ZeroViewApp {
                 let ok = this
                     .update(cx, |this, cx| {
                         if let Some((epoch, mode)) = mode_update
-                            && epoch == this.watcher_generation
+                            && epoch == this.workspace.watcher_generation
                         {
-                            this.watcher_mode = mode;
+                            this.workspace.watcher_mode = mode;
                         }
                         if need_tree_refresh
-                            && this.sidebar_open
+                            && this.sidebar.open
                             && this.config.sidebar_tab == SidebarTab::Files
-                            && this.workspace_tree.root.is_some()
+                            && this.workspace.tree.root.is_some()
                         {
                             this.request_workspace_refresh_async(cx);
                         }
@@ -1057,7 +663,7 @@ impl ZeroViewApp {
             }
             let _ = this.update(cx, |this, cx| {
                 // 若用户在恢复期间已打开了其他文件夹，放弃旧恢复结果。
-                if this.workspace_tree.root.is_some() {
+                if this.workspace.tree.root.is_some() {
                     return;
                 }
                 this.apply_workspace_root_probed(root, is_remote, false, cx);
@@ -1071,11 +677,11 @@ impl ZeroViewApp {
     /// - 始终纳入当前激活文档的父目录（本地盘时监听单文档变更）。
     pub fn sync_watcher_targets(&mut self, cx: &App) {
         let mut dirs = Vec::new();
-        if self.workspace_tree.root.is_some() {
-            if self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files {
-                dirs.extend(self.workspace_tree.visible_watch_dirs());
+        if self.workspace.tree.root.is_some() {
+            if self.sidebar.open && self.config.sidebar_tab == SidebarTab::Files {
+                dirs.extend(self.workspace.tree.visible_watch_dirs());
             }
-            if !self.workspace_is_remote
+            if !self.workspace.is_remote
                 && let Some(active_parent) = self.active_editor().and_then(|ed| {
                     ed.read(cx)
                         .doc
@@ -1087,8 +693,8 @@ impl ZeroViewApp {
             {
                 dirs.push(active_parent);
             }
-            let _ = self.watcher_tx.try_send(WatcherCmd::SyncDirs {
-                generation: self.watcher_generation,
+            let _ = self.workspace.watcher_tx.try_send(WatcherCmd::SyncDirs {
+                generation: self.workspace.watcher_generation,
                 watch_dirs: dirs,
             });
             return;
@@ -1098,6 +704,7 @@ impl ZeroViewApp {
         let active_target = self.active_editor().and_then(|ed| {
             let r = ed.read(cx);
             let is_remote = self
+                .workspace
                 .doc_remote_flags
                 .get(&r.doc.id)
                 .copied()
@@ -1105,20 +712,20 @@ impl ZeroViewApp {
             let parent = r.doc.path.as_ref()?.parent()?.to_path_buf();
             Some((parent, is_remote))
         });
-        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        self.workspace.watcher_generation = self.workspace.watcher_generation.wrapping_add(1);
         match active_target {
             Some((parent, is_remote)) => {
-                let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
-                    generation: self.watcher_generation,
+                let _ = self.workspace.watcher_tx.try_send(WatcherCmd::SetRoot {
+                    generation: self.workspace.watcher_generation,
                     root: Some(parent.clone()),
                     is_remote,
                     watch_dirs: vec![parent],
                 });
             }
             None => {
-                self.watcher_mode = WatchMode::PollingOnly;
-                let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
-                    generation: self.watcher_generation,
+                self.workspace.watcher_mode = WatchMode::PollingOnly;
+                let _ = self.workspace.watcher_tx.try_send(WatcherCmd::SetRoot {
+                    generation: self.workspace.watcher_generation,
                     root: None,
                     is_remote: false,
                     watch_dirs: Vec::new(),
@@ -1129,20 +736,20 @@ impl ZeroViewApp {
 
     /// 异步触发可见目录树扫描：同一时刻最多允许 1 个扫描任务在飞，新请求自动单飞合并。
     pub fn request_workspace_refresh_async(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace_tree.root.clone() else {
+        let Some(root) = self.workspace.tree.root.clone() else {
             return;
         };
-        if self.tree_scan_in_flight {
-            self.tree_scan_pending = true;
+        if self.workspace.tree_scan_in_flight {
+            self.workspace.tree_scan_pending = true;
             return;
         }
 
-        self.tree_scan_in_flight = true;
-        self.last_tree_reconcile_at = Instant::now();
-        let generation = self.tree_scan_generation;
-        let expanded_dirs = self.workspace_tree.expanded_dirs.clone();
-        let missing_since = self.workspace_tree.missing_expanded_since.clone();
-        let is_remote = self.workspace_is_remote;
+        self.workspace.tree_scan_in_flight = true;
+        self.workspace.last_tree_reconcile_at = Instant::now();
+        let generation = self.workspace.tree_scan_generation;
+        let expanded_dirs = self.workspace.tree.expanded_dirs.clone();
+        let missing_since = self.workspace.tree.missing_expanded_since.clone();
+        let is_remote = self.workspace.is_remote;
 
         cx.spawn(async move |this, cx| {
             let snapshot = run_background_io(move || {
@@ -1158,41 +765,44 @@ impl ZeroViewApp {
             .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.tree_scan_in_flight = false;
-                if generation == this.tree_scan_generation {
-                    this.last_tree_reconcile_at = Instant::now();
-                    this.last_tree_scan_duration = snapshot.elapsed;
-                    let changed = this.workspace_tree.apply_scan_snapshot(snapshot);
+                this.workspace.tree_scan_in_flight = false;
+                if generation == this.workspace.tree_scan_generation {
+                    this.workspace.last_tree_reconcile_at = Instant::now();
+                    this.workspace.last_tree_scan_duration = snapshot.elapsed;
+                    let changed = this.workspace.tree.apply_scan_snapshot(snapshot);
                     if changed {
                         this.sync_watcher_targets(cx);
                         if this
+                            .sidebar
                             .selected_tree_dir
                             .as_ref()
-                            .is_some_and(|dir| !this.workspace_tree.is_known_dir(dir))
+                            .is_some_and(|dir| !this.workspace.tree.is_known_dir(dir))
                         {
-                            this.selected_tree_dir = this.workspace_tree.root.clone();
+                            this.sidebar.selected_tree_dir = this.workspace.tree.root.clone();
                         }
                         if this
+                            .sidebar
                             .hovered_tree_path
                             .as_ref()
-                            .is_some_and(|p| !this.workspace_tree.contains_visible_path(p))
+                            .is_some_and(|p| !this.workspace.tree.contains_visible_path(p))
                         {
-                            this.hovered_tree_path = None;
+                            this.sidebar.hovered_tree_path = None;
                         }
                         cx.notify();
                     }
                     if let Some(msg) = this
-                        .sidebar_inline_edit
+                        .sidebar
+                        .inline_edit
                         .as_ref()
-                        .and_then(|edit| stale_inline_edit_notice(edit, &this.workspace_tree))
+                        .and_then(|edit| stale_inline_edit_notice(edit, &this.workspace.tree))
                     {
-                        this.sidebar_inline_edit = None;
-                        this.sidebar_inline_bounds.set(None);
+                        this.sidebar.inline_edit = None;
+                        this.sidebar.inline_bounds.set(None);
                         this.notify_toast(msg, cx);
                     }
                 }
-                if this.tree_scan_pending {
-                    this.tree_scan_pending = false;
+                if this.workspace.tree_scan_pending {
+                    this.workspace.tree_scan_pending = false;
                     this.request_workspace_refresh_async(cx);
                 }
             });
@@ -1201,9 +811,9 @@ impl ZeroViewApp {
     }
 
     pub fn toggle_workspace_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        self.selected_tree_dir = Some(dir.to_path_buf());
+        self.sidebar.selected_tree_dir = Some(dir.to_path_buf());
         // 纯内存乐观切换：折叠立即生效且不碰磁盘，展开时立即更新箭头并在后台扫盘。
-        let expanded = self.workspace_tree.toggle_dir_optimistic(dir);
+        let expanded = self.workspace.tree.toggle_dir_optimistic(dir);
         self.sync_watcher_targets(cx);
         cx.notify();
         if expanded {
@@ -1213,7 +823,7 @@ impl ZeroViewApp {
 
     /// 异步触发当前工作区可见目录树刷新（供手动刷新按钮与外部事件调用）。
     pub fn refresh_workspace_from_fs(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.workspace_tree.root.is_none() {
+        if self.workspace.tree.root.is_none() {
             return false;
         }
         self.request_workspace_refresh_async(cx);
@@ -1221,43 +831,48 @@ impl ZeroViewApp {
     }
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
-        if let Some(t) = &self.toast
+        if let Some(t) = &self.overlays.toast
             && t.created_at.elapsed() >= t.duration
         {
-            self.toast = None;
+            self.overlays.toast = None;
             cx.notify();
         }
 
         // 1. 仅同步当前正在查看的激活文档，未激活标签页不轮询，避免对 Samba 产生 N 倍请求。
         let active_is_remote = self
             .active_editor()
-            .and_then(|ed| self.doc_remote_flags.get(&ed.read(cx).doc.id).copied())
-            .unwrap_or(self.workspace_is_remote);
+            .and_then(|ed| {
+                self.workspace
+                    .doc_remote_flags
+                    .get(&ed.read(cx).doc.id)
+                    .copied()
+            })
+            .unwrap_or(self.workspace.is_remote);
         let doc_interval = adaptive_doc_sync_interval(
-            self.watcher_mode,
+            self.workspace.watcher_mode,
             active_is_remote,
-            self.last_doc_sync_duration,
+            self.workspace.last_doc_sync_duration,
         );
-        if self.last_doc_sync_at.elapsed() >= doc_interval {
+        if self.workspace.last_doc_sync_at.elapsed() >= doc_interval {
             self.sync_active_document_async(cx);
         }
 
         // 2. 异步自动保存：主线程仅做 O(1) Rope 引用计数克隆，写盘由专用 I/O 线程流式完成。
-        if self.config.auto_save && self.pending_close.is_none() {
+        if self.config.auto_save && !self.overlays.is_close_confirm_open() {
             self.trigger_async_auto_save(cx);
         }
 
         // 3. 仅当侧边栏打开且处于「文件」标签页时才对已展开目录执行自适应兜底巡检。
-        if self.sidebar_open
+        if self.sidebar.open
             && self.config.sidebar_tab == SidebarTab::Files
-            && self.workspace_tree.root.is_some()
+            && self.workspace.tree.root.is_some()
         {
             let reconcile_interval = adaptive_tree_reconcile_interval(
-                self.watcher_mode,
-                self.workspace_is_remote,
-                self.last_tree_scan_duration,
+                self.workspace.watcher_mode,
+                self.workspace.is_remote,
+                self.workspace.last_tree_scan_duration,
             );
-            if self.last_tree_reconcile_at.elapsed() >= reconcile_interval {
+            if self.workspace.last_tree_reconcile_at.elapsed() >= reconcile_interval {
                 self.request_workspace_refresh_async(cx);
             }
         }
@@ -1265,16 +880,16 @@ impl ZeroViewApp {
 
     /// 对存在未保存改动且未处于保存中/重载中/外部冲突/IME组合态的文档发起异步 Rope 快照流式写盘。
     fn trigger_async_auto_save(&mut self, cx: &mut Context<Self>) {
-        let pending_reload_doc_id = self.pending_reload.as_ref().map(|r| r.doc_id);
+        let pending_reload_doc_id = self.overlays.reload_confirm().map(|r| r.doc_id);
         for tab in &self.tabs {
             let (doc_id, payload) = {
                 let r = tab.read(cx);
                 let doc = &r.doc;
                 if should_skip_auto_save(
                     doc,
-                    &self.saving_doc_ids,
+                    &self.workspace.saving_doc_ids,
                     pending_reload_doc_id,
-                    self.reloading_doc_ids.contains(&doc.id),
+                    self.workspace.reloading_doc_ids.contains(&doc.id),
                 ) {
                     continue;
                 }
@@ -1283,7 +898,7 @@ impl ZeroViewApp {
             let Some(payload) = payload else {
                 continue;
             };
-            self.saving_doc_ids.insert(doc_id);
+            self.workspace.saving_doc_ids.insert(doc_id);
             cx.spawn(async move |this, cx| {
                 let res = run_blocking_io(move || {
                     let stamp =
@@ -1299,7 +914,7 @@ impl ZeroViewApp {
 
                 let (rev, saved_len, saved_hash, stamp_res) = res;
                 let _ = this.update(cx, |this, cx| {
-                    this.saving_doc_ids.remove(&doc_id);
+                    this.workspace.saving_doc_ids.remove(&doc_id);
                     if let Ok(stamp) = stamp_res
                         && let Some(ed) = this
                             .tabs
@@ -1321,7 +936,9 @@ impl ZeroViewApp {
 
     /// 异步检测并同步**当前激活展示的标签页**的外部磁盘变更（不扫描后台未展示标签页）。
     pub(crate) fn sync_active_document_async(&mut self, cx: &mut Context<Self>) {
-        if self.pending_close.is_some() || self.pending_reload.is_some() || self.doc_sync_in_flight
+        if self.overlays.is_close_confirm_open()
+            || self.overlays.reload_confirm().is_some()
+            || self.workspace.doc_sync_in_flight
         {
             return;
         }
@@ -1332,14 +949,16 @@ impl ZeroViewApp {
             let r = ed.read(cx);
             (r.doc.id, r.doc.disk_probe_args())
         };
-        if self.saving_doc_ids.contains(&doc_id) || self.reloading_doc_ids.contains(&doc_id) {
+        if self.workspace.saving_doc_ids.contains(&doc_id)
+            || self.workspace.reloading_doc_ids.contains(&doc_id)
+        {
             return;
         }
         let Some((path, known_stamp, was_missing)) = probe_args else {
             return;
         };
 
-        self.doc_sync_in_flight = true;
+        self.workspace.doc_sync_in_flight = true;
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             let probe = run_background_io(move || {
@@ -1349,11 +968,11 @@ impl ZeroViewApp {
             let elapsed = started.elapsed();
 
             let _ = this.update(cx, |this, cx| {
-                this.doc_sync_in_flight = false;
-                this.last_doc_sync_at = Instant::now();
-                this.last_doc_sync_duration = elapsed;
+                this.workspace.doc_sync_in_flight = false;
+                this.workspace.last_doc_sync_at = Instant::now();
+                this.workspace.last_doc_sync_duration = elapsed;
 
-                if this.reloading_doc_ids.contains(&doc_id) {
+                if this.workspace.reloading_doc_ids.contains(&doc_id) {
                     return;
                 }
 
@@ -1372,7 +991,7 @@ impl ZeroViewApp {
                 match outcome {
                     ReloadOutcome::Reloaded => {
                         this.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
-                        if this.show_find_bar
+                        if this.find.visible
                             && this
                                 .active_editor()
                                 .is_some_and(|active| active.read(cx).doc.id == doc_id)
@@ -1411,7 +1030,7 @@ impl ZeroViewApp {
     }
 
     pub fn notify_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast = Some(ToastNotice {
+        self.overlays.toast = Some(ToastNotice {
             text: msg.into(),
             is_error: false,
             created_at: Instant::now(),
@@ -1421,7 +1040,7 @@ impl ZeroViewApp {
     }
 
     pub fn notify_error_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast = Some(ToastNotice {
+        self.overlays.toast = Some(ToastNotice {
             text: msg.into(),
             is_error: true,
             created_at: Instant::now(),
@@ -1436,7 +1055,11 @@ impl ZeroViewApp {
 
     /// 统一取消大纲拖动与当前活动编辑器的正文块拖动状态（供切/关标签页、弹窗及退出清理）。
     fn clear_all_drag_sessions(&mut self, cx: &mut Context<Self>) {
-        if self.outline_drag.take().is_some() {
+        if self.sidebar.outline_drag.drag.is_some()
+            || self.sidebar.outline_drag.settle.is_some()
+            || self.sidebar.outline_drag.suppress_click
+        {
+            self.sidebar.outline_drag.clear_active();
             cx.notify();
         }
         if let Some(ed) = self.active_editor() {
@@ -1458,21 +1081,28 @@ impl ZeroViewApp {
 
     /// 关闭最后一个文档后的收尾：回到空状态页，不再补一个空白文档。
     fn enter_empty_state(&mut self, cx: &mut Context<Self>) {
-        self.outline_drag = None;
+        self.sidebar.outline_drag.clear_active();
         self.dismiss_active_popover(cx);
         self.active_tab = 0;
-        self.show_find_bar = false;
-        self.show_replace_row = false;
-        self.find_matches.clear();
-        self.current_match_idx = None;
-        self.find_error = None;
-        self.pending_focus_input = None;
-        self.pending_jump_by_doc_id.clear();
+        self.find.core.close();
+        self.find.core.show_replace_row = false;
+        self.overlays.core.clear_focus_if(PendingFocusTarget::Find);
+        self.overlays
+            .core
+            .clear_focus_if(PendingFocusTarget::Replace);
+        self.global_search.pending_jump_by_doc_id.clear();
     }
 
     /// 当大纲处于未过滤状态且当前文档存在活跃标题时，将其滚动到侧边栏视口中心。
     pub(crate) fn scroll_outline_to_active(&self, cx: &App) {
-        if !self.outline_filter_input.read(cx).text().trim().is_empty() {
+        if !self
+            .sidebar
+            .outline_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .is_empty()
+        {
             return;
         }
         let Some(ed) = self.active_editor() else {
@@ -1490,7 +1120,8 @@ impl ZeroViewApp {
             &ed_ref.doc.outline_collapsed,
         );
         if let Some(row_ix) = crate::sidebar::visible_outline_row_for_index(&rows, target_idx) {
-            self.sidebar_outline_scroll
+            self.sidebar
+                .outline_scroll
                 .scroll_to_item(row_ix, ScrollStrategy::Center);
         }
     }
@@ -1504,8 +1135,8 @@ impl ZeroViewApp {
             EditorEvent::DocumentChanged(meta) => {
                 this.dismiss_doc_bound_picker_if_matches(Some(meta.doc_id), cx);
                 if should_refresh_find_on_doc_change(
-                    this.show_find_bar,
-                    &mut this.suppress_find_refresh_change,
+                    this.find.core.visible,
+                    &mut this.find.core.suppress_refresh_change,
                     *meta,
                 ) {
                     this.refresh_find_matches_only(cx);
@@ -1523,7 +1154,13 @@ impl ZeroViewApp {
                     && this.config.sidebar_tab == SidebarTab::Outline
                 {
                     if let Some(target_idx) = *next_idx
-                        && this.outline_filter_input.read(cx).text().trim().is_empty()
+                        && this
+                            .sidebar
+                            .outline_filter_input
+                            .read(cx)
+                            .text()
+                            .trim()
+                            .is_empty()
                     {
                         let doc = &ed.read(cx).doc;
                         let rows = crate::sidebar::build_visible_outline_rows(
@@ -1533,7 +1170,8 @@ impl ZeroViewApp {
                         if let Some(row_ix) =
                             crate::sidebar::visible_outline_row_for_index(&rows, target_idx)
                         {
-                            this.sidebar_outline_scroll
+                            this.sidebar
+                                .outline_scroll
                                 .scroll_to_item(row_ix, ScrollStrategy::Center);
                         }
                     }
@@ -1548,34 +1186,36 @@ impl ZeroViewApp {
             }
             EditorEvent::OpenCodeLangPicker(req) => {
                 if this.active_editor().as_ref() == Some(&ed) {
-                    this.code_lang_input
+                    this.overlays
+                        .code_lang_input
                         .update(cx, |inp, cx| inp.set_text("", cx));
-                    this.code_lang_selected = 0;
-                    this.code_lang_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.overlays.code_lang_selected = 0;
+                    this.overlays
+                        .code_lang_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     this.set_active_popover(Some(ActivePopover::CodeLangPicker(req.clone())), cx);
-                    this.pending_focus_editor = false;
-                    this.pending_focus_input = Some(PendingFocusTarget::CodeLangPicker);
+                    this.request_focus(PendingFocusTarget::CodeLangPicker);
                     cx.notify();
                 }
             }
             EditorEvent::OpenHeadingLevelPicker(req) => {
                 if this.active_editor().as_ref() == Some(&ed) {
                     let item_count = crate::panels::HEADING_PICKER_ITEMS.len();
-                    this.heading_picker_selected = (req.current_level.saturating_sub(1) as usize)
+                    this.overlays.heading_picker_selected = (req.current_level.saturating_sub(1)
+                        as usize)
                         .min(item_count.saturating_sub(1));
                     this.set_active_popover(
                         Some(ActivePopover::HeadingLevelPicker(req.clone())),
                         cx,
                     );
-                    this.pending_focus_editor = false;
-                    this.pending_focus_input = Some(PendingFocusTarget::HeadingLevelPicker);
+                    this.request_focus(PendingFocusTarget::HeadingLevelPicker);
                     cx.notify();
                 }
             }
         });
         self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
-        self.doc_remote_flags.insert(doc_id, is_remote);
+        self.workspace.doc_remote_flags.insert(doc_id, is_remote);
         self.tab_subs.push(sub);
         self.tabs.push(editor);
         self.active_tab = self.tabs.len() - 1;
@@ -1585,7 +1225,7 @@ impl ZeroViewApp {
 
     /// 切换或打开文档并完成可选跳转后，同步刷新查找高亮（不移动光标）与大纲滚动位置。
     fn sync_find_and_outline_after_tab_change(&mut self, cx: &mut Context<Self>) {
-        if self.show_find_bar {
+        if self.find.visible {
             self.refresh_find_matches_only(cx);
         }
         self.scroll_outline_to_active(cx);
@@ -1603,7 +1243,7 @@ impl ZeroViewApp {
         self.dismiss_active_popover(cx);
         self.active_tab = existing;
         if focus_after {
-            self.pending_focus_editor = true;
+            self.request_focus(PendingFocusTarget::Editor);
         }
         if let Some(range) = jump_range {
             self.apply_or_queue_jump_on_tab(existing, range, cx);
@@ -1617,7 +1257,7 @@ impl ZeroViewApp {
     pub fn new_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc = Document::new(self.alloc_doc_id(), "", None);
         self.push_tab(doc, false, cx);
-        if self.show_find_bar {
+        if self.find.visible {
             self.refresh_find_matches_only(cx);
         }
         self.focus_active_editor(window, cx);
@@ -1630,7 +1270,7 @@ impl ZeroViewApp {
             self.active_tab = ix;
             self.focus_active_editor(window, cx);
             self.sync_watcher_targets(cx);
-            if self.show_find_bar {
+            if self.find.visible {
                 self.refresh_find_matches_only(cx);
             }
             if self.config.sidebar_tab == SidebarTab::Outline {
@@ -1649,13 +1289,13 @@ impl ZeroViewApp {
         }
         if self.tabs[ix].read(cx).doc.dirty {
             let title = self.tabs[ix].read(cx).doc.title();
-            self.clear_all_drag_sessions(cx);
-            self.dismiss_active_popover(cx);
-            self.pending_close = Some(CloseConfirm {
-                scope: CloseScope::Tab(ix),
-                titles: vec![title],
-            });
-            cx.notify();
+            self.open_modal(
+                ActiveModal::CloseConfirm(CloseConfirm {
+                    scope: CloseScope::Tab(ix),
+                    titles: vec![title],
+                }),
+                cx,
+            );
             return;
         }
         self.close_tab_now(ix, window, cx);
@@ -1717,19 +1357,14 @@ impl ZeroViewApp {
         if ix < self.tab_subs.len() {
             let _ = self.tab_subs.remove(ix);
         }
-        self.doc_remote_flags.remove(&doc_id);
-        self.saving_doc_ids.remove(&doc_id);
-        self.reloading_doc_ids.remove(&doc_id);
-        self.pending_jump_by_doc_id.remove(&doc_id);
+        self.workspace.clear_doc_tracking(doc_id);
+        self.global_search.clear_pending_jump_for_doc(doc_id);
         if self
-            .pending_reload
-            .as_ref()
+            .overlays
+            .reload_confirm()
             .is_some_and(|r| r.doc_id == doc_id)
         {
-            self.pending_reload = None;
-        }
-        if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
-            cancel.cancel();
+            let _ = self.overlays.core.close_modal();
         }
         if self.tabs.is_empty() {
             self.enter_empty_state(cx);
@@ -1738,7 +1373,7 @@ impl ZeroViewApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        if self.show_find_bar && !self.tabs.is_empty() {
+        if self.find.visible && !self.tabs.is_empty() {
             self.refresh_find_matches_only(cx);
         }
         self.sync_watcher_targets(cx);
@@ -1783,12 +1418,13 @@ impl ZeroViewApp {
             self.close_tabs_now(&targets, window, cx);
             return;
         }
-        self.dismiss_active_popover(cx);
-        self.pending_close = Some(CloseConfirm {
-            scope: CloseScope::Tabs(targets),
-            titles: dirty_titles,
-        });
-        cx.notify();
+        self.open_modal(
+            ActiveModal::CloseConfirm(CloseConfirm {
+                scope: CloseScope::Tabs(targets),
+                titles: dirty_titles,
+            }),
+            cx,
+        );
     }
 
     /// 关闭除 `keep_ix` 之外的所有标签页。
@@ -1902,13 +1538,12 @@ impl ZeroViewApp {
     /// 退出整个应用（菜单 / Cmd+Q / Ctrl+Q）：有未保存修改时先询问。
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         self.clear_all_drag_sessions(cx);
-        if self.pending_close.is_some() {
+        if self.overlays.is_close_confirm_open() {
             return;
         }
         if !self.dirty_tab_indices(cx).is_empty() {
-            self.dismiss_active_popover(cx);
-            self.pending_close = Some(self.build_close_confirm(CloseScope::Quit, cx));
-            cx.notify();
+            let confirm = self.build_close_confirm(CloseScope::Quit, cx);
+            self.open_modal(ActiveModal::CloseConfirm(confirm), cx);
             return;
         }
         // 当前窗口无未保存改动时，通过 defer 归还实体借用后再交由全局路由检查其余窗口。
@@ -1918,30 +1553,29 @@ impl ZeroViewApp {
     /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
     pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.clear_all_drag_sessions(cx);
-        if self.pending_close.is_some() {
+        if self.overlays.is_close_confirm_open() {
             return false;
         }
         if self.dirty_tab_indices(cx).is_empty() {
             return true;
         }
-        self.dismiss_active_popover(cx);
-        self.pending_close = Some(self.build_close_confirm(CloseScope::Window, cx));
-        cx.notify();
+        let confirm = self.build_close_confirm(CloseScope::Window, cx);
+        self.open_modal(ActiveModal::CloseConfirm(confirm), cx);
         false
     }
 
     pub fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_close = None;
-        self.focus_active_editor(window, cx);
-        cx.notify();
+        if self.overlays.is_close_confirm_open() {
+            self.close_modal(Some(window), cx);
+        }
     }
 
     /// “保存并关闭 / 保存并退出”（全部通过后台 I/O 池异步落盘，绝不卡死主线程）。
     pub fn confirm_close_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(confirm) = self.pending_close.clone() else {
+        let Some(confirm) = self.overlays.close_confirm().cloned() else {
             return;
         };
-        self.pending_close = None;
+        let _ = self.overlays.core.close_modal();
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => {
                 let ed = self.tabs[ix].clone();
@@ -1949,13 +1583,13 @@ impl ZeroViewApp {
                     let doc = &ed.read(cx).doc;
                     (doc.id, doc.title())
                 };
-                if self.reloading_doc_ids.contains(&doc_id) {
+                if self.workspace.reloading_doc_ids.contains(&doc_id) {
                     self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
                     return;
                 }
                 Self::commit_editor_preedit(&ed, cx);
                 if let Some(payload) = ed.read(cx).doc.prepare_async_save() {
-                    if !self.saving_doc_ids.insert(doc_id) {
+                    if !self.workspace.saving_doc_ids.insert(doc_id) {
                         return;
                     }
                     self.run_async_save_batch(
@@ -1984,7 +1618,7 @@ impl ZeroViewApp {
 
     /// “不保存”。
     pub fn confirm_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(confirm) = self.pending_close.take() else {
+        let Some(ActiveModal::CloseConfirm(confirm)) = self.overlays.core.close_modal() else {
             return;
         };
         match confirm.scope {
@@ -2028,7 +1662,7 @@ impl ZeroViewApp {
             let _ = cx.update_window(wh, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     for id in &job_ids {
-                        this.saving_doc_ids.remove(id);
+                        this.workspace.saving_doc_ids.remove(id);
                     }
                     let (saved, err_opt) = match results {
                         Ok(done) => (done, None),
@@ -2066,9 +1700,11 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         if targets.iter().any(|&ix| {
-            self.tabs
-                .get(ix)
-                .is_some_and(|t| self.reloading_doc_ids.contains(&t.read(cx).doc.id))
+            self.tabs.get(ix).is_some_and(|t| {
+                self.workspace
+                    .reloading_doc_ids
+                    .contains(&t.read(cx).doc.id)
+            })
         }) {
             self.notify_toast("有文档正在从磁盘重新加载，请稍后再保存关闭", cx);
             return;
@@ -2086,7 +1722,7 @@ impl ZeroViewApp {
             let doc = &ed.read(cx).doc;
             if doc.dirty
                 && let Some(payload) = doc.prepare_async_save()
-                && self.saving_doc_ids.insert(doc.id)
+                && self.workspace.saving_doc_ids.insert(doc.id)
             {
                 jobs.push((doc.id, payload));
             }
@@ -2125,7 +1761,8 @@ impl ZeroViewApp {
     ) {
         let dirty_indices = self.dirty_tab_indices(cx);
         if dirty_indices.iter().any(|&ix| {
-            self.reloading_doc_ids
+            self.workspace
+                .reloading_doc_ids
                 .contains(&self.tabs[ix].read(cx).doc.id)
         }) {
             let msg = if is_quit {
@@ -2142,7 +1779,7 @@ impl ZeroViewApp {
             Self::commit_editor_preedit(&ed, cx);
             let doc = &ed.read(cx).doc;
             if let Some(payload) = doc.prepare_async_save()
-                && self.saving_doc_ids.insert(doc.id)
+                && self.workspace.saving_doc_ids.insert(doc.id)
             {
                 jobs.push((doc.id, payload));
             }
@@ -2205,10 +1842,12 @@ impl ZeroViewApp {
             )
         };
         if can_jump_now {
-            self.pending_jump_by_doc_id.remove(&doc_id);
+            self.global_search.clear_pending_jump_for_doc(doc_id);
             ed.update(cx, |e, cx| e.jump_to_match_range(range, cx));
         } else {
-            self.pending_jump_by_doc_id.insert(doc_id, range);
+            self.global_search
+                .pending_jump_by_doc_id
+                .insert(doc_id, range);
         }
     }
 
@@ -2226,7 +1865,7 @@ impl ZeroViewApp {
         self.schedule_config_save(cx);
         self.sync_native_menus(cx);
         if focus_after {
-            self.pending_focus_editor = true;
+            self.request_focus(PendingFocusTarget::Editor);
         }
         // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
         self.push_tab(doc, is_remote, cx);
@@ -2259,11 +1898,13 @@ impl ZeroViewApp {
             return;
         }
         if let Some(range) = jump_range {
-            self.pending_jump_by_path.insert(path.clone(), range);
+            self.global_search
+                .pending_jump_by_path
+                .insert(path.clone(), range);
         } else {
-            self.pending_jump_by_path.remove(&path);
+            self.global_search.pending_jump_by_path.remove(&path);
         }
-        if !self.opening_paths.insert(path.clone()) {
+        if !self.workspace.opening_paths.insert(path.clone()) {
             return;
         }
         let id = self.alloc_doc_id();
@@ -2283,8 +1924,8 @@ impl ZeroViewApp {
 
             let (res, is_remote) = result;
             let _ = this.update(cx, |this, cx| {
-                this.opening_paths.remove(&path);
-                let pending_range = this.pending_jump_by_path.remove(&path);
+                this.workspace.opening_paths.remove(&path);
+                let pending_range = this.global_search.pending_jump_by_path.remove(&path);
                 if let Some(existing) = this
                     .tabs
                     .iter()
@@ -2335,7 +1976,11 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         let cancel = CancelToken::new();
-        if let Some(old) = self.staged_load_cancels.insert(doc_id, cancel.clone()) {
+        if let Some(old) = self
+            .workspace
+            .staged_load_cancels
+            .insert(doc_id, cancel.clone())
+        {
             old.cancel();
         }
         cx.spawn(async move |this, cx| {
@@ -2354,8 +1999,8 @@ impl ZeroViewApp {
                 Ok(None) => return,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.staged_load_cancels.remove(&doc_id);
-                        this.pending_jump_by_doc_id.remove(&doc_id);
+                        this.workspace.staged_load_cancels.remove(&doc_id);
+                        this.global_search.clear_pending_jump_for_doc(doc_id);
                         if !cancel.is_cancelled() {
                             this.notify_error_toast(
                                 format!("大文件后台全文加载失败（保持只读预览以防截断）：{err}"),
@@ -2383,7 +2028,7 @@ impl ZeroViewApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.staged_load_cancels.remove(&doc_id);
+                this.workspace.staged_load_cancels.remove(&doc_id);
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -2396,7 +2041,9 @@ impl ZeroViewApp {
                     target_ed.update(cx, |ed, cx| {
                         ed.finish_staged_load(stamp, snapshot, cx);
                     });
-                    if let Some(pending_range) = this.pending_jump_by_doc_id.remove(&doc_id) {
+                    if let Some(pending_range) =
+                        this.global_search.pending_jump_by_doc_id.remove(&doc_id)
+                    {
                         target_ed.update(cx, |ed, cx| {
                             ed.jump_to_match_range(pending_range, cx);
                         });
@@ -2427,31 +2074,16 @@ impl ZeroViewApp {
         update_ui_state: bool,
         cx: &mut Context<Self>,
     ) {
-        self.workspace_tree.set_root_pending(root);
-        let Some(norm_root) = self.workspace_tree.root.clone() else {
+        self.workspace.tree.set_root_pending(root);
+        let Some(norm_root) = self.workspace.tree.root.clone() else {
             return;
         };
-        self.selected_tree_dir = Some(norm_root.clone());
-        self.tree_scan_generation = self.tree_scan_generation.wrapping_add(1);
-        self.tree_scan_in_flight = false;
-        self.tree_scan_pending = false;
-        self.quick_open_root = None;
-        self.quick_open_files.clear();
-        self.quick_open_candidates.clear();
-        self.quick_open_selected = 0;
-        self.quick_open_indexing = false;
-        self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
-        if let Some(cancel) = self.quick_open_cancel.take() {
-            cancel.cancel();
-        }
-        self.global_search_generation = self.global_search_generation.wrapping_add(1);
-        self.global_search_in_flight = false;
-        self.global_search_error = None;
-        self.global_search_outcome = None;
-        self.global_search_collapsed_files.clear();
-        if let Some(cancel) = self.global_search_cancel.take() {
-            cancel.cancel();
-        }
+        self.sidebar.selected_tree_dir = Some(norm_root.clone());
+        self.workspace.tree_scan_generation = self.workspace.tree_scan_generation.wrapping_add(1);
+        self.workspace.tree_scan_in_flight = false;
+        self.workspace.tree_scan_pending = false;
+        self.quick_open.core.reset_index();
+        self.global_search.core.reset_results();
 
         if update_ui_state {
             self.config.record_recent_folder(&norm_root);
@@ -2461,12 +2093,12 @@ impl ZeroViewApp {
         }
         cx.notify();
 
-        let scan_gen = self.tree_scan_generation;
+        let scan_gen = self.workspace.tree_scan_generation;
         cx.spawn(async move |this, cx| {
             let probe_root = norm_root.clone();
             let is_remote = run_blocking_io(move || is_remote_filesystem(&probe_root)).await;
             let _ = this.update(cx, |this, cx| {
-                if this.tree_scan_generation != scan_gen {
+                if this.workspace.tree_scan_generation != scan_gen {
                     return;
                 }
                 this.apply_workspace_root_probed(norm_root, is_remote, false, cx);
@@ -2482,14 +2114,15 @@ impl ZeroViewApp {
         update_ui_state: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace_tree.root.as_ref() != Some(&root) {
-            self.workspace_tree.set_root_pending(root.clone());
-            self.selected_tree_dir = Some(root.clone());
-            self.tree_scan_generation = self.tree_scan_generation.wrapping_add(1);
+        if self.workspace.tree.root.as_ref() != Some(&root) {
+            self.workspace.tree.set_root_pending(root.clone());
+            self.sidebar.selected_tree_dir = Some(root.clone());
+            self.workspace.tree_scan_generation =
+                self.workspace.tree_scan_generation.wrapping_add(1);
         }
-        self.workspace_is_remote = is_remote;
-        self.watcher_generation = self.watcher_generation.wrapping_add(1);
-        self.watcher_mode = WatchMode::PollingOnly;
+        self.workspace.is_remote = is_remote;
+        self.workspace.watcher_generation = self.workspace.watcher_generation.wrapping_add(1);
+        self.workspace.watcher_mode = WatchMode::PollingOnly;
 
         if update_ui_state {
             self.config.record_recent_folder(&root);
@@ -2498,8 +2131,8 @@ impl ZeroViewApp {
             self.schedule_config_save(cx);
         }
 
-        let mut watch_dirs = if self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files {
-            self.workspace_tree.visible_watch_dirs()
+        let mut watch_dirs = if self.sidebar.open && self.config.sidebar_tab == SidebarTab::Files {
+            self.workspace.tree.visible_watch_dirs()
         } else {
             Vec::new()
         };
@@ -2516,15 +2149,15 @@ impl ZeroViewApp {
             watch_dirs.push(active_parent);
         }
 
-        let _ = self.watcher_tx.try_send(WatcherCmd::SetRoot {
-            generation: self.watcher_generation,
+        let _ = self.workspace.watcher_tx.try_send(WatcherCmd::SetRoot {
+            generation: self.workspace.watcher_generation,
             root: Some(root),
             is_remote,
             watch_dirs,
         });
         self.request_workspace_refresh_async(cx);
         if self.config.sidebar_tab == SidebarTab::Search
-            && !self.global_search_input.read(cx).text().is_empty()
+            && !self.global_search.input.read(cx).text().is_empty()
         {
             self.trigger_global_search(true, cx);
         }
@@ -2554,11 +2187,11 @@ impl ZeroViewApp {
                 this.sync_native_menus(cx);
                 #[cfg(not(target_os = "macos"))]
                 let is_theme_popover = matches!(
-                    this.active_popover,
+                    this.overlays.popover,
                     Some(ActivePopover::Themes | ActivePopover::TopMenu(TopMenuKind::Theme))
                 );
                 #[cfg(target_os = "macos")]
-                let is_theme_popover = matches!(this.active_popover, Some(ActivePopover::Themes));
+                let is_theme_popover = matches!(this.overlays.popover, Some(ActivePopover::Themes));
                 if is_theme_popover {
                     cx.notify();
                 }
@@ -2597,8 +2230,9 @@ impl ZeroViewApp {
     }
 
     pub fn close_font_picker(&mut self, cx: &mut Context<Self>) {
-        self.font_picker = None;
-        self.font_filter_input
+        self.overlays.core.set_font_picker(None);
+        self.overlays
+            .font_filter_input
             .update(cx, |inp, cx| inp.set_text("", cx));
     }
 
@@ -2647,23 +2281,32 @@ impl ZeroViewApp {
                 cx.notify();
             });
         }
-        self.find_input.update(cx, |i, _| i.apply_theme(&theme));
-        self.replace_input.update(cx, |i, _| i.apply_theme(&theme));
-        self.quick_open_input
+        self.find
+            .find_input
             .update(cx, |i, _| i.apply_theme(&theme));
-        self.sidebar_inline_input
+        self.find
+            .replace_input
             .update(cx, |i, _| i.apply_theme(&theme));
-        self.font_filter_input
+        self.quick_open
+            .input
             .update(cx, |i, _| i.apply_theme(&theme));
-        self.global_search_input
+        self.sidebar
+            .inline_input
             .update(cx, |i, _| i.apply_theme(&theme));
-        self.outline_filter_input
+        self.overlays
+            .font_filter_input
             .update(cx, |i, _| i.apply_theme(&theme));
-        self.code_lang_input.update(cx, |i, cx| {
+        self.global_search
+            .input
+            .update(cx, |i, _| i.apply_theme(&theme));
+        self.sidebar
+            .outline_filter_input
+            .update(cx, |i, _| i.apply_theme(&theme));
+        self.overlays.code_lang_input.update(cx, |i, cx| {
             i.apply_theme(&theme);
             cx.notify();
         });
-        self.image_folder_input.update(cx, |i, cx| {
+        self.overlays.image_folder_input.update(cx, |i, cx| {
             i.apply_theme(&theme);
             cx.notify();
         });
@@ -2679,7 +2322,7 @@ impl ZeroViewApp {
         if next.is_some() {
             self.clear_all_drag_sessions(cx);
         }
-        let prev_heading = match &self.active_popover {
+        let prev_heading = match &self.overlays.core.popover {
             Some(ActivePopover::HeadingLevelPicker(req)) => Some((req.doc_id, req.line_idx)),
             _ => None,
         };
@@ -2688,19 +2331,23 @@ impl ZeroViewApp {
             _ => None,
         };
 
-        self.active_popover = next;
+        self.overlays.core.popover = next;
 
-        if !matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_)))
-            && self.pending_focus_input == Some(PendingFocusTarget::CodeLangPicker)
-        {
-            self.pending_focus_input = None;
+        if !matches!(
+            self.overlays.core.popover,
+            Some(ActivePopover::CodeLangPicker(_))
+        ) {
+            self.overlays
+                .core
+                .clear_focus_if(PendingFocusTarget::CodeLangPicker);
         }
         if !matches!(
-            self.active_popover,
+            self.overlays.core.popover,
             Some(ActivePopover::HeadingLevelPicker(_))
-        ) && self.pending_focus_input == Some(PendingFocusTarget::HeadingLevelPicker)
-        {
-            self.pending_focus_input = None;
+        ) {
+            self.overlays
+                .core
+                .clear_focus_if(PendingFocusTarget::HeadingLevelPicker);
         }
 
         if prev_heading != next_heading {
@@ -2736,15 +2383,68 @@ impl ZeroViewApp {
         self.set_active_popover(None, cx);
     }
 
+    /// 窗口级统一模态网关：互斥替换活动模态、取消 Quick Open 后台扫描、清理 popover 并回填偏好设置输入框。
+    pub(crate) fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
+        self.clear_all_drag_sessions(cx);
+        self.dismiss_active_popover(cx);
+        let is_prefs = matches!(modal, ActiveModal::Preferences { .. });
+        let is_quick_open = matches!(modal, ActiveModal::QuickOpen);
+        let prev = self.overlays.core.open_modal(modal);
+        if matches!(prev, Some(ActiveModal::QuickOpen)) && !is_quick_open {
+            self.quick_open.core.cancel_scan();
+        }
+        if matches!(prev, Some(ActiveModal::Preferences { .. }))
+            && self.overlays.core.font_picker().is_none()
+        {
+            self.overlays
+                .font_filter_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
+        }
+        if is_prefs {
+            let folder = self.config.image_save_folder.clone();
+            self.overlays
+                .image_folder_input
+                .update(cx, |inp, cx| inp.set_text(folder, cx));
+        }
+        cx.notify();
+    }
+
+    /// 窗口级统一模态关闭网关：关闭当前模态、中止 Quick Open 后台扫描并将焦点归还活动编辑器。
+    pub(crate) fn close_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let prev = self.overlays.core.close_modal();
+        if matches!(prev, Some(ActiveModal::QuickOpen)) {
+            self.quick_open.core.cancel_scan();
+        }
+        if matches!(prev, Some(ActiveModal::Preferences { .. })) {
+            self.overlays
+                .font_filter_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
+        }
+        if let Some(w) = window {
+            let _ = self.overlays.core.take_pending_focus();
+            self.focus_active_editor(w, cx);
+        } else {
+            self.overlays.core.request_focus(PendingFocusTarget::Editor);
+        }
+        cx.notify();
+    }
+
+    /// 统一请求下一渲染帧首聚焦目标（单一焦点槽位，后写自动覆盖旧目标）。
+    pub(crate) fn request_focus(&mut self, target: PendingFocusTarget) {
+        self.overlays.core.request_focus(target);
+    }
+
     /// 仅当当前活动浮层为文档绑定型选择器（代码语言 / 标题级别）且匹配可选 `doc_id` 时关闭之，
     /// 并同步清理关联文档已失效的拖动会话状态。
     fn dismiss_doc_bound_picker_if_matches(&mut self, doc_id: Option<u64>, cx: &mut Context<Self>) {
         if self
+            .sidebar
             .outline_drag
+            .drag
             .as_ref()
             .is_some_and(|d| doc_id.is_none_or(|id| d.doc_id == id))
         {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.clear_active();
             cx.notify();
         }
         for tab in &self.tabs {
@@ -2757,7 +2457,7 @@ impl ZeroViewApp {
                 });
             }
         }
-        let should_dismiss = match &self.active_popover {
+        let should_dismiss = match &self.overlays.core.popover {
             Some(ActivePopover::CodeLangPicker(req)) => doc_id.is_none_or(|id| req.doc_id == id),
             Some(ActivePopover::HeadingLevelPicker(req)) => {
                 doc_id.is_none_or(|id| req.doc_id == id)
@@ -2771,13 +2471,7 @@ impl ZeroViewApp {
 
     /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
-        self.clear_all_drag_sessions(cx);
-        self.dismiss_active_popover(cx);
-        self.show_preferences = true;
-        let folder = self.config.image_save_folder.clone();
-        self.image_folder_input
-            .update(cx, |inp, cx| inp.set_text(folder, cx));
-        cx.notify();
+        self.open_modal(ActiveModal::Preferences { font_picker: None }, cx);
     }
 
     /// 应用代码块语言下拉选择器的选定语言，关闭弹窗并将焦点交还活动编辑器。
@@ -2812,10 +2506,10 @@ impl ZeroViewApp {
             }
         }
         if let Some(w) = window {
-            self.pending_focus_editor = false;
+            let _ = self.overlays.core.take_pending_focus();
             self.focus_active_editor(w, cx);
         } else {
-            self.pending_focus_editor = true;
+            self.request_focus(PendingFocusTarget::Editor);
         }
         cx.notify();
     }
@@ -2848,16 +2542,16 @@ impl ZeroViewApp {
             }
         }
         if let Some(w) = window {
-            self.pending_focus_editor = false;
+            let _ = self.overlays.core.take_pending_focus();
             self.focus_active_editor(w, cx);
         } else {
-            self.pending_focus_editor = true;
+            self.request_focus(PendingFocusTarget::Editor);
         }
         cx.notify();
     }
 
     pub fn toggle_popover(&mut self, target: ActivePopover, cx: &mut Context<Self>) {
-        if self.active_popover.as_ref() == Some(&target) {
+        if self.overlays.core.popover.as_ref() == Some(&target) {
             self.dismiss_active_popover(cx);
         } else {
             #[cfg(not(target_os = "macos"))]
@@ -2963,7 +2657,7 @@ impl ZeroViewApp {
     }
 
     fn ensure_files_sidebar_visible(&mut self, cx: &mut Context<Self>) {
-        if !self.sidebar_open {
+        if !self.sidebar.open {
             self.set_sidebar_open(true);
         }
         self.config.sidebar_tab = SidebarTab::Files;
@@ -2972,10 +2666,10 @@ impl ZeroViewApp {
     }
 
     pub fn workspace_create_target_dir(&self, cx: &App) -> Option<PathBuf> {
-        let root = self.workspace_tree.root.as_ref()?;
-        if let Some(sel_dir) = self.selected_tree_dir.as_ref()
+        let root = self.workspace.tree.root.as_ref()?;
+        if let Some(sel_dir) = self.sidebar.selected_tree_dir.as_ref()
             && sel_dir.starts_with(root)
-            && self.workspace_tree.is_known_dir(sel_dir)
+            && self.workspace.tree.is_known_dir(sel_dir)
         {
             return Some(sel_dir.clone());
         }
@@ -3012,13 +2706,7 @@ impl ZeroViewApp {
     }
 
     pub fn has_active_overlay(&self) -> bool {
-        self.active_popover.is_some()
-            || self.show_quick_open
-            || self.show_preferences
-            || self.pending_delete.is_some()
-            || self.pending_close.is_some()
-            || self.pending_reload.is_some()
-            || self.show_about
+        self.overlays.has_active()
     }
 
     pub fn move_workspace_entry(
@@ -3037,10 +2725,10 @@ impl ZeroViewApp {
                 match res {
                     Ok(dest) => {
                         this.sync_paths_after_rename(&from, &dest, is_dir, cx);
-                        if this.selected_tree_dir.as_ref() == Some(&from) && is_dir {
-                            this.selected_tree_dir = Some(dest.clone());
+                        if this.sidebar.selected_tree_dir.as_ref() == Some(&from) && is_dir {
+                            this.sidebar.selected_tree_dir = Some(dest.clone());
                         }
-                        this.workspace_tree.expanded_dirs.insert(target_dir.clone());
+                        this.workspace.tree.expanded_dirs.insert(target_dir.clone());
                         this.request_workspace_refresh_async(cx);
                         this.sync_watcher_targets(cx);
                         let item_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
@@ -3067,7 +2755,8 @@ impl ZeroViewApp {
         ext: Option<&str>,
     ) -> String {
         let existing: HashSet<&str> = self
-            .workspace_tree
+            .workspace
+            .tree
             .visible_nodes
             .iter()
             .filter(|n| n.path.parent() == Some(parent_dir))
@@ -3098,13 +2787,13 @@ impl ZeroViewApp {
     ) {
         self.dismiss_active_popover(cx);
         self.ensure_files_sidebar_visible(cx);
-        let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        let expanded_new = self.workspace.tree.expanded_dirs.insert(parent_dir.clone());
         if expanded_new {
             self.request_workspace_refresh_async(cx);
             self.sync_watcher_targets(cx);
         }
 
-        let default_name = if self.workspace_tree.is_known_dir(&parent_dir) {
+        let default_name = if self.workspace.tree.is_known_dir(&parent_dir) {
             self.next_available_name_in_tree(&parent_dir, "Note", Some("md"))
         } else {
             next_available_markdown_name(&parent_dir, "Note")
@@ -3113,12 +2802,12 @@ impl ZeroViewApp {
             .strip_suffix(".md")
             .map(|s| s.len())
             .unwrap_or(default_name.len());
-        self.sidebar_inline_bounds.set(None);
-        self.sidebar_inline_input.update(cx, |inp, cx| {
+        self.sidebar.inline_bounds.set(None);
+        self.sidebar.inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(default_name, Some(stem_len), cx);
         });
-        self.sidebar_inline_edit = Some(SidebarInlineEdit::CreateFile { parent_dir });
-        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        self.sidebar.inline_edit = Some(SidebarInlineEdit::CreateFile { parent_dir });
+        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
         cx.notify();
     }
 
@@ -3130,23 +2819,23 @@ impl ZeroViewApp {
     ) {
         self.dismiss_active_popover(cx);
         self.ensure_files_sidebar_visible(cx);
-        let expanded_new = self.workspace_tree.expanded_dirs.insert(parent_dir.clone());
+        let expanded_new = self.workspace.tree.expanded_dirs.insert(parent_dir.clone());
         if expanded_new {
             self.request_workspace_refresh_async(cx);
             self.sync_watcher_targets(cx);
         }
 
-        let default_name = if self.workspace_tree.is_known_dir(&parent_dir) {
+        let default_name = if self.workspace.tree.is_known_dir(&parent_dir) {
             self.next_available_name_in_tree(&parent_dir, "新建文件夹", None)
         } else {
             next_available_folder_name(&parent_dir, "新建文件夹")
         };
-        self.sidebar_inline_bounds.set(None);
-        self.sidebar_inline_input.update(cx, |inp, cx| {
+        self.sidebar.inline_bounds.set(None);
+        self.sidebar.inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(default_name, None, cx);
         });
-        self.sidebar_inline_edit = Some(SidebarInlineEdit::CreateFolder { parent_dir });
-        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        self.sidebar.inline_edit = Some(SidebarInlineEdit::CreateFolder { parent_dir });
+        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
         cx.notify();
     }
 
@@ -3158,7 +2847,7 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_active_popover(cx);
-        if self.workspace_tree.root.as_ref() == Some(&target) {
+        if self.workspace.tree.root.as_ref() == Some(&target) {
             self.notify_toast("不支持重命名当前工作区根目录", cx);
             return;
         }
@@ -3173,12 +2862,12 @@ impl ZeroViewApp {
         } else {
             None
         };
-        self.sidebar_inline_bounds.set(None);
-        self.sidebar_inline_input.update(cx, |inp, cx| {
+        self.sidebar.inline_bounds.set(None);
+        self.sidebar.inline_input.update(cx, |inp, cx| {
             inp.set_text_selected(cur_name, select_end, cx);
         });
-        self.sidebar_inline_edit = Some(SidebarInlineEdit::Rename { target, is_dir });
-        window.focus(&self.sidebar_inline_input.read(cx).focus_handle);
+        self.sidebar.inline_edit = Some(SidebarInlineEdit::Rename { target, is_dir });
+        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
         cx.notify();
     }
 
@@ -3187,8 +2876,8 @@ impl ZeroViewApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_inline_bounds.set(None);
-        if self.sidebar_inline_edit.take().is_some() {
+        self.sidebar.inline_bounds.set(None);
+        if self.sidebar.inline_edit.take().is_some() {
             if let Some(w) = window {
                 self.focus_active_editor(w, cx);
             }
@@ -3201,10 +2890,10 @@ impl ZeroViewApp {
         _window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = self.sidebar_inline_edit.clone() else {
+        let Some(edit) = self.sidebar.inline_edit.clone() else {
             return;
         };
-        let raw_name = self.sidebar_inline_input.read(cx).text().to_string();
+        let raw_name = self.sidebar.inline_input.read(cx).text().to_string();
         if raw_name.trim().is_empty() {
             self.notify_error_toast("名称不能为空", cx);
             return;
@@ -3218,13 +2907,13 @@ impl ZeroViewApp {
                 let _ = this.update(cx, |this, cx| {
                     match res {
                         Ok(path) => {
-                            this.sidebar_inline_edit = None;
-                            this.sidebar_inline_bounds.set(None);
-                            this.workspace_tree.expanded_dirs.insert(parent_dir);
+                            this.sidebar.inline_edit = None;
+                            this.sidebar.inline_bounds.set(None);
+                            this.workspace.tree.expanded_dirs.insert(parent_dir);
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
                             this.open_path_impl(path.clone(), true, cx);
-                            this.pending_focus_editor = true;
+                            this.request_focus(PendingFocusTarget::Editor);
                             let file_label =
                                 path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
                             this.notify_toast(format!("已新建文档 {file_label}"), cx);
@@ -3243,13 +2932,13 @@ impl ZeroViewApp {
                 let _ = this.update(cx, |this, cx| {
                     match res {
                         Ok(dir_path) => {
-                            this.sidebar_inline_edit = None;
-                            this.sidebar_inline_bounds.set(None);
-                            this.workspace_tree.expanded_dirs.insert(parent_dir);
-                            this.workspace_tree.expanded_dirs.insert(dir_path.clone());
+                            this.sidebar.inline_edit = None;
+                            this.sidebar.inline_bounds.set(None);
+                            this.workspace.tree.expanded_dirs.insert(parent_dir);
+                            this.workspace.tree.expanded_dirs.insert(dir_path.clone());
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
-                            this.pending_focus_editor = true;
+                            this.request_focus(PendingFocusTarget::Editor);
                             let dir_label = dir_path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -3270,12 +2959,12 @@ impl ZeroViewApp {
                 let _ = this.update(cx, |this, cx| {
                     match res {
                         Ok(dest) => {
-                            this.sidebar_inline_edit = None;
-                            this.sidebar_inline_bounds.set(None);
+                            this.sidebar.inline_edit = None;
+                            this.sidebar.inline_bounds.set(None);
                             this.sync_paths_after_rename(&target, &dest, is_dir, cx);
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
-                            this.pending_focus_editor = true;
+                            this.request_focus(PendingFocusTarget::Editor);
                             let new_label =
                                 dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
                             this.notify_toast(format!("已重命名为 {new_label}"), cx);
@@ -3300,7 +2989,7 @@ impl ZeroViewApp {
     ) {
         if is_dir {
             let old_dirs: Vec<PathBuf> =
-                self.workspace_tree.expanded_dirs.iter().cloned().collect();
+                self.workspace.tree.expanded_dirs.iter().cloned().collect();
             let mut next_dirs = HashSet::new();
             for dir in old_dirs {
                 if let Ok(rel) = dir.strip_prefix(from) {
@@ -3309,7 +2998,7 @@ impl ZeroViewApp {
                     next_dirs.insert(dir);
                 }
             }
-            self.workspace_tree.expanded_dirs = next_dirs;
+            self.workspace.tree.expanded_dirs = next_dirs;
         }
 
         for tab in &self.tabs {
@@ -3342,9 +3031,7 @@ impl ZeroViewApp {
     }
 
     pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
-        self.clear_all_drag_sessions(cx);
-        self.dismiss_active_popover(cx);
-        if self.workspace_tree.root.as_ref() == Some(&target) {
+        if self.workspace.tree.root.as_ref() == Some(&target) {
             self.notify_toast("不支持删除工作区根目录", cx);
             return;
         }
@@ -3364,22 +3051,24 @@ impl ZeroViewApp {
                     }
                 })
         });
-        self.pending_delete = Some(DeleteConfirm {
-            path: target,
-            name,
-            is_dir,
-            has_dirty_tab,
-            mode: DeleteConfirmMode::Trash,
-        });
-        cx.notify();
+        self.open_modal(
+            ActiveModal::DeleteConfirm(DeleteConfirm {
+                path: target,
+                name,
+                is_dir,
+                has_dirty_tab,
+                mode: DeleteConfirmMode::Trash,
+            }),
+            cx,
+        );
     }
 
     /// 确认删除目录项：首段优先移至回收站；若目标磁盘不支持回收站则降级为永久删除二次确认。
     pub fn confirm_delete_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(confirm) = self.pending_delete.take() else {
+        let Some(confirm) = self.overlays.delete_confirm().cloned() else {
             return;
         };
-        let _ = window;
+        self.close_modal(Some(window), cx);
         let del_path = confirm.path.clone();
         let mode = confirm.mode.clone();
         cx.spawn(async move |this, cx| {
@@ -3403,10 +3092,13 @@ impl ZeroViewApp {
                     }
                     Err(DeleteError::TrashUnsupported(reason)) => {
                         // 目标位置不支持回收站时保留上下文，切换为红色永久删除二次确认弹窗。
-                        this.pending_delete = Some(DeleteConfirm {
-                            mode: DeleteConfirmMode::PermanentFallback { reason },
-                            ..confirm
-                        });
+                        this.open_modal(
+                            ActiveModal::DeleteConfirm(DeleteConfirm {
+                                mode: DeleteConfirmMode::PermanentFallback { reason },
+                                ..confirm
+                            }),
+                            cx,
+                        );
                     }
                     Err(DeleteError::Io(err)) => {
                         this.notify_error_toast(format!("删除失败: {err}"), cx);
@@ -3425,11 +3117,12 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) {
         self.clear_all_drag_sessions(cx);
-        if this_inline_edit_affected(self.sidebar_inline_edit.as_ref(), &confirm.path) {
-            self.sidebar_inline_edit = None;
+        if this_inline_edit_affected(self.sidebar.inline_edit.as_ref(), &confirm.path) {
+            self.sidebar.inline_edit = None;
         }
         if confirm.is_dir {
-            self.workspace_tree
+            self.workspace
+                .tree
                 .expanded_dirs
                 .retain(|d| !d.starts_with(&confirm.path));
         }
@@ -3456,19 +3149,14 @@ impl ZeroViewApp {
                 if ix < self.tab_subs.len() {
                     let _ = self.tab_subs.remove(ix);
                 }
-                self.doc_remote_flags.remove(&doc_id);
-                self.saving_doc_ids.remove(&doc_id);
-                self.reloading_doc_ids.remove(&doc_id);
-                self.pending_jump_by_doc_id.remove(&doc_id);
+                self.workspace.clear_doc_tracking(doc_id);
+                self.global_search.clear_pending_jump_for_doc(doc_id);
                 if self
-                    .pending_reload
-                    .as_ref()
+                    .overlays
+                    .reload_confirm()
                     .is_some_and(|r| r.doc_id == doc_id)
                 {
-                    self.pending_reload = None;
-                }
-                if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
-                    cancel.cancel();
+                    let _ = self.overlays.core.close_modal();
                 }
                 if ix < self.active_tab {
                     self.active_tab = self.active_tab.saturating_sub(1);
@@ -3481,7 +3169,7 @@ impl ZeroViewApp {
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
-            if self.show_find_bar {
+            if self.find.visible {
                 self.refresh_find_matches_only(cx);
             }
         }
@@ -3493,7 +3181,7 @@ impl ZeroViewApp {
                 p != &confirm.path
             }
         });
-        self.pending_jump_by_path.retain(|p, _| {
+        self.global_search.pending_jump_by_path.retain(|p, _| {
             if confirm.is_dir {
                 !p.starts_with(&confirm.path)
             } else {
@@ -3504,7 +3192,7 @@ impl ZeroViewApp {
         self.sync_native_menus(cx);
         self.request_workspace_refresh_async(cx);
         self.sync_watcher_targets(cx);
-        self.pending_focus_editor = true;
+        self.request_focus(PendingFocusTarget::Editor);
         self.notify_toast(toast_msg, cx);
     }
 
@@ -3520,7 +3208,7 @@ impl ZeroViewApp {
                     .as_ref()
                     .and_then(|p| p.parent().map(Path::to_path_buf))
             })
-            .or_else(|| self.workspace_tree.root.clone());
+            .or_else(|| self.workspace.tree.root.clone());
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -3549,7 +3237,7 @@ impl ZeroViewApp {
     }
 
     pub fn prompt_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let start_dir = self.workspace_tree.root.clone();
+        let start_dir = self.workspace.tree.root.clone();
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -3612,7 +3300,7 @@ impl ZeroViewApp {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可保存", cx);
             return;
         }
-        if self.reloading_doc_ids.contains(&doc_id) {
+        if self.workspace.reloading_doc_ids.contains(&doc_id) {
             self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
             return;
         }
@@ -3627,7 +3315,7 @@ impl ZeroViewApp {
             }
             return;
         };
-        if !self.saving_doc_ids.insert(doc_id) {
+        if !self.workspace.saving_doc_ids.insert(doc_id) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -3644,7 +3332,7 @@ impl ZeroViewApp {
 
             let (rev, saved_len, saved_hash, stamp_res) = res;
             let _ = this.update(cx, |this, cx| {
-                this.saving_doc_ids.remove(&doc_id);
+                this.workspace.saving_doc_ids.remove(&doc_id);
                 match stamp_res {
                     Ok(stamp) => {
                         if let Some(target_ed) = this
@@ -3695,7 +3383,7 @@ impl ZeroViewApp {
             self.notify_toast("大文件全文仍在后台加载中，加载完成后即可另存为", cx);
             return;
         }
-        if self.reloading_doc_ids.contains(&doc_id) {
+        if self.workspace.reloading_doc_ids.contains(&doc_id) {
             self.notify_toast(format!("「{title}」正在从磁盘重新加载，请稍后再保存"), cx);
             return;
         }
@@ -3708,7 +3396,7 @@ impl ZeroViewApp {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(Path::to_path_buf)
-                .or_else(|| self.workspace_tree.root.clone());
+                .or_else(|| self.workspace.tree.root.clone());
             (
                 r.doc.id,
                 dir,
@@ -3751,7 +3439,7 @@ impl ZeroViewApp {
                                         e.doc.path = Some(dest.clone());
                                         e.doc.finish_async_save(rev, saved_len, 0, Some(stamp));
                                     });
-                                    this.doc_remote_flags.insert(doc_id, is_remote);
+                                    this.workspace.doc_remote_flags.insert(doc_id, is_remote);
                                     this.config.record_recent_file(&dest);
                                     this.schedule_config_save(cx);
                                     this.sync_native_menus(cx);
@@ -3812,7 +3500,7 @@ impl ZeroViewApp {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(Path::to_path_buf)
-                .or_else(|| self.workspace_tree.root.clone());
+                .or_else(|| self.workspace.tree.root.clone());
             let stem = r.doc.title().trim_end_matches(".md").to_string();
             (
                 r.doc.title(),
@@ -3867,7 +3555,7 @@ impl ZeroViewApp {
             .as_ref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
-            .or_else(|| self.workspace_tree.root.clone());
+            .or_else(|| self.workspace.tree.root.clone());
         let suggested = format!("{}.pdf", doc_clone.title().trim_end_matches(".md"));
         let theme = self.export_theme();
         let weak = cx.entity().downgrade();
@@ -3928,7 +3616,7 @@ impl ZeroViewApp {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(Path::to_path_buf)
-                .or_else(|| self.workspace_tree.root.clone());
+                .or_else(|| self.workspace.tree.root.clone());
             let suggested = format!(
                 "{}.{}",
                 r.doc.title().trim_end_matches(".md"),
@@ -3993,27 +3681,25 @@ impl ZeroViewApp {
             }
         };
         self.dismiss_active_popover(cx);
-        self.show_find_bar = true;
-        self.show_replace_row = with_replace;
-        self.pending_focus_editor = false;
-        self.pending_focus_input = None;
-        self.find_input.update(cx, |inp, cx| {
+        self.find.visible = true;
+        self.find.show_replace_row = with_replace;
+        let _ = self.overlays.core.take_pending_focus();
+        self.find.find_input.update(cx, |inp, cx| {
             if let Some(seed) = selected_seed {
                 inp.set_text_selected(seed, None, cx);
             } else {
                 inp.select_all_text(cx);
             }
         });
-        window.focus(&self.find_input.read(cx).focus_handle);
+        window.focus(&self.find.find_input.read(cx).focus_handle);
         self.refresh_find(cx);
         cx.notify();
     }
 
     pub fn clear_find_highlights(&mut self, cx: &mut Context<Self>) {
-        self.find_generation = self.find_generation.wrapping_add(1);
-        self.find_error = None;
-        self.find_matches.clear();
-        self.current_match_idx = None;
+        self.find.core.bump_generation();
+        self.find.error = None;
+        self.find.core.clear_matches();
         if let Some(ed) = self.active_editor() {
             ed.update(cx, |e, cx| {
                 e.clear_find_matches();
@@ -4030,8 +3716,8 @@ impl ZeroViewApp {
         jump_to_next: bool,
         cx: &mut Context<Self>,
     ) {
-        self.find_error = None;
-        self.find_matches = matches.clone();
+        self.find.error = None;
+        self.find.matches = matches.clone();
         let idx = ed.update(cx, |e, cx| {
             let idx = if jump_to_next {
                 find_match_index_for_selection(&matches, e.doc.selection.range(), false)
@@ -4047,7 +3733,7 @@ impl ZeroViewApp {
             }
             idx
         });
-        self.current_match_idx = idx;
+        self.find.current_idx = idx;
         cx.notify();
     }
 
@@ -4057,9 +3743,8 @@ impl ZeroViewApp {
         err: String,
         cx: &mut Context<Self>,
     ) {
-        self.find_error = Some(err);
-        self.find_matches.clear();
-        self.current_match_idx = None;
+        self.find.error = Some(err);
+        self.find.core.clear_matches();
         ed.update(cx, |e, cx| {
             e.clear_find_matches();
             cx.notify();
@@ -4079,15 +3764,13 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        let query = self.find_input.read(cx).text().to_string();
-        self.find_options.query = query;
-        self.find_generation = self.find_generation.wrapping_add(1);
-        let find_gen = self.find_generation;
+        let query = self.find.find_input.read(cx).text().to_string();
+        self.find.options.query = query;
+        let find_gen = self.find.core.bump_generation();
 
-        if self.find_options.query.is_empty() {
-            self.find_error = None;
-            self.find_matches.clear();
-            self.current_match_idx = None;
+        if self.find.options.query.is_empty() {
+            self.find.error = None;
+            self.find.core.clear_matches();
             ed.update(cx, |e, cx| {
                 e.clear_find_matches();
                 cx.notify();
@@ -4096,12 +3779,12 @@ impl ZeroViewApp {
             return;
         }
 
-        let opts = self.find_options.clone();
+        let opts = self.find.options.clone();
         if let Err(err) = validate_find_options(&opts) {
             self.clear_editor_find_on_error(&ed, err, cx);
             return;
         }
-        self.find_error = None;
+        self.find.error = None;
 
         let (doc_id, doc_rev, doc_bytes) = {
             let doc = &ed.read(cx).doc;
@@ -4117,8 +3800,7 @@ impl ZeroViewApp {
         }
 
         // 大文档（>= 128KB）：进入 60ms 防抖异步搜索前先清空旧查询匹配，防止窗口期内替换/跳转误用旧区间。
-        self.find_matches.clear();
-        self.current_match_idx = None;
+        self.find.core.clear_matches();
         ed.update(cx, |e, cx| {
             e.clear_find_matches();
             cx.notify();
@@ -4130,7 +3812,7 @@ impl ZeroViewApp {
             Timer::after(Duration::from_millis(60)).await;
             let still_current = this
                 .read_with(cx, |this, cx| {
-                    this.find_generation == find_gen
+                    this.find.generation == find_gen
                         && this.active_editor().is_some_and(|active| {
                             let doc = &active.read(cx).doc;
                             doc.id == doc_id && doc.edit_revision == doc_rev
@@ -4142,7 +3824,7 @@ impl ZeroViewApp {
             }
             let result = run_compute(move || find_matches_rope(&rope, &opts)).await;
             let _ = this.update(cx, |this, cx| {
-                if this.find_generation != find_gen {
+                if this.find.generation != find_gen {
                     return;
                 }
                 let Some(active) = this.active_editor() else {
@@ -4185,7 +3867,7 @@ impl ZeroViewApp {
             }
             idx
         });
-        self.current_match_idx = idx;
+        self.find.current_idx = idx;
         cx.notify();
     }
 
@@ -4201,8 +3883,8 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        self.find_options.query = self.find_input.read(cx).text().to_string();
-        let opts = self.find_options.clone();
+        self.find.options.query = self.find.find_input.read(cx).text().to_string();
+        let opts = self.find.options.clone();
         if opts.query.is_empty() {
             return;
         }
@@ -4211,8 +3893,8 @@ impl ZeroViewApp {
             self.notify_error_toast(format!("替换失败: {err}"), cx);
             return;
         }
-        self.find_error = None;
-        let rep = self.replace_input.read(cx).text().to_string();
+        self.find.error = None;
+        let rep = self.find.replace_input.read(cx).text().to_string();
         let (doc_bytes, is_loading_full) = {
             let doc = &ed.read(cx).doc;
             (doc.buffer.len_bytes(), doc.is_loading_full)
@@ -4222,8 +3904,8 @@ impl ZeroViewApp {
             return;
         }
 
-        if !self.find_matches.is_empty() {
-            let matches_snapshot = self.find_matches.clone();
+        if !self.find.matches.is_empty() {
+            let matches_snapshot = self.find.matches.clone();
             let replaced = ed.update(cx, |e, cx| {
                 let res = e
                     .doc
@@ -4237,14 +3919,14 @@ impl ZeroViewApp {
             });
             match replaced {
                 (Ok(Some((removed_ix, delta))), meta) => {
-                    self.suppress_find_refresh_change = meta;
+                    self.find.suppress_refresh_change = meta;
                     self.notify_toast("已替换 1 处匹配", cx);
                     if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
                         self.refresh_find(cx);
                         return;
                     }
                     // 大文档原地更新剩余匹配区间偏移量，零主线程全文搜索并瞬间跳到下一处匹配。
-                    let mut updated = self.find_matches.clone();
+                    let mut updated = self.find.matches.clone();
                     if removed_ix < updated.len() {
                         updated.remove(removed_ix);
                         if delta != 0 {
@@ -4274,7 +3956,7 @@ impl ZeroViewApp {
             }
         });
         if let Some(meta) = replaced_meta {
-            self.suppress_find_refresh_change = Some(meta);
+            self.find.suppress_refresh_change = Some(meta);
             self.notify_toast("已替换 1 处匹配", cx);
             self.refresh_find(cx);
         } else {
@@ -4286,8 +3968,8 @@ impl ZeroViewApp {
         let Some(ed) = self.active_editor() else {
             return;
         };
-        self.find_options.query = self.find_input.read(cx).text().to_string();
-        let opts = self.find_options.clone();
+        self.find.options.query = self.find.find_input.read(cx).text().to_string();
+        let opts = self.find.options.clone();
         if opts.query.is_empty() {
             return;
         }
@@ -4296,8 +3978,8 @@ impl ZeroViewApp {
             self.notify_error_toast(format!("替换失败: {err}"), cx);
             return;
         }
-        self.find_error = None;
-        let rep = self.replace_input.read(cx).text().to_string();
+        self.find.error = None;
+        let rep = self.find.replace_input.read(cx).text().to_string();
         let (doc_id, doc_rev, doc_bytes, is_loading_full) = {
             let doc = &ed.read(cx).doc;
             (
@@ -4322,7 +4004,7 @@ impl ZeroViewApp {
                 (c, meta)
             });
             if let Some(meta) = replaced_meta {
-                self.suppress_find_refresh_change = Some(meta);
+                self.find.suppress_refresh_change = Some(meta);
             }
             self.notify_toast(format!("已替换 {count} 处匹配"), cx);
             self.refresh_find(cx);
@@ -4350,7 +4032,7 @@ impl ZeroViewApp {
                         }
                     });
                     if let Some(meta) = applied_meta {
-                        this.suppress_find_refresh_change = Some(meta);
+                        this.find.suppress_refresh_change = Some(meta);
                         this.notify_toast(format!("已替换 {count} 处匹配"), cx);
                         this.refresh_find(cx);
                     }
@@ -4359,7 +4041,7 @@ impl ZeroViewApp {
                     this.notify_toast("已替换 0 处匹配", cx);
                 }
                 Err(err) => {
-                    this.find_error = Some(err.clone());
+                    this.find.error = Some(err.clone());
                     this.notify_error_toast(format!("替换失败: {err}"), cx);
                 }
             });
@@ -4376,9 +4058,10 @@ impl ZeroViewApp {
 
     /// 取消当前大纲拖动会话。
     pub(crate) fn cancel_outline_drag(&mut self, cx: &mut Context<Self>) {
-        self.suppress_outline_click = false;
-        let had_settle = self.outline_settle.take().is_some();
-        if self.outline_drag.take().is_some() || had_settle {
+        let had =
+            self.sidebar.outline_drag.drag.is_some() || self.sidebar.outline_drag.settle.is_some();
+        self.sidebar.outline_drag.clear_active();
+        if had {
             cx.notify();
         }
     }
@@ -4391,10 +4074,16 @@ impl ZeroViewApp {
         press: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.suppress_outline_click = false;
-        self.outline_settle = None;
+        self.sidebar.outline_drag.suppress_click = false;
+        self.sidebar.outline_drag.settle = None;
         if self.config.sidebar_tab != SidebarTab::Outline
-            || !self.outline_filter_input.read(cx).text().trim().is_empty()
+            || !self
+                .sidebar
+                .outline_filter_input
+                .read(cx)
+                .text()
+                .trim()
+                .is_empty()
         {
             return;
         }
@@ -4406,7 +4095,7 @@ impl ZeroViewApp {
         }
 
         let (list_bounds, scroll_offset) = {
-            let state = self.sidebar_outline_scroll.0.borrow();
+            let state = self.sidebar.outline_scroll.0.borrow();
             (state.base_handle.bounds(), state.base_handle.offset())
         };
         let row_h = f32::from(crate::ui_scale::metric(
@@ -4446,28 +4135,41 @@ impl ZeroViewApp {
                 row_shifts: HashMap::new(),
             }
         };
-        self.outline_drag = Some(drag);
+        self.sidebar.outline_drag.drag = Some(drag);
     }
 
     /// 指针移动超过拖动阈值时正式激活拖动：收口编辑器临时态、收拢源子树子项并启动让位缓动。
     fn activate_outline_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((src_outline_idx, drag_doc_id)) = self
+            .sidebar
             .outline_drag
+            .drag
             .as_ref()
             .filter(|d| !d.activated)
             .map(|d| (d.src_outline_idx, d.doc_id))
         else {
-            return self.outline_drag.as_ref().is_some_and(|d| d.activated);
+            return self
+                .sidebar
+                .outline_drag
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.activated);
         };
         if self.config.sidebar_tab != SidebarTab::Outline
-            || !self.outline_filter_input.read(cx).text().trim().is_empty()
+            || !self
+                .sidebar
+                .outline_filter_input
+                .read(cx)
+                .text()
+                .trim()
+                .is_empty()
         {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.drag = None;
             return false;
         }
         self.dismiss_active_popover(cx);
         let Some(ed) = self.active_editor() else {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.drag = None;
             return false;
         };
         ed.update(cx, |e, cx| e.prepare_for_outline_drag(cx));
@@ -4528,12 +4230,12 @@ impl ZeroViewApp {
         let Some((rev, subtree_end, level, title, child_count, drag_rows, src_row, shifts)) =
             activated_data
         else {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.drag = None;
             return false;
         };
 
         let has_shifts = !shifts.is_empty();
-        if let Some(drag) = self.outline_drag.as_mut() {
+        if let Some(drag) = self.sidebar.outline_drag.drag.as_mut() {
             drag.edit_revision = rev;
             drag.src_subtree_end_idx = subtree_end;
             drag.src_level = level;
@@ -4566,24 +4268,36 @@ impl ZeroViewApp {
             grab_offset_y,
             pointer,
             drag_rows,
-        )) = self.outline_drag.as_ref().filter(|d| d.activated).map(|d| {
-            (
-                d.doc_id,
-                d.edit_revision,
-                d.src_outline_idx,
-                d.src_drag_row,
-                d.gap_slot,
-                d.grab_offset_y,
-                d.pointer,
-                d.drag_rows.clone(),
-            )
-        })
+        )) = self
+            .sidebar
+            .outline_drag
+            .drag
+            .as_ref()
+            .filter(|d| d.activated)
+            .map(|d| {
+                (
+                    d.doc_id,
+                    d.edit_revision,
+                    d.src_outline_idx,
+                    d.src_drag_row,
+                    d.gap_slot,
+                    d.grab_offset_y,
+                    d.pointer,
+                    d.drag_rows.clone(),
+                )
+            })
         else {
             return;
         };
-        let is_filtering = !self.outline_filter_input.read(cx).text().trim().is_empty();
+        let is_filtering = !self
+            .sidebar
+            .outline_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .is_empty();
         let Some(ed) = self.active_editor() else {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.drag = None;
             return;
         };
         let ed_ref = ed.read(cx);
@@ -4598,12 +4312,12 @@ impl ZeroViewApp {
                 is_filtering,
             )
         {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.drag = None;
             return;
         }
 
         let (list_bounds, scroll_offset) = {
-            let state = self.sidebar_outline_scroll.0.borrow();
+            let state = self.sidebar.outline_scroll.0.borrow();
             (state.base_handle.bounds(), state.base_handle.offset())
         };
         let row_h = f32::from(crate::ui_scale::metric(
@@ -4668,7 +4382,7 @@ impl ZeroViewApp {
 
         let next_gap_slot = next_target.map_or(src_drag_row, |t| t.gap_slot);
         let mut need_frame = false;
-        if let Some(drag) = self.outline_drag.as_mut() {
+        if let Some(drag) = self.sidebar.outline_drag.drag.as_mut() {
             if next_gap_slot != old_gap_slot {
                 let old_slots = crate::sidebar::build_outline_drag_slots(
                     &drag.drag_rows,
@@ -4698,11 +4412,17 @@ impl ZeroViewApp {
 
     /// 计算当前大纲拖动的边缘自动滚动单帧增量（未激活、不在水平容差内或处于取消区时返回 `0.0`）。
     fn current_outline_drag_autoscroll_delta(&self) -> f32 {
-        let Some(drag) = self.outline_drag.as_ref().filter(|d| d.activated) else {
+        let Some(drag) = self
+            .sidebar
+            .outline_drag
+            .drag
+            .as_ref()
+            .filter(|d| d.activated)
+        else {
             return 0.0;
         };
         let (list_bounds, scroll_offset, max_offset) = {
-            let state = self.sidebar_outline_scroll.0.borrow();
+            let state = self.sidebar.outline_scroll.0.borrow();
             (
                 state.base_handle.bounds(),
                 state.base_handle.offset(),
@@ -4726,7 +4446,7 @@ impl ZeroViewApp {
 
     /// 计算当前激活拖动悬浮条在窗口坐标系中的纵坐标（与渲染位置严格一致，供松手滑入动画使用）。
     fn current_outline_ghost_y(&self, drag: &OutlineDrag, row_h: f32) -> f32 {
-        let list_bounds = self.sidebar_outline_scroll.0.borrow().base_handle.bounds();
+        let list_bounds = self.sidebar.outline_scroll.0.borrow().base_handle.bounds();
         let raw_y = f32::from(drag.pointer.y) - drag.grab_offset_y;
         let lo = f32::from(list_bounds.top()) - 2.0;
         let hi = (f32::from(list_bounds.bottom()) - row_h + 2.0).max(lo);
@@ -4735,19 +4455,19 @@ impl ZeroViewApp {
 
     /// 统一帧动画循环：同时推进大纲边缘自动滚动、其余行挤压让位缓动与松手滑入过渡。
     fn schedule_outline_drag_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.outline_drag_frame_pending {
+        if self.sidebar.outline_drag.frame_pending {
             return;
         }
-        self.outline_drag_frame_pending = true;
+        self.sidebar.outline_drag.frame_pending = true;
         cx.on_next_frame(window, |this, window, cx| {
-            this.outline_drag_frame_pending = false;
+            this.sidebar.outline_drag.frame_pending = false;
             let mut alive = false;
 
             // 1. 边缘自动滚动
             let delta = this.current_outline_drag_autoscroll_delta();
             if delta.abs() >= 0.01 {
                 {
-                    let state = this.sidebar_outline_scroll.0.borrow();
+                    let state = this.sidebar.outline_scroll.0.borrow();
                     let cur = state.base_handle.offset();
                     let max_y = f32::from(state.base_handle.max_offset().height).max(0.0);
                     let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
@@ -4760,7 +4480,7 @@ impl ZeroViewApp {
             }
 
             // 2. 其余让位行的挤压缓动
-            if let Some(drag) = this.outline_drag.as_mut()
+            if let Some(drag) = this.sidebar.outline_drag.drag.as_mut()
                 && drag.activated
                 && crate::sidebar::advance_outline_shifts(&mut drag.row_shifts)
             {
@@ -4768,10 +4488,10 @@ impl ZeroViewApp {
             }
 
             // 3. 松手后的滑入过渡
-            if let Some(settle) = this.outline_settle.as_mut() {
+            if let Some(settle) = this.sidebar.outline_drag.settle.as_mut() {
                 settle.offset *= 0.62;
                 if settle.offset.abs() < 0.5 {
-                    this.outline_settle = None;
+                    this.sidebar.outline_drag.settle = None;
                 } else {
                     alive = true;
                 }
@@ -4786,23 +4506,29 @@ impl ZeroViewApp {
 
     /// 鼠标松手结束大纲拖动：未达激活阈值按普通点击处理；激活态校验通过则提交原子搬移并启动滑入动画。
     fn finish_outline_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.outline_drag.take() else {
+        let Some(drag) = self.sidebar.outline_drag.drag.take() else {
             return;
         };
         if !drag.activated {
             return;
         }
-        self.suppress_outline_click = true;
+        self.sidebar.outline_drag.suppress_click = true;
 
         let row_h = f32::from(crate::ui_scale::metric(
             crate::sidebar::OUTLINE_ROW_BASE_HEIGHT,
         ));
         let ghost_y = self.current_outline_ghost_y(&drag, row_h);
         let (list_bounds, scroll_offset) = {
-            let state = self.sidebar_outline_scroll.0.borrow();
+            let state = self.sidebar.outline_scroll.0.borrow();
             (state.base_handle.bounds(), state.base_handle.offset())
         };
-        let is_filtering = !self.outline_filter_input.read(cx).text().trim().is_empty();
+        let is_filtering = !self
+            .sidebar
+            .outline_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .is_empty();
         let mut committed = false;
 
         if let (Some(target), Some(ed)) = (drag.target, self.active_editor()) {
@@ -4844,7 +4570,7 @@ impl ZeroViewApp {
                         if in_view {
                             let delta = (ghost_y - landed_y).clamp(-160.0, 160.0);
                             if delta.abs() >= 1.0 {
-                                self.outline_settle = Some(OutlineSettle {
+                                self.sidebar.outline_drag.settle = Some(OutlineSettle {
                                     doc_id: drag.doc_id,
                                     outline_idx: outcome.new_outline_idx,
                                     offset: delta,
@@ -4869,7 +4595,7 @@ impl ZeroViewApp {
                 + (drag.src_drag_row as f32) * row_h;
             let delta = (ghost_y - home_y).clamp(-160.0, 160.0);
             if delta.abs() >= 1.0 {
-                self.outline_settle = Some(OutlineSettle {
+                self.sidebar.outline_drag.settle = Some(OutlineSettle {
                     doc_id: drag.doc_id,
                     outline_idx: drag.src_outline_idx,
                     offset: delta,
@@ -4887,7 +4613,7 @@ impl ZeroViewApp {
         let row_h = f32::from(crate::ui_scale::metric(
             crate::sidebar::OUTLINE_ROW_BASE_HEIGHT,
         ));
-        let list_bounds = self.sidebar_outline_scroll.0.borrow().base_handle.bounds();
+        let list_bounds = self.sidebar.outline_scroll.0.borrow().base_handle.bounds();
         let list_left = f32::from(list_bounds.left());
         let list_right = f32::from(list_bounds.right());
         let list_top = f32::from(list_bounds.top());
@@ -5046,15 +4772,15 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_resizing_sidebar {
+        if self.sidebar.is_resizing {
             let max_w = (f32::from(window.viewport_size().width) * 0.48).clamp(320.0, 640.0);
-            let delta = f32::from(event.position.x - self.sidebar_resize_start_x);
-            self.config.sidebar_width = (self.sidebar_resize_start_w + delta).clamp(160.0, max_w);
+            let delta = f32::from(event.position.x - self.sidebar.resize_start_x);
+            self.config.sidebar_width = (self.sidebar.resize_start_w + delta).clamp(160.0, max_w);
             cx.notify();
             return;
         }
-        if self.outline_drag.is_some() {
-            let need_activate = self.outline_drag.as_ref().is_some_and(|d| {
+        if self.sidebar.outline_drag.drag.is_some() {
+            let need_activate = self.sidebar.outline_drag.drag.as_ref().is_some_and(|d| {
                 if d.activated {
                     false
                 } else {
@@ -5063,14 +4789,20 @@ impl ZeroViewApp {
                     (dx * dx + dy * dy).sqrt() >= crate::sidebar::OUTLINE_DRAG_ACTIVATE_DISTANCE
                 }
             });
-            if let Some(drag) = self.outline_drag.as_mut() {
+            if let Some(drag) = self.sidebar.outline_drag.drag.as_mut() {
                 drag.pointer = event.position;
             }
             if need_activate && !self.activate_outline_drag(window, cx) {
                 cx.notify();
                 return;
             }
-            if self.outline_drag.as_ref().is_some_and(|d| d.activated) {
+            if self
+                .sidebar
+                .outline_drag
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.activated)
+            {
                 self.recompute_outline_drag_target(Some(window), cx);
                 if self.current_outline_drag_autoscroll_delta().abs() >= 0.01 {
                     self.schedule_outline_drag_frames(window, cx);
@@ -5099,13 +4831,13 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_resizing_sidebar {
-            self.is_resizing_sidebar = false;
+        if self.sidebar.is_resizing {
+            self.sidebar.is_resizing = false;
             self.schedule_config_save(cx);
             cx.notify();
         }
-        if self.outline_drag.is_some() {
-            if let Some(drag) = self.outline_drag.as_mut()
+        if self.sidebar.outline_drag.drag.is_some() {
+            if let Some(drag) = self.sidebar.outline_drag.drag.as_mut()
                 && drag.activated
                 && drag.target.is_some()
             {
@@ -5123,55 +4855,55 @@ impl ZeroViewApp {
     }
 
     fn current_sidebar_progress(&self) -> f32 {
-        let Some(started) = self.sidebar_anim_started_at else {
-            return self.sidebar_anim_target;
+        let Some(started) = self.sidebar.anim_started_at else {
+            return self.sidebar.anim_target;
         };
         let duration_secs = 0.22_f32;
         let t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
         let eased = 1.0 - (1.0 - t).powi(3);
-        self.sidebar_anim_start + (self.sidebar_anim_target - self.sidebar_anim_start) * eased
+        self.sidebar.anim_start + (self.sidebar.anim_target - self.sidebar.anim_start) * eased
     }
 
     fn set_sidebar_open(&mut self, open: bool) {
         if !open {
-            self.outline_drag = None;
+            self.sidebar.outline_drag.clear_active();
         }
         let cur = self.current_sidebar_progress();
-        self.sidebar_open = open;
+        self.sidebar.open = open;
         self.config.show_sidebar = open;
-        self.sidebar_anim_start = cur;
-        self.sidebar_anim_progress = cur;
-        self.sidebar_anim_target = if open { 1.0 } else { 0.0 };
-        if (self.sidebar_anim_target - cur).abs() > 0.001 {
-            self.sidebar_anim_started_at = Some(Instant::now());
+        self.sidebar.anim_start = cur;
+        self.sidebar.anim_progress = cur;
+        self.sidebar.anim_target = if open { 1.0 } else { 0.0 };
+        if (self.sidebar.anim_target - cur).abs() > 0.001 {
+            self.sidebar.anim_started_at = Some(Instant::now());
         } else {
-            self.sidebar_anim_progress = self.sidebar_anim_target;
-            self.sidebar_anim_started_at = None;
+            self.sidebar.anim_progress = self.sidebar.anim_target;
+            self.sidebar.anim_started_at = None;
         }
     }
 
     fn step_sidebar_animation(&mut self, window: &Window) -> f32 {
-        if let Some(started) = self.sidebar_anim_started_at {
+        if let Some(started) = self.sidebar.anim_started_at {
             let duration_secs = 0.22_f32;
             let raw_t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - raw_t).powi(3);
-            let val = self.sidebar_anim_start
-                + (self.sidebar_anim_target - self.sidebar_anim_start) * eased;
-            self.sidebar_anim_progress = val;
+            let val = self.sidebar.anim_start
+                + (self.sidebar.anim_target - self.sidebar.anim_start) * eased;
+            self.sidebar.anim_progress = val;
             if raw_t < 1.0 {
                 window.request_animation_frame();
             } else {
-                self.sidebar_anim_progress = self.sidebar_anim_target;
-                self.sidebar_anim_started_at = None;
+                self.sidebar.anim_progress = self.sidebar.anim_target;
+                self.sidebar.anim_started_at = None;
             }
-            self.sidebar_anim_progress
+            self.sidebar.anim_progress
         } else {
-            self.sidebar_anim_target
+            self.sidebar.anim_target
         }
     }
 
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        let next_open = !self.sidebar_open;
+        let next_open = !self.sidebar.open;
         self.set_sidebar_open(next_open);
         self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
@@ -5283,7 +5015,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_inline_edit.is_some() {
+        if self.sidebar.inline_edit.is_some() {
             return;
         }
         let Some(path) = self
@@ -5295,12 +5027,14 @@ impl ZeroViewApp {
         };
         if let Some(parent) = path.parent()
             && self
-                .workspace_tree
+                .workspace
+                .tree
                 .root
                 .as_ref()
                 .is_some_and(|r| path.starts_with(r))
         {
-            self.workspace_tree
+            self.workspace
+                .tree
                 .expanded_dirs
                 .insert(parent.to_path_buf());
             self.request_workspace_refresh_async(cx);
@@ -5323,13 +5057,12 @@ impl ZeroViewApp {
         };
         self.request_delete_entry(path, false, cx);
     }
-    fn on_toggle_about(&mut self, _: &ToggleAbout, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_about {
-            self.clear_all_drag_sessions(cx);
-            self.dismiss_active_popover(cx);
+    fn on_toggle_about(&mut self, _: &ToggleAbout, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.is_about_open() {
+            self.close_modal(Some(window), cx);
+        } else {
+            self.open_modal(ActiveModal::About, cx);
         }
-        self.show_about = !self.show_about;
-        cx.notify();
     }
     fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_open_file(window, cx);
@@ -5360,18 +5093,18 @@ impl ZeroViewApp {
             };
             (doc.id, doc.title(), p, doc.dirty)
         };
-        if self.reloading_doc_ids.contains(&doc_id) {
+        if self.workspace.reloading_doc_ids.contains(&doc_id) {
             return;
         }
         if dirty {
-            self.clear_all_drag_sessions(cx);
-            self.dismiss_active_popover(cx);
-            self.pending_reload = Some(ReloadConfirm {
-                doc_id,
-                title,
-                path,
-            });
-            cx.notify();
+            self.open_modal(
+                ActiveModal::ReloadConfirm(ReloadConfirm {
+                    doc_id,
+                    title,
+                    path,
+                }),
+                cx,
+            );
         } else {
             self.force_reload_tab(doc_id, cx);
         }
@@ -5379,7 +5112,9 @@ impl ZeroViewApp {
 
     /// 异步从磁盘强制全量重载指定标签页，覆盖内存内容并清理冲突标记。
     pub fn force_reload_tab(&mut self, doc_id: u64, cx: &mut Context<Self>) {
-        self.pending_reload = None;
+        if self.overlays.reload_confirm().is_some() {
+            let _ = self.overlays.core.close_modal();
+        }
         self.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
         let Some(ed) = self
             .tabs
@@ -5401,21 +5136,19 @@ impl ZeroViewApp {
             };
             (path, doc.title())
         };
-        if self.saving_doc_ids.contains(&doc_id) {
+        if self.workspace.saving_doc_ids.contains(&doc_id) {
             self.notify_toast(format!("「{title}」正在保存，请稍后再重新加载"), cx);
             return;
         }
-        if !self.reloading_doc_ids.insert(doc_id) {
+        if !self.workspace.reloading_doc_ids.insert(doc_id) {
             return;
         }
-        if let Some(cancel) = self.staged_load_cancels.remove(&doc_id) {
-            cancel.cancel();
-        }
-        self.pending_jump_by_doc_id.remove(&doc_id);
+        self.workspace.cancel_staged_load(doc_id);
+        self.global_search.clear_pending_jump_for_doc(doc_id);
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || zeroview_core::load_full_disk_snapshot(&path)).await;
             let _ = this.update(cx, |this, cx| {
-                this.reloading_doc_ids.remove(&doc_id);
+                this.workspace.reloading_doc_ids.remove(&doc_id);
                 match res {
                     Ok((stamp, snapshot)) => {
                         if let Some(target) = this
@@ -5433,19 +5166,19 @@ impl ZeroViewApp {
                                 cx.notify();
                             });
                             this.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
-                            if this.show_find_bar
+                            if this.find.visible
                                 && this
                                     .active_editor()
                                     .is_some_and(|active| active.read(cx).doc.id == doc_id)
                             {
                                 this.refresh_find_matches_only(cx);
                             }
-                            this.pending_focus_editor = true;
+                            this.request_focus(PendingFocusTarget::Editor);
                             this.notify_toast(format!("已从磁盘重新加载「{title}」"), cx);
                         }
                     }
                     Err(err) => {
-                        this.pending_focus_editor = true;
+                        this.request_focus(PendingFocusTarget::Editor);
                         this.notify_error_toast(format!("重新加载失败: {err}"), cx);
                     }
                 }
@@ -5515,12 +5248,12 @@ impl ZeroViewApp {
         self.open_find(false, window, cx);
     }
     fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        if self.show_find_bar || !self.find_matches.is_empty() {
+        if self.find.visible || !self.find.matches.is_empty() {
             self.find_next(cx);
         }
     }
     fn on_find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
-        if self.show_find_bar || !self.find_matches.is_empty() {
+        if self.find.visible || !self.find.matches.is_empty() {
             self.find_prev(cx);
         }
     }
@@ -5530,39 +5263,27 @@ impl ZeroViewApp {
 
     /// 触发全工作区（含未保存已打开文档）后台可取消检索。
     pub fn trigger_global_search(&mut self, immediate: bool, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.global_search_cancel.take() {
-            cancel.cancel();
-        }
-        self.global_search_generation = self.global_search_generation.wrapping_add(1);
-        let search_gen = self.global_search_generation;
+        let query = self.global_search.input.read(cx).text().to_string();
+        self.global_search.options.query = query;
 
-        let query = self.global_search_input.read(cx).text().to_string();
-        self.global_search_options.query = query;
-
-        if self.global_search_options.query.is_empty() {
-            self.global_search_in_flight = false;
-            self.global_search_error = None;
-            self.global_search_outcome = None;
-            self.global_search_collapsed_files.clear();
+        if self.global_search.options.query.is_empty() {
+            self.global_search.core.reset_results();
             cx.notify();
             return;
         }
 
-        let opts = self.global_search_options.clone();
+        let opts = self.global_search.options.clone();
         if let Err(err) = validate_find_options(&opts) {
-            self.global_search_in_flight = false;
-            self.global_search_error = Some(err);
-            self.global_search_outcome = None;
+            self.global_search.core.cancel_search();
+            self.global_search.error = Some(err);
+            self.global_search.outcome = None;
             cx.notify();
             return;
         }
 
-        self.global_search_error = None;
-        self.global_search_in_flight = true;
-        let cancel = CancelToken::new();
-        self.global_search_cancel = Some(cancel.clone());
-        let root = self.workspace_tree.root.clone();
-        let search_cfg = if self.workspace_is_remote {
+        let (search_gen, cancel) = self.global_search.core.begin_search();
+        let root = self.workspace.tree.root.clone();
+        let search_cfg = if self.workspace.is_remote {
             WorkspaceSearchConfig::for_remote()
         } else {
             WorkspaceSearchConfig::for_local()
@@ -5585,7 +5306,7 @@ impl ZeroViewApp {
                 Timer::after(Duration::from_millis(180)).await;
                 let still_current = this
                     .read_with(cx, |this, _| {
-                        this.global_search_generation == search_gen && !cancel.is_cancelled()
+                        this.global_search.generation == search_gen && !cancel.is_cancelled()
                     })
                     .unwrap_or(false);
                 if !still_current {
@@ -5605,28 +5326,30 @@ impl ZeroViewApp {
             .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.global_search_generation != search_gen || cancel.is_cancelled() {
+                if this.global_search.generation != search_gen || cancel.is_cancelled() {
                     return;
                 }
-                this.global_search_cancel = None;
-                this.global_search_in_flight = false;
+                this.global_search.cancel = None;
+                this.global_search.in_flight = false;
                 match result {
                     Ok(outcome) => {
                         if outcome.cancelled {
                             return;
                         }
-                        this.global_search_error = None;
+                        this.global_search.error = None;
                         let valid_paths: HashSet<&PathBuf> =
                             outcome.files.iter().map(|f| &f.path).collect();
-                        this.global_search_collapsed_files
+                        this.global_search
+                            .collapsed_files
                             .retain(|p| valid_paths.contains(p));
-                        this.global_search_outcome = Some(outcome);
-                        this.sidebar_search_scroll
+                        this.global_search.outcome = Some(outcome);
+                        this.global_search
+                            .scroll
                             .scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Err(err) => {
-                        this.global_search_error = Some(err);
-                        this.global_search_outcome = None;
+                        this.global_search.error = Some(err);
+                        this.global_search.outcome = None;
                     }
                 }
                 cx.notify();
@@ -5675,7 +5398,7 @@ impl ZeroViewApp {
         self.config.sidebar_tab = SidebarTab::Search;
         self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
-        self.pending_focus_editor = false;
+        let _ = self.overlays.core.take_pending_focus();
 
         let selected_seed = self.active_editor().and_then(|ed| {
             let doc = &ed.read(cx).doc;
@@ -5687,79 +5410,79 @@ impl ZeroViewApp {
                 None
             }
         });
-        self.global_search_input.update(cx, |inp, cx| {
+        self.global_search.input.update(cx, |inp, cx| {
             if let Some(seed) = selected_seed {
                 inp.set_text_selected(seed, None, cx);
             } else {
                 inp.select_all_text(cx);
             }
         });
-        window.focus(&self.global_search_input.read(cx).focus_handle);
+        window.focus(&self.global_search.input.read(cx).focus_handle);
         self.trigger_global_search(true, cx);
         cx.notify();
     }
 
     pub fn refresh_quick_open_candidates(&mut self, cx: &Context<Self>) {
-        let query = self.quick_open_input.read(cx).text().to_string();
-        let source_list: &[PathBuf] = if self.workspace_tree.root.is_some() {
-            &self.quick_open_files
+        let query = self.quick_open.input.read(cx).text().to_string();
+        let source_list: &[PathBuf] = if self.workspace.tree.root.is_some() {
+            &self.quick_open.files
         } else {
             &self.config.recent_files
         };
-        self.quick_open_candidates = rank_quick_open_paths(
+        self.quick_open.candidates = rank_quick_open_paths(
             &query,
             source_list,
-            self.workspace_tree.root.as_deref(),
+            self.workspace.tree.root.as_deref(),
             &self.config.recent_files,
             50,
         );
-        if self.quick_open_candidates.is_empty() {
-            self.quick_open_selected = 0;
+        if self.quick_open.candidates.is_empty() {
+            self.quick_open.selected = 0;
         } else {
-            self.quick_open_selected = self
-                .quick_open_selected
-                .min(self.quick_open_candidates.len() - 1);
+            self.quick_open.selected = self
+                .quick_open
+                .selected
+                .min(self.quick_open.candidates.len() - 1);
         }
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_all_drag_sessions(cx);
-        self.dismiss_active_popover(cx);
-        self.show_quick_open = true;
-        self.quick_open_selected = 0;
-        self.pending_focus_editor = false;
-        self.pending_focus_input = None;
+        self.open_modal(ActiveModal::QuickOpen, cx);
+        self.quick_open.selected = 0;
+        let _ = self.overlays.core.take_pending_focus();
         self.ensure_quick_open_index_async(cx);
         self.refresh_quick_open_candidates(cx);
-        self.quick_open_scroll
+        self.quick_open
+            .scroll
             .scroll_to_item(0, ScrollStrategy::Top);
-        self.quick_open_input
+        self.quick_open
+            .input
             .update(cx, |inp, cx| inp.select_all_text(cx));
-        window.focus(&self.quick_open_input.read(cx).focus_handle);
+        window.focus(&self.quick_open.input.read(cx).focus_handle);
         cx.notify();
     }
 
     /// 异步构建工作区 Markdown 文件列表索引，确保 Quick Open 打开与输入时完全零磁盘阻塞。
     fn ensure_quick_open_index_async(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace_tree.root.clone() else {
+        let Some(root) = self.workspace.tree.root.clone() else {
             return;
         };
-        let need_refresh = self.quick_open_root.as_ref() != Some(&root)
-            || (!self.quick_open_indexing && self.quick_open_files.is_empty());
-        if !need_refresh || self.quick_open_indexing {
+        let need_refresh = self.quick_open.root.as_ref() != Some(&root)
+            || (!self.quick_open.indexing && self.quick_open.files.is_empty());
+        if !need_refresh || self.quick_open.indexing {
             return;
         }
-        self.quick_open_root = Some(root.clone());
+        self.quick_open.root = Some(root.clone());
         // 先用已展开节点做瞬时首屏预填
-        self.quick_open_files = self.workspace_tree.cached_markdown_files();
-        self.quick_open_indexing = true;
-        self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
-        let qo_gen = self.quick_open_generation;
+        self.quick_open.files = self.workspace.tree.cached_markdown_files();
+        self.quick_open.indexing = true;
+        self.quick_open.generation = self.quick_open.generation.wrapping_add(1);
+        let qo_gen = self.quick_open.generation;
         let cancel = CancelToken::new();
-        if let Some(old) = self.quick_open_cancel.replace(cancel.clone()) {
+        if let Some(old) = self.quick_open.cancel.replace(cancel.clone()) {
             old.cancel();
         }
-        let (max_files, max_depth) = if self.workspace_is_remote {
+        let (max_files, max_depth) = if self.workspace.is_remote {
             (800, 6)
         } else {
             (4000, 16)
@@ -5772,12 +5495,12 @@ impl ZeroViewApp {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if this.quick_open_generation != qo_gen || cancel.is_cancelled() {
+                if this.quick_open.generation != qo_gen || cancel.is_cancelled() {
                     return;
                 }
-                this.quick_open_cancel = None;
-                this.quick_open_files = files;
-                this.quick_open_indexing = false;
+                this.quick_open.cancel = None;
+                this.quick_open.files = files;
+                this.quick_open.indexing = false;
                 this.refresh_quick_open_candidates(cx);
                 cx.notify();
             });
@@ -5787,24 +5510,17 @@ impl ZeroViewApp {
 
     /// 关闭 Quick Open 弹窗；若后台索引尚未完成，立即协作取消以释放低优 I/O 线程与 Samba 带宽。
     pub(crate) fn close_quick_open(&mut self) {
-        self.show_quick_open = false;
-        if self.quick_open_indexing {
-            self.quick_open_indexing = false;
-            self.quick_open_root = None;
-            self.quick_open_generation = self.quick_open_generation.wrapping_add(1);
-            if let Some(cancel) = self.quick_open_cancel.take() {
-                cancel.cancel();
-            }
+        if self.overlays.is_quick_open() {
+            let _ = self.overlays.core.close_modal();
         }
+        self.quick_open.core.cancel_scan();
     }
 
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_quick_open {
+        if !self.overlays.is_quick_open() {
             self.open_quick_open(window, cx);
         } else {
-            self.close_quick_open();
-            self.focus_active_editor(window, cx);
-            cx.notify();
+            self.close_modal(Some(window), cx);
         }
     }
     fn on_toggle_prefs(
@@ -5813,11 +5529,8 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_preferences {
-            self.show_preferences = false;
-            self.close_font_picker(cx);
-            self.focus_active_editor(window, cx);
-            cx.notify();
+        if self.overlays.is_preferences_open() {
+            self.close_modal(Some(window), cx);
         } else {
             self.open_preferences(cx);
         }
@@ -5852,11 +5565,12 @@ impl ZeroViewApp {
         self.config.sidebar_tab = SidebarTab::Search;
         self.schedule_config_save(cx);
         self.sync_watcher_targets(cx);
-        self.pending_focus_editor = false;
-        self.global_search_input
+        let _ = self.overlays.core.take_pending_focus();
+        self.global_search
+            .input
             .update(cx, |inp, cx| inp.select_all_text(cx));
-        window.focus(&self.global_search_input.read(cx).focus_handle);
-        if !self.global_search_input.read(cx).text().is_empty() {
+        window.focus(&self.global_search.input.read(cx).focus_handle);
+        if !self.global_search.input.read(cx).text().is_empty() {
             self.trigger_global_search(true, cx);
         }
         cx.notify();
@@ -5886,66 +5600,72 @@ impl ZeroViewApp {
         }
     }
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.outline_drag.take().is_some() {
-            self.suppress_outline_click = false;
-            self.outline_settle = None;
-            cx.notify();
-            return;
-        }
-        if let Some(ed) = self.active_editor()
-            && ed.update(cx, |e, cx| e.cancel_block_drag(cx))
-        {
-            return;
-        }
-        if self.pending_reload.is_some() {
-            self.pending_reload = None;
-            self.focus_active_editor(window, cx);
-        } else if self.pending_close.is_some() {
-            self.pending_close = None;
-            self.focus_active_editor(window, cx);
-        } else if self.pending_delete.is_some() {
-            self.pending_delete = None;
-            self.focus_active_editor(window, cx);
-        } else if self.show_about {
-            self.show_about = false;
-            self.focus_active_editor(window, cx);
-        } else if self.show_preferences {
-            // 字体选择器展开时，Esc 先收起选择器，再按一次才关弹窗。
-            if self.font_picker.is_some() {
-                self.close_font_picker(cx);
-            } else {
-                self.show_preferences = false;
-                self.focus_active_editor(window, cx);
-            }
-        } else if self.show_quick_open {
-            self.close_quick_open();
-            self.focus_active_editor(window, cx);
-        } else if self.active_popover.is_some() {
-            self.dismiss_active_popover(cx);
-            self.focus_active_editor(window, cx);
-        } else if self.sidebar_inline_edit.is_some() {
-            self.cancel_sidebar_inline_edit(Some(window), cx);
-        } else if self.show_find_bar {
-            self.show_find_bar = false;
-            self.pending_focus_input = None;
-            self.clear_find_highlights(cx);
-            self.focus_active_editor(window, cx);
-        } else if self
-            .global_search_input
-            .read(cx)
-            .focus_handle
-            .is_focused(window)
-            || self
-                .outline_filter_input
+        let ctx = EscapeContext {
+            has_outline_drag: self.sidebar.outline_drag.drag.is_some(),
+            has_editor_block_drag: self
+                .active_editor()
+                .is_some_and(|ed| ed.read(cx).has_active_block_drag()),
+            modal_kind: self.overlays.modal_escape_kind(),
+            has_popover: self.overlays.popover.is_some(),
+            has_sidebar_inline_edit: self.sidebar.inline_edit.is_some(),
+            find_bar_visible: self.find.visible,
+            sidebar_input_focused: self
+                .global_search
+                .input
                 .read(cx)
                 .focus_handle
                 .is_focused(window)
-        {
-            self.focus_active_editor(window, cx);
-        } else if let Some(ed) = self.active_editor() {
-            let cleared = ed.update(cx, |e, _| e.clear_active_edit_modes());
-            if cleared {
+                || self
+                    .sidebar
+                    .outline_filter_input
+                    .read(cx)
+                    .focus_handle
+                    .is_focused(window),
+        };
+        match decide_escape_action(ctx) {
+            EscapeAction::CancelOutlineDrag => {
+                self.sidebar.outline_drag.clear_active();
+            }
+            EscapeAction::CancelEditorBlockDrag => {
+                if let Some(ed) = self.active_editor() {
+                    ed.update(cx, |e, cx| {
+                        e.cancel_block_drag(cx);
+                    });
+                }
+            }
+            EscapeAction::CloseFontPicker => {
+                self.close_font_picker(cx);
+            }
+            EscapeAction::CloseQuickOpen | EscapeAction::CloseModal => {
+                self.close_modal(Some(window), cx);
+                return;
+            }
+            EscapeAction::DismissPopover => {
+                self.dismiss_active_popover(cx);
                 self.focus_active_editor(window, cx);
+            }
+            EscapeAction::CancelSidebarInlineEdit => {
+                self.cancel_sidebar_inline_edit(Some(window), cx);
+            }
+            EscapeAction::CloseFindBar => {
+                self.find.core.close();
+                self.overlays.core.clear_focus_if(PendingFocusTarget::Find);
+                self.overlays
+                    .core
+                    .clear_focus_if(PendingFocusTarget::Replace);
+                self.clear_find_highlights(cx);
+                self.focus_active_editor(window, cx);
+            }
+            EscapeAction::FocusEditorFromSidebarInput => {
+                self.focus_active_editor(window, cx);
+            }
+            EscapeAction::ClearEditorActiveModes => {
+                if let Some(ed) = self.active_editor() {
+                    let cleared = ed.update(cx, |e, _| e.clear_active_edit_modes());
+                    if cleared {
+                        self.focus_active_editor(window, cx);
+                    }
+                }
             }
         }
         cx.notify();
@@ -5960,33 +5680,37 @@ impl Focusable for ZeroViewApp {
 
 impl Render for ZeroViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_focus_editor {
-            self.pending_focus_editor = false;
-            self.focus_active_editor(window, cx);
-        }
-        if let Some(target) = self.pending_focus_input.take() {
+        if let Some(target) = self.overlays.core.take_pending_focus() {
             match target {
+                PendingFocusTarget::Editor => {
+                    self.focus_active_editor(window, cx);
+                }
                 PendingFocusTarget::Find => {
-                    self.find_input
+                    self.find
+                        .find_input
                         .update(cx, |inp, cx| inp.select_all_text(cx));
-                    window.focus(&self.find_input.read(cx).focus_handle);
+                    window.focus(&self.find.find_input.read(cx).focus_handle);
                 }
                 PendingFocusTarget::Replace => {
-                    self.replace_input
+                    self.find
+                        .replace_input
                         .update(cx, |inp, cx| inp.select_all_text(cx));
-                    window.focus(&self.replace_input.read(cx).focus_handle);
+                    window.focus(&self.find.replace_input.read(cx).focus_handle);
                 }
                 PendingFocusTarget::CodeLangPicker => {
-                    if matches!(self.active_popover, Some(ActivePopover::CodeLangPicker(_))) {
-                        window.focus(&self.code_lang_input.read(cx).focus_handle);
+                    if matches!(
+                        self.overlays.core.popover,
+                        Some(ActivePopover::CodeLangPicker(_))
+                    ) {
+                        window.focus(&self.overlays.code_lang_input.read(cx).focus_handle);
                     }
                 }
                 PendingFocusTarget::HeadingLevelPicker => {
                     if matches!(
-                        self.active_popover,
+                        self.overlays.core.popover,
                         Some(ActivePopover::HeadingLevelPicker(_))
                     ) {
-                        window.focus(&self.heading_picker_focus);
+                        window.focus(&self.overlays.heading_picker_focus);
                     }
                 }
             }
@@ -6016,7 +5740,7 @@ impl Render for ZeroViewApp {
                         .min_h_0()
                         .overflow_hidden()
                         .child(ed)
-                        .when(self.show_find_bar, |d| {
+                        .when(self.find.visible, |d| {
                             d.child(self.render_find_bar(window, cx))
                         }),
                 )
@@ -6029,14 +5753,14 @@ impl Render for ZeroViewApp {
                 .min_h_0()
                 .overflow_hidden()
                 .child(self.render_empty_state(cx))
-                .when(self.show_find_bar, |d| {
+                .when(self.find.visible, |d| {
                     d.child(self.render_find_bar(window, cx))
                 })
         };
 
         let splitter_el = if sb_progress > 0.01 {
             let c = &self.theme.colors;
-            let resizing = self.is_resizing_sidebar;
+            let resizing = self.sidebar.is_resizing;
             let start_w = full_sb_w;
             let line_bg = if resizing {
                 c.accent.gpui()
@@ -6062,13 +5786,13 @@ impl Render for ZeroViewApp {
                             cx.stop_propagation();
                             if ev.click_count >= 2 {
                                 this.config.sidebar_width = 256.0;
-                                this.is_resizing_sidebar = false;
+                                this.sidebar.is_resizing = false;
                                 this.schedule_config_save(cx);
                                 cx.notify();
                             } else {
-                                this.is_resizing_sidebar = true;
-                                this.sidebar_resize_start_x = ev.position.x;
-                                this.sidebar_resize_start_w = start_w;
+                                this.sidebar.is_resizing = true;
+                                this.sidebar.resize_start_x = ev.position.x;
+                                this.sidebar.resize_start_w = start_w;
                                 cx.notify();
                             }
                         }),
@@ -6098,16 +5822,22 @@ impl Render for ZeroViewApp {
             .flex_col()
             .relative()
             .when(
-                self.outline_drag.as_ref().is_some_and(|d| d.activated) || block_drag_active,
+                self.sidebar
+                    .outline_drag
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.activated)
+                    || block_drag_active,
                 |d| d.cursor(CursorStyle::ClosedHand),
             )
             .on_mouse_move(cx.listener(Self::on_app_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_app_mouse_up))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                if this.sidebar_inline_edit.is_some() {
+                if this.sidebar.inline_edit.is_some() {
                     let inside = this
-                        .sidebar_inline_bounds
+                        .sidebar
+                        .inline_bounds
                         .get()
                         .is_some_and(|b| b.contains(&ev.position));
                     if !inside {
@@ -6240,7 +5970,11 @@ impl Render for ZeroViewApp {
                 d.child(self.render_popovers_and_modals(window, cx))
             })
             .when_some(
-                self.outline_drag.as_ref().filter(|d| d.activated),
+                self.sidebar
+                    .outline_drag
+                    .drag
+                    .as_ref()
+                    .filter(|d| d.activated),
                 |d, drag| d.child(self.render_outline_drag_ghost(drag, window)),
             )
             .when_some(
@@ -6248,7 +5982,7 @@ impl Render for ZeroViewApp {
                     .and_then(|ed| ed.read(cx).render_block_drag_ghost_overlay(window)),
                 |d, ghost| d.child(ghost),
             )
-            .when_some(self.toast.as_ref(), |d, notice| {
+            .when_some(self.overlays.toast.as_ref(), |d, notice| {
                 d.child(self.render_toast(notice, cx))
             })
     }

@@ -1,9 +1,9 @@
 use crate::actions::*;
 #[cfg(not(target_os = "macos"))]
-use crate::app_state::TopMenuKind;
+use crate::app_state::{ActiveModal, TopMenuKind};
 use crate::app_state::{
     ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
-    ReloadConfirm, ZeroViewApp,
+    PendingFocusTarget, ReloadConfirm, ZeroViewApp,
 };
 use crate::editor_view::{
     CodeLangPickerRequest, EditorContextMenuRequest, HeadingLevelPickerRequest, MarkdownEditor,
@@ -135,8 +135,8 @@ impl ZeroViewApp {
 
         #[cfg(not(target_os = "macos"))]
         let mut bar = {
-            let menu_bounds_ref = self.top_menu_bounds.clone();
-            let active_top_menu = match self.active_popover {
+            let menu_bounds_ref = self.overlays.top_menu_bounds.clone();
+            let active_top_menu = match self.overlays.popover {
                 Some(ActivePopover::TopMenu(kind)) => Some(kind),
                 _ => None,
             };
@@ -186,7 +186,7 @@ impl ZeroViewApp {
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered
                                 && matches!(
-                                    this.active_popover,
+                                    this.overlays.popover,
                                     Some(ActivePopover::TopMenu(cur)) if cur != kind
                                 )
                             {
@@ -568,7 +568,7 @@ impl ZeroViewApp {
                     .items_center()
                     .gap_1()
                     .child({
-                        let icon_col = if self.sidebar_open {
+                        let icon_col = if self.sidebar.open {
                             c.accent.gpui()
                         } else {
                             c.text_muted.gpui()
@@ -576,13 +576,13 @@ impl ZeroViewApp {
                         let sb_key = shortcut_label(ShortcutHint::ToggleSidebar);
                         self.status_pill(
                             "sb-toggle",
-                            if self.sidebar_open {
+                            if self.sidebar.open {
                                 format!("隐藏侧边栏 ({sb_key})")
                             } else {
                                 format!("显示侧边栏 ({sb_key})")
                             },
-                            sidebar_toggle_icon(self.sidebar_open, icon_col),
-                            self.sidebar_open,
+                            sidebar_toggle_icon(self.sidebar.open, icon_col),
+                            self.sidebar.open,
                             cx,
                             |this, w, cx| {
                                 this.toggle_sidebar(&ToggleSidebar, w, cx);
@@ -706,9 +706,9 @@ impl ZeroViewApp {
 
     pub fn render_find_bar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let has_error = self.find_error.is_some();
-        let match_label = if self.find_matches.is_empty() {
-            if self.find_input.read(cx).text().is_empty() {
+        let has_error = self.find.error.is_some();
+        let match_label = if self.find.matches.is_empty() {
+            if self.find.find_input.read(cx).text().is_empty() {
                 "0 / 0".to_string()
             } else {
                 "0".to_string()
@@ -716,11 +716,11 @@ impl ZeroViewApp {
         } else {
             format!(
                 "{}/{}",
-                self.current_match_idx.map(|i| i + 1).unwrap_or(0),
-                self.find_matches.len()
+                self.find.current_idx.map(|i| i + 1).unwrap_or(0),
+                self.find.matches.len()
             )
         };
-        let rep_toggle_tip = if self.show_replace_row {
+        let rep_toggle_tip = if self.find.show_replace_row {
             "收起替换行".to_string()
         } else {
             format!("展开替换行 ({})", shortcut_label(ShortcutHint::Replace))
@@ -764,11 +764,11 @@ impl ZeroViewApp {
                             .cursor_pointer()
                             .tooltip(self.build_tooltip(rep_toggle_tip))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_replace_row = !this.show_replace_row;
+                                this.find.show_replace_row = !this.find.show_replace_row;
                                 cx.notify();
                             }))
                             .child(ui_icon(
-                                if self.show_replace_row {
+                                if self.find.show_replace_row {
                                     UiIcon::ChevronDown
                                 } else {
                                     UiIcon::ChevronRight
@@ -795,22 +795,22 @@ impl ZeroViewApp {
                             .items_center()
                             .gap_1p5()
                             .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
-                            .child(div().flex_1().min_w_0().child(self.find_input.clone())),
+                            .child(div().flex_1().min_w_0().child(self.find.find_input.clone())),
                     )
                     .child(
-                        self.flag_btn("f-case", "Aa", self.find_options.case_sensitive, cx, |o| {
+                        self.flag_btn("f-case", "Aa", self.find.options.case_sensitive, cx, |o| {
                             o.case_sensitive = !o.case_sensitive;
                         })
                         .tooltip(self.build_tooltip("区分大小写")),
                     )
                     .child(
-                        self.flag_btn("f-word", "\\b", self.find_options.whole_word, cx, |o| {
+                        self.flag_btn("f-word", "\\b", self.find.options.whole_word, cx, |o| {
                             o.whole_word = !o.whole_word;
                         })
                         .tooltip(self.build_tooltip("全词匹配")),
                     )
                     .child(
-                        self.flag_btn("f-regex", ".*", self.find_options.use_regex, cx, |o| {
+                        self.flag_btn("f-regex", ".*", self.find.options.use_regex, cx, |o| {
                             o.use_regex = !o.use_regex;
                         })
                         .tooltip(self.build_tooltip("使用正则表达式")),
@@ -842,15 +842,14 @@ impl ZeroViewApp {
                     )
                     .child(
                         self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
-                            this.show_find_bar = false;
-                            this.pending_focus_input = None;
-                            this.pending_focus_editor = true;
+                            this.find.close();
+                            this.request_focus(PendingFocusTarget::Editor);
                             this.clear_find_highlights(cx);
                         })
                         .tooltip(self.build_tooltip("关闭查找栏 (Esc)")),
                     ),
             )
-            .when_some(self.find_error.as_ref(), |d, err| {
+            .when_some(self.find.error.as_ref(), |d, err| {
                 d.child(
                     div()
                         .w_full()
@@ -862,7 +861,7 @@ impl ZeroViewApp {
                         .child(err.clone()),
                 )
             })
-            .when(self.show_replace_row, |d| {
+            .when(self.find.show_replace_row, |d| {
                 d.child(
                     div()
                         .flex()
@@ -879,7 +878,7 @@ impl ZeroViewApp {
                                 .bg(c.editor_bg.gpui())
                                 .border_1()
                                 .border_color(c.border.gpui())
-                                .child(self.replace_input.clone()),
+                                .child(self.find.replace_input.clone()),
                         )
                         .child(
                             self.small_btn("f-rep1", "替换", cx, |this, cx| {
@@ -1022,7 +1021,7 @@ impl ZeroViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let popover = self.active_popover.clone();
+        let popover = self.overlays.popover.clone();
         #[cfg(not(target_os = "macos"))]
         let is_top_menu = matches!(popover, Some(ActivePopover::TopMenu(_)));
         #[cfg(target_os = "macos")]
@@ -1249,10 +1248,10 @@ impl ZeroViewApp {
                 }
                 None => None,
             })
-            .when(self.show_quick_open, |d| {
-                let candidates_len = self.quick_open_candidates.len();
-                let indexing_hint = self.quick_open_indexing && candidates_len == 0;
-                let empty_hint = !self.quick_open_indexing && candidates_len == 0;
+            .when(self.overlays.is_quick_open(), |d| {
+                let candidates_len = self.quick_open.candidates.len();
+                let indexing_hint = self.quick_open.indexing && candidates_len == 0;
+                let empty_hint = !self.quick_open.indexing && candidates_len == 0;
                 let row_h = ui_scale::metric(30.0);
                 let list_h = ((candidates_len as f32) * f32::from(row_h)).min(300.0);
 
@@ -1272,9 +1271,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                this.close_quick_open();
-                                this.focus_active_editor(w, cx);
-                                cx.notify();
+                                this.close_modal(Some(w), cx);
                             }),
                         )
                         .child(
@@ -1308,7 +1305,7 @@ impl ZeroViewApp {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(self.quick_open_input.clone()),
+                                                .child(self.quick_open.input.clone()),
                                         ),
                                 )
                                 .when(indexing_hint, |d| {
@@ -1359,12 +1356,12 @@ impl ZeroViewApp {
                                                             );
                                                         for ix in range {
                                                             let Some(cand) =
-                                                                this.quick_open_candidates.get(ix)
+                                                                this.quick_open.candidates.get(ix)
                                                             else {
                                                                 continue;
                                                             };
                                                             let selected =
-                                                                ix == this.quick_open_selected;
+                                                                ix == this.quick_open.selected;
                                                             let cand_path = cand.path.clone();
                                                             let name_el =
                                                                 build_highlighted_styled_text(
@@ -1427,7 +1424,7 @@ impl ZeroViewApp {
                                                                                       _,
                                                                                       window,
                                                                                       cx| {
-                                                                                    this.close_quick_open();
+                                                                                    this.close_modal(Some(window), cx);
                                                                                     this.open_path(
                                                                                         cand_path.clone(),
                                                                                         window,
@@ -1482,11 +1479,11 @@ impl ZeroViewApp {
                                             )
                                             .w_full()
                                             .h_full()
-                                            .track_scroll(self.quick_open_scroll.clone()),
+                                            .track_scroll(self.quick_open.scroll.clone()),
                                         ),
                                     )
                                 })
-                                .when(self.quick_open_indexing && candidates_len > 0, |d| {
+                                .when(self.quick_open.indexing && candidates_len > 0, |d| {
                                     d.child(
                                         div()
                                             .px_2()
@@ -1498,7 +1495,7 @@ impl ZeroViewApp {
                         ),
                 )
             })
-            .when(self.show_preferences, |d| {
+            .when(self.overlays.is_preferences_open(), |d| {
                 d.child(
                     div()
                         .id("prefs-modal")
@@ -1515,10 +1512,7 @@ impl ZeroViewApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
-                                this.show_preferences = false;
-                                this.close_font_picker(cx);
-                                this.focus_active_editor(w, cx);
-                                cx.notify();
+                                this.close_modal(Some(w), cx);
                             }),
                         )
                         .child(
@@ -1565,19 +1559,16 @@ impl ZeroViewApp {
                                             13.0,
                                             cx,
                                             |this, cx| {
-                                                this.show_preferences = false;
-                                                this.close_font_picker(cx);
-                                                this.pending_focus_editor = true;
-                                                cx.notify();
+                                                this.close_modal(None, cx);
                                             },
                                         )),
                                 )
                                 .child(self.pref_font_row("正文字体", FontPickTarget::Body, cx))
-                                .when(self.font_picker == Some(FontPickTarget::Body), |d| {
+                                .when(self.overlays.font_picker() == Some(FontPickTarget::Body), |d| {
                                     d.child(self.render_font_picker(FontPickTarget::Body, cx))
                                 })
                                 .child(self.pref_font_row("代码字体", FontPickTarget::Code, cx))
-                                .when(self.font_picker == Some(FontPickTarget::Code), |d| {
+                                .when(self.overlays.font_picker() == Some(FontPickTarget::Code), |d| {
                                     d.child(self.render_font_picker(FontPickTarget::Code, cx))
                                 })
                                 .child(self.pref_stepper(
@@ -1656,14 +1647,16 @@ impl ZeroViewApp {
                         ),
                 )
             })
-            .when(self.show_about, |d| d.child(self.render_about_modal(cx)))
-            .when_some(self.pending_delete.as_ref(), |d, confirm| {
+            .when(self.overlays.is_about_open(), |d| {
+                d.child(self.render_about_modal(cx))
+            })
+            .when_some(self.overlays.delete_confirm(), |d, confirm| {
                 d.child(self.render_delete_confirm_modal(confirm, cx))
             })
-            .when_some(self.pending_close.as_ref(), |d, confirm| {
+            .when_some(self.overlays.close_confirm(), |d, confirm| {
                 d.child(self.render_close_confirm_modal(confirm, cx))
             })
-            .when_some(self.pending_reload.as_ref(), |d, confirm| {
+            .when_some(self.overlays.reload_confirm(), |d, confirm| {
                 d.child(self.render_reload_confirm_modal(confirm, cx))
             })
     }
@@ -1706,7 +1699,7 @@ impl ZeroViewApp {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast = None;
+                        this.overlays.toast = None;
                         cx.notify();
                     }))
                     .child(notice.text.clone()),
@@ -1927,6 +1920,7 @@ impl ZeroViewApp {
             .position(|&k| k == kind)
             .unwrap_or(0);
         let anchor_pos = self
+            .overlays
             .top_menu_bounds
             .borrow()
             .get(idx)
@@ -2308,7 +2302,7 @@ impl ZeroViewApp {
                     ),
                     cx,
                     |this, _, cx| {
-                        if this.show_find_bar || !this.find_matches.is_empty() {
+                        if this.find.visible || !this.find.matches.is_empty() {
                             this.find_next(cx);
                         }
                     },
@@ -2322,7 +2316,7 @@ impl ZeroViewApp {
                     ),
                     cx,
                     |this, _, cx| {
-                        if this.show_find_bar || !this.find_matches.is_empty() {
+                        if this.find.visible || !this.find.matches.is_empty() {
                             this.find_prev(cx);
                         }
                     },
@@ -2536,10 +2530,10 @@ impl ZeroViewApp {
                 .popup_menu_box("tm-view-box", 232.0)
                 .child(self.render_menu_entry(
                     MenuEntrySpec {
-                        checked: self.sidebar_open,
+                        checked: self.sidebar.open,
                         ..MenuEntrySpec::new(
                             "tm-sb",
-                            Some(if self.sidebar_open {
+                            Some(if self.sidebar.open {
                                 UiIcon::SidebarClose
                             } else {
                                 UiIcon::SidebarOpen
@@ -2553,7 +2547,7 @@ impl ZeroViewApp {
                 ))
                 .child(self.render_menu_entry(
                     MenuEntrySpec {
-                        checked: self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files,
+                        checked: self.sidebar.open && self.config.sidebar_tab == SidebarTab::Files,
                         ..MenuEntrySpec::new("tm-files", Some(UiIcon::Folder), "文件目录面板", "")
                     },
                     cx,
@@ -2563,7 +2557,7 @@ impl ZeroViewApp {
                 ))
                 .child(self.render_menu_entry(
                     MenuEntrySpec {
-                        checked: self.sidebar_open
+                        checked: self.sidebar.open
                             && self.config.sidebar_tab == SidebarTab::Outline,
                         ..MenuEntrySpec::new(
                             "tm-outline",
@@ -2579,7 +2573,7 @@ impl ZeroViewApp {
                 ))
                 .child(self.render_menu_entry(
                     MenuEntrySpec {
-                        checked: self.sidebar_open && self.config.sidebar_tab == SidebarTab::Search,
+                        checked: self.sidebar.open && self.config.sidebar_tab == SidebarTab::Search,
                         ..MenuEntrySpec::new("tm-search", Some(UiIcon::Search), "全局搜索", "")
                     },
                     cx,
@@ -2770,8 +2764,7 @@ impl ZeroViewApp {
                     ),
                     cx,
                     |this, _, cx| {
-                        this.show_about = true;
-                        cx.notify();
+                        this.open_modal(ActiveModal::About, cx);
                     },
                 )),
         };
@@ -3251,10 +3244,13 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let c = &self.theme.colors;
-        let query = self.code_lang_input.read(cx).text().to_string();
+        let query = self.overlays.code_lang_input.read(cx).text().to_string();
         let items = Rc::new(build_code_lang_picker_items(&query, &req.current_lang));
         let item_count = items.len();
-        let selected_ix = self.code_lang_selected.min(item_count.saturating_sub(1));
+        let selected_ix = self
+            .overlays
+            .code_lang_selected
+            .min(item_count.saturating_sub(1));
         let position = req.position;
         let req_for_list = Rc::new(req);
         const ROW_H: f32 = 28.0;
@@ -3275,7 +3271,12 @@ impl ZeroViewApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
-            .child(div().flex_1().min_w_0().child(self.code_lang_input.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.overlays.code_lang_input.clone()),
+            );
 
         let mut box_el = self
             .popup_menu_box("code-lang-picker", 240.0)
@@ -3401,7 +3402,7 @@ impl ZeroViewApp {
                     )
                     .w_full()
                     .h_full()
-                    .track_scroll(self.code_lang_scroll.clone()),
+                    .track_scroll(self.overlays.code_lang_scroll.clone()),
                 ),
             );
         }
@@ -3429,6 +3430,7 @@ impl ZeroViewApp {
         let mono_font = self.current_font_family(FontPickTarget::Code);
         let item_count = HEADING_PICKER_ITEMS.len();
         let selected_ix = self
+            .overlays
             .heading_picker_selected
             .min(item_count.saturating_sub(1));
         let position = req.position;
@@ -3436,7 +3438,7 @@ impl ZeroViewApp {
 
         let mut box_el = self
             .popup_menu_box("heading-level-picker", 204.0)
-            .track_focus(&self.heading_picker_focus)
+            .track_focus(&self.overlays.heading_picker_focus)
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_key_down(
                 cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
@@ -3447,12 +3449,12 @@ impl ZeroViewApp {
                         ev.keystroke.key.as_str(),
                         has_cmd_or_ctrl,
                         has_alt_or_shift_or_fn,
-                        this.heading_picker_selected,
+                        this.overlays.heading_picker_selected,
                         HEADING_PICKER_ITEMS.len(),
                     ) {
                         HeadingPickerKeyAction::Move(next) => {
                             cx.stop_propagation();
-                            this.heading_picker_selected = next;
+                            this.overlays.heading_picker_selected = next;
                             cx.notify();
                         }
                         HeadingPickerKeyAction::Apply(level) => {
@@ -3467,6 +3469,7 @@ impl ZeroViewApp {
                         HeadingPickerKeyAction::ConfirmSelected => {
                             cx.stop_propagation();
                             let ix = this
+                                .overlays
                                 .heading_picker_selected
                                 .min(HEADING_PICKER_ITEMS.len().saturating_sub(1));
                             let level = HEADING_PICKER_ITEMS[ix].level;
@@ -3854,9 +3857,7 @@ impl ZeroViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
-                    this.pending_delete = None;
-                    this.focus_active_editor(w, cx);
-                    cx.notify();
+                    this.close_modal(Some(w), cx);
                 }),
             )
             .child(
@@ -3923,9 +3924,7 @@ impl ZeroViewApp {
                                 12.0,
                                 cx,
                                 |this, cx| {
-                                    this.pending_delete = None;
-                                    this.pending_focus_editor = true;
-                                    cx.notify();
+                                    this.close_modal(None, cx);
                                 },
                             )),
                     )
@@ -4000,9 +3999,7 @@ impl ZeroViewApp {
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        this.pending_delete = None;
-                                        this.focus_active_editor(w, cx);
-                                        cx.notify();
+                                        this.close_modal(Some(w), cx);
                                     }))
                                     .child("取消"),
                             )
@@ -4049,9 +4046,7 @@ impl ZeroViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
-                    this.pending_reload = None;
-                    this.focus_active_editor(w, cx);
-                    cx.notify();
+                    this.close_modal(Some(w), cx);
                 }),
             )
             .child(
@@ -4115,9 +4110,7 @@ impl ZeroViewApp {
                                 12.0,
                                 cx,
                                 |this, cx| {
-                                    this.pending_reload = None;
-                                    this.pending_focus_editor = true;
-                                    cx.notify();
+                                    this.close_modal(None, cx);
                                 },
                             )),
                     )
@@ -4167,9 +4160,7 @@ impl ZeroViewApp {
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        this.pending_reload = None;
-                                        this.focus_active_editor(w, cx);
-                                        cx.notify();
+                                        this.close_modal(Some(w), cx);
                                     }))
                                     .child("取消"),
                             )
@@ -4283,8 +4274,7 @@ impl ZeroViewApp {
                                 12.0,
                                 cx,
                                 |this, cx| {
-                                    this.pending_close = None;
-                                    cx.notify();
+                                    this.close_modal(None, cx);
                                 },
                             )),
                     )
@@ -4461,9 +4451,7 @@ impl ZeroViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
-                    this.show_about = false;
-                    this.focus_active_editor(w, cx);
-                    cx.notify();
+                    this.close_modal(Some(w), cx);
                 }),
             )
             .child(
@@ -4504,8 +4492,7 @@ impl ZeroViewApp {
                                 13.0,
                                 cx,
                                 |this, cx| {
-                                    this.show_about = false;
-                                    cx.notify();
+                                    this.close_modal(None, cx);
                                 },
                             )),
                     )
@@ -4659,7 +4646,7 @@ impl ZeroViewApp {
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                mutate(&mut this.find_options);
+                mutate(&mut this.find.options);
                 this.refresh_find(cx);
             }))
             .child(label)
@@ -4675,7 +4662,7 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let open = self.font_picker == Some(target);
+        let open = self.overlays.font_picker() == Some(target);
         let selected = self.font_override(target).is_some();
         let current = self.current_font_family(target);
         let value = if selected {
@@ -4714,13 +4701,19 @@ impl ZeroViewApp {
                     .gap_1p5()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.font_picker == Some(target) {
+                        if this.overlays.font_picker() == Some(target) {
                             this.close_font_picker(cx);
                         } else {
-                            this.font_picker = Some(target);
-                            this.font_filter_input
+                            this.overlays.core.set_font_picker(Some(target));
+                            this.overlays
+                                .font_filter_input
                                 .update(cx, |inp, cx| inp.set_text("", cx));
-                            let focus = this.font_filter_input.read(cx).focus_handle.clone();
+                            let focus = this
+                                .overlays
+                                .font_filter_input
+                                .read(cx)
+                                .focus_handle
+                                .clone();
                             window.focus(&focus);
                         }
                         cx.notify();
@@ -4738,7 +4731,13 @@ impl ZeroViewApp {
     fn render_font_picker(&self, target: FontPickTarget, cx: &Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
         let theme_family = self.theme_font_family(target).to_string();
-        let query = self.font_filter_input.read(cx).text().trim().to_lowercase();
+        let query = self
+            .overlays
+            .font_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
         let matches_query = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
         let matched = self
             .font_families
@@ -4806,7 +4805,7 @@ impl ZeroViewApp {
                     .bg(c.popup_bg.gpui())
                     .border_1()
                     .border_color(c.border.gpui())
-                    .child(self.font_filter_input.clone()),
+                    .child(self.overlays.font_filter_input.clone()),
             )
             .child(
                 div()
@@ -5018,7 +5017,7 @@ impl ZeroViewApp {
                             .border_color(c.border.gpui())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .child(self.image_folder_input.clone()),
+                            .child(self.overlays.image_folder_input.clone()),
                     ),
             )
             .child(

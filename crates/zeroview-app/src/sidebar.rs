@@ -677,10 +677,11 @@ impl ZeroViewApp {
                         this.config.sidebar_tab = SidebarTab::Search;
                         this.schedule_config_save(cx);
                         this.sync_watcher_targets(cx);
-                        this.global_search_input
+                        this.global_search
+                            .input
                             .update(cx, |inp, cx| inp.select_all_text(cx));
-                        window.focus(&this.global_search_input.read(cx).focus_handle);
-                        if !this.global_search_input.read(cx).text().is_empty() {
+                        window.focus(&this.global_search.input.read(cx).focus_handle);
+                        if !this.global_search.input.read(cx).text().is_empty() {
                             this.trigger_global_search(true, cx);
                         }
                         cx.notify();
@@ -716,10 +717,11 @@ impl ZeroViewApp {
             SidebarTab::Files => {
                 // 重命名目标不在工作区内时（例如只单独打开了一个文件），
                 // 在侧栏顶部单独渲染一个内联编辑行，避免为它强行打开所在文件夹。
-                let external_rename_is_dir = match &self.sidebar_inline_edit {
+                let external_rename_is_dir = match &self.sidebar.inline_edit {
                     Some(SidebarInlineEdit::Rename { target, is_dir })
                         if self
-                            .workspace_tree
+                            .workspace
+                            .tree
                             .root
                             .as_ref()
                             .is_none_or(|r| !target.starts_with(r)) =>
@@ -728,7 +730,7 @@ impl ZeroViewApp {
                     }
                     _ => None,
                 };
-                if self.workspace_tree.root.is_none() {
+                if self.workspace.tree.root.is_none() {
                     div()
                         .flex_1()
                         .p_5()
@@ -798,7 +800,7 @@ impl ZeroViewApp {
                         )
                         .into_any_element()
                 } else {
-                    let root_path = self.workspace_tree.root.clone();
+                    let root_path = self.workspace.tree.root.clone();
                     let folder_name = root_path
                         .as_ref()
                         .and_then(|p| p.file_name())
@@ -807,7 +809,7 @@ impl ZeroViewApp {
                         .to_string();
 
                     // 只构造轻量行描述符；真正的 GPUI 元素由 uniform_list 仅针对可视区按需生成。
-                    let nodes_len = self.workspace_tree.visible_nodes.len();
+                    let nodes_len = self.workspace.tree.visible_nodes.len();
                     let mut rows: Vec<SidebarFileRow> = Vec::with_capacity(nodes_len + 2);
                     if let Some(is_dir) = external_rename_is_dir {
                         rows.push(SidebarFileRow::InlineEdit {
@@ -817,7 +819,7 @@ impl ZeroViewApp {
                         });
                     }
                     if let (Some(root), Some(inline)) =
-                        (root_path.as_ref(), self.sidebar_inline_edit.as_ref())
+                        (root_path.as_ref(), self.sidebar.inline_edit.as_ref())
                     {
                         match inline {
                             SidebarInlineEdit::CreateFile { parent_dir } if parent_dir == root => {
@@ -840,9 +842,9 @@ impl ZeroViewApp {
                         }
                     }
 
-                    for (ix, node) in self.workspace_tree.visible_nodes.iter().enumerate() {
+                    for (ix, node) in self.workspace.tree.visible_nodes.iter().enumerate() {
                         let is_renaming = matches!(
-                            &self.sidebar_inline_edit,
+                            &self.sidebar.inline_edit,
                             Some(SidebarInlineEdit::Rename { target, .. }) if target == &node.path
                         );
                         if is_renaming {
@@ -855,7 +857,7 @@ impl ZeroViewApp {
                         }
                         rows.push(SidebarFileRow::Node(ix));
                         if node.is_dir {
-                            match &self.sidebar_inline_edit {
+                            match &self.sidebar.inline_edit {
                                 Some(SidebarInlineEdit::CreateFile { parent_dir })
                                     if parent_dir == &node.path =>
                                 {
@@ -917,16 +919,17 @@ impl ZeroViewApp {
                                         );
                                     }
                                     SidebarFileRow::Node(ix) => {
-                                        let Some(node) = this.workspace_tree.visible_nodes.get(ix)
+                                        let Some(node) = this.workspace.tree.visible_nodes.get(ix)
                                         else {
                                             continue;
                                         };
                                         let is_dir = node.is_dir;
                                         let selected = active_path.as_ref() == Some(&node.path);
                                         let is_selected_dir = is_dir
-                                            && this.selected_tree_dir.as_ref() == Some(&node.path);
-                                        let is_hovered =
-                                            this.hovered_tree_path.as_ref() == Some(&node.path);
+                                            && this.sidebar.selected_tree_dir.as_ref()
+                                                == Some(&node.path);
+                                        let is_hovered = this.sidebar.hovered_tree_path.as_ref()
+                                            == Some(&node.path);
                                         let indent = px((node.depth as f32) * 14.0 + 10.0);
                                         let path_click = node.path.clone();
                                         let path_hover = node.path.clone();
@@ -976,17 +979,20 @@ impl ZeroViewApp {
                                             .on_hover(cx.listener(
                                                 move |this, hovered: &bool, _, cx| {
                                                     if *hovered {
-                                                        if this.hovered_tree_path.as_ref()
+                                                        if this.sidebar.hovered_tree_path.as_ref()
                                                             != Some(&path_hover)
                                                         {
-                                                            this.hovered_tree_path =
+                                                            this.sidebar.hovered_tree_path =
                                                                 Some(path_hover.clone());
                                                             cx.notify();
                                                         }
-                                                    } else if this.hovered_tree_path.as_ref()
+                                                    } else if this
+                                                        .sidebar
+                                                        .hovered_tree_path
+                                                        .as_ref()
                                                         == Some(&path_hover)
                                                     {
-                                                        this.hovered_tree_path = None;
+                                                        this.sidebar.hovered_tree_path = None;
                                                         cx.notify();
                                                     }
                                                 },
@@ -1176,7 +1182,7 @@ impl ZeroViewApp {
                                                     this.toggle_workspace_dir(&path_click, cx);
                                                 } else {
                                                     if let Some(parent) = path_click.parent() {
-                                                        this.selected_tree_dir =
+                                                        this.sidebar.selected_tree_dir =
                                                             Some(parent.to_path_buf());
                                                     }
                                                     this.open_path(path_click.clone(), window, cx);
@@ -1202,7 +1208,7 @@ impl ZeroViewApp {
                     .flex_1()
                     .h_full()
                     .py_1p5()
-                    .track_scroll(self.sidebar_files_scroll.clone());
+                    .track_scroll(self.sidebar.files_scroll.clone());
 
                     let root_ctx = root_path.clone();
                     let root_scroll_click = root_path.clone();
@@ -1230,7 +1236,7 @@ impl ZeroViewApp {
                                 .flex()
                                 .flex_col()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_tree_dir = root_scroll_click.clone();
+                                    this.sidebar.selected_tree_dir = root_scroll_click.clone();
                                     cx.notify();
                                 }))
                                 .can_drop(move |val, _, _| {
@@ -1333,7 +1339,8 @@ impl ZeroViewApp {
                                             "选中根目录“{folder_name}”（可拖放文件至此）"
                                         )))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_tree_dir = root_footer_click.clone();
+                                            this.sidebar.selected_tree_dir =
+                                                root_footer_click.clone();
                                             cx.notify();
                                         }))
                                         .can_drop(move |val, _, _| {
@@ -1519,7 +1526,7 @@ impl ZeroViewApp {
             .cursor_pointer()
             .tooltip(self.build_tooltip(tip))
             .on_click(cx.listener(move |this, _, _, cx| {
-                mutate(&mut this.global_search_options);
+                mutate(&mut this.global_search.options);
                 this.trigger_global_search(true, cx);
             }))
             .child(label)
@@ -1656,11 +1663,17 @@ impl ZeroViewApp {
                                 )
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.suppress_outline_click {
-                                    this.suppress_outline_click = false;
+                                if this.sidebar.outline_drag.suppress_click {
+                                    this.sidebar.outline_drag.suppress_click = false;
                                     return;
                                 }
-                                if this.outline_drag.as_ref().is_some_and(|d| d.activated) {
+                                if this
+                                    .sidebar
+                                    .outline_drag
+                                    .drag
+                                    .as_ref()
+                                    .is_some_and(|d| d.activated)
+                                {
                                     return;
                                 }
                                 if let Some(ed) = this.active_editor() {
@@ -1676,7 +1689,12 @@ impl ZeroViewApp {
 
     fn render_sidebar_outline_tab(&self, cx: &Context<Self>) -> AnyElement {
         let c = &self.theme.colors;
-        let filter_raw = self.outline_filter_input.read(cx).text().to_string();
+        let filter_raw = self
+            .sidebar
+            .outline_filter_input
+            .read(cx)
+            .text()
+            .to_string();
         let filter_trimmed = filter_raw.trim().to_string();
         let is_filtering = !filter_trimmed.is_empty();
 
@@ -1709,7 +1727,7 @@ impl ZeroViewApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.outline_filter_input.clone()),
+                            .child(self.sidebar.outline_filter_input.clone()),
                     )
                     .when(!filter_raw.is_empty(), |d| {
                         d.child(
@@ -1726,9 +1744,11 @@ impl ZeroViewApp {
                                 .hover(|s| s.bg(c.border_subtle.gpui()))
                                 .tooltip(self.build_tooltip("清空筛选"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.outline_filter_input
+                                    this.sidebar
+                                        .outline_filter_input
                                         .update(cx, |inp, cx| inp.set_text("", cx));
-                                    this.sidebar_outline_scroll
+                                    this.sidebar
+                                        .outline_scroll
                                         .scroll_to_item(0, gpui::ScrollStrategy::Top);
                                     this.scroll_outline_to_active(cx);
                                     cx.notify();
@@ -1891,14 +1911,16 @@ impl ZeroViewApp {
                     )
                     .flex_1()
                     .h_full()
-                    .track_scroll(self.sidebar_outline_scroll.clone()),
+                    .track_scroll(self.sidebar.outline_scroll.clone()),
                 )
                 .into_any_element()
         } else {
             let active_doc_id = self.active_editor().map(|ed| ed.read(cx).doc.id);
             // 激活拖动时按重排槽位表渲染（源子树收拢进悬浮条，其余行平滑挤压让位，空槽精确落在落点处）。
             let active_drag_slots: Option<Vec<OutlineDragSlot>> = self
+                .sidebar
                 .outline_drag
+                .drag
                 .as_ref()
                 .filter(|d| d.activated && active_doc_id == Some(d.doc_id))
                 .map(|d| build_outline_drag_slots(&d.drag_rows, d.src_drag_row, d.gap_slot));
@@ -1957,7 +1979,9 @@ impl ZeroViewApp {
                                 let allow_drag = !ed.doc.is_loading_full;
                                 if let Some(slots) = active_drag_slots.as_ref()
                                     && let Some(drag) = this
+                                        .sidebar
                                         .outline_drag
+                                        .drag
                                         .as_ref()
                                         .filter(|d| d.activated && d.doc_id == doc_id)
                                 {
@@ -2009,7 +2033,11 @@ impl ZeroViewApp {
                                         })
                                         .collect()
                                 } else {
-                                    let settle = this.outline_settle.filter(|s| s.doc_id == doc_id);
+                                    let settle = this
+                                        .sidebar
+                                        .outline_drag
+                                        .settle
+                                        .filter(|s| s.doc_id == doc_id);
                                     range
                                         .filter_map(|row_ix| {
                                             let row = normal_rows.get(row_ix)?;
@@ -2117,7 +2145,9 @@ impl ZeroViewApp {
                                             .when(show_toggle, |d| {
                                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                                     if this
+                                                        .sidebar
                                                         .outline_drag
+                                                        .drag
                                                         .as_ref()
                                                         .is_some_and(|d| d.activated)
                                                     {
@@ -2155,7 +2185,7 @@ impl ZeroViewApp {
                     )
                     .flex_1()
                     .h_full()
-                    .track_scroll(self.sidebar_outline_scroll.clone()),
+                    .track_scroll(self.sidebar.outline_scroll.clone()),
                 )
                 .into_any_element()
         };
@@ -2172,10 +2202,10 @@ impl ZeroViewApp {
 
     fn render_sidebar_search_tab(&self, cx: &Context<Self>) -> AnyElement {
         let c = &self.theme.colors;
-        let query_empty = self.global_search_input.read(cx).text().is_empty();
-        let has_error = self.global_search_error.is_some();
+        let query_empty = self.global_search.input.read(cx).text().is_empty();
+        let has_error = self.global_search.error.is_some();
 
-        let status_el: Option<AnyElement> = if let Some(err) = &self.global_search_error {
+        let status_el: Option<AnyElement> = if let Some(err) = &self.global_search.error {
             Some(
                 div()
                     .id("sb-search-error")
@@ -2187,7 +2217,7 @@ impl ZeroViewApp {
                     .child(err.clone())
                     .into_any_element(),
             )
-        } else if self.global_search_in_flight {
+        } else if self.global_search.in_flight {
             Some(
                 div()
                     .w_full()
@@ -2197,7 +2227,7 @@ impl ZeroViewApp {
                     .child("正在搜索…")
                     .into_any_element(),
             )
-        } else if let Some(outcome) = &self.global_search_outcome {
+        } else if let Some(outcome) = &self.global_search.outcome {
             let summary = format_global_search_status(outcome);
             Some(
                 div()
@@ -2245,7 +2275,7 @@ impl ZeroViewApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.global_search_input.clone()),
+                            .child(self.global_search.input.clone()),
                     )
                     .when(!query_empty, |d| {
                         d.child(
@@ -2262,7 +2292,8 @@ impl ZeroViewApp {
                                 .hover(|s| s.bg(c.border_subtle.gpui()))
                                 .tooltip(self.build_tooltip("清空搜索"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.global_search_input
+                                    this.global_search
+                                        .input
                                         .update(cx, |inp, cx| inp.set_text("", cx));
                                     this.trigger_global_search(true, cx);
                                 }))
@@ -2281,7 +2312,7 @@ impl ZeroViewApp {
                         "sb-search-case",
                         "Aa",
                         "区分大小写",
-                        self.global_search_options.case_sensitive,
+                        self.global_search.options.case_sensitive,
                         cx,
                         |o| o.case_sensitive = !o.case_sensitive,
                     ))
@@ -2289,7 +2320,7 @@ impl ZeroViewApp {
                         "sb-search-word",
                         "\\b",
                         "全词匹配",
-                        self.global_search_options.whole_word,
+                        self.global_search.options.whole_word,
                         cx,
                         |o| o.whole_word = !o.whole_word,
                     ))
@@ -2297,7 +2328,7 @@ impl ZeroViewApp {
                         "sb-search-regex",
                         ".*",
                         "使用正则表达式",
-                        self.global_search_options.use_regex,
+                        self.global_search.options.use_regex,
                         cx,
                         |o| o.use_regex = !o.use_regex,
                     )),
@@ -2305,13 +2336,14 @@ impl ZeroViewApp {
             .children(status_el);
 
         let rows = self
-            .global_search_outcome
+            .global_search
+            .outcome
             .as_ref()
-            .map(|o| flatten_global_search_rows(o, &self.global_search_collapsed_files))
+            .map(|o| flatten_global_search_rows(o, &self.global_search.collapsed_files))
             .unwrap_or_default();
 
-        let results_body: AnyElement = if query_empty && self.global_search_error.is_none() {
-            let hint = if self.workspace_tree.root.is_some() {
+        let results_body: AnyElement = if query_empty && self.global_search.error.is_none() {
+            let hint = if self.workspace.tree.root.is_some() {
                 "输入关键字搜索工作区 Markdown 文档"
             } else {
                 "输入关键字搜索已打开文档（或打开文件夹检索整个工作区）"
@@ -2324,8 +2356,8 @@ impl ZeroViewApp {
                 .child(hint)
                 .into_any_element()
         } else if rows.is_empty()
-            && !self.global_search_in_flight
-            && self.global_search_error.is_none()
+            && !self.global_search.in_flight
+            && self.global_search.error.is_none()
         {
             div()
                 .flex_1()
@@ -2342,7 +2374,7 @@ impl ZeroViewApp {
                 "sb-search-scroll",
                 row_count,
                 cx.processor(move |this, range: Range<usize>, window, cx| {
-                    let Some(outcome) = this.global_search_outcome.as_ref() else {
+                    let Some(outcome) = this.global_search.outcome.as_ref() else {
                         return Vec::new();
                     };
                     let c = &this.theme.colors;
@@ -2398,10 +2430,12 @@ impl ZeroViewApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     if !this
-                                                        .global_search_collapsed_files
+                                                        .global_search
+                                                        .collapsed_files
                                                         .remove(&file_path)
                                                     {
-                                                        this.global_search_collapsed_files
+                                                        this.global_search
+                                                            .collapsed_files
                                                             .insert(file_path.clone());
                                                     }
                                                     cx.notify();
@@ -2544,7 +2578,7 @@ impl ZeroViewApp {
             .flex_1()
             .h_full()
             .py_1p5()
-            .track_scroll(self.sidebar_search_scroll.clone())
+            .track_scroll(self.global_search.scroll.clone())
             .into_any_element()
         };
 
@@ -2604,7 +2638,7 @@ impl ZeroViewApp {
     ) -> impl IntoElement {
         let c = &self.theme.colors;
         let indent = px((depth as f32) * 14.0 + 10.0);
-        let inline_bounds_ref = self.sidebar_inline_bounds.clone();
+        let inline_bounds_ref = self.sidebar.inline_bounds.clone();
         div()
             .w_full()
             .on_children_prepainted(move |bounds, _, _| {
@@ -2646,7 +2680,7 @@ impl ZeroViewApp {
                             .bg(c.editor_bg.gpui())
                             .border_1()
                             .border_color(c.accent.gpui())
-                            .child(self.sidebar_inline_input.clone()),
+                            .child(self.sidebar.inline_input.clone()),
                     )
                     .child(
                         div()
