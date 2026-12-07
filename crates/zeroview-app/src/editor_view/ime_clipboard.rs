@@ -16,27 +16,33 @@ use zeroview_core::{
 };
 use zeroview_export::{markdown_to_html_fragment, save_rgba_png};
 
+/// 提交当前活跃 IME 预编辑并同步刷新 `marked_range`；
+/// 仅当底层文档 `edit_revision` 确实推进时返回 `true`（避免空预编辑或原值回退误报变更）。
+pub(in crate::editor_view) fn commit_preedit_and_sync_marked(
+    doc: &mut Document,
+    marked_range: &mut Option<Range<usize>>,
+) -> bool {
+    let rev_before = doc.edit_revision;
+    doc.commit_current_preedit();
+    *marked_range = doc.composition_range();
+    doc.edit_revision != rev_before
+}
+
 impl MarkdownEditor {
-    /// 若当前存在活跃的 IME 预编辑，先提交当前预编辑并清除组合区间标记。
-    /// 返回此前是否处于组合态；`emit_event` 为 `true` 时在提交后广播 `DocumentChanged`。
+    /// 若当前存在活跃的 IME 预编辑，先提交当前预编辑并清除组合区间标记；
+    /// 仅当底层 `edit_revision` 确实推进时返回 `true`，且在 `emit_event` 为 `true` 时广播 `DocumentChanged`。
     pub(in crate::editor_view) fn commit_active_composition(
         &mut self,
         emit_event: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let was_composing = self.doc.is_composing();
-        if was_composing {
-            self.doc.commit_current_preedit();
-            self.marked_range = self.doc.composition_range();
-            if emit_event {
-                cx.emit(EditorEvent::DocumentChanged(
-                    DocumentChangeMeta::from_document(&self.doc),
-                ));
-            }
-        } else {
-            self.marked_range = None;
+        let changed = commit_preedit_and_sync_marked(&mut self.doc, &mut self.marked_range);
+        if changed && emit_event {
+            cx.emit(EditorEvent::DocumentChanged(
+                DocumentChangeMeta::from_document(&self.doc),
+            ));
         }
-        was_composing
+        changed
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
@@ -353,10 +359,7 @@ impl EntityInputHandler for MarkdownEditor {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let was_composing = self.doc.is_composing();
-        self.doc.commit_current_preedit();
-        self.marked_range = self.doc.composition_range();
-        if was_composing {
+        if self.commit_active_composition(false, cx) {
             self.emit_changed(cx);
         } else {
             cx.notify();

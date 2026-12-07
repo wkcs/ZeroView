@@ -196,13 +196,19 @@ pub struct OffsetSegment {
 pub const DISPLAY_LINE_MAX_BYTES: usize = 16 * 1024;
 
 /// 单行即时渲染投影选项。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LineProjectionOpts {
+    /// 行首块级前缀标记的字节长度（如 `## `、`> `、`- `），`0` 表示无块前缀。
     pub prefix_marker_len: usize,
+    /// 非激活状态下是否隐藏行首块级前缀标记。
     pub hide_prefix_when_inactive: bool,
+    /// 是否处于纯源码模式（为 `true` 时保留并着色所有块级与行内 Markdown 标记）。
     pub source_mode: bool,
+    /// 行内语法解析起始的相对字节偏移，用于跳过行首围栏/前缀避免误解析。
     pub inline_parse_start_rel: usize,
+    /// 光标或选区落在当前行时，是否显露行首块级前缀标记。
     pub reveal_prefix_on_cursor: bool,
+    /// 光标或选区触及行内语法跨度时，是否显露其起止语法标记。
     pub reveal_inline_on_cursor: bool,
 }
 

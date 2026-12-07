@@ -2028,3 +2028,35 @@ fn blocks_dispatch_layer_contracts_and_mermaid_helpers() {
     assert!(pan.is_for_block(7));
     assert!(!pan.is_for_block(8));
 }
+
+#[test]
+fn commit_preedit_and_sync_marked_reports_change_only_when_revision_advances() {
+    use super::ime_clipboard::commit_preedit_and_sync_marked;
+    use zeroview_core::{Document, Selection};
+
+    // 1. 非组合态且存在过期 marked_range 时，不视为内容变更并清除 marked_range
+    let mut doc = Document::new(1, "hello", None);
+    let rev0 = doc.edit_revision;
+    let mut marked = Some(0..2);
+    assert!(!commit_preedit_and_sync_marked(&mut doc, &mut marked));
+    assert_eq!(doc.edit_revision, rev0);
+    assert_eq!(marked, None);
+
+    // 2. 空预编辑撤销组合（未改写原文）不递增修订号，不误报变更
+    doc.selection = Selection::new(0, 5);
+    marked = doc.update_composition(None, "hello");
+    assert!(marked.is_some());
+    assert!(!commit_preedit_and_sync_marked(&mut doc, &mut marked));
+    assert_eq!(doc.edit_revision, rev0);
+    assert_eq!(marked, None);
+    assert_eq!(doc.buffer.text(), "hello");
+
+    // 3. 真实预编辑提交会递增修订号并同步清空 marked_range
+    doc.selection = Selection::collapsed(5);
+    marked = doc.update_composition(None, " world");
+    assert!(marked.is_some());
+    assert!(commit_preedit_and_sync_marked(&mut doc, &mut marked));
+    assert!(doc.edit_revision > rev0);
+    assert_eq!(marked, None);
+    assert_eq!(doc.buffer.text(), "hello world");
+}

@@ -842,13 +842,7 @@ impl MarkdownEditor {
                         ),
                 )
             })
-            .child(self.render_visual_table(
-                block_ix,
-                ctx.block.range.start,
-                model,
-                ctx.base_sz,
-                cx,
-            ))
+            .child(self.render_visual_table(block_ix, model, ctx.base_sz, cx))
             .into_any_element()
     }
 

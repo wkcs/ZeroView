@@ -271,11 +271,12 @@ impl BlockDragState {
         *self.rendered_gap_anim.borrow_mut() = BlockGapAnim::default();
     }
 
-    /// 彻底清零全部正文块拖动、落位缓出高亮、动画排期标识与悬停状态。
+    /// 彻底清零全部正文块拖动、落位缓出高亮与悬停状态；保留 `frame_pending` 在途帧守卫。
     pub(in crate::editor_view) fn clear_all(&mut self) {
         self.clear_active();
         self.settle = None;
-        self.frame_pending = false;
+        // `frame_pending` 由 `schedule_block_drag_frames` 独占管理（与 `TableState::reset_on_reload` 保持一致）：
+        // 已在 `on_next_frame` 排队的旧回调无法取消，清零会导致同帧重开拖拽时并发启动第二个帧循环。
     }
 
     /// 是否有任何正文块拖动、落位高亮或悬停状态处于非空态。
@@ -341,10 +342,11 @@ impl ViewportState {
         self.typewriter_mount_retries.set(0);
     }
 
-    /// 重载文档后清理视口临时滚动意图、虚拟高度索引与 Scroll Spy 防抖标记。
+    /// 重载文档后清理视口临时滚动意图、滚动条拖拽状态、虚拟高度索引与 Scroll Spy 防抖标记。
     pub(in crate::editor_view) fn reset_on_reload(&mut self) {
         self.pending_scroll = None;
         self.pending_mode_anchor.set(None);
+        self.scrollbar_drag = None;
         self.set_pending_typewriter_center(false);
         self.vscroll_cover.set((0.0, 0.0));
         self.last_block_to_child.borrow_mut().reset(0, 0);
@@ -447,13 +449,25 @@ mod tests {
             cursor_active: true,
             modifier_down: true,
             pending_click: Some("https://example.com".to_string()),
+            press: Some((gpui::point(gpui::px(8.0), gpui::px(16.0)), 4)),
             click_consumed: true,
             ..Default::default()
         };
         links.reset();
         assert!(!links.cursor_active);
+        assert!(links.modifier_down);
         assert!(links.pending_click.is_none());
+        assert!(links.press.is_none());
         assert!(!links.click_consumed);
+
+        links.cursor_active = true;
+        links.pending_click = Some("https://example.com".to_string());
+        links.press = Some((gpui::point(gpui::px(12.0), gpui::px(24.0)), 6));
+        links.clear_press();
+        assert!(links.press.is_none());
+        assert!(links.pending_click.is_none());
+        assert!(links.cursor_active);
+        assert!(links.modifier_down);
 
         let mut mermaid = MermaidState::default();
         mermaid.views.insert(2, MermaidView::default());
@@ -474,7 +488,37 @@ mod tests {
 
     #[test]
     fn block_drag_state_clear_all_resets_every_transient_slot() {
+        use zeroview_core::{EditorDragKind, EditorDragSource};
+
         let mut state = BlockDragState {
+            drag: Some(BlockDrag {
+                doc_id: 1,
+                edit_revision: 2,
+                source: EditorDragSource {
+                    block_range: 0..1,
+                    line_range: 0..1,
+                    unit_count: 1,
+                    from_selection: false,
+                    lead_kind: EditorDragKind::Paragraph,
+                    single_list_indent: None,
+                },
+                drop_items: Vec::new(),
+                summary: "demo".to_string(),
+                press: gpui::point(gpui::px(10.0), gpui::px(20.0)),
+                pointer: gpui::point(gpui::px(10.0), gpui::px(30.0)),
+                activated: true,
+                target: None,
+                gap_anim: BlockGapAnim {
+                    opening: Some((1, 20.0)),
+                    closing: Some((2, 14.0)),
+                },
+            }),
+            settle: Some(BlockSettle {
+                doc_id: 1,
+                block_start: 0,
+                block_end: 1,
+                glow: 0.9,
+            }),
             frame_pending: true,
             did_autoscroll: true,
             in_cancel_zone: true,
@@ -482,16 +526,86 @@ mod tests {
             hovered_unit_head: Some(3),
             hovered_grip_head: Some(3),
             hovered_grip_range: Some(3..5),
-            ..Default::default()
+            rendered_gap_anim: Rc::new(RefCell::new(BlockGapAnim {
+                opening: Some((1, 18.0)),
+                closing: Some((2, 16.0)),
+            })),
         };
         state.clear_all();
-        assert!(!state.frame_pending);
+        // `frame_pending` 由在途 `on_next_frame` 回调独占清理，不可被 `clear_all` 提前清零。
+        assert!(state.frame_pending);
+        assert!(state.drag.is_none());
+        assert!(state.settle.is_none());
         assert!(!state.did_autoscroll);
         assert!(!state.in_cancel_zone);
         assert_eq!(state.grabbed_ix, None);
         assert_eq!(state.hovered_unit_head, None);
         assert_eq!(state.hovered_grip_head, None);
         assert_eq!(state.hovered_grip_range, None);
+        assert_eq!(*state.rendered_gap_anim.borrow(), BlockGapAnim::default());
+        assert!(!state.has_any_state());
+    }
+
+    #[test]
+    fn viewport_state_reset_on_reload_clears_transient_fields() {
+        use super::super::viewport::{
+            HeightEstimateCtx, ModeSwitchAnchor, PendingScroll, ScrollbarDrag, VirtualKey,
+        };
+
+        let mut vp = ViewportState::new(Some(2));
+        let doc = Document::new(1, "# Title\n\nBody\n", None);
+        let est_ctx = HeightEstimateCtx {
+            content_w: 640.0,
+            base_sz: 16.0,
+            line_height_mult: 1.6,
+            line_h: 25.6,
+            source_mode: false,
+            show_line_numbers_in_code: false,
+        };
+        vp.vlayout.borrow_mut().ensure(
+            VirtualKey {
+                font_bits: 16.0_f32.to_bits(),
+                line_h_bits: 25.6_f32.to_bits(),
+                width_q: 2560,
+                source_mode: false,
+                show_line_numbers_in_code: false,
+            },
+            doc.edit_revision,
+            doc.last_block_edit,
+            &doc.blocks,
+            &doc.buffer,
+            est_ctx,
+            32.0,
+        );
+        assert!(vp.vlayout.borrow().len() > 0);
+
+        vp.pending_scroll = Some(PendingScroll::TopOfBlock(1));
+        vp.pending_mode_anchor.set(Some(ModeSwitchAnchor::Top));
+        vp.scrollbar_drag = Some(ScrollbarDrag {
+            grab_offset_in_thumb: 14.0,
+        });
+        vp.vscroll_cover.set((48.0, 64.0));
+        {
+            let mut btc = vp.last_block_to_child.borrow_mut();
+            btc.reset(2, 3);
+            btc.set(2, 0);
+        }
+        vp.pending_typewriter_center.set(true);
+        vp.typewriter_mount_retries.set(3);
+        vp.scroll_spy_frame_pending.set(true);
+
+        vp.reset_on_reload();
+
+        assert!(vp.pending_scroll.is_none());
+        assert!(vp.pending_mode_anchor.get().is_none());
+        assert!(vp.scrollbar_drag.is_none());
+        assert_eq!(vp.vscroll_cover.get(), (0.0, 0.0));
+        assert_eq!(vp.last_block_to_child.borrow().block_range(), 0..0);
+        assert_eq!(vp.last_block_to_child.borrow().get(2), None);
+        assert!(!vp.pending_typewriter_center.get());
+        assert_eq!(vp.typewriter_mount_retries.get(), 0);
+        assert!(!vp.scroll_spy_frame_pending.get());
+        assert_eq!(vp.vlayout.borrow().len(), 0);
     }
 
     #[test]

@@ -1051,7 +1051,7 @@ impl Element for LiveLineElement {
         let layout_id = window.request_measured_layout(
             style,
             move |known_dims, available, window, _| {
-                // Skip Taffy zero-width / min-content probes without shaping at 1px width
+                // 跳过 Taffy 的零宽或 min-content 探测布局，避免在 1px 宽度下触发无意义的文本整形
                 if known_dims.width.is_some_and(|w| w <= px(2.0))
                     || (known_dims.width.is_none()
                         && (available.width == AvailableSpace::MinContent

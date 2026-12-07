@@ -1,7 +1,7 @@
 use crate::actions::*;
 use crate::editor_view::{
-    CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, HeadingLevelPickerRequest,
-    MarkdownEditor,
+    CodeLangPickerRequest, DocumentChangeMeta, EditorContextMenuRequest, EditorEvent,
+    HeadingLevelPickerRequest, MarkdownEditor,
 };
 use crate::io_pool::{
     CancelToken, WatcherCmd, WatcherEvent, run_background_io, run_blocking_io, run_compute,
@@ -333,6 +333,8 @@ pub struct ZeroViewApp {
     pub find_error: Option<String>,
     /// 异步全文搜索代际号，每次输入变更或清空时递增以丢弃过期后台结果。
     find_generation: u64,
+    /// 查找替换主动改写文档后记录本次变更元数据，避免 `DocumentChanged` 订阅重复全量重搜或冲掉原地偏移更新。
+    suppress_find_refresh_change: Option<DocumentChangeMeta>,
     /// 防抖异步配置落盘代际号，合并连续配置变更并在专用 I/O 池写盘。
     config_save_generation: u64,
     pub show_quick_open: bool,
@@ -735,6 +737,7 @@ impl ZeroViewApp {
             current_match_idx: None,
             find_error: None,
             find_generation: 0,
+            suppress_find_refresh_change: None,
             config_save_generation: 0,
             show_quick_open: false,
             quick_open_input,
@@ -1500,7 +1503,11 @@ impl ZeroViewApp {
         let sub = cx.subscribe(&editor, |this, ed, event, cx| match event {
             EditorEvent::DocumentChanged(meta) => {
                 this.dismiss_doc_bound_picker_if_matches(Some(meta.doc_id), cx);
-                if this.show_find_bar {
+                if should_refresh_find_on_doc_change(
+                    this.show_find_bar,
+                    &mut this.suppress_find_refresh_change,
+                    *meta,
+                ) {
                     this.refresh_find_matches_only(cx);
                 }
                 cx.notify();
@@ -4221,14 +4228,16 @@ impl ZeroViewApp {
                 let res = e
                     .doc
                     .replace_current_in_matches(&matches_snapshot, &opts, &rep);
-                if matches!(res, Ok(Some(_))) {
-                    e.clear_stale_block_drag();
-                    cx.notify();
-                }
-                res
+                let meta = if matches!(res, Ok(Some(_))) {
+                    Some(e.finish_external_doc_edit(false, cx))
+                } else {
+                    None
+                };
+                (res, meta)
             });
             match replaced {
-                Ok(Some((removed_ix, delta))) => {
+                (Ok(Some((removed_ix, delta))), meta) => {
+                    self.suppress_find_refresh_change = meta;
                     self.notify_toast("已替换 1 处匹配", cx);
                     if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
                         self.refresh_find(cx);
@@ -4248,23 +4257,24 @@ impl ZeroViewApp {
                     self.apply_find_results_on_editor(&ed, updated, true, cx);
                     return;
                 }
-                Ok(None) => {}
-                Err(err) => {
+                (Ok(None), _) => {}
+                (Err(err), _) => {
                     self.clear_editor_find_on_error(&ed, err.clone(), cx);
                     self.notify_error_toast(format!("替换失败: {err}"), cx);
                     return;
                 }
             }
         }
-        let replaced = ed.update(cx, |e, cx| {
+        let replaced_meta = ed.update(cx, |e, cx| {
             let ok = e.doc.replace_current_match(&opts, &rep);
             if ok {
-                e.clear_stale_block_drag();
-                cx.notify();
+                Some(e.finish_external_doc_edit(false, cx))
+            } else {
+                None
             }
-            ok
         });
-        if replaced {
+        if let Some(meta) = replaced_meta {
+            self.suppress_find_refresh_change = Some(meta);
             self.notify_toast("已替换 1 处匹配", cx);
             self.refresh_find(cx);
         } else {
@@ -4302,14 +4312,18 @@ impl ZeroViewApp {
             return;
         }
         if doc_bytes < STATS_ASYNC_THRESHOLD_BYTES {
-            let count = ed.update(cx, |e, cx| {
+            let (count, replaced_meta) = ed.update(cx, |e, cx| {
                 let c = e.doc.replace_all_matches(&opts, &rep);
-                if c > 0 {
-                    e.clear_stale_block_drag();
-                    cx.notify();
-                }
-                c
+                let meta = if c > 0 {
+                    Some(e.finish_external_doc_edit(false, cx))
+                } else {
+                    None
+                };
+                (c, meta)
             });
+            if let Some(meta) = replaced_meta {
+                self.suppress_find_refresh_change = Some(meta);
+            }
             self.notify_toast(format!("已替换 {count} 处匹配"), cx);
             self.refresh_find(cx);
             return;
@@ -4324,18 +4338,19 @@ impl ZeroViewApp {
                     let Some(active) = this.active_editor() else {
                         return;
                     };
-                    let applied = active.update(cx, |e, cx| {
+                    let applied_meta = active.update(cx, |e, cx| {
                         if e.doc.id != doc_id {
-                            return false;
+                            return None;
                         }
                         let ok = e.doc.apply_replaced_full_text(doc_rev, &replaced);
                         if ok {
-                            e.clear_stale_block_drag();
-                            cx.notify();
+                            Some(e.finish_external_doc_edit(false, cx))
+                        } else {
+                            None
                         }
-                        ok
                     });
-                    if applied {
+                    if let Some(meta) = applied_meta {
+                        this.suppress_find_refresh_change = Some(meta);
                         this.notify_toast(format!("已替换 {count} 处匹配"), cx);
                         this.refresh_find(cx);
                     }
@@ -6453,6 +6468,17 @@ pub(crate) fn should_apply_heading_level_picker_choice(
         && req_edit_revision == active_edit_revision
 }
 
+/// 判定收到 `EditorEvent::DocumentChanged` 后是否需要触发查找栏重搜；
+/// 若该变更正是由查找替换主动提交且与抑制元数据精确匹配，则一次性消费抑制标记并跳过重复刷新。
+fn should_refresh_find_on_doc_change(
+    show_find_bar: bool,
+    suppressed: &mut Option<DocumentChangeMeta>,
+    meta: DocumentChangeMeta,
+) -> bool {
+    let matched = suppressed.take() == Some(meta);
+    show_find_bar && !matched
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6460,9 +6486,10 @@ mod tests {
         adaptive_tree_reconcile_interval, delete_success_toast_for_platform,
         find_match_index_for_selection, is_valid_find_seed, normalize_image_save_folder,
         should_apply_code_lang_picker_choice, should_apply_heading_level_picker_choice,
-        should_commit_outline_drag, should_skip_auto_save, stale_inline_edit_notice,
-        step_cyclic_selection,
+        should_commit_outline_drag, should_refresh_find_on_doc_change, should_skip_auto_save,
+        stale_inline_edit_notice, step_cyclic_selection,
     };
+    use crate::editor_view::DocumentChangeMeta;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -6724,5 +6751,53 @@ mod tests {
         assert!(!should_commit_outline_drag(42, 7, 42, 7, true, false));
         // 大纲处于搜索过滤态拒绝提交
         assert!(!should_commit_outline_drag(42, 7, 42, 7, false, true));
+    }
+
+    #[test]
+    fn find_refresh_suppression_skips_matching_replace_meta_once() {
+        let replace_meta = DocumentChangeMeta {
+            doc_id: 7,
+            edit_revision: 12,
+            dirty: true,
+        };
+        let other_meta = DocumentChangeMeta {
+            doc_id: 7,
+            edit_revision: 13,
+            dirty: true,
+        };
+
+        // 匹配当次查找替换的元数据：跳过重复全量重搜并一次性消费抑制标记
+        let mut suppressed = Some(replace_meta);
+        assert!(!should_refresh_find_on_doc_change(
+            true,
+            &mut suppressed,
+            replace_meta
+        ));
+        assert_eq!(suppressed, None);
+
+        // 后续普通编辑即使同 doc_id 也不再被误抑制
+        assert!(should_refresh_find_on_doc_change(
+            true,
+            &mut suppressed,
+            other_meta
+        ));
+
+        // 修订号不一致的抑制标记会被清空且放行正常刷新
+        let mut stale_suppressed = Some(replace_meta);
+        assert!(should_refresh_find_on_doc_change(
+            true,
+            &mut stale_suppressed,
+            other_meta
+        ));
+        assert_eq!(stale_suppressed, None);
+
+        // 查找栏关闭时不刷新，并清理抑制标记避免残留
+        let mut hidden_suppressed = Some(replace_meta);
+        assert!(!should_refresh_find_on_doc_change(
+            false,
+            &mut hidden_suppressed,
+            other_meta
+        ));
+        assert_eq!(hidden_suppressed, None);
     }
 }

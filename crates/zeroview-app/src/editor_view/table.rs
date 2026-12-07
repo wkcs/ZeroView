@@ -1141,7 +1141,6 @@ impl MarkdownEditor {
     pub(in crate::editor_view) fn render_visual_table(
         &self,
         block_ix: usize,
-        start_byte: usize,
         model: &TableModel,
         base_sz: f32,
         cx: &Context<Self>,
@@ -1381,7 +1380,6 @@ impl MarkdownEditor {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        let _ = start_byte;
                         this.table.suppress_cell_click = false;
                         this.links.click_consumed = false;
                     }),

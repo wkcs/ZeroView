@@ -1252,8 +1252,7 @@ impl MarkdownEditor {
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
         self.is_selecting = false;
         self.table.drag = None;
-        self.links.press = None;
-        self.links.pending_click = None;
+        self.links.clear_press();
         // 核对目标块仍是代码块并读取最新语言，避免陈旧索引或非代码块误弹。
         let Some(BlockKind::CodeBlock { lang, .. }) =
             self.doc.blocks.get(block_index).map(|b| &b.kind)
@@ -1298,8 +1297,7 @@ impl MarkdownEditor {
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
         self.is_selecting = false;
         self.table.drag = None;
-        self.links.press = None;
-        self.links.pending_click = None;
+        self.links.clear_press();
 
         let Some(current_level) = self.doc.blocks.iter().find_map(|block| {
             if block.line_range.start == line_idx
@@ -1469,8 +1467,7 @@ impl MarkdownEditor {
             let dx = f32::from(event.position.x - start.x);
             let dy = f32::from(event.position.y - start.y);
             if dx * dx + dy * dy > 16.0 {
-                self.links.press = None;
-                self.links.pending_click = None;
+                self.links.clear_press();
                 self.is_selecting = true;
                 self.doc.set_cursor(offset, false);
                 self.doc.set_cursor(self.hit_test(event.position), true);

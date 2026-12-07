@@ -131,16 +131,17 @@ impl MarkdownEditor {
         // 图表可用的内容宽度，缩放时位图密度按它来算。
         let mermaid_max_w = (ctx.max_content_w - 48.0).max(160.0);
         let mut mermaid_pending = false;
-        let mermaid = if is_mermaid && !show_fences {
+        let (mermaid, mermaid_view, committed_mermaid_zoom) = if is_mermaid && !show_fences {
             let source = self.doc.buffer.slice_string(code_range.clone());
-            // 位图密度跟着「已提交」的缩放走：滚轮期间只拉伸不重栅格化，停下后才追一次。
-            let committed = self
+            let view = self
                 .mermaid
                 .views
                 .get(&block_ix)
-                .map(MermaidView::clamped_committed_zoom)
-                .unwrap_or(1.0);
-            match lookup_cached_mermaid(
+                .copied()
+                .unwrap_or_default();
+            // 位图密度跟着「已提交」的缩放走：滚轮期间只拉伸不重栅格化，停下后才追一次。
+            let committed = view.clamped_committed_zoom();
+            let diagram = match lookup_cached_mermaid(
                 &source,
                 self.theme.is_dark,
                 mermaid_max_w,
@@ -153,9 +154,10 @@ impl MarkdownEditor {
                     None
                 }
                 MermaidCacheState::Failed => None,
-            }
+            };
+            (diagram, view, committed)
         } else {
-            None
+            (None, MermaidView::default(), 1.0)
         };
 
         // 图表已命中或正在后台渲染图表时，不必再浪费算力高亮其底层 mermaid 源码；
@@ -275,12 +277,7 @@ impl MarkdownEditor {
                                 let range_zoom_out = code_range.clone();
                                 let range_zoom_in = code_range.clone();
                                 let max_width = mermaid_max_w;
-                                let committed = self
-                                    .mermaid
-                                    .views
-                                    .get(&block_ix)
-                                    .map(MermaidView::clamped_committed_zoom)
-                                    .unwrap_or(1.0);
+                                let committed = committed_mermaid_zoom;
                                 d.child(self.card_tool_button(
                                     ("mermaid-pop-out", block_ix),
                                     UiIcon::PopOut,
@@ -414,12 +411,7 @@ impl MarkdownEditor {
 
         if let Some(diagram) = &mermaid {
             // 图表默认按版面宽度显示；缩放/平移状态按块保存，滚动、重绘后不丢。
-            let view = self
-                .mermaid
-                .views
-                .get(&block_ix)
-                .copied()
-                .unwrap_or_default();
+            let view = mermaid_view;
             let zoom = view.clamped_zoom();
             let img_w = (diagram.width * zoom).max(24.0);
             let img_h = (diagram.height * zoom).max(24.0);

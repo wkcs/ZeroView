@@ -206,15 +206,29 @@ impl MarkdownEditor {
         self.find.clear();
     }
 
-    /// 在保存或磁盘全量重载前提交活跃 IME 预编辑，返回此前是否存在未提交组合态。
+    /// 在保存或磁盘全量重载前提交活跃 IME 预编辑；仅在底层 `edit_revision` 推进时发射 `DocumentChanged`，
+    /// 并返回是否实际修改了文档正文。
     pub fn commit_composition_before_save(&mut self, cx: &mut Context<Self>) -> bool {
-        let had = self.doc.is_composing() || self.marked_range.is_some();
-        self.doc.commit_current_preedit();
-        self.marked_range = self.doc.composition_range();
-        if had {
+        let had_marked = self.doc.is_composing() || self.marked_range.is_some();
+        let changed = self.commit_active_composition(false, cx);
+        if changed {
+            self.emit_document_changed(false, cx);
+        } else if had_marked {
             cx.notify();
         }
-        had
+        changed
+    }
+
+    /// 供外部宿主（如查找替换）在直接改写 `self.doc` 后清理过期块拖拽并统一发射 `DocumentChanged`。
+    pub fn finish_external_doc_edit(
+        &mut self,
+        follow_cursor: bool,
+        cx: &mut Context<Self>,
+    ) -> DocumentChangeMeta {
+        let _ = self.clear_stale_block_drag();
+        let meta = DocumentChangeMeta::from_document(&self.doc);
+        self.emit_document_changed(follow_cursor, cx);
+        meta
     }
 
     /// 返回当前打开标题级别选择器的标题行索引。

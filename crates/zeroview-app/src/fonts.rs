@@ -361,4 +361,18 @@ mod tests {
         assert_eq!(body.family.as_ref(), "Noto Sans CJK SC");
         assert!(body.fallbacks.is_none());
     }
+
+    #[test]
+    fn resolve_mono_font_maps_default_theme_font_for_platform() {
+        let theme = zeroview_theme::find_theme("github", None);
+        let cfg = zeroview_workspace::AppConfig::default();
+        let mono = resolve_mono_font(&theme, &cfg);
+        #[cfg(target_os = "macos")]
+        assert_eq!(mono.family.as_ref(), "Menlo");
+        #[cfg(target_os = "windows")]
+        assert_eq!(mono.family.as_ref(), "Consolas");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert_eq!(mono.family.as_ref(), "monospace");
+        assert!(mono.fallbacks.is_none());
+    }
 }
