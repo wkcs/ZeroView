@@ -25,20 +25,21 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: Determine package version
+      - name: Determine and verify package version
         id: ver
         shell: bash
         run: |
           if [[ -n "${{ inputs.version }}" ]]; then
             VER="${{ inputs.version }}"
+            bash scripts/version.sh check --allow-unreleased
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/v}"
+            # 强制校验 Git 标签与 Cargo.toml / Cargo.lock / 打包模板 / CHANGELOG.md 完全一致，
+            # 防止二进制内置版本与安装包文件名发生漂移。
+            bash scripts/version.sh check --expect-tag "${GITHUB_REF_NAME}"
+            VER="${GITHUB_REF_NAME#v}"
           else
-            VER="$(awk '
-              /^\[workspace\.package\]/ { in_ws=1; next }
-              /^\[/ && in_ws { in_ws=0 }
-              in_ws && /^version[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); print $0; exit }
-            ' Cargo.toml)"
+            bash scripts/version.sh check
+            VER="$(bash scripts/version.sh current)"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $VER"
@@ -152,6 +153,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -164,9 +167,20 @@ jobs:
           rm -f SHA256SUMS-*.txt
           ls -lh
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          if bash scripts/version.sh notes "${{ needs.resolve-version.outputs.version }}" > release-notes.md; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f release-notes.md
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'release-notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           prerelease: ${{ inputs.prerelease || contains(needs.resolve-version.outputs.version, '-') }}
           files: release-artifacts/*

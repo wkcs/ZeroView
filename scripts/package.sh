@@ -545,10 +545,19 @@ EOF
             local rpm_top="$stage_dir/rpmbuild"
             mkdir -p "$rpm_top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
             local spec_file="$rpm_top/SPECS/zeroview.spec"
+            # RPM Version 字段禁止包含 '-'，预发布号（如 0.2.0-rc.1）需拆入 Release 字段
+            local rpm_version="$VERSION"
+            local rpm_release='1%{?dist}'
+            if [[ "$VERSION" == *-* ]]; then
+                rpm_version="${VERSION%%-*}"
+                local rpm_pre="${VERSION#*-}"
+                rpm_pre="${rpm_pre//-/.}"
+                rpm_release="0.${rpm_pre}%{?dist}"
+            fi
             cat > "$spec_file" <<EOF
 Name:           zeroview
-Version:        $VERSION
-Release:        1%{?dist}
+Version:        $rpm_version
+Release:        $rpm_release
 Summary:        Lightweight pure-Rust Markdown editor and reader
 License:        MIT OR Apache-2.0
 URL:            https://github.com/zeroview/ZeroView

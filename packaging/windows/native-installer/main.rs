@@ -13,6 +13,8 @@ use win32_ffi::*;
 use zip_inflate::{extract_entry, parse_zip};
 
 const MAGIC_FOOTER: &[u8; 8] = b"ZVINST01";
+/// 当安装包内置 `install-meta.txt` 缺失时使用的兜底版本号，由版本管理脚本同步维护。
+const DEFAULT_VERSION: &str = "0.2.0";
 
 const IDC_PATH_EDIT: usize = 101;
 const IDC_BROWSE_BTN: usize = 102;
@@ -247,7 +249,7 @@ fn load_embedded_payload() -> Result<Option<PayloadInfo>, String> {
 
     // Read version from install-meta.txt inside ZIP if present
     let entries = parse_zip(&zip_bytes)?;
-    let mut version = "0.1.0".to_string();
+    let mut version = DEFAULT_VERSION.to_string();
     if let Some(meta) = entries.iter().find(|e| e.name == "install-meta.txt") {
         if let Ok(raw) = extract_entry(meta) {
             let text = String::from_utf8_lossy(&raw);

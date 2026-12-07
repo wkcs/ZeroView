@@ -25,8 +25,41 @@ use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use icons::ZeroViewAssets;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use text_input::bind_simple_input_keys;
+
+/// 命令行启动意图：输出版本信息或打开指定文档/目录。
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    PrintVersion,
+    OpenPaths(Vec<PathBuf>),
+}
+
+/// 解析命令行参数（不含程序自身路径）。
+/// 遇到 `--` 之前的 `--version` / `-V` 时立即输出版本信息；`--` 之后的参数全部视为文件路径。
+fn parse_cli_args<I, S>(args: I) -> CliAction
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut paths = Vec::new();
+    let mut after_double_dash = false;
+    for raw in args {
+        let arg = raw.into();
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "--version" || arg == "-V" {
+                return CliAction::PrintVersion;
+            }
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    CliAction::OpenPaths(paths)
+}
 
 /// 打开一个新的 ZeroView 主窗口（首屏启动、新建窗口、Dock 重开共用）。
 pub(crate) fn open_main_window(initial_paths: Vec<PathBuf>, cx: &mut App) {
@@ -74,7 +107,13 @@ pub(crate) fn dispatch_safe_quit(cx: &mut App) {
 }
 
 fn main() {
-    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let initial_paths = match parse_cli_args(std::env::args_os().skip(1)) {
+        CliAction::PrintVersion => {
+            println!("ZeroView {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        CliAction::OpenPaths(paths) => paths,
+    };
 
     let app = Application::new().with_assets(ZeroViewAssets);
     app.on_reopen(|cx| {
@@ -101,4 +140,38 @@ fn main() {
 
         open_main_window(initial_paths, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_long_and_short_version_flags() {
+        assert_eq!(parse_cli_args(["--version"]), CliAction::PrintVersion);
+        assert_eq!(parse_cli_args(["-V"]), CliAction::PrintVersion);
+        assert_eq!(
+            parse_cli_args(["notes.md", "--version"]),
+            CliAction::PrintVersion
+        );
+    }
+
+    #[test]
+    fn cli_treats_args_after_double_dash_as_paths() {
+        assert_eq!(
+            parse_cli_args(["--", "--version", "-V"]),
+            CliAction::OpenPaths(vec![PathBuf::from("--version"), PathBuf::from("-V")])
+        );
+    }
+
+    #[test]
+    fn cli_collects_regular_paths() {
+        assert_eq!(
+            parse_cli_args(["README.md", "docs/guide.md"]),
+            CliAction::OpenPaths(vec![
+                PathBuf::from("README.md"),
+                PathBuf::from("docs/guide.md"),
+            ])
+        );
+    }
 }

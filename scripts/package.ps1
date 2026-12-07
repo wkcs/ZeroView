@@ -493,10 +493,12 @@ try {
         if ($WixExe) {
             $MsiOut = Join-Path $OutDir "ZeroView-$Version-windows-$Arch.msi"
             $WixArch = if ($Arch -eq "aarch64") { "arm64" } else { "x64" }
+            # MSI Package Version 仅支持纯数字三元组，预发布后缀保留在安装包文件名中
+            $MsiVersion = ($Version -split '[-+]')[0]
             Write-Host "Creating MSI Installer: $MsiOut" -ForegroundColor Green
             & $WixExe build `
                 -arch $WixArch `
-                -d "AppVersion=$Version" `
+                -d "AppVersion=$MsiVersion" `
                 -d "RepoRoot=$RepoRoot" `
                 -d "BinaryPath=$BinaryPath" `
                 -d "IconPath=$(Join-Path $RepoRoot 'assets\icons\zeroview.ico')" `

@@ -107,3 +107,26 @@ bash scripts/package.sh
 ```
 
 推送 `v*` 标签或手动触发 **ZeroView Release Packages** GitHub Actions 工作流（`.github/workflows/release.yml`），即可自动并行构建 Windows、macOS Universal 与 Linux 全平台安装包。
+
+## 版本管理与发布流程
+
+项目遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，以根目录 `Cargo.toml` 的 `[workspace.package].version` 作为单一真源（应用内关于弹窗、`zeroview --version`、Windows 资源信息、macOS `Info.plist` 与各平台打包脚本均自动继承），并通过统一脚本维护所有派生位点（`Cargo.lock`、Windows 安装器兜底版本及 `CHANGELOG.md`）：
+
+```bash
+# 查看当前版本 / 校验全仓版本一致性（CI 自动执行）
+bash scripts/version.sh current
+bash scripts/version.sh check
+
+# 预览升级效果（支持 patch / minor / major 或显式 SemVer，如 0.2.1 / 0.3.0-rc.1）
+bash scripts/version.sh bump patch --dry-run
+
+# 正式升级版本号并自动滚转 CHANGELOG.md（可选追加 --commit --tag）
+bash scripts/version.sh bump minor
+# Windows PowerShell 等价命令：
+# .\scripts\version.ps1 bump minor
+
+# 提取指定版本的发布说明（GitHub Release 自动调用）
+bash scripts/version.sh notes
+```
+
+> **发布护栏**：CI（`.github/workflows/ci.yml`）会在三平台自动校验版本一致性；推送 `v*` 标签触发 `.github/workflows/release.yml` 时，会强制核对标签名与 `Cargo.toml` / `Cargo.lock` / 打包模板 / `CHANGELOG.md` 完全一致，并自动提取对应版本的变更日志作为 GitHub Release Notes。

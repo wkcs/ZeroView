@@ -30,6 +30,15 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libssl-dev pkg-config
 
+      - name: Verify version consistency (Unix)
+        if: runner.os != 'Windows'
+        run: bash scripts/version.sh check
+
+      - name: Verify version consistency (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\version.ps1 check
+
       - name: Run unit tests (headless crates)
         run: cargo test -p zeroview-core -p zeroview-theme -p zeroview-workspace -p zeroview-export
 
