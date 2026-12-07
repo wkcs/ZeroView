@@ -1477,7 +1477,7 @@ impl ZeroViewApp {
         };
         let ed_ref = ed.read(cx);
         let active_idx = ed_ref
-            .viewport_active_outline_idx
+            .viewport_active_outline_idx()
             .or_else(|| ed_ref.doc.active_outline());
         let Some(target_idx) = active_idx else {
             return;
@@ -1498,8 +1498,8 @@ impl ZeroViewApp {
         let config = self.config.clone();
         let editor = cx.new(|cx| MarkdownEditor::new(doc, theme, config, cx));
         let sub = cx.subscribe(&editor, |this, ed, event, cx| match event {
-            EditorEvent::DocumentChanged => {
-                this.dismiss_doc_bound_picker_if_matches(Some(ed.read(cx).doc.id), cx);
+            EditorEvent::DocumentChanged(meta) => {
+                this.dismiss_doc_bound_picker_if_matches(Some(meta.doc_id), cx);
                 if this.show_find_bar {
                     this.refresh_find_matches_only(cx);
                 }
@@ -2700,10 +2700,10 @@ impl ZeroViewApp {
             if let Some((old_doc_id, _)) = prev_heading {
                 for tab in &self.tabs {
                     if tab.read(cx).doc.id == old_doc_id
-                        && tab.read(cx).heading_picker_line.is_some()
+                        && tab.read(cx).heading_picker_line().is_some()
                     {
                         tab.update(cx, |ed, cx| {
-                            ed.heading_picker_line = None;
+                            ed.set_heading_picker_line(None);
                             cx.notify();
                         });
                     }
@@ -2712,10 +2712,10 @@ impl ZeroViewApp {
             if let Some((new_doc_id, line_idx)) = next_heading {
                 for tab in &self.tabs {
                     if tab.read(cx).doc.id == new_doc_id
-                        && tab.read(cx).heading_picker_line != Some(line_idx)
+                        && tab.read(cx).heading_picker_line() != Some(line_idx)
                     {
                         tab.update(cx, |ed, cx| {
-                            ed.heading_picker_line = Some(line_idx);
+                            ed.set_heading_picker_line(Some(line_idx));
                             cx.notify();
                         });
                     }
@@ -3567,12 +3567,7 @@ impl ZeroViewApp {
     /// 手动写盘前提交活跃 IME 预编辑，避免漏写或保留过期组合区间。
     fn commit_editor_preedit(ed: &Entity<MarkdownEditor>, cx: &mut Context<Self>) {
         ed.update(cx, |ed, cx| {
-            let had = ed.doc.is_composing() || ed.marked_range.is_some();
-            ed.doc.commit_current_preedit();
-            ed.marked_range = ed.doc.composition_range();
-            if had {
-                cx.notify();
-            }
+            let _ = ed.commit_composition_before_save(cx);
         });
     }
 
@@ -4014,8 +4009,7 @@ impl ZeroViewApp {
         self.current_match_idx = None;
         if let Some(ed) = self.active_editor() {
             ed.update(cx, |e, cx| {
-                e.find_matches.clear();
-                e.active_find_idx = None;
+                e.clear_find_matches();
                 cx.notify();
             });
         }
@@ -4032,15 +4026,14 @@ impl ZeroViewApp {
         self.find_error = None;
         self.find_matches = matches.clone();
         let idx = ed.update(cx, |e, cx| {
-            e.find_matches = matches;
             let idx = if jump_to_next {
-                find_match_index_for_selection(&e.find_matches, e.doc.selection.range(), false)
+                find_match_index_for_selection(&matches, e.doc.selection.range(), false)
             } else {
-                e.active_find_idx.filter(|&i| i < e.find_matches.len())
+                e.active_find_idx().filter(|&i| i < matches.len())
             };
-            e.active_find_idx = idx;
+            e.set_find_matches(matches, idx);
             if jump_to_next && let Some(ix) = idx {
-                let range = e.find_matches[ix].range.clone();
+                let range = e.find_matches()[ix].range.clone();
                 e.jump_to_match_range(range, cx);
             } else {
                 cx.notify();
@@ -4061,8 +4054,7 @@ impl ZeroViewApp {
         self.find_matches.clear();
         self.current_match_idx = None;
         ed.update(cx, |e, cx| {
-            e.find_matches.clear();
-            e.active_find_idx = None;
+            e.clear_find_matches();
             cx.notify();
         });
         cx.notify();
@@ -4090,8 +4082,7 @@ impl ZeroViewApp {
             self.find_matches.clear();
             self.current_match_idx = None;
             ed.update(cx, |e, cx| {
-                e.find_matches.clear();
-                e.active_find_idx = None;
+                e.clear_find_matches();
                 cx.notify();
             });
             cx.notify();
@@ -4122,8 +4113,7 @@ impl ZeroViewApp {
         self.find_matches.clear();
         self.current_match_idx = None;
         ed.update(cx, |e, cx| {
-            e.find_matches.clear();
-            e.active_find_idx = None;
+            e.clear_find_matches();
             cx.notify();
         });
         cx.notify();
@@ -4175,13 +4165,13 @@ impl ZeroViewApp {
         };
         let idx = ed.update(cx, |e, cx| {
             let idx = if forward {
-                find_match_index_for_selection(&e.find_matches, e.doc.selection.range(), true)
+                find_match_index_for_selection(e.find_matches(), e.doc.selection.range(), true)
             } else {
-                prev_match_index(&e.find_matches, e.doc.selection.range().start)
+                prev_match_index(e.find_matches(), e.doc.selection.range().start)
             };
-            e.active_find_idx = idx;
+            e.set_active_find_idx(idx);
             if let Some(ix) = idx {
-                let range = e.find_matches[ix].range.clone();
+                let range = e.find_matches()[ix].range.clone();
                 e.jump_to_match_range(range, cx);
             } else {
                 cx.notify();
@@ -5420,8 +5410,7 @@ impl ZeroViewApp {
                             .cloned()
                         {
                             target.update(cx, |ed, cx| {
-                                ed.doc.commit_current_preedit();
-                                ed.marked_range = None;
+                                let _ = ed.commit_composition_before_save(cx);
                                 ed.doc.force_replace_with_disk_snapshot(stamp, snapshot);
                                 ed.doc.is_loading_full = false;
                                 ed.doc.loading_total_bytes = None;
@@ -5939,15 +5928,7 @@ impl ZeroViewApp {
         {
             self.focus_active_editor(window, cx);
         } else if let Some(ed) = self.active_editor() {
-            let cleared = ed.update(cx, |e, _| {
-                let had = e.active_table_cell.is_some()
-                    || e.active_source_block.is_some()
-                    || e.active_table_source.is_some();
-                e.active_table_cell = None;
-                e.active_source_block = None;
-                e.active_table_source = None;
-                had
-            });
+            let cleared = ed.update(cx, |e, _| e.clear_active_edit_modes());
             if cleared {
                 self.focus_active_editor(window, cx);
             }

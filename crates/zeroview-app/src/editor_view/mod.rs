@@ -1,3 +1,14 @@
+mod state;
+
+use state::{
+    BlockDragState, FindHighlightState, LinkState, MermaidState, RenderCacheState,
+    RenderPendingJobs, TableState, ViewportState,
+};
+pub use state::{
+    CodeLangPickerRequest, DocumentChangeMeta, EditorContextMenuRequest, EditorEvent,
+    HeadingLevelPickerRequest,
+};
+
 use crate::actions::*;
 use crate::block_drag::{
     BLOCK_DRAG_ACTIVATE_DISTANCE, BlockDrag, BlockGapAnim, BlockSettle, VisibleDropItemGeometry,
@@ -12,15 +23,13 @@ use crate::html_render::{
 };
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
-    ImageProbeKey, LocalImageState, RemoteImageRequest, RemoteOrDataImageState, fast_local_img,
-    resolve_cached_local_image, resolve_cached_remote_or_data_image, retry_remote_image,
-    spawn_image_probes, spawn_remote_image_loads,
+    LocalImageState, RemoteOrDataImageState, fast_local_img, resolve_cached_local_image,
+    resolve_cached_remote_or_data_image, retry_remote_image, spawn_image_probes,
+    spawn_remote_image_loads,
 };
 use crate::math_render::{MathElement, math_serif_font};
-use crate::mermaid::{
-    MermaidCacheState, MermaidRenderJob, lookup_cached_mermaid, spawn_mermaid_renders,
-};
-use crate::syntax::{HighlightJob, SyntaxEngine, spawn_highlight_jobs};
+use crate::mermaid::{MermaidCacheState, lookup_cached_mermaid, spawn_mermaid_renders};
+use crate::syntax::{SyntaxEngine, spawn_highlight_jobs};
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
@@ -34,7 +43,7 @@ use gpui::{
     UnderlineStyle, Window, WrappedLine, div, fill, hsla, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -128,7 +137,7 @@ impl TableDrag {
 
 /// 松手后的过渡：让被拖行/列从指针位置滑回目标槽位，不要一下子跳过去。
 #[derive(Clone, Copy, Debug)]
-struct TableSettle {
+pub(in crate::editor_view) struct TableSettle {
     block_ix: usize,
     axis: TableDragAxis,
     /// 松手后的最终下标（取消拖动时就是原下标）。
@@ -139,7 +148,7 @@ struct TableSettle {
 
 /// 表格行/列的实测布局（窗口坐标，上一帧由探针写入）。
 #[derive(Clone, Debug, Default)]
-struct TableLayoutInfo {
+pub(in crate::editor_view) struct TableLayoutInfo {
     row_tops: Vec<f32>,
     row_heights: Vec<f32>,
     col_lefts: Vec<f32>,
@@ -311,61 +320,10 @@ impl Default for MermaidView {
 
 /// 拖动 Mermaid 图表的起点：指针起点 + 当时的平移量。
 #[derive(Clone, Copy, Debug)]
-struct MermaidPan {
-    block_ix: usize,
-    origin: Point<Pixels>,
-    start: (f32, f32),
-}
-
-/// 编辑器画布右键上下文菜单请求快照。
-#[derive(Clone, Debug, PartialEq)]
-pub struct EditorContextMenuRequest {
-    pub position: Point<Pixels>,
-    pub has_selection: bool,
-    pub in_code_block: bool,
-    pub is_read_only: bool,
-    pub is_paragraph: bool,
-    pub link_url: Option<String>,
-    pub table_cell: Option<ActiveTableCell>,
-    pub table_col_count: usize,
-    pub heading_level: Option<u8>,
-    pub in_blockquote: bool,
-    pub in_list: bool,
-}
-
-/// 请求在代码块卡片头语言按钮位置弹出顶层可搜索语言选择器。
-#[derive(Clone, Debug, PartialEq)]
-pub struct CodeLangPickerRequest {
-    pub doc_id: u64,
-    pub edit_revision: u64,
-    pub block_index: usize,
-    pub current_lang: String,
-    pub position: Point<Pixels>,
-}
-
-/// 请求在标题左侧 `Hx` 徽标处弹出顶层标题级别选择器。
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeadingLevelPickerRequest {
-    pub doc_id: u64,
-    pub edit_revision: u64,
-    pub line_idx: usize,
-    pub current_level: u8,
-    pub position: Point<Pixels>,
-}
-
-#[derive(Clone, Debug)]
-pub enum EditorEvent {
-    DocumentChanged,
-    OpenExternalFile(PathBuf),
-    Notify(String),
-    /// 编辑器视口或光标对应的大纲标题索引变更（`None` 表示位于首个标题之前或文档无大纲）。
-    OutlineFocusChanged(Option<usize>),
-    /// 请求在编辑器画布指定窗口坐标弹出动态右键上下文菜单。
-    OpenContextMenu(EditorContextMenuRequest),
-    /// 请求在代码块卡片头语言按钮处弹出顶层语言下拉选择器。
-    OpenCodeLangPicker(CodeLangPickerRequest),
-    /// 请求在标题左侧 `Hx` 徽标处弹出顶层标题级别选择器。
-    OpenHeadingLevelPicker(HeadingLevelPickerRequest),
+pub(in crate::editor_view) struct MermaidPan {
+    pub(in crate::editor_view) block_ix: usize,
+    pub(in crate::editor_view) origin: Point<Pixels>,
+    pub(in crate::editor_view) start: (f32, f32),
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -387,7 +345,7 @@ pub enum PendingScroll {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ModeSwitchAnchor {
+pub(in crate::editor_view) enum ModeSwitchAnchor {
     Top,
     Bottom,
     CursorLine {
@@ -750,7 +708,7 @@ fn block_fraction_for_line(block: &MarkdownBlock, line_idx: usize) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ScrollbarDrag {
+pub(in crate::editor_view) struct ScrollbarDrag {
     grab_offset_in_thumb: f32,
 }
 
@@ -1121,14 +1079,14 @@ struct VirtualKey {
 
 /// 定容 FIFO 缓存：达到上限时仅按插入顺序淘汰最旧条目，
 /// 彻底消除 `HashMap::clear()` 整表清空造成的视口内全行重新排版掉帧。
-struct FifoMap<K, V> {
+pub(in crate::editor_view) struct FifoMap<K, V> {
     map: HashMap<K, V>,
     order: VecDeque<K>,
     limit: usize,
 }
 
 impl<K: Eq + Hash + Clone, V> FifoMap<K, V> {
-    fn new(limit: usize) -> Self {
+    pub(in crate::editor_view) fn new(limit: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -1161,7 +1119,7 @@ impl<K: Eq + Hash + Clone, V> FifoMap<K, V> {
 /// 并按 `(VirtualKey, doc_revision, last_block_edit)` 在滚动帧 O(1) 跳过扫描、
 /// 在普通单块编辑帧 O(log N) 局部更新估算高度。
 #[derive(Default)]
-struct VirtualScrollModel {
+pub(in crate::editor_view) struct VirtualScrollModel {
     key: Option<VirtualKey>,
     doc_revision: u64,
     measured: Vec<bool>,
@@ -1289,13 +1247,13 @@ impl VirtualScrollModel {
 /// 仅覆盖当前渲染窗口 `[start, start + slots.len())` 的块索引到子元素下标映射，
 /// 避免超大文档每帧为数万个块分配/清零整张映射表。
 #[derive(Default)]
-struct WindowBlockMap {
+pub(in crate::editor_view) struct WindowBlockMap {
     start: usize,
     slots: Vec<usize>,
 }
 
 impl WindowBlockMap {
-    fn reset(&mut self, start: usize, len: usize) {
+    pub(in crate::editor_view) fn reset(&mut self, start: usize, len: usize) {
         self.start = start;
         self.slots.clear();
         self.slots.resize(len, usize::MAX);
@@ -1320,15 +1278,6 @@ impl WindowBlockMap {
     fn block_range(&self) -> Range<usize> {
         self.start..(self.start + self.slots.len())
     }
-}
-
-/// 渲染一帧期间收集到的后台异步任务，在帧尾统一去重派发。
-#[derive(Default)]
-struct RenderPendingJobs {
-    probes: Vec<ImageProbeKey>,
-    remote_images: Vec<RemoteImageRequest>,
-    highlights: Vec<HighlightJob>,
-    mermaid: Vec<MermaidRenderJob>,
 }
 
 /// 单个围栏代码块超过该行数时启用块内可视区虚拟化，仅渲染视口附近行。
@@ -1391,101 +1340,30 @@ fn link_modifier_held(modifiers: &Modifiers) -> bool {
 }
 
 /// 块级 HTML 片段解析结果的编辑器本地 FIFO 缓存。
-type HtmlAstCache = RefCell<FifoMap<u64, (String, Rc<Vec<HtmlNode>>)>>;
+pub(in crate::editor_view) type HtmlAstCache = RefCell<FifoMap<u64, (String, Rc<Vec<HtmlNode>>)>>;
 
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
-    pub scroll_handle: ScrollHandle,
     pub theme: Theme,
     pub config: AppConfig,
-    pub marked_range: Option<Range<usize>>,
-    pub is_selecting: bool,
-    pub preferred_x: Option<Pixels>,
-    /// 最近一次鼠标位置，修饰键变化时用它重新判定链接悬停。
-    last_mouse_pos: Option<Point<Pixels>>,
-    /// 是否悬停在可跳转链接上（决定手型光标；不再要求按住修饰键）。
-    link_cursor_active: bool,
-    /// 编辑修饰键（macOS Cmd / 其他平台 Ctrl）是否按住：按住时链接改为编辑内容。
-    link_modifier_down: bool,
-    /// 普通点击落在链接上时先挂起，松开且未拖选才跳转。
-    pending_link_click: Option<String>,
-    /// 按下链接时的指针位置与命中偏移，用于区分“点一下”和“拖动拉选”。
-    link_press: Option<(Point<Pixels>, usize)>,
-    /// 本次点击已被链接消费，单元格不再进入编辑。
-    link_click_consumed: bool,
-    pub line_records: Rc<RefCell<Vec<LineLayoutRecord>>>,
-    pub find_matches: Vec<FindMatch>,
-    pub active_find_idx: Option<usize>,
     pub zoom_scale: f32,
-    pub active_table_cell: Option<ActiveTableCell>,
-    /// 表格行/列的拖动排序状态。
-    pub table_drag: Option<TableDrag>,
-    /// 表格行/列的实测布局（探针写入，供拖动计算行高、列宽与落点）。
-    table_layout: Rc<RefCell<HashMap<usize, TableLayoutInfo>>>,
-    /// 松手后被拖行/列滑回槽位的过渡。
-    table_settle: Option<TableSettle>,
-    /// 已登记下一帧动画回调，避免重复排队。
-    table_frame_pending: bool,
-    /// 拖动刚结束，抑制随后的单元格点击进入编辑。
-    suppress_cell_click: bool,
-    /// Mermaid 图表按块保存的缩放/平移状态。
-    pub mermaid_views: HashMap<usize, MermaidView>,
-    /// 当前接管滚轮的图表：点中图表后滚轮缩放它，点击其他区域后交还页面。
-    mermaid_active: Option<usize>,
-    mermaid_pan: Option<MermaidPan>,
-    pub table_cell_input: Entity<SimpleTextInput>,
-    pub active_source_block: Option<usize>,
-    pub active_table_source: Option<ActiveTableSource>,
+    marked_range: Option<Range<usize>>,
+    is_selecting: bool,
+    preferred_x: Option<Pixels>,
+    active_source_block: Option<usize>,
     /// 当前正打开顶层标题级别选择器的标题行索引（用于保持对应 `Hx` 徽标常显与主题高亮）。
-    pub heading_picker_line: Option<usize>,
-    pub toggled_html_details: HashSet<u64>,
-    pending_scroll: Option<PendingScroll>,
-    pending_mode_anchor: Rc<Cell<Option<ModeSwitchAnchor>>>,
-    last_block_to_child: Rc<RefCell<WindowBlockMap>>,
-    scrollbar_drag: Option<ScrollbarDrag>,
-    /// 正在进行中的正文块拖动会话（按下即创建，移动 >= 4px 后激活）。
-    block_drag: Option<BlockDrag>,
-    /// 松手提交后新落位块区间的缓出高亮。
-    block_settle: Option<BlockSettle>,
-    /// 已排期正文块拖动/自动滚动/落位缓出动画的下一帧回调，避免重复排帧。
-    block_drag_frame_pending: bool,
-    /// 上一帧自动滚动是否移动了滚动偏移，用于在触底/触顶后补测一次可视块落点。
-    block_drag_did_autoscroll: bool,
-    /// 当前活跃拖动指针是否处于编辑区外取消容差区（驱动悬浮条「松手取消」徽标）。
-    block_drag_in_cancel_zone: bool,
-    /// 按下手柄时的原始块下标（用于 `< 4px` 轻点时精准选中该语义单元）。
-    block_drag_grabbed_ix: Option<usize>,
-    /// 当前指针所在的多行语义单元首块下标（用于多行段落/引用悬停保活不闪烁）。
-    hovered_drag_unit_head: Option<usize>,
-    /// 当前正悬停的左槽 `⋮⋮` 手柄所属块下标。
-    hovered_grip_head: Option<usize>,
-    /// 悬停左槽 `⋮⋮` 手柄时展示的预期搬移范围提示（整块或跨块选区）。
-    hovered_grip_range: Option<Range<usize>>,
-    /// 上一帧实际渲染并完成 prepaint 的双空槽高度快照，供命中计算扣除偏移防抖。
-    rendered_block_gap_anim: Rc<RefCell<BlockGapAnim>>,
-    rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
-    html_ast_cache: HtmlAstCache,
-    live_shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
-    vlayout: Rc<RefCell<VirtualScrollModel>>,
-    /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
-    vscroll_cover: Rc<Cell<(f32, f32)>>,
+    heading_picker_line: Option<usize>,
+    toggled_html_details: HashSet<u64>,
     /// 正在后台计算字数统计的文档编辑版本号，避免同一修订被重复派发。
     stats_in_flight_rev: Option<u64>,
-    /// 缓存当前主题与配置解析出的正文字体、斜体正文字体与等宽字体，避免每行加锁解析。
-    cached_body_font: Font,
-    cached_italic_body_font: Font,
-    cached_mono_font: Font,
-    /// 当前视口（含文档末尾光标修正）对应的大纲标题索引。
-    pub viewport_active_outline_idx: Option<usize>,
-    /// 上次执行 Scroll Spy 判定时的垂直滚动偏移，用于防抖跳过静止帧（共享给帧末布局回调）。
-    last_scroll_spy_y: Rc<Cell<f32>>,
-    /// 打字机模式待在帧末布局就绪后居中当前光标视觉行的标记。
-    pending_typewriter_center: Rc<Cell<bool>>,
-    /// 超大文档等待目标块挂载的重试计数上限守卫，防止极端情况下持续空转。
-    typewriter_mount_retries: Rc<Cell<u8>>,
-    /// 是否已登记下一帧的滚动偏移检查，防止滚轮惯性事件堆积调度。
-    scroll_spy_frame_pending: Cell<bool>,
+    viewport: ViewportState,
+    cache: RenderCacheState,
+    table: TableState,
+    mermaid: MermaidState,
+    block_drag: BlockDragState,
+    links: LinkState,
+    find: FindHighlightState,
     _sub: Subscription,
 }
 
@@ -1507,87 +1385,102 @@ impl MarkdownEditor {
             }
             _ => {}
         });
-        let cached_body_font = crate::fonts::resolve_body_font(&theme, &config);
-        let cached_italic_body_font =
-            crate::fonts::italic_font(cx.text_system(), &cached_body_font);
-        let cached_mono_font = crate::fonts::resolve_mono_font(&theme, &config);
+        let cache = RenderCacheState::new(&theme, &config, cx.text_system());
         let initial_outline = doc.active_outline();
         Self {
             doc,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
             theme,
             config,
+            zoom_scale: 1.0,
             marked_range: None,
             is_selecting: false,
             preferred_x: None,
-            last_mouse_pos: None,
-            link_cursor_active: false,
-            link_modifier_down: false,
-            pending_link_click: None,
-            link_press: None,
-            link_click_consumed: false,
-            line_records: Rc::new(RefCell::new(Vec::new())),
-            find_matches: Vec::new(),
-            active_find_idx: None,
-            zoom_scale: 1.0,
-            active_table_cell: None,
-            table_drag: None,
-            table_layout: Rc::new(RefCell::new(HashMap::new())),
-            table_settle: None,
-            table_frame_pending: false,
-            suppress_cell_click: false,
-            mermaid_views: HashMap::new(),
-            mermaid_active: None,
-            mermaid_pan: None,
-            table_cell_input,
             active_source_block: None,
-            active_table_source: None,
             heading_picker_line: None,
             toggled_html_details: HashSet::new(),
-            pending_scroll: None,
-            pending_mode_anchor: Rc::new(Cell::new(None)),
-            last_block_to_child: Rc::new(RefCell::new(WindowBlockMap::default())),
-            scrollbar_drag: None,
-            block_drag: None,
-            block_settle: None,
-            block_drag_frame_pending: false,
-            block_drag_did_autoscroll: false,
-            block_drag_in_cancel_zone: false,
-            block_drag_grabbed_ix: None,
-            hovered_drag_unit_head: None,
-            hovered_grip_head: None,
-            hovered_grip_range: None,
-            rendered_block_gap_anim: Rc::new(RefCell::new(BlockGapAnim::default())),
-            rendered_scroll_metrics: Rc::new(Cell::new((0.0, 0.0, 0.0))),
-            html_ast_cache: RefCell::new(FifoMap::new(1024)),
-            live_shape_cache: Rc::new(RefCell::new(FifoMap::new(16384))),
-            vlayout: Rc::new(RefCell::new(VirtualScrollModel::default())),
-            vscroll_cover: Rc::new(Cell::new((0.0, 0.0))),
             stats_in_flight_rev: None,
-            cached_body_font,
-            cached_italic_body_font,
-            cached_mono_font,
-            viewport_active_outline_idx: initial_outline,
-            last_scroll_spy_y: Rc::new(Cell::new(0.0)),
-            pending_typewriter_center: Rc::new(Cell::new(false)),
-            typewriter_mount_retries: Rc::new(Cell::new(0)),
-            scroll_spy_frame_pending: Cell::new(false),
+            viewport: ViewportState::new(initial_outline),
+            cache,
+            table: TableState::new(table_cell_input),
+            mermaid: MermaidState::default(),
+            block_drag: BlockDragState::default(),
+            links: LinkState::default(),
+            find: FindHighlightState::default(),
             _sub: sub,
         }
+    }
+
+    /// 返回当前文档中已匹配的查找结果切片。
+    pub fn find_matches(&self) -> &[FindMatch] {
+        self.find.matches()
+    }
+
+    /// 返回当前高亮选中的查找匹配索引。
+    pub fn active_find_idx(&self) -> Option<usize> {
+        self.find.active_idx()
+    }
+
+    /// 更新当前查找匹配列表与焦点匹配索引。
+    pub fn set_find_matches(&mut self, matches: Vec<FindMatch>, active_idx: Option<usize>) {
+        self.find.set_matches(matches, active_idx);
+    }
+
+    /// 更新当前高亮的查找匹配索引。
+    pub fn set_active_find_idx(&mut self, active_idx: Option<usize>) {
+        self.find.set_active(active_idx);
+    }
+
+    /// 清空当前文档的查找匹配与焦点高亮索引。
+    pub fn clear_find_matches(&mut self) {
+        self.find.clear();
+    }
+
+    /// 在保存或磁盘全量重载前提交活跃 IME 预编辑，返回此前是否存在未提交组合态。
+    pub fn commit_composition_before_save(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.doc.is_composing() || self.marked_range.is_some();
+        self.doc.commit_current_preedit();
+        self.marked_range = self.doc.composition_range();
+        if had {
+            cx.notify();
+        }
+        had
+    }
+
+    /// 返回当前打开标题级别选择器的标题行索引。
+    pub fn heading_picker_line(&self) -> Option<usize> {
+        self.heading_picker_line
+    }
+
+    /// 设置当前打开标题级别选择器的标题行索引。
+    pub fn set_heading_picker_line(&mut self, line: Option<usize>) {
+        self.heading_picker_line = line;
+    }
+
+    /// 返回当前视口（含文档末尾光标修正）对应的大纲标题索引。
+    pub fn viewport_active_outline_idx(&self) -> Option<usize> {
+        self.viewport.active_outline_idx
+    }
+
+    /// 退出当前表格单元格编辑、表格源码卡片或块级源码编辑态，返回此前是否存在活跃编辑态。
+    pub fn clear_active_edit_modes(&mut self) -> bool {
+        let had = self.table.is_editing() || self.active_source_block.is_some();
+        self.table.clear_editing();
+        self.active_source_block = None;
+        had
     }
 
     fn cached_html_nodes(&self, raw: &str) -> Rc<Vec<HtmlNode>> {
         let mut hasher = DefaultHasher::new();
         raw.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some((cached_raw, nodes)) = self.html_ast_cache.borrow().get(&key)
+        if let Some((cached_raw, nodes)) = self.cache.html_ast_cache.borrow().get(&key)
             && cached_raw == raw
         {
             return Rc::clone(nodes);
         }
         let nodes = Rc::new(parse_html_nodes(raw));
-        let mut cache = self.html_ast_cache.borrow_mut();
+        let mut cache = self.cache.html_ast_cache.borrow_mut();
         cache.insert(key, (raw.to_string(), Rc::clone(&nodes)));
         nodes
     }
@@ -1598,46 +1491,31 @@ impl MarkdownEditor {
         if !self.config.typewriter_mode {
             self.set_pending_typewriter_center(false);
         }
-        self.cached_body_font = crate::fonts::resolve_body_font(&self.theme, &self.config);
-        self.cached_italic_body_font =
-            crate::fonts::italic_font(cx.text_system(), &self.cached_body_font);
-        self.cached_mono_font = crate::fonts::resolve_mono_font(&self.theme, &self.config);
-        self.table_cell_input
+        self.cache
+            .refresh_fonts(&self.theme, &self.config, cx.text_system());
+        self.table
+            .cell_input
             .update(cx, |i, _| i.apply_theme(&theme));
     }
 
     /// 全量重载磁盘内容后清理临时编辑态与缓存，并按最新块结构重建虚拟高度索引与滚动边界。
     pub fn reset_layout_after_reload(&mut self) {
-        self.active_table_cell = None;
-        self.active_table_source = None;
         self.active_source_block = None;
         self.marked_range = self.doc.composition_range();
         self.is_selecting = false;
         self.preferred_x = None;
-        self.table_drag = None;
-        self.table_settle = None;
-        self.clear_block_drag_state();
-        self.table_layout.borrow_mut().clear();
-        self.mermaid_views.clear();
-        self.mermaid_active = None;
-        self.mermaid_pan = None;
-        self.pending_scroll = None;
-        self.pending_mode_anchor.set(None);
-        self.set_pending_typewriter_center(false);
-        self.vscroll_cover.set((0.0, 0.0));
-        self.last_block_to_child.borrow_mut().reset(0, 0);
-        self.line_records.borrow_mut().clear();
-        self.find_matches.clear();
-        self.active_find_idx = None;
-        self.doc.outline_collapsed.clear();
-        self.pending_link_click = None;
-        self.link_press = None;
-        self.link_click_consumed = false;
-        self.link_cursor_active = false;
         self.stats_in_flight_rev = None;
+        self.doc.outline_collapsed.clear();
+
+        self.table.reset_on_reload();
+        self.mermaid.reset_on_reload();
+        self.clear_block_drag_state();
+        self.links.reset();
+        self.find.clear();
+        self.cache.clear_line_records();
+        self.viewport.reset_on_reload();
 
         // 重置并按最新块结构重建虚拟高度索引，避免残留旧版实测高度导致空白或错位。
-        *self.vlayout.borrow_mut() = VirtualScrollModel::default();
         let base_sz = self.base_font_size();
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
         let top_pad = self.editor_top_pad();
@@ -1645,10 +1523,10 @@ impl MarkdownEditor {
         self.sync_virtual_layout(estimate_w, base_sz, top_pad);
 
         // 若新版本比原文档更短，将滚动偏移夹紧到重建后的有效高度范围内。
-        let cur_off = self.scroll_handle.offset();
+        let cur_off = self.viewport.scroll_handle.offset();
         let scrolled = (-f32::from(cur_off.y)).max(0.0);
-        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
-        let model_h = self.vlayout.borrow().content_height();
+        let vp_h = f32::from(self.viewport.scroll_handle.bounds().size.height);
+        let model_h = self.viewport.vlayout.borrow().content_height();
         let (_, bottom_pad) = self.typewriter_padding();
         let max_scroll = if vp_h > 1.0 {
             (model_h + bottom_pad - vp_h).max(0.0)
@@ -1656,13 +1534,14 @@ impl MarkdownEditor {
             model_h
         };
         if scrolled > max_scroll {
-            self.scroll_handle
+            self.viewport
+                .scroll_handle
                 .set_offset(point(cur_off.x, px(-max_scroll)));
         }
-        self.viewport_active_outline_idx = self.doc.active_outline();
-        self.last_scroll_spy_y
-            .set((-f32::from(self.scroll_handle.offset().y)).max(0.0));
-        self.scroll_spy_frame_pending.set(false);
+        self.viewport.active_outline_idx = self.doc.active_outline();
+        self.viewport
+            .last_scroll_spy_y
+            .set((-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0));
     }
 
     /// 根据重载结果复位临时编辑态并请求重绘。
@@ -1733,7 +1612,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        let Some(cell) = self.active_table_cell else {
+        let Some(cell) = self.table.active_cell else {
             return;
         };
         let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
@@ -1751,7 +1630,9 @@ impl MarkdownEditor {
                 *slot = sanitized;
             }
             if self.doc.update_table_block(cell.block_ix, &model) {
-                cx.emit(EditorEvent::DocumentChanged);
+                cx.emit(EditorEvent::DocumentChanged(
+                    DocumentChangeMeta::from_document(&self.doc),
+                ));
                 cx.notify();
             }
         }
@@ -1780,12 +1661,12 @@ impl MarkdownEditor {
                     .cloned()
                     .unwrap_or_default()
             };
-            self.active_table_cell = Some(cell);
+            self.table.active_cell = Some(cell);
             self.doc.set_cursor(block.range.start, false);
-            self.table_cell_input.update(cx, |i, cx| {
+            self.table.cell_input.update(cx, |i, cx| {
                 i.set_text(table_cell_markdown_to_edit_text(&text), cx);
             });
-            window.focus(&self.table_cell_input.read(cx).focus_handle);
+            window.focus(&self.table.cell_input.read(cx).focus_handle);
             cx.notify();
         }
     }
@@ -1794,7 +1675,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        let Some(mut cell) = self.active_table_cell else {
+        let Some(mut cell) = self.table.active_cell else {
             return;
         };
         let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
@@ -1828,12 +1709,14 @@ impl MarkdownEditor {
                 .and_then(|r| r.get(cell.col_ix))
                 .cloned()
                 .unwrap_or_default();
-            self.active_table_cell = Some(cell);
-            self.table_cell_input.update(cx, |i, cx| {
+            self.table.active_cell = Some(cell);
+            self.table.cell_input.update(cx, |i, cx| {
                 i.set_text(table_cell_markdown_to_edit_text(&text), cx)
             });
             if inserted_row {
-                cx.emit(EditorEvent::DocumentChanged);
+                cx.emit(EditorEvent::DocumentChanged(
+                    DocumentChangeMeta::from_document(&self.doc),
+                ));
             }
             cx.notify();
         }
@@ -1843,7 +1726,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        let Some(cell) = self.active_table_cell else {
+        let Some(cell) = self.table.active_cell else {
             return;
         };
         let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
@@ -1863,7 +1746,9 @@ impl MarkdownEditor {
                     if !self.doc.update_table_block(cell.block_ix, &model) {
                         return;
                     }
-                    cx.emit(EditorEvent::DocumentChanged);
+                    cx.emit(EditorEvent::DocumentChanged(
+                        DocumentChangeMeta::from_document(&self.doc),
+                    ));
                     flat + 1
                 }
             } else {
@@ -1884,38 +1769,39 @@ impl MarkdownEditor {
     /// 按当前光标位置同步视口大纲焦点及记录的滚动基线，避免光标移动后误被视口反推覆盖。
     fn sync_viewport_outline_with_cursor(&mut self, cx: &mut Context<Self>) {
         let next_idx = self.doc.active_outline();
-        if next_idx != self.viewport_active_outline_idx {
-            self.viewport_active_outline_idx = next_idx;
+        if next_idx != self.viewport.active_outline_idx {
+            self.viewport.active_outline_idx = next_idx;
             cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
         }
-        self.last_scroll_spy_y
-            .set((-f32::from(self.scroll_handle.offset().y)).max(0.0));
+        self.viewport
+            .last_scroll_spy_y
+            .set((-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0));
     }
 
     /// 登记下一帧的滚动偏移检查，确保轻滚或惯性滚动末帧也能实时刷新 Scroll Spy。
     fn schedule_scroll_spy_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scroll_spy_frame_pending.get() {
+        if self.viewport.scroll_spy_frame_pending.get() {
             return;
         }
-        self.scroll_spy_frame_pending.set(true);
+        self.viewport.scroll_spy_frame_pending.set(true);
         cx.on_next_frame(window, |this, _window, cx| {
-            this.scroll_spy_frame_pending.set(false);
-            let scrolled = (-f32::from(this.scroll_handle.offset().y)).max(0.0);
-            if (scrolled - this.last_scroll_spy_y.get()).abs() > 1.0 {
+            this.viewport.scroll_spy_frame_pending.set(false);
+            let scrolled = (-f32::from(this.viewport.scroll_handle.offset().y)).max(0.0);
+            if (scrolled - this.viewport.last_scroll_spy_y.get()).abs() > 1.0 {
                 cx.notify();
             }
         });
     }
 
     pub fn jump_to_byte(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
-        self.active_table_cell = None;
-        self.active_table_source = None;
+        self.table.active_cell = None;
+        self.table.active_source = None;
         self.active_source_block = None;
         self.set_pending_typewriter_center(false);
         let safe_offset = clamp_offset_out_of_hidden_prefix(&self.doc, byte_offset);
         self.doc.set_cursor(safe_offset, false);
         let target_block = self.doc.active_block_index().unwrap_or(0);
-        self.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
+        self.viewport.pending_scroll = Some(PendingScroll::TopOfBlock(target_block));
         self.sync_viewport_outline_with_cursor(cx);
         cx.notify();
     }
@@ -1924,8 +1810,8 @@ impl MarkdownEditor {
     pub fn reveal_block_for_offset(&mut self, offset: usize) {
         let clamped = self.doc.buffer.clamp_byte_to_char_boundary(offset);
         let line = self.doc.buffer.byte_to_line(clamped);
-        self.active_table_cell = None;
-        self.active_table_source = None;
+        self.table.active_cell = None;
+        self.table.active_source = None;
         self.active_source_block = None;
         match resolve_block_reveal_target(&self.doc.blocks, line) {
             BlockRevealTarget::SourceBlock(block_ix) => {
@@ -1935,7 +1821,7 @@ impl MarkdownEditor {
                 start_line,
                 end_line,
             } => {
-                self.active_table_source = Some(ActiveTableSource {
+                self.table.active_source = Some(ActiveTableSource {
                     start_line,
                     end_line,
                     known_total_lines: self.doc.buffer.len_lines(),
@@ -1989,7 +1875,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full || (cell.is_header && !below) {
             return;
         }
-        self.active_table_cell = None;
+        self.table.active_cell = None;
         if doc_table_insert_row_relative(&mut self.doc, cell, below) {
             self.keep_cursor_in_table_block(cell.block_ix);
             self.emit_table_changed(cx);
@@ -2001,7 +1887,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full || cell.is_header {
             return;
         }
-        self.active_table_cell = None;
+        self.table.active_cell = None;
         if doc_table_delete_row_at(&mut self.doc, cell) {
             self.keep_cursor_in_table_block(cell.block_ix);
             self.emit_table_changed(cx);
@@ -2018,7 +1904,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        self.active_table_cell = None;
+        self.table.active_cell = None;
         if doc_table_insert_col_relative(&mut self.doc, cell, right) {
             self.keep_cursor_in_table_block(cell.block_ix);
             self.emit_table_changed(cx);
@@ -2030,7 +1916,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        self.active_table_cell = None;
+        self.table.active_cell = None;
         if doc_table_delete_col_at(&mut self.doc, cell) {
             self.keep_cursor_in_table_block(cell.block_ix);
             self.emit_table_changed(cx);
@@ -2041,7 +1927,7 @@ impl MarkdownEditor {
     pub fn open_context_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_link(url, cx);
         // 右键菜单没有紧随的表格单元格 click 事件，必须复位消费标记以免吞掉下一次左键单击。
-        self.link_click_consumed = false;
+        self.links.click_consumed = false;
         window.focus(&self.focus_handle);
     }
 
@@ -2052,8 +1938,8 @@ impl MarkdownEditor {
             return;
         }
         // 链接点击已消费本次点击：单元格/文本不再进入编辑。
-        self.link_click_consumed = true;
-        self.active_table_cell = None;
+        self.links.click_consumed = true;
+        self.table.active_cell = None;
         if let Some(anchor) = target.strip_prefix('#') {
             self.jump_to_anchor(anchor, cx);
             return;
@@ -2128,8 +2014,7 @@ impl MarkdownEditor {
 
     /// 统一设置或清空打字机居中待执行标记，并同步重置跨帧挂载重试计数。
     fn set_pending_typewriter_center(&self, pending: bool) {
-        self.pending_typewriter_center.set(pending);
-        self.typewriter_mount_retries.set(0);
+        self.viewport.set_pending_typewriter_center(pending);
     }
 
     /// 请求在下一帧布局完成后将当前光标所在视觉行居中（仅打字机模式开启时生效）。
@@ -2144,7 +2029,7 @@ impl MarkdownEditor {
 
     pub fn scroll_to_cursor(&mut self) {
         if let Some(block_ix) = self.doc.active_block_index() {
-            self.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
+            self.viewport.pending_scroll = Some(PendingScroll::EnsureBlockVisible(block_ix));
         }
         if self.config.typewriter_mode {
             self.set_pending_typewriter_center(true);
@@ -2152,8 +2037,8 @@ impl MarkdownEditor {
     }
 
     fn bounds_for_block(&self, block_ix: usize) -> Option<Bounds<Pixels>> {
-        let child_ix = self.last_block_to_child.borrow().get(block_ix)?;
-        self.scroll_handle.bounds_for_item(child_ix)
+        let child_ix = self.viewport.last_block_to_child.borrow().get(block_ix)?;
+        self.viewport.scroll_handle.bounds_for_item(child_ix)
     }
 
     fn height_estimate_ctx(&self, content_w: f32, base_sz: f32) -> HeightEstimateCtx {
@@ -2177,7 +2062,7 @@ impl MarkdownEditor {
             source_mode: ctx.source_mode,
             show_line_numbers_in_code: ctx.show_line_numbers_in_code,
         };
-        self.vlayout.borrow_mut().ensure(
+        self.viewport.vlayout.borrow_mut().ensure(
             key,
             self.doc.edit_revision,
             self.doc.last_block_edit,
@@ -2190,12 +2075,12 @@ impl MarkdownEditor {
 
     /// 块的内容顶部坐标（未上屏时回退到高度模型的 O(log N) 查询）。
     fn block_content_top(&self, block_ix: usize) -> Option<f32> {
-        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix)
-            && let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix)
+        if let Some(child_ix) = self.viewport.last_block_to_child.borrow().get(block_ix)
+            && let Some(item_b) = self.viewport.scroll_handle.bounds_for_item(child_ix)
         {
             return Some(f32::from(item_b.top()));
         }
-        let vlayout = self.vlayout.borrow();
+        let vlayout = self.viewport.vlayout.borrow();
         if block_ix < vlayout.len() {
             Some(vlayout.top_of(block_ix))
         } else {
@@ -2207,7 +2092,7 @@ impl MarkdownEditor {
     /// 百分比宽度图片必须按这个值换算，否则窄窗口下会横向溢出。
     fn effective_content_width(&self, max_w: f32) -> f32 {
         const SCROLL_PAD_X: f32 = 96.0;
-        let vp_w = f32::from(self.scroll_handle.bounds().size.width);
+        let vp_w = f32::from(self.viewport.scroll_handle.bounds().size.width);
         if vp_w > SCROLL_PAD_X + 160.0 {
             max_w.min(vp_w - SCROLL_PAD_X)
         } else {
@@ -2216,41 +2101,43 @@ impl MarkdownEditor {
     }
 
     fn block_height(&self, block_ix: usize) -> f32 {
-        if let Some(child_ix) = self.last_block_to_child.borrow().get(block_ix)
-            && let Some(item_b) = self.scroll_handle.bounds_for_item(child_ix)
+        if let Some(child_ix) = self.viewport.last_block_to_child.borrow().get(block_ix)
+            && let Some(item_b) = self.viewport.scroll_handle.bounds_for_item(child_ix)
         {
             return f32::from(item_b.size.height);
         }
-        self.vlayout.borrow().height_of(block_ix)
+        self.viewport.vlayout.borrow().height_of(block_ix)
     }
 
     fn scroll_block_to_top(&self, block_ix: usize) {
         let Some(top) = self.block_content_top(block_ix) else {
             return;
         };
-        let cur = self.scroll_handle.offset();
+        let cur = self.viewport.scroll_handle.offset();
         let target_y = top.max(0.0);
-        self.scroll_handle.set_offset(point(cur.x, px(-target_y)));
-        self.last_scroll_spy_y.set(target_y);
+        self.viewport
+            .scroll_handle
+            .set_offset(point(cur.x, px(-target_y)));
+        self.viewport.last_scroll_spy_y.set(target_y);
     }
 
     /// Snapshots the visible viewport anchor (preferring the on-screen cursor line,
     /// otherwise the topmost visible block/line) so toggling Source <-> LivePreview
     /// lands at the matching document position.
     fn capture_mode_switch_anchor(&self) -> Option<ModeSwitchAnchor> {
-        let vp = self.scroll_handle.bounds();
+        let vp = self.viewport.scroll_handle.bounds();
         let vp_h = f32::from(vp.size.height);
         if vp_h <= 1.0 {
             return None;
         }
         let vp_top = f32::from(vp.top());
         let vp_bot = vp_top + vp_h;
-        let max_scroll = f32::from(self.scroll_handle.max_offset().height);
-        let offset_y = f32::from(self.scroll_handle.offset().y);
+        let max_scroll = f32::from(self.viewport.scroll_handle.max_offset().height);
+        let offset_y = f32::from(self.viewport.scroll_handle.offset().y);
         let scrolled = (-offset_y).clamp(0.0, max_scroll);
         let max_rel_y = (vp_h - 24.0).max(0.0);
 
-        if let Some(cell) = self.active_table_cell {
+        if let Some(cell) = self.table.active_cell {
             if let Some(block) = self.doc.blocks.get(cell.block_ix) {
                 let line_idx = table_row_line_index(block, cell);
                 let frac_in_block = table_cell_fraction(block, cell);
@@ -2317,8 +2204,8 @@ impl MarkdownEditor {
             return Some(ModeSwitchAnchor::Bottom);
         }
 
-        let records = self.line_records.borrow();
-        let window_range = self.last_block_to_child.borrow().block_range();
+        let records = self.cache.line_records.borrow();
+        let window_range = self.viewport.last_block_to_child.borrow().block_range();
         for block_ix in window_range {
             let Some(block) = self.doc.blocks.get(block_ix) else {
                 break;
@@ -2356,7 +2243,7 @@ impl MarkdownEditor {
 
     pub fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self.capture_mode_switch_anchor();
-        if let Some(cell) = self.active_table_cell.take() {
+        if let Some(cell) = self.table.active_cell.take() {
             if let Some(block) = self.doc.blocks.get(cell.block_ix) {
                 let target_line = table_row_line_index(block, cell);
                 let line_start = self.doc.buffer.line_byte_range(target_line).start;
@@ -2364,19 +2251,19 @@ impl MarkdownEditor {
             }
             window.focus(&self.focus_handle);
         }
-        self.active_table_source = None;
+        self.table.active_source = None;
         self.active_source_block = None;
         self.clear_block_drag_state();
         self.doc.toggle_view_mode();
         clamp_collapsed_cursor_after_mode_switch(&mut self.doc);
-        self.pending_scroll = None;
+        self.viewport.pending_scroll = None;
         self.set_pending_typewriter_center(false);
-        self.pending_mode_anchor.set(anchor);
+        self.viewport.pending_mode_anchor.set(anchor);
         cx.notify();
     }
 
     fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
-        ScrollbarGeometry::from_scroll_handle(&self.scroll_handle)
+        ScrollbarGeometry::from_scroll_handle(&self.viewport.scroll_handle)
     }
 
     pub fn handle_scrollbar_drag_move(
@@ -2384,7 +2271,7 @@ impl MarkdownEditor {
         pointer_y: Pixels,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(drag) = self.scrollbar_drag else {
+        let Some(drag) = self.viewport.scrollbar_drag else {
             return false;
         };
         if let Some(geom) = self.scrollbar_geometry() {
@@ -2395,13 +2282,13 @@ impl MarkdownEditor {
     }
 
     pub fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
-        if self.scrollbar_drag.take().is_some() {
+        if self.viewport.scrollbar_drag.take().is_some() {
             cx.notify();
         }
     }
 
     fn scrollbar_local_y(&self, pointer_y: Pixels, geom: &ScrollbarGeometry) -> f32 {
-        let vp_top = self.scroll_handle.bounds().top();
+        let vp_top = self.viewport.scroll_handle.bounds().top();
         f32::from(pointer_y - vp_top) - geom.track_pad_y
     }
 
@@ -2410,13 +2297,15 @@ impl MarkdownEditor {
         self.set_pending_typewriter_center(false);
         let local_y = self.scrollbar_local_y(pointer_y, geom);
         let new_y = geom.scroll_offset_for_pointer_y(local_y, grab_offset);
-        let cur_x = self.scroll_handle.offset().x;
-        self.scroll_handle.set_offset(point(cur_x, px(new_y)));
+        let cur_x = self.viewport.scroll_handle.offset().x;
+        self.viewport
+            .scroll_handle
+            .set_offset(point(cur_x, px(new_y)));
     }
 
     fn current_cursor_line_band(&self) -> Option<(Pixels, Pixels)> {
         let cur_line = self.doc.cursor_line();
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         let rec = records.iter().find(|r| r.line_index == cur_line)?;
         let disp = rec.projected.buffer_to_display(self.doc.cursor_byte());
         if let Some(pt) =
@@ -2433,9 +2322,9 @@ impl MarkdownEditor {
         block_ix: usize,
         prev_cursor_band: Option<(Pixels, Pixels)>,
     ) {
-        let vp = self.scroll_handle.bounds();
+        let vp = self.viewport.scroll_handle.bounds();
         let vp_h = f32::from(vp.size.height);
-        let offset = self.scroll_handle.offset();
+        let offset = self.viewport.scroll_handle.offset();
         let offset_y = f32::from(offset.y);
         let Some(content_top) = self.block_content_top(block_ix) else {
             return;
@@ -2450,13 +2339,21 @@ impl MarkdownEditor {
                 if line_top < vp.top() + margin {
                     let delta = (vp.top() + margin) - line_top;
                     let next_y = offset.y + delta;
-                    self.scroll_handle.set_offset(point(offset.x, next_y));
-                    self.last_scroll_spy_y.set((-f32::from(next_y)).max(0.0));
+                    self.viewport
+                        .scroll_handle
+                        .set_offset(point(offset.x, next_y));
+                    self.viewport
+                        .last_scroll_spy_y
+                        .set((-f32::from(next_y)).max(0.0));
                 } else if line_bot > vp.bottom() - margin {
                     let delta = (vp.bottom() - margin) - line_bot;
                     let next_y = offset.y + delta;
-                    self.scroll_handle.set_offset(point(offset.x, next_y));
-                    self.last_scroll_spy_y.set((-f32::from(next_y)).max(0.0));
+                    self.viewport
+                        .scroll_handle
+                        .set_offset(point(offset.x, next_y));
+                    self.viewport
+                        .last_scroll_spy_y
+                        .set((-f32::from(next_y)).max(0.0));
                 }
                 return;
             }
@@ -2468,9 +2365,10 @@ impl MarkdownEditor {
 
         if screen_top < f32::from(vp.top()) - 1.0 || screen_bottom > f32::from(vp.bottom()) + 1.0 {
             let target_y = content_top.max(0.0);
-            self.scroll_handle
+            self.viewport
+                .scroll_handle
                 .set_offset(point(offset.x, px(-target_y)));
-            self.last_scroll_spy_y.set(target_y);
+            self.viewport.last_scroll_spy_y.set(target_y);
         }
     }
 
@@ -2481,7 +2379,7 @@ impl MarkdownEditor {
     /// 计算当前视口下的动态上下留白 `(top_pad, bottom_pad)`（与 `VirtualHeightIndex` 共用同一份 `base_font_size()`）。
     fn typewriter_padding(&self) -> (f32, f32) {
         compute_typewriter_padding(
-            f32::from(self.scroll_handle.bounds().size.height),
+            f32::from(self.viewport.scroll_handle.bounds().size.height),
             self.base_font_size() * self.config.line_height,
             self.config.typewriter_mode,
         )
@@ -2493,25 +2391,24 @@ impl MarkdownEditor {
     }
 
     fn body_font(&self) -> Font {
-        self.cached_body_font.clone()
+        self.cache.body_font.clone()
     }
 
     fn mono_font(&self) -> Font {
-        self.cached_mono_font.clone()
+        self.cache.mono_font.clone()
     }
 
     fn italic_for_font(&self, font: &Font, cx: &Context<Self>) -> Font {
-        if font.family == self.cached_body_font.family
-            && font.weight == self.cached_body_font.weight
+        if font.family == self.cache.body_font.family && font.weight == self.cache.body_font.weight
         {
-            self.cached_italic_body_font.clone()
+            self.cache.italic_body_font.clone()
         } else {
             crate::fonts::italic_font(cx.text_system(), font)
         }
     }
 
     fn sync_active_table_source_lines(&mut self) {
-        let Some(src) = &mut self.active_table_source else {
+        let Some(src) = &mut self.table.active_source else {
             return;
         };
         let cur_total = self.doc.buffer.len_lines().max(1);
@@ -2530,7 +2427,7 @@ impl MarkdownEditor {
             src.known_total_lines = cur_total;
         }
         if src.start_line >= cur_total {
-            self.active_table_source = None;
+            self.table.active_source = None;
         }
     }
 
@@ -2551,7 +2448,9 @@ impl MarkdownEditor {
         self.clear_active_block_drag_fields();
         self.sync_active_table_source_lines();
         self.preferred_x = None;
-        cx.emit(EditorEvent::DocumentChanged);
+        cx.emit(EditorEvent::DocumentChanged(
+            DocumentChangeMeta::from_document(&self.doc),
+        ));
         self.sync_viewport_outline_with_cursor(cx);
         if follow_cursor {
             self.scroll_to_cursor();
@@ -2567,7 +2466,9 @@ impl MarkdownEditor {
             self.doc.commit_current_preedit();
             self.marked_range = self.doc.composition_range();
             if emit_event {
-                cx.emit(EditorEvent::DocumentChanged);
+                cx.emit(EditorEvent::DocumentChanged(
+                    DocumentChangeMeta::from_document(&self.doc),
+                ));
             }
         } else {
             self.marked_range = None;
@@ -2585,14 +2486,14 @@ impl MarkdownEditor {
     }
 
     fn hit_test(&self, pos: Point<Pixels>) -> usize {
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         hit_test_in_records(&self.doc, &records, pos)
     }
 
     /// 严格判断窗口坐标 `pos` 是否直接命中某行布局内真实链接字形范围：
     /// 不回退 `hit_test(pos)` 兜底，也不吸附行右侧或文档底部空白区域。
     fn link_at_point_strict(&self, pos: Point<Pixels>) -> Option<String> {
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         for rec in records.iter() {
             if !rec.bounds.contains(&pos) {
                 continue;
@@ -2607,7 +2508,7 @@ impl MarkdownEditor {
 
     fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
         let hit = {
-            let records = self.line_records.borrow();
+            let records = self.cache.line_records.borrow();
             let mut hit = None;
             for rec in records.iter() {
                 if !rec.bounds.contains(&pos) {
@@ -2639,7 +2540,7 @@ impl MarkdownEditor {
 
     fn link_at_buffer(&self, offset: usize) -> Option<String> {
         let line_idx = self.doc.buffer.byte_to_line(offset);
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         let rec = records.iter().find(|r| r.line_index == line_idx)?;
         let disp = rec.projected.buffer_to_display(offset);
         rec.projected
@@ -2648,7 +2549,7 @@ impl MarkdownEditor {
     }
 
     fn caret_screen_x(&self, buffer_offset: usize) -> Pixels {
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         let line_idx = self.doc.buffer.byte_to_line(buffer_offset);
         if let Some(rec) = records.iter().find(|r| r.line_index == line_idx) {
             let disp = rec.projected.buffer_to_display(buffer_offset);
@@ -2664,7 +2565,7 @@ impl MarkdownEditor {
 
     /// 根据当前滚动视口高度与正文字号估算翻页动作跨越的行数（最少 10 行）。
     fn page_line_step(&self) -> isize {
-        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
+        let vp_h = f32::from(self.viewport.scroll_handle.bounds().size.height);
         let line_h = self.base_font_size() * self.config.line_height;
         compute_page_line_step(vp_h, line_h)
     }
@@ -2685,7 +2586,7 @@ impl MarkdownEditor {
         // 优先尝试在当前逻辑行（含 `<br>` 多分段与段内软换行）内部按视觉行偏移平滑移动。
         if delta != 0 {
             let within_line_offset = {
-                let records = self.line_records.borrow();
+                let records = self.cache.line_records.borrow();
                 records
                     .iter()
                     .find(|r| r.line_index == cur_line)
@@ -2756,7 +2657,7 @@ impl MarkdownEditor {
         };
 
         let target_offset = {
-            let records = self.line_records.borrow();
+            let records = self.cache.line_records.borrow();
             if let Some(rec) = records.iter().find(|r| r.line_index == next_line) {
                 if !rec.wrapped_lines.is_empty() {
                     let total_rows = wrapped_lines_visual_row_count(&rec.wrapped_lines);
@@ -2802,7 +2703,7 @@ impl MarkdownEditor {
     // --- Action handlers ---
 
     fn on_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2811,7 +2712,7 @@ impl MarkdownEditor {
     }
 
     fn on_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2820,21 +2721,21 @@ impl MarkdownEditor {
     }
 
     fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.move_vertical(-1, false, cx);
     }
 
     fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.move_vertical(1, false, cx);
     }
 
     fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2843,7 +2744,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2852,21 +2753,21 @@ impl MarkdownEditor {
     }
 
     fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.move_vertical(-1, true, cx);
     }
 
     fn on_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.move_vertical(1, true, cx);
     }
 
     fn on_home(&mut self, _: &MoveHome, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2875,7 +2776,7 @@ impl MarkdownEditor {
     }
 
     fn on_end(&mut self, _: &MoveEnd, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2884,7 +2785,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2893,7 +2794,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2902,7 +2803,7 @@ impl MarkdownEditor {
     }
 
     fn on_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2911,7 +2812,7 @@ impl MarkdownEditor {
     }
 
     fn on_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2920,7 +2821,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2934,7 +2835,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2943,7 +2844,7 @@ impl MarkdownEditor {
     }
 
     fn on_doc_start(&mut self, _: &MoveDocumentStart, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2952,7 +2853,7 @@ impl MarkdownEditor {
     }
 
     fn on_doc_end(&mut self, _: &MoveDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2966,7 +2867,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2975,7 +2876,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_doc_end(&mut self, _: &SelectDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         self.commit_active_composition(true, cx);
@@ -2984,7 +2885,7 @@ impl MarkdownEditor {
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let step = self.page_line_step();
@@ -2992,7 +2893,7 @@ impl MarkdownEditor {
     }
 
     fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let step = self.page_line_step();
@@ -3000,7 +2901,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let step = self.page_line_step();
@@ -3008,7 +2909,7 @@ impl MarkdownEditor {
     }
 
     fn on_select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let step = self.page_line_step();
@@ -3022,7 +2923,7 @@ impl MarkdownEditor {
     }
 
     fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.backspace();
@@ -3030,7 +2931,7 @@ impl MarkdownEditor {
     }
 
     fn on_delete(&mut self, _: &DeleteForward, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.delete_forward();
@@ -3043,7 +2944,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.delete_word_backward();
@@ -3057,7 +2958,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3069,7 +2970,7 @@ impl MarkdownEditor {
     }
 
     fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         self.doc.smart_enter();
@@ -3078,7 +2979,7 @@ impl MarkdownEditor {
 
     fn on_soft_break(&mut self, _: &InsertSoftBreak, _: &mut Window, cx: &mut Context<Self>) {
         // 表格单元格激活时由 table_cell_input 的 MultilineInput 处理 Shift+Enter，避免误改主文档。
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3090,7 +2991,7 @@ impl MarkdownEditor {
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             self.move_table_cell_tab(true, window, cx);
             return;
         }
@@ -3103,7 +3004,7 @@ impl MarkdownEditor {
     }
 
     fn on_shift_tab(&mut self, _: &ShiftTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             self.move_table_cell_tab(false, window, cx);
             return;
         }
@@ -3116,7 +3017,7 @@ impl MarkdownEditor {
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        let exited_table_cell = self.active_table_cell.take().is_some();
+        let exited_table_cell = self.table.active_cell.take().is_some();
         let had_block_drag = self.has_any_block_drag_state();
         self.clear_block_drag_state();
         if exited_table_cell {
@@ -3131,7 +3032,7 @@ impl MarkdownEditor {
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        let exited_table_cell = self.active_table_cell.take().is_some();
+        let exited_table_cell = self.table.active_cell.take().is_some();
         let had_block_drag = self.has_any_block_drag_state();
         self.clear_block_drag_state();
         if exited_table_cell {
@@ -3152,7 +3053,7 @@ impl MarkdownEditor {
 
     /// 读取当前主文档选区内的原始 Markdown 文本；选区为空或处于表格单元格编辑态时返回 `None`。
     fn selected_markdown_text(&self) -> Option<String> {
-        if self.active_table_cell.is_some() {
+        if self.table.active_cell.is_some() {
             return None;
         }
         let range = self
@@ -3201,7 +3102,7 @@ impl MarkdownEditor {
     }
 
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3221,7 +3122,7 @@ impl MarkdownEditor {
     }
 
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3357,7 +3258,7 @@ impl MarkdownEditor {
     }
 
     fn on_paste_plain(&mut self, _: &PasteAsPlainText, _: &mut Window, cx: &mut Context<Self>) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3388,7 +3289,7 @@ impl MarkdownEditor {
     /// 在主文档可编辑状态下执行格式化或块级插入操作：
     /// 拦截表格单元格编辑态与大文件只读阶段，先提交未完成 IME，仅在实际修改或提交预编辑时广播变更。
     fn apply_main_doc_edit(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Document)) {
-        if self.active_table_cell.is_some() || self.doc.is_loading_full {
+        if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
         let was_composing = self.commit_active_composition(false, cx);
@@ -3487,12 +3388,10 @@ impl MarkdownEditor {
     ) {
         self.commit_active_composition(true, cx);
         self.is_selecting = false;
-        self.table_drag = None;
-        self.link_press = None;
-        self.pending_link_click = None;
+        self.table.drag = None;
+        self.links.clear_press();
         self.preferred_x = None;
-        self.mermaid_active = None;
-        self.mermaid_pan = None;
+        self.mermaid.clear_interaction();
 
         let is_read_only = self.doc.is_loading_full;
 
@@ -3502,15 +3401,15 @@ impl MarkdownEditor {
         {
             // 退出表格单元格内联输入框并清理其他块的源码展开态，
             // 避免右键菜单出现“看起来启用但静默无反应”的剪贴板陷阱，并将光标稳在表格块内。
-            self.active_table_cell = None;
+            self.table.active_cell = None;
             if self.active_source_block != Some(cell.block_ix) {
                 self.active_source_block = None;
             }
-            if let Some(src) = self.active_table_source
+            if let Some(src) = self.table.active_source
                 && (src.start_line != block.line_range.start
                     || src.end_line != block.line_range.end)
             {
-                self.active_table_source = None;
+                self.table.active_source = None;
             }
             self.doc.set_cursor(block.range.start, false);
 
@@ -3544,14 +3443,14 @@ impl MarkdownEditor {
         }
 
         // 主画布非表格右键：退出可能残留的表格单元格聚焦并定位光标（若落在既有选区内则保留选区）。
-        self.active_table_cell = None;
+        self.table.active_cell = None;
         let hit_offset = self.hit_test(pos);
         if let Some(target_off) = resolve_right_click_cursor_target(&self.doc, hit_offset) {
             let click_line = self.doc.buffer.byte_to_line(target_off);
-            if let Some(src) = self.active_table_source
+            if let Some(src) = self.table.active_source
                 && (click_line < src.start_line || click_line >= src.end_line)
             {
-                self.active_table_source = None;
+                self.table.active_source = None;
             }
             if let Some(sb_ix) = self.active_source_block {
                 let keep = self
@@ -3619,14 +3518,14 @@ impl MarkdownEditor {
             return;
         }
         let was_composing = self.commit_active_composition(true, cx);
-        let had_table_cell = self.active_table_cell.take().is_some();
-        let had_mermaid_active = self.mermaid_active.take().is_some();
-        let had_mermaid_pan = self.mermaid_pan.take().is_some();
+        let had_table_cell = self.table.active_cell.take().is_some();
+        let had_mermaid_active = self.mermaid.active.take().is_some();
+        let had_mermaid_pan = self.mermaid.pan.take().is_some();
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
         self.is_selecting = false;
-        self.table_drag = None;
-        self.link_press = None;
-        self.pending_link_click = None;
+        self.table.drag = None;
+        self.links.press = None;
+        self.links.pending_click = None;
         // 核对目标块仍是代码块并读取最新语言，避免陈旧索引或非代码块误弹。
         let Some(BlockKind::CodeBlock { lang, .. }) =
             self.doc.blocks.get(block_index).map(|b| &b.kind)
@@ -3664,18 +3563,12 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        let had_table_cell = self.active_table_cell.take().is_some();
+        let had_table_cell = self.table.active_cell.take().is_some();
         let was_composing = self.commit_active_composition(false, cx);
         let changed = self.doc.set_code_block_language(block_index, new_lang);
         if changed {
             // 同步清除该块 Mermaid 视图态，既取消在途 180ms 清晰化重栅格化，也避免切回时残留旧缩放/平移。
-            self.mermaid_views.remove(&block_index);
-            if self.mermaid_active == Some(block_index) {
-                self.mermaid_active = None;
-            }
-            if self.mermaid_pan.is_some_and(|p| p.block_ix == block_index) {
-                self.mermaid_pan = None;
-            }
+            self.mermaid.clear_block(block_index);
         }
         if changed || was_composing {
             // 仅通知文档变更与重绘，不强行滚动回旧光标位置，避免长文档异位改语言时视口跳离当前代码块。
@@ -3696,14 +3589,14 @@ impl MarkdownEditor {
             return;
         }
         let was_composing = self.commit_active_composition(true, cx);
-        let had_table_cell = self.active_table_cell.take().is_some();
-        let had_mermaid_active = self.mermaid_active.take().is_some();
-        let had_mermaid_pan = self.mermaid_pan.take().is_some();
+        let had_table_cell = self.table.active_cell.take().is_some();
+        let had_mermaid_active = self.mermaid.active.take().is_some();
+        let had_mermaid_pan = self.mermaid.pan.take().is_some();
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
         self.is_selecting = false;
-        self.table_drag = None;
-        self.link_press = None;
-        self.pending_link_click = None;
+        self.table.drag = None;
+        self.links.press = None;
+        self.links.pending_click = None;
 
         let Some(current_level) = self.doc.blocks.iter().find_map(|block| {
             if block.line_range.start == line_idx
@@ -3739,7 +3632,7 @@ impl MarkdownEditor {
         if self.doc.is_loading_full {
             return;
         }
-        let had_table_cell = self.active_table_cell.take().is_some();
+        let had_table_cell = self.table.active_cell.take().is_some();
         let was_composing = self.commit_active_composition(false, cx);
         let changed = self.doc.set_heading_at_line(line_idx, level);
         if changed || was_composing {
@@ -3753,15 +3646,15 @@ impl MarkdownEditor {
     /// 开始大纲拖动前收口编辑器内临时交互态并提交活跃 IME 预编辑，防止偏移漂移。
     pub fn prepare_for_outline_drag(&mut self, cx: &mut Context<Self>) {
         let was_composing = self.commit_active_composition(false, cx);
-        let had_transient = self.active_table_cell.take().is_some()
-            || self.table_drag.take().is_some()
+        let had_transient = self.table.active_cell.take().is_some()
+            || self.table.drag.take().is_some()
             || self.active_source_block.take().is_some()
-            || self.active_table_source.take().is_some()
-            || self.mermaid_active.take().is_some()
-            || self.mermaid_pan.take().is_some()
+            || self.table.active_source.take().is_some()
+            || self.mermaid.active.take().is_some()
+            || self.mermaid.pan.take().is_some()
             || self.is_selecting
-            || self.link_press.take().is_some()
-            || self.pending_link_click.take().is_some()
+            || self.links.press.take().is_some()
+            || self.links.pending_click.take().is_some()
             || self.has_any_block_drag_state();
         self.clear_block_drag_state();
         self.is_selecting = false;
@@ -3799,32 +3692,32 @@ impl MarkdownEditor {
     ) {
         self.clear_block_drag_state();
         self.commit_active_composition(true, cx);
-        self.active_table_cell = None;
-        self.table_drag = None;
-        self.link_click_consumed = false;
+        self.table.active_cell = None;
+        self.table.drag = None;
+        self.links.click_consumed = false;
         // 点到图表以外：把滚轮还给页面滚动。
-        self.mermaid_active = None;
+        self.mermaid.active = None;
         window.focus(&self.focus_handle);
         self.preferred_x = None;
         let offset = self.hit_test(event.position);
-        self.pending_link_click = if link_modifier_held(&event.modifiers) {
+        self.links.pending_click = if link_modifier_held(&event.modifiers) {
             None
         } else {
             self.link_at_point(event.position)
         };
-        if self.pending_link_click.is_some() {
+        if self.links.pending_click.is_some() {
             // 点链接不挪光标（避免把所在块切成编辑态）；拖动时才转为选区。
-            self.link_press = Some((event.position, offset));
+            self.links.press = Some((event.position, offset));
             self.is_selecting = false;
             cx.notify();
             return;
         }
-        self.link_press = None;
+        self.links.press = None;
         let click_line = self.doc.buffer.byte_to_line(offset);
-        if let Some(src) = self.active_table_source
+        if let Some(src) = self.table.active_source
             && (click_line < src.start_line || click_line >= src.end_line)
         {
-            self.active_table_source = None;
+            self.table.active_source = None;
         }
         if let Some(sb_ix) = self.active_source_block {
             let keep = self
@@ -3869,9 +3762,9 @@ impl MarkdownEditor {
         let modifier_down = link_modifier_held(modifiers);
         let active =
             !modifier_down && position.is_some_and(|pos| self.link_at_point(pos).is_some());
-        if modifier_down != self.link_modifier_down || active != self.link_cursor_active {
-            self.link_modifier_down = modifier_down;
-            self.link_cursor_active = active;
+        if modifier_down != self.links.modifier_down || active != self.links.cursor_active {
+            self.links.modifier_down = modifier_down;
+            self.links.cursor_active = active;
             cx.notify();
         }
     }
@@ -3879,7 +3772,7 @@ impl MarkdownEditor {
     /// 构造链接跳转回调：表格与 HTML 预览里的链接统一走 `activate_link`。
     /// 未按住编辑修饰键时链接可直接点击，按住时交给单元格/文本自己处理。
     fn link_click_handler(&self, cx: &Context<Self>) -> Option<LinkClickHandler> {
-        if self.link_modifier_down {
+        if self.links.modifier_down {
             return None;
         }
         let weak = cx.entity().downgrade();
@@ -3896,7 +3789,7 @@ impl MarkdownEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let position = self.last_mouse_pos;
+        let position = self.links.last_mouse_pos;
         self.refresh_link_cursor(position, &event.modifiers, cx);
     }
 
@@ -3906,27 +3799,27 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_mouse_pos = Some(event.position);
+        self.links.last_mouse_pos = Some(event.position);
         if self.handle_block_drag_move(event.position, window, cx) {
             cx.stop_propagation();
             return;
         }
         self.refresh_link_cursor(Some(event.position), &event.modifiers, cx);
         // 被拖的表格行/列跟着指针走。
-        if let Some(drag) = self.table_drag.as_mut() {
+        if let Some(drag) = self.table.drag.as_mut() {
             drag.pointer = event.position;
             drag.target = Self::table_drag_target_at(drag, event.position);
         }
-        if self.table_drag.is_some() {
+        if self.table.drag.is_some() {
             self.schedule_table_frames(window, cx);
         }
         // 点住链接后开始拖动：放弃跳转，改为从链接处拉选。
-        if let Some((start, offset)) = self.link_press {
+        if let Some((start, offset)) = self.links.press {
             let dx = f32::from(event.position.x - start.x);
             let dy = f32::from(event.position.y - start.y);
             if dx * dx + dy * dy > 16.0 {
-                self.link_press = None;
-                self.pending_link_click = None;
+                self.links.press = None;
+                self.links.pending_click = None;
                 self.is_selecting = true;
                 self.doc.set_cursor(offset, false);
                 self.doc.set_cursor(self.hit_test(event.position), true);
@@ -3935,20 +3828,20 @@ impl MarkdownEditor {
         }
         // 表格/HTML 里的链接由 InteractiveText 在重绘时判定悬停，
         // 移动鼠标时主动重绘，手型光标才能跟上指针。
-        if self.pending_link_click.is_some()
-            || self.table_drag.is_some()
-            || self.mermaid_pan.is_some()
+        if self.links.pending_click.is_some()
+            || self.table.drag.is_some()
+            || self.mermaid.pan.is_some()
         {
             cx.notify();
         }
         if self.handle_scrollbar_drag_move(event.position.y, cx) {
-            if self.hovered_drag_unit_head.take().is_some() {
+            if self.block_drag.hovered_unit_head.take().is_some() {
                 cx.notify();
             }
             return;
         }
         if self.is_selecting {
-            if self.hovered_drag_unit_head.take().is_some() {
+            if self.block_drag.hovered_unit_head.take().is_some() {
                 cx.notify();
             }
             let offset = self.hit_test(event.position);
@@ -3959,31 +3852,31 @@ impl MarkdownEditor {
         // 非拖动/框选态下轻量更新当前悬停语义块首行，确保多行段落/引用手柄不闪烁。
         let next_head = if self.doc.view_mode == ViewMode::LivePreview
             && !self.doc.is_loading_full
-            && self.table_drag.is_none()
-            && self.active_table_source.is_none()
-            && self.mermaid_pan.is_none()
+            && self.table.drag.is_none()
+            && self.table.active_source.is_none()
+            && self.mermaid.pan.is_none()
         {
             self.drag_unit_head_at_point(event.position)
         } else {
             None
         };
-        if next_head != self.hovered_drag_unit_head {
-            self.hovered_drag_unit_head = next_head;
+        if next_head != self.block_drag.hovered_unit_head {
+            self.block_drag.hovered_unit_head = next_head;
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.block_drag.is_some() {
+        if self.block_drag.drag.is_some() {
             self.finish_block_drag(event.position, window, cx);
             return;
         }
         let was_selecting = self.is_selecting;
-        let pending_link = self.pending_link_click.take();
-        self.link_press = None;
+        let pending_link = self.links.pending_click.take();
+        self.links.press = None;
         self.is_selecting = false;
         self.finish_table_drag(window, cx);
-        self.mermaid_pan = None;
+        self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
         // 点一下就松开、没有拖选出选区，才把它当作链接跳转。
         if let Some(url) = pending_link
@@ -3997,8 +3890,8 @@ impl MarkdownEditor {
         if self.config.typewriter_mode
             && was_selecting
             && self.doc.selection.is_collapsed()
-            && !self.link_click_consumed
-            && self.active_table_cell.is_none()
+            && !self.links.click_consumed
+            && self.table.active_cell.is_none()
         {
             self.set_pending_typewriter_center(true);
             cx.notify();
@@ -4012,13 +3905,13 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_link_click = None;
-        self.link_press = None;
+        self.links.pending_click = None;
+        self.links.press = None;
         self.is_selecting = false;
-        self.table_drag = None;
-        self.mermaid_pan = None;
+        self.table.drag = None;
+        self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
-        if self.block_drag.is_some() {
+        if self.block_drag.drag.is_some() {
             // 若指针只是微移到编辑区边缘（如标签栏 48px 容差内），交由 finish_block_drag 按当前落点语义决定提交或取消。
             self.finish_block_drag(event.position, window, cx);
             return;
@@ -4213,14 +4106,13 @@ impl MarkdownEditor {
                 .clamp_byte_to_char_boundary(range.end.min(line_range.end));
             (s < e).then_some(s..e)
         };
-        let find_highlights = if self.find_matches.is_empty() {
+        let find_highlights = if self.find.matches().is_empty() {
             Vec::new()
         } else {
-            let start_ix = self
-                .find_matches
-                .partition_point(|m| m.range.end <= line_range.start);
+            let matches = self.find.matches();
+            let start_ix = matches.partition_point(|m| m.range.end <= line_range.start);
             let mut hits = Vec::new();
-            for m in &self.find_matches[start_ix..] {
+            for m in &matches[start_ix..] {
                 if m.range.start >= line_range.end {
                     break;
                 }
@@ -4231,8 +4123,9 @@ impl MarkdownEditor {
             hits
         };
         let active_find_range = self
-            .active_find_idx
-            .and_then(|i| self.find_matches.get(i))
+            .find
+            .active_idx()
+            .and_then(|i| self.find.matches().get(i))
             .and_then(|m| clamp_match_to_line(&m.range));
         let italic_font = self.italic_for_font(&font, cx);
 
@@ -4264,8 +4157,8 @@ impl MarkdownEditor {
             find_highlights,
             active_find_range,
             placeholder,
-            records: self.line_records.clone(),
-            shape_cache: self.live_shape_cache.clone(),
+            records: self.cache.line_records.clone(),
+            shape_cache: self.cache.live_shape_cache.clone(),
         }
     }
 
@@ -4533,12 +4426,10 @@ impl MarkdownEditor {
         cx.stop_propagation();
         self.commit_active_composition(true, cx);
         // 退出表格/Mermaid/源码块等临时活跃态，避免残留状态拦截主编辑器按键或滚轮。
-        self.active_table_cell = None;
-        self.table_drag = None;
-        self.mermaid_active = None;
-        self.mermaid_pan = None;
+        self.table.clear_editing();
+        self.table.clear_drag();
+        self.mermaid.clear_interaction();
         self.active_source_block = None;
-        self.active_table_source = None;
         window.focus(&self.focus_handle);
         let safe_offset = clamp_offset_out_of_hidden_prefix(&self.doc, jump_offset);
         self.finish_cursor_move(safe_offset, false, true, cx);
@@ -5071,7 +4962,8 @@ impl MarkdownEditor {
                     let source = self.doc.buffer.slice_string(code_range.clone());
                     // 位图密度跟着「已提交」的缩放走：滚轮期间只拉伸不重栅格化，停下后才追一次。
                     let committed = self
-                        .mermaid_views
+                        .mermaid
+                        .views
                         .get(&block_ix)
                         .map(|v| v.committed_zoom.clamp(0.3, 4.0))
                         .unwrap_or(1.0);
@@ -5212,7 +5104,8 @@ impl MarkdownEditor {
                                         let range_zoom_in = code_range.clone();
                                         let max_width = mermaid_max_w;
                                         let committed = self
-                                            .mermaid_views
+                                            .mermaid
+                                            .views
                                             .get(&block_ix)
                                             .map(|v| v.committed_zoom.clamp(0.3, 4.0))
                                             .unwrap_or(1.0);
@@ -5259,7 +5152,7 @@ impl MarkdownEditor {
                                                     block_ix, 1.0, cx, source, max_width,
                                                 );
                                                 let view =
-                                                    this.mermaid_views.entry(block_ix).or_default();
+                                                    this.mermaid.views.entry(block_ix).or_default();
                                                 view.pan_x = 0.0;
                                                 view.pan_y = 0.0;
                                                 cx.notify();
@@ -5271,7 +5164,8 @@ impl MarkdownEditor {
                                             cx,
                                             move |this, _, cx| {
                                                 let current = this
-                                                    .mermaid_views
+                                                    .mermaid
+                                                    .views
                                                     .get(&block_ix)
                                                     .map(|v| v.zoom)
                                                     .unwrap_or(1.0);
@@ -5294,7 +5188,8 @@ impl MarkdownEditor {
                                             cx,
                                             move |this, _, cx| {
                                                 let current = this
-                                                    .mermaid_views
+                                                    .mermaid
+                                                    .views
                                                     .get(&block_ix)
                                                     .map(|v| v.zoom)
                                                     .unwrap_or(1.0);
@@ -5359,7 +5254,8 @@ impl MarkdownEditor {
                 if let Some(diagram) = &mermaid {
                     // 图表默认按版面宽度显示；缩放/平移状态按块保存，滚动、重绘后不丢。
                     let view = self
-                        .mermaid_views
+                        .mermaid
+                        .views
                         .get(&block_ix)
                         .copied()
                         .unwrap_or_default();
@@ -5369,8 +5265,8 @@ impl MarkdownEditor {
                     // 视口高度固定为图表自然高度：缩放时卡片边框不跟着动。
                     let viewport_h = diagram.height.max(80.0);
                     // 点中图表后滚轮才接管，点其他区域立即交还页面。
-                    let active = self.mermaid_active == Some(block_ix);
-                    let panning = self.mermaid_pan.is_some_and(|p| p.block_ix == block_ix);
+                    let active = self.mermaid.active == Some(block_ix);
+                    let panning = self.mermaid.pan.is_some_and(|p| p.block_ix == block_ix);
                     let accent = self.theme.colors.accent.gpui();
                     let src_start = block.range.start;
                     let zone = div()
@@ -5396,18 +5292,19 @@ impl MarkdownEditor {
                                     window.focus(&this.focus_handle);
                                     this.doc.set_cursor(src_start, false);
                                     this.active_source_block = Some(block_ix);
-                                    this.mermaid_active = None;
+                                    this.mermaid.active = None;
                                     cx.notify();
                                     return;
                                 }
                                 // 点中图表：滚轮从这里开始作用在图表上。
-                                this.mermaid_active = Some(block_ix);
+                                this.mermaid.active = Some(block_ix);
                                 let view = this
-                                    .mermaid_views
+                                    .mermaid
+                                    .views
                                     .get(&block_ix)
                                     .copied()
                                     .unwrap_or_default();
-                                this.mermaid_pan = Some(MermaidPan {
+                                this.mermaid.pan = Some(MermaidPan {
                                     block_ix,
                                     origin: event.position,
                                     start: (view.pan_x, view.pan_y),
@@ -5416,7 +5313,7 @@ impl MarkdownEditor {
                             }),
                         )
                         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let Some(pan) = this.mermaid_pan else {
+                            let Some(pan) = this.mermaid.pan else {
                                 return;
                             };
                             if pan.block_ix != block_ix {
@@ -5424,7 +5321,7 @@ impl MarkdownEditor {
                             }
                             let dx = f32::from(event.position.x - pan.origin.x);
                             let dy = f32::from(event.position.y - pan.origin.y);
-                            let view = this.mermaid_views.entry(block_ix).or_default();
+                            let view = this.mermaid.views.entry(block_ix).or_default();
                             view.pan_x = pan.start.0 + dx;
                             view.pan_y = pan.start.1 + dy;
                             cx.notify();
@@ -5432,8 +5329,8 @@ impl MarkdownEditor {
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if this.mermaid_pan.is_some_and(|p| p.block_ix == block_ix) {
-                                    this.mermaid_pan = None;
+                                if this.mermaid.pan.is_some_and(|p| p.block_ix == block_ix) {
+                                    this.mermaid.pan = None;
                                     cx.notify();
                                 }
                             }),
@@ -5453,7 +5350,8 @@ impl MarkdownEditor {
                                     }
                                     // 向上滚放大、向下滚缩小；重栅格化交给防抖，滚的时候只拉伸。
                                     let current = this
-                                        .mermaid_views
+                                        .mermaid
+                                        .views
                                         .get(&block_ix)
                                         .map(|v| v.zoom)
                                         .unwrap_or(1.0);
@@ -5592,9 +5490,10 @@ impl MarkdownEditor {
                     } else if inner_line_count > CODE_BLOCK_VIRTUAL_THRESHOLD {
                         // 超巨型围栏代码块块内虚拟化：按视口裁剪仅构建可见行元素，上下以精确高度占位。
                         let code_row_h = (code_sz * self.config.line_height + 1.0).max(16.0);
-                        let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-                        let vp_h = f32::from(self.scroll_handle.bounds().size.height);
-                        let block_top = self.vlayout.borrow().top_of(block_ix);
+                        let scrolled =
+                            (-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0);
+                        let vp_h = f32::from(self.viewport.scroll_handle.bounds().size.height);
+                        let block_top = self.viewport.vlayout.borrow().top_of(block_ix);
                         let pin_rel = (doc_cursor_line >= inner_start
                             && doc_cursor_line < inner_end)
                             .then(|| doc_cursor_line - inner_start);
@@ -5789,15 +5688,18 @@ impl MarkdownEditor {
                 } else {
                     let show_toolbar = is_active
                         || self
-                            .active_table_cell
+                            .table
+                            .active_cell
                             .is_some_and(|c| c.block_ix == block_ix);
                     let active_col = self
-                        .active_table_cell
+                        .table
+                        .active_cell
                         .filter(|c| c.block_ix == block_ix)
                         .map(|c| c.col_ix)
                         .unwrap_or(0);
                     let active_row = self
-                        .active_table_cell
+                        .table
+                        .active_cell
                         .filter(|c| c.block_ix == block_ix && !c.is_header)
                         .map(|c| c.row_ix);
 
@@ -5868,7 +5770,7 @@ impl MarkdownEditor {
                                                             });
                                                         m.remove_row(del_ix);
                                                     });
-                                                    this.active_table_cell = None;
+                                                    this.table.active_cell = None;
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -5893,7 +5795,7 @@ impl MarkdownEditor {
                                                     this.edit_table_model(bx, |m| {
                                                         m.remove_col(active_col);
                                                     });
-                                                    this.active_table_cell = None;
+                                                    this.table.active_cell = None;
                                                 },
                                             ))
                                             .child(self.table_btn(
@@ -5963,9 +5865,9 @@ impl MarkdownEditor {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.active_table_cell = None;
+                                                this.table.active_cell = None;
                                                 this.active_source_block = None;
-                                                this.active_table_source =
+                                                this.table.active_source =
                                                     Some(ActiveTableSource {
                                                         start_line: table_lines.start,
                                                         end_line: table_lines.end,
@@ -6698,7 +6600,8 @@ impl MarkdownEditor {
             return;
         };
         let info = self
-            .table_layout
+            .table
+            .layout
             .borrow()
             .get(&block_ix)
             .cloned()
@@ -6718,7 +6621,7 @@ impl MarkdownEditor {
             .last()
             .map(|&(last, thick)| last + thick - extent)
             .unwrap_or(0.0);
-        self.table_drag = Some(TableDrag {
+        self.table.drag = Some(TableDrag {
             block_ix,
             axis,
             from: ix,
@@ -6738,11 +6641,11 @@ impl MarkdownEditor {
 
     /// 松手完成行/列重排，写回 Markdown 源码。
     fn finish_table_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.table_drag.take() else {
+        let Some(drag) = self.table.drag.take() else {
             return;
         };
         // 拖完后的 mouse-up 会被当成点击，不要让单元格进入编辑。
-        self.suppress_cell_click = true;
+        self.table.suppress_cell_click = true;
         // 幽灵当前停在指针处，松手后逐帧滑到目标槽位，避免一下子跳过去。
         let ghost = drag.end_slot + drag.drag_offset();
         // 落点槽位在重排后的实际位置：往后拖时被拖元素排在原落点元素之后，
@@ -6753,7 +6656,7 @@ impl MarkdownEditor {
             Some((top, _)) => top,
             None => ghost,
         };
-        self.table_settle = Some(TableSettle {
+        self.table.settle = Some(TableSettle {
             block_ix: drag.block_ix,
             axis: drag.axis,
             ix: drag.target,
@@ -6770,7 +6673,7 @@ impl MarkdownEditor {
                 TableDragAxis::Col => model.move_col(drag.from, drag.target),
             }
             if self.doc.update_table_block(drag.block_ix, &model) {
-                self.active_table_cell = None;
+                self.table.active_cell = None;
                 self.emit_table_changed(cx);
             }
         }
@@ -6829,14 +6732,14 @@ impl MarkdownEditor {
 
     /// 登记下一帧：推进让位缓动与松手滑回，直到动画全部结束。
     fn schedule_table_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.table_frame_pending {
+        if self.table.frame_pending {
             return;
         }
-        self.table_frame_pending = true;
+        self.table.frame_pending = true;
         cx.on_next_frame(window, |this, window, cx| {
-            this.table_frame_pending = false;
+            this.table.frame_pending = false;
             let mut alive = false;
-            if let Some(drag) = this.table_drag.as_mut() {
+            if let Some(drag) = this.table.drag.as_mut() {
                 for ix in 0..drag.shifts.len() {
                     let goal = Self::table_drag_goal(drag, ix);
                     let cur = drag.shifts[ix];
@@ -6861,12 +6764,12 @@ impl MarkdownEditor {
 
     /// 推进松手后的滑回过渡，返回是否还需要继续刷新。
     fn advance_table_settle(&mut self) -> bool {
-        let Some(settle) = self.table_settle.as_mut() else {
+        let Some(settle) = self.table.settle.as_mut() else {
             return false;
         };
         settle.offset *= 0.62;
         if settle.offset.abs() < 0.5 {
-            self.table_settle = None;
+            self.table.settle = None;
             return false;
         }
         true
@@ -6875,7 +6778,7 @@ impl MarkdownEditor {
     /// 表格行/列的布局探针：把实测位置写回 `table_layout`，供拖动计算落点。
     fn table_slot_probe(&self, block_ix: usize, kind: ProbeKind, ix: usize) -> gpui::AnyElement {
         SlotProbe {
-            store: Rc::clone(&self.table_layout),
+            store: Rc::clone(&self.table.layout),
             block_ix,
             kind,
             ix,
@@ -6932,7 +6835,7 @@ impl MarkdownEditor {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.suppress_cell_click = true;
+                    this.table.suppress_cell_click = true;
                     this.begin_table_drag(block_ix, TableDragAxis::Row, row_ix, event.position, cx);
                 }),
             );
@@ -7004,7 +6907,7 @@ impl MarkdownEditor {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.suppress_cell_click = true;
+                    this.table.suppress_cell_click = true;
                     this.begin_table_drag(block_ix, TableDragAxis::Col, col_ix, event.position, cx);
                 }),
             );
@@ -7075,7 +6978,7 @@ impl MarkdownEditor {
         source: String,
         max_width: f32,
     ) {
-        let view = self.mermaid_views.entry(block_ix).or_default();
+        let view = self.mermaid.views.entry(block_ix).or_default();
         view.zoom = zoom.clamp(0.3, 4.0);
         view.render_epoch = view.render_epoch.wrapping_add(1);
         let epoch = view.render_epoch;
@@ -7111,7 +7014,8 @@ impl MarkdownEditor {
             Timer::after(Duration::from_millis(180)).await;
             let still_wanted = this
                 .update(cx, |this, _| {
-                    this.mermaid_views
+                    this.mermaid
+                        .views
                         .get(&block_ix)
                         .is_some_and(|v| v.render_epoch == epoch)
                 })
@@ -7133,7 +7037,7 @@ impl MarkdownEditor {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                let Some(view) = this.mermaid_views.get_mut(&block_ix) else {
+                let Some(view) = this.mermaid.views.get_mut(&block_ix) else {
                     return;
                 };
                 if view.render_epoch != epoch {
@@ -7165,26 +7069,27 @@ impl MarkdownEditor {
         let text_primary = self.theme.colors.text_primary.gpui();
         let body_font = self.body_font();
         let mono_font = self.mono_font();
-        let italic_body_font = self.cached_italic_body_font.clone();
+        let italic_body_font = self.cache.italic_body_font.clone();
         // 只有按住跳转修饰键时，单元格内的链接才可点击（否则保持普通文本）。
         let on_link = self.link_click_handler(cx);
         let cols = model.col_count().max(1);
         let total_rows = model.rows.len();
 
         // 拖动与松手滑回的共享状态。
-        let drag = self.table_drag.as_ref().filter(|d| d.block_ix == block_ix);
-        let settle = self.table_settle.filter(|s| s.block_ix == block_ix);
+        let drag = self.table.drag.as_ref().filter(|d| d.block_ix == block_ix);
+        let settle = self.table.settle.filter(|s| s.block_ix == block_ix);
 
         // 超巨型表格（>80 行且非拖拽状态）启用块内可视行虚拟化，避免单表数百行一次性构造数千单元格元素。
         let est_row_h = (base_sz * 0.92 * 1.45 + 16.0).max(32.0);
         let virtualize_rows =
             total_rows > TABLE_VIRTUAL_ROW_THRESHOLD && drag.is_none() && settle.is_none();
         let (row_vis_start, row_vis_end) = if virtualize_rows {
-            let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-            let vp_h = f32::from(self.scroll_handle.bounds().size.height);
-            let block_top = self.vlayout.borrow().top_of(block_ix);
+            let scrolled = (-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0);
+            let vp_h = f32::from(self.viewport.scroll_handle.bounds().size.height);
+            let block_top = self.viewport.vlayout.borrow().top_of(block_ix);
             let pin_row = self
-                .active_table_cell
+                .table
+                .active_cell
                 .filter(|c| c.block_ix == block_ix && !c.is_header)
                 .map(|c| c.row_ix);
             compute_inner_row_window(
@@ -7322,7 +7227,7 @@ impl MarkdownEditor {
                 row_ix: 0,
                 col_ix,
             };
-            let is_editing = self.active_table_cell == Some(cell_id);
+            let is_editing = self.table.active_cell == Some(cell_id);
             let mut hdr_font = body_font.clone();
             hdr_font.weight = FontWeight::SEMIBOLD;
 
@@ -7343,7 +7248,7 @@ impl MarkdownEditor {
                     .text_size(px(base_sz * 0.92))
                     .line_height(px(base_sz * 0.92 * 1.45))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.table_cell_input.clone())
+                    .child(self.table.cell_input.clone())
                     .into_any_element()
             } else {
                 render_inline_markup_text(
@@ -7397,8 +7302,8 @@ impl MarkdownEditor {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         let _ = start_byte;
-                        this.suppress_cell_click = false;
-                        this.link_click_consumed = false;
+                        this.table.suppress_cell_click = false;
+                        this.links.click_consumed = false;
                     }),
                 )
                 .on_mouse_down(
@@ -7410,9 +7315,9 @@ impl MarkdownEditor {
                     }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.link_click_consumed || this.suppress_cell_click {
-                        this.link_click_consumed = false;
-                        this.suppress_cell_click = false;
+                    if this.links.click_consumed || this.table.suppress_cell_click {
+                        this.links.click_consumed = false;
+                        this.table.suppress_cell_click = false;
                         return;
                     }
                     this.focus_table_cell(cell_id, window, cx);
@@ -7505,7 +7410,7 @@ impl MarkdownEditor {
                     row_ix,
                     col_ix,
                 };
-                let is_editing = self.active_table_cell == Some(cell_id);
+                let is_editing = self.table.active_cell == Some(cell_id);
                 let unique_ix = (block_ix << 16) ^ ((row_ix + 1) << 6) ^ col_ix;
 
                 let cell_body: gpui::AnyElement = if is_editing {
@@ -7525,7 +7430,7 @@ impl MarkdownEditor {
                         .text_size(px(base_sz * 0.92))
                         .line_height(px(base_sz * 0.92 * 1.45))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.table_cell_input.clone())
+                        .child(self.table.cell_input.clone())
                         .into_any_element()
                 } else {
                     render_inline_markup_text(
@@ -7576,8 +7481,8 @@ impl MarkdownEditor {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.suppress_cell_click = false;
-                            this.link_click_consumed = false;
+                            this.table.suppress_cell_click = false;
+                            this.links.click_consumed = false;
                         }),
                     )
                     .on_mouse_down(
@@ -7590,9 +7495,9 @@ impl MarkdownEditor {
                     )
                     // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.link_click_consumed || this.suppress_cell_click {
-                            this.link_click_consumed = false;
-                            this.suppress_cell_click = false;
+                        if this.links.click_consumed || this.table.suppress_cell_click {
+                            this.links.click_consumed = false;
+                            this.table.suppress_cell_click = false;
                             return;
                         }
                         this.focus_table_cell(cell_id, window, cx);
@@ -7889,7 +7794,7 @@ impl EntityInputHandler for MarkdownEditor {
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
         let line_idx = self.doc.buffer.byte_to_line(range.start);
-        let records = self.line_records.borrow();
+        let records = self.cache.line_records.borrow();
         let rec = records.iter().find(|r| r.line_index == line_idx)?;
         let disp_start = rec.projected.buffer_to_display(range.start);
         let disp_end = rec.projected.buffer_to_display(range.end);
@@ -7955,7 +7860,7 @@ impl MarkdownEditor {
                 .hover(|s| s.opacity(0.85))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_table_source = None;
+                    this.table.active_source = None;
                     this.active_source_block = None;
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -8033,42 +7938,30 @@ impl MarkdownEditor {
 
     /// 是否有任何正文块拖动/落位高亮/悬停状态处于非空态（供互斥收口判断是否需要重绘）。
     fn has_any_block_drag_state(&self) -> bool {
-        self.block_drag.is_some()
-            || self.block_settle.is_some()
-            || self.hovered_drag_unit_head.is_some()
-            || self.hovered_grip_head.is_some()
-            || self.hovered_grip_range.is_some()
+        self.block_drag.has_any_state()
     }
 
     /// 清理正文块左侧手柄悬停与预览范围状态。
     fn clear_block_hover_state(&mut self) {
-        self.hovered_drag_unit_head = None;
-        self.hovered_grip_head = None;
-        self.hovered_grip_range = None;
+        self.block_drag.clear_hover();
     }
 
     /// 清理活跃拖动态与悬停状态，保留已提交后的 `block_settle` 缓出动画。
     fn clear_active_block_drag_fields(&mut self) {
-        self.block_drag = None;
-        self.block_drag_did_autoscroll = false;
-        self.block_drag_in_cancel_zone = false;
-        self.block_drag_grabbed_ix = None;
-        self.clear_block_hover_state();
-        *self.rendered_block_gap_anim.borrow_mut() = BlockGapAnim::default();
+        self.block_drag.clear_active();
     }
 
     /// 彻底清理正文块拖动、落位缓出高亮及悬停状态，返回是否实际清除了任意状态（供切标签页、重载、切模式、大纲拖动、Undo/Redo 调用）。
     pub fn clear_block_drag_state(&mut self) -> bool {
-        let had_state = self.has_any_block_drag_state();
-        self.clear_active_block_drag_fields();
-        self.block_settle = None;
+        let had_state = self.block_drag.has_any_state();
+        self.block_drag.clear_all();
         had_state
     }
 
     /// 仅当当前正文块拖动与最新文档状态（`doc_id` / `edit_revision` / 加载态 / 视图模式）不一致时清理活跃拖动字段，
     /// 保留激活阶段提交 IME 后的有效拖动及已提交后的 `block_settle` 缓出高亮。
     pub fn clear_stale_block_drag(&mut self) -> bool {
-        let is_stale = self.block_drag.as_ref().is_some_and(|d| {
+        let is_stale = self.block_drag.drag.as_ref().is_some_and(|d| {
             !should_commit_block_drag(
                 d.doc_id,
                 d.edit_revision,
@@ -8088,7 +7981,7 @@ impl MarkdownEditor {
 
     /// 是否存在已跨过激活阈值、正在拖动中的正文内容块（同时校验会话未过期）。
     pub(crate) fn has_active_block_drag(&self) -> bool {
-        self.block_drag.as_ref().is_some_and(|d| {
+        self.block_drag.drag.as_ref().is_some_and(|d| {
             d.activated
                 && should_commit_block_drag(
                     d.doc_id,
@@ -8104,8 +7997,11 @@ impl MarkdownEditor {
     /// 返回当前正文块拖动会话实际抓握的手柄块下标（跨块选区从非首块手柄起拖时保持该手柄可见）。
     fn active_block_drag_handle_ix(&self) -> Option<usize> {
         resolve_active_block_drag_handle_ix(
-            self.block_drag.as_ref().map(|d| d.source.block_range.start),
-            self.block_drag_grabbed_ix,
+            self.block_drag
+                .drag
+                .as_ref()
+                .map(|d| d.source.block_range.start),
+            self.block_drag.grabbed_ix,
         )
     }
 
@@ -8116,21 +8012,21 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.block_drag.as_ref().is_some_and(|d| d.activated) {
-            self.last_mouse_pos = Some(pointer);
-            if let Some(drag) = self.block_drag.as_mut() {
+        if self.block_drag.is_dragging() {
+            self.links.last_mouse_pos = Some(pointer);
+            if let Some(drag) = self.block_drag.drag.as_mut() {
                 drag.pointer = pointer;
             }
             self.recompute_block_drag_target(Some(window), cx);
-            self.block_drag_did_autoscroll = true;
+            self.block_drag.did_autoscroll = true;
             self.schedule_block_drag_frames(window, cx);
             cx.notify();
             return;
         }
-        if self.block_drag.is_none()
-            && (self.hovered_drag_unit_head.is_some()
-                || self.hovered_grip_head.is_some()
-                || self.hovered_grip_range.is_some())
+        if self.block_drag.drag.is_none()
+            && (self.block_drag.hovered_unit_head.is_some()
+                || self.block_drag.hovered_grip_head.is_some()
+                || self.block_drag.hovered_grip_range.is_some())
         {
             self.clear_block_hover_state();
             cx.notify();
@@ -8143,16 +8039,16 @@ impl MarkdownEditor {
         pointer: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.block_drag.is_some() {
+        if self.block_drag.drag.is_some() {
             return;
         }
-        if self.hovered_drag_unit_head.is_none()
-            && self.hovered_grip_head.is_none()
-            && self.hovered_grip_range.is_none()
+        if self.block_drag.hovered_unit_head.is_none()
+            && self.block_drag.hovered_grip_head.is_none()
+            && self.block_drag.hovered_grip_range.is_none()
         {
             return;
         }
-        if !self.scroll_handle.bounds().contains(&pointer) {
+        if !self.viewport.scroll_handle.bounds().contains(&pointer) {
             self.clear_block_hover_state();
             cx.notify();
         }
@@ -8166,10 +8062,10 @@ impl MarkdownEditor {
         if !self.has_active_block_drag() {
             return None;
         }
-        let drag = self.block_drag.as_ref()?;
+        let drag = self.block_drag.drag.as_ref()?;
         Some(render_block_drag_ghost(
             drag,
-            self.block_drag_in_cancel_zone,
+            self.block_drag.in_cancel_zone,
             window.viewport_size(),
             &self.theme.colors,
         ))
@@ -8177,13 +8073,13 @@ impl MarkdownEditor {
 
     /// 根据当前视口内各块实际屏幕纵坐标反查指针所在的语义块首块下标。
     fn drag_unit_head_at_point(&self, pos: Point<Pixels>) -> Option<usize> {
-        let vp = self.scroll_handle.bounds();
+        let vp = self.viewport.scroll_handle.bounds();
         if f32::from(vp.size.height) <= 1.0 || !vp.contains(&pos) {
             return None;
         }
-        let offset_y = f32::from(self.scroll_handle.offset().y);
+        let offset_y = f32::from(self.viewport.scroll_handle.offset().y);
         let py = f32::from(pos.y);
-        let window_range = self.last_block_to_child.borrow().block_range();
+        let window_range = self.viewport.last_block_to_child.borrow().block_range();
         for block_ix in window_range {
             let Some(item_b) = self.bounds_for_block(block_ix) else {
                 continue;
@@ -8200,19 +8096,19 @@ impl MarkdownEditor {
 
     /// 悬停在左槽 `⋮⋮` 手柄上时，刷新将要搬移的完整语义块/选区范围高亮预览。
     fn handle_block_grip_hover(&mut self, block_ix: usize, hovered: bool, cx: &mut Context<Self>) {
-        if self.block_drag.is_some()
+        if self.block_drag.drag.is_some()
             || self.doc.view_mode != ViewMode::LivePreview
             || self.doc.is_loading_full
-            || self.table_drag.is_some()
-            || self.scrollbar_drag.is_some()
+            || self.table.drag.is_some()
+            || self.viewport.scrollbar_drag.is_some()
             || self.is_selecting
-            || self.active_table_source.is_some()
-            || self.mermaid_pan.is_some()
+            || self.table.active_source.is_some()
+            || self.mermaid.pan.is_some()
         {
             return;
         }
         if hovered {
-            self.hovered_grip_head = Some(block_ix);
+            self.block_drag.hovered_grip_head = Some(block_ix);
             let next_range = resolve_editor_drag_source(
                 &self.doc.buffer,
                 &self.doc.blocks,
@@ -8220,13 +8116,13 @@ impl MarkdownEditor {
                 &self.doc.selection,
             )
             .map(|s| s.block_range);
-            if self.hovered_grip_range != next_range {
-                self.hovered_grip_range = next_range;
+            if self.block_drag.hovered_grip_range != next_range {
+                self.block_drag.hovered_grip_range = next_range;
                 cx.notify();
             }
-        } else if self.hovered_grip_head == Some(block_ix) {
-            self.hovered_grip_head = None;
-            if self.hovered_grip_range.take().is_some() {
+        } else if self.block_drag.hovered_grip_head == Some(block_ix) {
+            self.block_drag.hovered_grip_head = None;
+            if self.block_drag.hovered_grip_range.take().is_some() {
                 cx.notify();
             }
         }
@@ -8268,11 +8164,11 @@ impl MarkdownEditor {
     ) {
         if self.doc.view_mode != ViewMode::LivePreview
             || self.doc.is_loading_full
-            || self.table_drag.is_some()
-            || self.scrollbar_drag.is_some()
+            || self.table.drag.is_some()
+            || self.viewport.scrollbar_drag.is_some()
             || self.is_selecting
-            || self.active_table_source.is_some()
-            || self.mermaid_pan.is_some()
+            || self.table.active_source.is_some()
+            || self.mermaid.pan.is_some()
         {
             return;
         }
@@ -8280,12 +8176,12 @@ impl MarkdownEditor {
             return;
         };
 
-        self.block_settle = None;
-        self.block_drag_did_autoscroll = false;
-        self.block_drag_in_cancel_zone = false;
-        self.block_drag_grabbed_ix = Some(block_ix);
-        self.hovered_drag_unit_head = Some(block_ix);
-        self.block_drag = Some(BlockDrag {
+        self.block_drag.settle = None;
+        self.block_drag.did_autoscroll = false;
+        self.block_drag.in_cancel_zone = false;
+        self.block_drag.grabbed_ix = Some(block_ix);
+        self.block_drag.hovered_unit_head = Some(block_ix);
+        self.block_drag.drag = Some(BlockDrag {
             doc_id: self.doc.id,
             edit_revision: self.doc.edit_revision,
             source,
@@ -8303,11 +8199,12 @@ impl MarkdownEditor {
     /// 指针移出激活阈值后正式进入拖动：提交 IME 预编辑、收口临时态并采样修订快照。
     fn activate_block_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((drag_doc_id, drag_rev, lead_block_ix, already_activated)) =
-            self.block_drag.as_ref().map(|d| {
+            self.block_drag.drag.as_ref().map(|d| {
                 (
                     d.doc_id,
                     d.edit_revision,
-                    self.block_drag_grabbed_ix
+                    self.block_drag
+                        .grabbed_ix
                         .unwrap_or(d.source.block_range.start),
                     d.activated,
                 )
@@ -8331,23 +8228,21 @@ impl MarkdownEditor {
         }
 
         let was_composing = self.commit_active_composition(false, cx);
-        self.active_table_cell = None;
-        self.table_drag = None;
-        self.table_settle = None;
+        self.table.clear_editing();
+        self.table.clear_drag();
         self.active_source_block = None;
-        self.active_table_source = None;
-        self.mermaid_active = None;
-        self.mermaid_pan = None;
+        self.mermaid.clear_interaction();
         self.is_selecting = false;
-        self.link_press = None;
-        self.pending_link_click = None;
-        self.link_click_consumed = false;
-        self.scrollbar_drag = None;
+        self.links.clear_press();
+        self.links.click_consumed = false;
+        self.viewport.scrollbar_drag = None;
         self.clear_block_hover_state();
 
         if was_composing {
             self.marked_range = self.doc.composition_range();
-            cx.emit(EditorEvent::DocumentChanged);
+            cx.emit(EditorEvent::DocumentChanged(
+                DocumentChangeMeta::from_document(&self.doc),
+            ));
         }
 
         let Some((source, drop_items, summary)) = self.build_block_drag_payload(lead_block_ix)
@@ -8357,7 +8252,7 @@ impl MarkdownEditor {
         };
 
         window.focus(&self.focus_handle);
-        if let Some(drag) = self.block_drag.as_mut() {
+        if let Some(drag) = self.block_drag.drag.as_mut() {
             drag.edit_revision = self.doc.edit_revision;
             drag.source = source;
             drag.drop_items = drop_items;
@@ -8369,8 +8264,12 @@ impl MarkdownEditor {
 
     /// 扣除已渲染双空槽高度后执行去抖命中测试，同步目标落点与双空槽动画目标。
     fn recompute_block_drag_target(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some((drag_doc_id, drag_rev, pointer, src_line_range)) =
-            self.block_drag.as_ref().filter(|d| d.activated).map(|d| {
+        let Some((drag_doc_id, drag_rev, pointer, src_line_range)) = self
+            .block_drag
+            .drag
+            .as_ref()
+            .filter(|d| d.activated)
+            .map(|d| {
                 (
                     d.doc_id,
                     d.edit_revision,
@@ -8393,19 +8292,19 @@ impl MarkdownEditor {
             return;
         }
 
-        let vp = self.scroll_handle.bounds();
-        let offset_y = f32::from(self.scroll_handle.offset().y);
-        let win_range = self.last_block_to_child.borrow().block_range();
+        let vp = self.viewport.scroll_handle.bounds();
+        let offset_y = f32::from(self.viewport.scroll_handle.offset().y);
+        let win_range = self.viewport.last_block_to_child.borrow().block_range();
         let visible_items = {
-            let drag = self.block_drag.as_ref().expect("drag checked above");
+            let drag = self.block_drag.drag.as_ref().expect("drag checked above");
             collect_visible_drop_items_bounds(&drag.drop_items, win_range, offset_y, |b| {
                 self.bounds_for_block(b)
                     .map(|rect| (f32::from(rect.top()), f32::from(rect.bottom())))
             })
         };
-        let rendered_gap = self.rendered_block_gap_anim.borrow().clone();
+        let rendered_gap = self.block_drag.rendered_gap_anim.borrow().clone();
         let hit = {
-            let drag = self.block_drag.as_ref().expect("drag checked above");
+            let drag = self.block_drag.drag.as_ref().expect("drag checked above");
             hit_test_editor_block_drop(
                 f32::from(pointer.x),
                 f32::from(pointer.y),
@@ -8428,9 +8327,9 @@ impl MarkdownEditor {
             )
         };
 
-        self.block_drag_in_cancel_zone = hit.in_cancel_zone;
+        self.block_drag.in_cancel_zone = hit.in_cancel_zone;
         let next_anchor = hit.target.map(|t| t.gap_before_block);
-        let need_anim = if let Some(drag) = self.block_drag.as_mut() {
+        let need_anim = if let Some(drag) = self.block_drag.drag.as_mut() {
             drag.target = hit.target;
             drag.gap_anim.set_target(next_anchor)
         } else {
@@ -8443,12 +8342,12 @@ impl MarkdownEditor {
 
     /// 计算当前块拖动处于编辑区顶/底热区时的单帧垂直自动滚动增量。
     fn current_block_drag_autoscroll_delta(&self) -> f32 {
-        let Some(drag) = self.block_drag.as_ref().filter(|d| d.activated) else {
+        let Some(drag) = self.block_drag.drag.as_ref().filter(|d| d.activated) else {
             return 0.0;
         };
-        let vp = self.scroll_handle.bounds();
-        let max_scroll_y = f32::from(self.scroll_handle.max_offset().height).max(0.0);
-        let scroll_offset_y = f32::from(self.scroll_handle.offset().y);
+        let vp = self.viewport.scroll_handle.bounds();
+        let max_scroll_y = f32::from(self.viewport.scroll_handle.max_offset().height).max(0.0);
+        let scroll_offset_y = f32::from(self.viewport.scroll_handle.offset().y);
         compute_block_drag_autoscroll_delta(
             f32::from(drag.pointer.x),
             f32::from(drag.pointer.y),
@@ -8463,13 +8362,13 @@ impl MarkdownEditor {
 
     /// 统一帧动画循环：推进边缘自动滚动 + 落点重算、双空槽总高守恒步进与落位高亮衰减。
     fn schedule_block_drag_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.block_drag_frame_pending {
+        if self.block_drag.frame_pending {
             return;
         }
-        self.block_drag_frame_pending = true;
+        self.block_drag.frame_pending = true;
         cx.on_next_frame(window, |this, window, cx| {
-            this.block_drag_frame_pending = false;
-            if this.block_drag.is_none() && this.block_settle.is_none() {
+            this.block_drag.frame_pending = false;
+            if this.block_drag.drag.is_none() && this.block_drag.settle.is_none() {
                 return;
             }
             let mut alive = false;
@@ -8478,20 +8377,22 @@ impl MarkdownEditor {
             let delta = this.current_block_drag_autoscroll_delta();
             if delta.abs() >= 0.01 {
                 this.set_pending_typewriter_center(false);
-                let cur = this.scroll_handle.offset();
-                let max_y = f32::from(this.scroll_handle.max_offset().height).max(0.0);
+                let cur = this.viewport.scroll_handle.offset();
+                let max_y = f32::from(this.viewport.scroll_handle.max_offset().height).max(0.0);
                 let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
-                this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                this.viewport
+                    .scroll_handle
+                    .set_offset(point(cur.x, px(next_y)));
                 this.recompute_block_drag_target(None, cx);
-                this.block_drag_did_autoscroll = true;
+                this.block_drag.did_autoscroll = true;
                 alive = true;
-            } else if this.block_drag_did_autoscroll {
-                this.block_drag_did_autoscroll = false;
+            } else if this.block_drag.did_autoscroll {
+                this.block_drag.did_autoscroll = false;
                 this.recompute_block_drag_target(None, cx);
             }
 
             // 2. 双空槽总高守恒步进
-            if let Some(drag) = this.block_drag.as_mut()
+            if let Some(drag) = this.block_drag.drag.as_mut()
                 && drag.activated
                 && drag.gap_anim.step()
             {
@@ -8499,12 +8400,12 @@ impl MarkdownEditor {
             }
 
             // 3. 松手落位块缓出高亮衰减
-            if let Some(mut settle) = this.block_settle {
+            if let Some(mut settle) = this.block_drag.settle {
                 if settle.step() {
-                    this.block_settle = Some(settle);
+                    this.block_drag.settle = Some(settle);
                     alive = true;
                 } else {
-                    this.block_settle = None;
+                    this.block_drag.settle = None;
                 }
             }
 
@@ -8522,7 +8423,7 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(drag) = self.block_drag.as_mut() else {
+        let Some(drag) = self.block_drag.drag.as_mut() else {
             return false;
         };
         let need_activate = if drag.activated {
@@ -8537,7 +8438,7 @@ impl MarkdownEditor {
             cx.notify();
             return true;
         }
-        if self.block_drag.as_ref().is_some_and(|d| d.activated) {
+        if self.block_drag.is_dragging() {
             self.recompute_block_drag_target(Some(window), cx);
             if self.current_block_drag_autoscroll_delta().abs() >= 0.01 {
                 self.schedule_block_drag_frames(window, cx);
@@ -8554,15 +8455,15 @@ impl MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.block_drag.is_none() {
+        if self.block_drag.drag.is_none() {
             return;
         }
-        if let Some(drag) = self.block_drag.as_mut().filter(|d| d.activated) {
+        if let Some(drag) = self.block_drag.drag.as_mut().filter(|d| d.activated) {
             drag.pointer = pointer;
             self.recompute_block_drag_target(None, cx);
         }
-        let grabbed_ix = self.block_drag_grabbed_ix;
-        let Some(drag) = self.block_drag.take() else {
+        let grabbed_ix = self.block_drag.grabbed_ix;
+        let Some(drag) = self.block_drag.drag.take() else {
             self.clear_active_block_drag_fields();
             cx.notify();
             return;
@@ -8580,10 +8481,10 @@ impl MarkdownEditor {
             );
             if can_select {
                 let was_composing = self.commit_active_composition(false, cx);
-                self.active_table_cell = None;
+                self.table.active_cell = None;
                 self.active_source_block = None;
-                self.active_table_source = None;
-                self.mermaid_active = None;
+                self.table.active_source = None;
+                self.mermaid.active = None;
                 window.focus(&self.focus_handle);
                 let tap_ix = grabbed_ix.unwrap_or(drag.source.block_range.start);
                 if let Some(range) = resolve_block_tap_selection_range(&self.doc.blocks, tap_ix) {
@@ -8633,7 +8534,7 @@ impl MarkdownEditor {
                 }
             }
             self.set_pending_typewriter_center(false);
-            self.block_settle = Some(BlockSettle {
+            self.block_drag.settle = Some(BlockSettle {
                 doc_id: self.doc.id,
                 block_start: outcome.new_block_start,
                 block_end: outcome.new_block_end,
@@ -8655,7 +8556,7 @@ impl MarkdownEditor {
 
     /// 按 Esc 或右键取消当前进行中的正文块拖动并恢复原状。
     pub fn cancel_block_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.block_drag.is_none() {
+        if self.block_drag.drag.is_none() {
             return false;
         }
         self.clear_active_block_drag_fields();
@@ -8676,9 +8577,10 @@ impl MarkdownEditor {
         let active_handle_ix = self.active_block_drag_handle_ix();
         let is_dragging_this = active_handle_ix == Some(block_ix);
         let is_activated_this = self.has_active_block_drag() && active_handle_ix == Some(block_ix);
-        let is_hovered_grip = self.hovered_grip_head == Some(block_ix);
-        let always_visible =
-            is_dragging_this || is_hovered_grip || self.hovered_drag_unit_head == Some(block_ix);
+        let is_hovered_grip = self.block_drag.hovered_grip_head == Some(block_ix);
+        let always_visible = is_dragging_this
+            || is_hovered_grip
+            || self.block_drag.hovered_unit_head == Some(block_ix);
 
         let accent = self.theme.colors.accent.gpui();
         let accent_soft = self.theme.colors.accent_soft.gpui();
@@ -8736,7 +8638,7 @@ impl MarkdownEditor {
 
     fn render_vertical_scrollbar(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let geom = self.scrollbar_geometry()?;
-        let dragging = self.scrollbar_drag.is_some();
+        let dragging = self.viewport.scrollbar_drag.is_some();
         let muted = self.theme.colors.text_muted.gpui();
         let accent = self.theme.colors.accent.gpui();
         let track_bg = self.theme.colors.border_subtle.gpui().opacity(0.35);
@@ -8772,7 +8674,7 @@ impl MarkdownEditor {
                                 g.thumb_h * 0.5
                             };
                             this.apply_scrollbar_drag(ev.position.y, &g, grab_offset);
-                            this.scrollbar_drag = Some(ScrollbarDrag {
+                            this.viewport.scrollbar_drag = Some(ScrollbarDrag {
                                 grab_offset_in_thumb: grab_offset,
                             });
                             cx.notify();
@@ -9295,14 +9197,14 @@ fn wrap_scroll_block(
 impl Render for MarkdownEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prev_cursor_band = if matches!(
-            self.pending_scroll,
+            self.viewport.pending_scroll,
             Some(PendingScroll::EnsureBlockVisible(_))
         ) {
             self.current_cursor_line_band()
         } else {
             None
         };
-        self.line_records.borrow_mut().clear();
+        self.cache.line_records.borrow_mut().clear();
 
         // 字数统计按文档体积分层策略刷新：
         // - 小文档（<128KB）直接节流同步计算；
@@ -9367,10 +9269,10 @@ impl Render for MarkdownEditor {
         // 虚拟滚动：只构建视口（加预取缓冲区）内的块，其余用占位高度撑开滚动条。
         let estimate_w = self.effective_content_width(max_w);
         self.sync_virtual_layout(estimate_w, base_sz, f32::from(typewriter_pad));
-        let vp = self.scroll_handle.bounds();
+        let vp = self.viewport.scroll_handle.bounds();
         let real_vp_h = f32::from(vp.size.height);
         let vp_h = if real_vp_h > 1.0 { real_vp_h } else { 1200.0 };
-        let cur_off = self.scroll_handle.offset();
+        let cur_off = self.viewport.scroll_handle.offset();
         let mut scrolled = (-f32::from(cur_off.y)).max(0.0);
         // 高度模型是滚动位置的唯一依据：实测内容可能比模型更高，使 gpui 允许的偏移越过模型范围，
         // 此时窗口会整屏落到已渲染内容之外（空白）。按模型截断并写回，让两者始终一致。
@@ -9379,11 +9281,12 @@ impl Render for MarkdownEditor {
         // 所有块都已按实测高度渲染，无需截断。若一律截到模型末尾，模型略小于实测的累积误差
         // 会让最后几个块永远滚不到（表现为末尾内容缺失）。
         if real_vp_h > 1.0 {
-            let model_h = self.vlayout.borrow().content_height();
+            let model_h = self.viewport.vlayout.borrow().content_height();
             let model_max = (model_h + f32::from(bottom_pad) - vp_h).max(0.0);
             if scrolled > model_max + 1.0 && scrolled > model_h {
                 scrolled = model_max;
-                self.scroll_handle
+                self.viewport
+                    .scroll_handle
                     .set_offset(point(cur_off.x, px(-model_max)));
             }
         }
@@ -9391,20 +9294,22 @@ impl Render for MarkdownEditor {
         // 大纲/跳转与跨屏光标追踪请求先按高度模型的估算值把滚动位置推到目标块，
         // 保证目标块本帧立刻进入渲染窗口，避免 `window_range` 滞后而被误拉回旧窗口。
         let mut prescrolled_ensure_visible = false;
-        match self.pending_scroll {
+        match self.viewport.pending_scroll {
             Some(PendingScroll::TopOfBlock(block_ix)) if block_ix < self.doc.blocks.len() => {
-                let target = self.vlayout.borrow().top_of(block_ix).max(0.0);
+                let target = self.viewport.vlayout.borrow().top_of(block_ix).max(0.0);
                 if (target - scrolled).abs() > 0.5 {
-                    self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
+                    self.viewport
+                        .scroll_handle
+                        .set_offset(point(cur_off.x, px(-target)));
                     scrolled = target;
-                    self.last_scroll_spy_y.set(target);
+                    self.viewport.last_scroll_spy_y.set(target);
                 }
             }
             Some(PendingScroll::EnsureBlockVisible(block_ix))
                 if block_ix < self.doc.blocks.len() =>
             {
                 let (block_top, block_h, model_max) = {
-                    let model = self.vlayout.borrow();
+                    let model = self.viewport.vlayout.borrow();
                     let top = model.top_of(block_ix);
                     let h = model.height_of(block_ix);
                     let max_s = (model.content_height() + f32::from(bottom_pad) - vp_h).max(0.0);
@@ -9418,44 +9323,52 @@ impl Render for MarkdownEditor {
                     model_max,
                     self.config.typewriter_mode,
                 ) {
-                    self.scroll_handle.set_offset(point(cur_off.x, px(-target)));
+                    self.viewport
+                        .scroll_handle
+                        .set_offset(point(cur_off.x, px(-target)));
                     scrolled = target;
-                    self.last_scroll_spy_y.set(target);
+                    self.viewport.last_scroll_spy_y.set(target);
                     prescrolled_ensure_visible = true;
                 }
             }
             _ => {}
         }
         // Scroll Spy：滚动偏移变化超过 1px 时根据视口顶部 24px 处所在块推算大纲焦点
-        if (scrolled - self.last_scroll_spy_y.get()).abs() > 1.0 {
-            self.last_scroll_spy_y.set(scrolled);
+        if (scrolled - self.viewport.last_scroll_spy_y.get()).abs() > 1.0 {
+            self.viewport.last_scroll_spy_y.set(scrolled);
             let probe_y = scrolled + 24.0;
-            let top_block_ix = self.vlayout.borrow().block_window(probe_y, probe_y).0;
+            let top_block_ix = self
+                .viewport
+                .vlayout
+                .borrow()
+                .block_window(probe_y, probe_y)
+                .0;
             let top_idx = self.doc.blocks.get(top_block_ix).and_then(|block| {
                 zeroview_core::active_outline_index(&self.doc.outline, block.range.start)
             });
-            let gpui_max = f32::from(self.scroll_handle.max_offset().height);
+            let gpui_max = f32::from(self.viewport.scroll_handle.max_offset().height);
             let model_max =
-                (self.vlayout.borrow().content_height() + f32::from(bottom_pad) - vp_h).max(0.0);
+                (self.viewport.vlayout.borrow().content_height() + f32::from(bottom_pad) - vp_h)
+                    .max(0.0);
             let effective_max = if gpui_max > 1.0 { gpui_max } else { model_max };
             let at_bottom = effective_max > 1.0 && scrolled >= effective_max - 2.0;
             let next_idx =
                 resolve_scroll_spy_outline_idx(top_idx, self.doc.active_outline(), at_bottom);
-            if next_idx != self.viewport_active_outline_idx {
-                self.viewport_active_outline_idx = next_idx;
+            if next_idx != self.viewport.active_outline_idx {
+                self.viewport.active_outline_idx = next_idx;
                 cx.emit(EditorEvent::OutlineFocusChanged(next_idx));
             }
         }
-        let cover = self.vscroll_cover.get();
+        let cover = self.viewport.vscroll_cover.get();
         let base_overscan = (vp_h * 0.75).max(360.0);
         let overscan_top = base_overscan + cover.0;
         let overscan_bottom = base_overscan + cover.1;
-        let (win_first, win_last) = self.vlayout.borrow().block_window(
+        let (win_first, win_last) = self.viewport.vlayout.borrow().block_window(
             (scrolled - overscan_top).max(0.0),
             scrolled + vp_h + overscan_bottom,
         );
         let (top_spacer_h, bottom_spacer_h) = {
-            let model = self.vlayout.borrow();
+            let model = self.viewport.vlayout.borrow();
             let top = model.top_of(win_first);
             let bottom = (model.content_height() - model.top_of(win_last)).max(0.0);
             (top, bottom)
@@ -9473,14 +9386,15 @@ impl Render for MarkdownEditor {
         }
 
         {
-            let mut btc = self.last_block_to_child.borrow_mut();
+            let mut btc = self.viewport.last_block_to_child.borrow_mut();
             btc.reset(win_first, win_last.saturating_sub(win_first));
         }
         // 若文档已被查找替换等绕过 emit_document_changed 的路径改写或切换模式/加载态，渲染前先清理过期拖动，绝不按旧块下标绘制。
         self.clear_stale_block_drag();
-        let block_drag_active = self.block_drag.as_ref().is_some_and(|d| d.activated);
+        let block_drag_active = self.block_drag.is_dragging();
         let frame_gap_anim = if block_drag_active {
             self.block_drag
+                .drag
                 .as_ref()
                 .map(|d| d.gap_anim.clone())
                 .unwrap_or_default()
@@ -9489,17 +9403,18 @@ impl Render for MarkdownEditor {
         };
         let drag_source_range = self
             .block_drag
+            .drag
             .as_ref()
             .filter(|d| d.activated)
             .map(|d| d.source.block_range.clone());
         let handle_gate = BlockHandleGate {
             view_mode: self.doc.view_mode,
             is_loading_full: self.doc.is_loading_full,
-            has_table_drag: self.table_drag.is_some(),
-            has_scrollbar_drag: self.scrollbar_drag.is_some(),
+            has_table_drag: self.table.drag.is_some(),
+            has_scrollbar_drag: self.viewport.scrollbar_drag.is_some(),
             is_selecting: self.is_selecting,
-            has_active_table_source: self.active_table_source.is_some(),
-            mermaid_pan_active: self.mermaid_pan.is_some(),
+            has_active_table_source: self.table.active_source.is_some(),
+            mermaid_pan_active: self.mermaid.pan.is_some(),
             active_source_block: self.active_source_block,
             active_drag_head: self.active_block_drag_handle_ix(),
         };
@@ -9535,7 +9450,7 @@ impl Render for MarkdownEditor {
             let Some(block) = self.doc.blocks.get(ix) else {
                 break;
             };
-            if let Some(src) = self.active_table_source
+            if let Some(src) = self.table.active_source
                 && block.line_range.end > src.start_line
                 && block.line_range.start < src.end_line
             {
@@ -9557,11 +9472,15 @@ impl Render for MarkdownEditor {
                     ));
                     c_ix
                 });
-                self.last_block_to_child.borrow_mut().set(ix, child_ix);
+                self.viewport
+                    .last_block_to_child
+                    .borrow_mut()
+                    .set(ix, child_ix);
                 continue;
             }
             push_gap_slots_at(ix, &mut scroll_children, &mut pushed_gap_anim);
-            self.last_block_to_child
+            self.viewport
+                .last_block_to_child
                 .borrow_mut()
                 .set(ix, scroll_children.len());
             let row_group = (self.doc.view_mode == ViewMode::LivePreview).then(|| {
@@ -9577,11 +9496,13 @@ impl Render for MarkdownEditor {
             let is_hover_preview = !is_drag_source
                 && !block_drag_active
                 && self
+                    .block_drag
                     .hovered_grip_range
                     .as_ref()
                     .is_some_and(|r| r.contains(&ix));
             let settle_glow = self
-                .block_settle
+                .block_drag
+                .settle
                 .filter(|s| s.doc_id == self.doc.id && ix >= s.block_start && ix < s.block_end)
                 .map(|s| s.glow)
                 .unwrap_or(0.0);
@@ -9625,14 +9546,14 @@ impl Render for MarkdownEditor {
         }
 
         let mut ensure_visible_jumped_out = false;
-        if let Some(pending) = self.pending_scroll.take() {
+        if let Some(pending) = self.viewport.pending_scroll.take() {
             match pending {
                 PendingScroll::TopOfBlock(block_ix) => {
                     // 用本帧的真实布局几何贴顶（scroll_to_top_of_item 在 prepaint 阶段生效），
                     // 上一帧的 bounds/高度估算会让跳转落点偏移。
-                    match self.last_block_to_child.borrow().get(block_ix) {
+                    match self.viewport.last_block_to_child.borrow().get(block_ix) {
                         Some(child_ix) => {
-                            self.scroll_handle.scroll_to_top_of_item(child_ix);
+                            self.viewport.scroll_handle.scroll_to_top_of_item(child_ix);
                         }
                         None => self.scroll_block_to_top(block_ix),
                     }
@@ -9640,27 +9561,34 @@ impl Render for MarkdownEditor {
                 PendingScroll::EnsureBlockVisible(block_ix) => {
                     // 若前面已按高度模型跨屏预滚动，避免用上一帧残留的 `bounds_for_item` 覆盖新偏移。
                     if !prescrolled_ensure_visible {
-                        let before_y = f32::from(self.scroll_handle.offset().y);
+                        let before_y = f32::from(self.viewport.scroll_handle.offset().y);
                         self.ensure_block_or_cursor_visible(block_ix, prev_cursor_band);
-                        let after_y = f32::from(self.scroll_handle.offset().y);
+                        let after_y = f32::from(self.viewport.scroll_handle.offset().y);
                         if (after_y - before_y).abs() > 0.5
-                            && self.last_block_to_child.borrow().get(block_ix).is_none()
+                            && self
+                                .viewport
+                                .last_block_to_child
+                                .borrow()
+                                .get(block_ix)
+                                .is_none()
                         {
                             ensure_visible_jumped_out = true;
                         }
                     }
                 }
             }
-        } else if let Some(anchor) = self.pending_mode_anchor.get() {
+        } else if let Some(anchor) = self.viewport.pending_mode_anchor.get() {
             match anchor {
                 ModeSwitchAnchor::Top => {
-                    self.pending_mode_anchor.set(None);
-                    let cur_x = self.scroll_handle.offset().x;
-                    self.scroll_handle.set_offset(point(cur_x, px(0.0)));
+                    self.viewport.pending_mode_anchor.set(None);
+                    let cur_x = self.viewport.scroll_handle.offset().x;
+                    self.viewport
+                        .scroll_handle
+                        .set_offset(point(cur_x, px(0.0)));
                 }
                 ModeSwitchAnchor::Bottom => {
-                    self.pending_mode_anchor.set(None);
-                    self.scroll_handle.scroll_to_bottom();
+                    self.viewport.pending_mode_anchor.set(None);
+                    self.viewport.scroll_handle.scroll_to_bottom();
                 }
                 ModeSwitchAnchor::ViewportTop { block_ix, .. } => {
                     self.scroll_block_to_top(block_ix);
@@ -9671,27 +9599,27 @@ impl Render for MarkdownEditor {
             }
         }
 
-        let cur_metrics = ScrollbarGeometry::snapshot_of(&self.scroll_handle);
-        self.rendered_scroll_metrics.set(cur_metrics);
+        let cur_metrics = ScrollbarGeometry::snapshot_of(&self.viewport.scroll_handle);
+        self.viewport.rendered_scroll_metrics.set(cur_metrics);
 
-        let sb_for_sync = self.scroll_handle.clone();
-        let metrics_ref = self.rendered_scroll_metrics.clone();
-        let mode_anchor_ref = self.pending_mode_anchor.clone();
+        let sb_for_sync = self.viewport.scroll_handle.clone();
+        let metrics_ref = self.viewport.rendered_scroll_metrics.clone();
+        let mode_anchor_ref = self.viewport.pending_mode_anchor.clone();
         let typewriter_enabled = self.config.typewriter_mode;
-        let pending_typewriter_center_ref = self.pending_typewriter_center.clone();
-        let typewriter_mount_retries_ref = self.typewriter_mount_retries.clone();
-        let last_scroll_spy_y_ref = self.last_scroll_spy_y.clone();
+        let pending_typewriter_center_ref = self.viewport.pending_typewriter_center.clone();
+        let typewriter_mount_retries_ref = self.viewport.typewriter_mount_retries.clone();
+        let last_scroll_spy_y_ref = self.viewport.last_scroll_spy_y.clone();
         let cur_line = self.doc.cursor_line();
         let cur_byte = self.doc.cursor_byte();
         let cur_block_ix = active_block;
-        let line_records_ref = self.line_records.clone();
-        let block_to_child_ref = self.last_block_to_child.clone();
-        let vlayout_ref = self.vlayout.clone();
-        let vscroll_cover_ref = self.vscroll_cover.clone();
+        let line_records_ref = self.cache.line_records.clone();
+        let block_to_child_ref = self.viewport.last_block_to_child.clone();
+        let vlayout_ref = self.viewport.vlayout.clone();
+        let vscroll_cover_ref = self.viewport.vscroll_cover.clone();
         let window_range = (win_first, win_last);
         let blocks_total = self.doc.blocks.len();
-        let observe_heights = self.active_table_source.is_none() && !block_drag_active;
-        let rendered_gap_anim_ref = self.rendered_block_gap_anim.clone();
+        let observe_heights = self.table.active_source.is_none() && !block_drag_active;
+        let rendered_gap_anim_ref = self.block_drag.rendered_gap_anim.clone();
         let self_entity = cx.entity().downgrade();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
 
@@ -9740,7 +9668,7 @@ impl Render for MarkdownEditor {
             .bg(self.theme.colors.editor_bg.gpui())
             .cursor(if block_drag_active {
                 CursorStyle::ClosedHand
-            } else if self.link_cursor_active {
+            } else if self.links.cursor_active {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -9975,7 +9903,7 @@ impl Render for MarkdownEditor {
                     .size_full()
                     .overflow_y_scroll()
                     .overflow_x_hidden()
-                    .track_scroll(&self.scroll_handle)
+                    .track_scroll(&self.viewport.scroll_handle)
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
                         // 滚轮自由阅读时立即取消待执行的打字机居中，确保画面绝不回弹。
                         this.set_pending_typewriter_center(false);
@@ -9993,7 +9921,7 @@ impl Render for MarkdownEditor {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct LiveShapeKey {
+pub(in crate::editor_view) struct LiveShapeKey {
     text_hash: u64,
     text_len: usize,
     runs_sig: u64,
@@ -10003,7 +9931,7 @@ struct LiveShapeKey {
     wrap_width_q: Option<u32>,
 }
 
-struct CachedShapedLine {
+pub(in crate::editor_view) struct CachedShapedLine {
     text: SharedString,
     runs_sig: u64,
     wrap_width: Option<Pixels>,

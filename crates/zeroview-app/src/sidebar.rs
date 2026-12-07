@@ -1773,7 +1773,7 @@ impl ZeroViewApp {
         {
             let ed = ed_handle.read(cx);
             let active_idx = ed
-                .viewport_active_outline_idx
+                .viewport_active_outline_idx()
                 .or_else(|| ed.doc.active_outline());
             if is_filtering {
                 let frows = filter_outline_indices(&ed.doc.outline, &filter_trimmed);
