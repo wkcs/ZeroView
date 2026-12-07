@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
-use gpui::{Font, FontFallbacks, FontStyle, TextSystem};
+use gpui::{Font, FontFallbacks, FontStyle, FontWeight, TextSystem};
 
 /// 备选斜体字族，按平台常见程度排序。只使用系统自带字体，不引入额外字体文件。
 const FALLBACK_ITALIC_FAMILIES: &[&str] = &[
@@ -73,6 +73,57 @@ pub fn italic_font(text_system: &TextSystem, base: &Font) -> Font {
     resolved
 }
 
+/// macOS 下把容易被 `gpui` 0.2.2 解析到 `PingFangUI.ttc` 的 PingFang 家族名规整为
+/// 对应字重的精确 PostScript 名，确保与 `font_kit` 加载的 `PingFang.ttc` 字形编号表一致。
+#[cfg(target_os = "macos")]
+fn normalize_fallback_family(name: &str, weight: FontWeight) -> String {
+    let prefix = if name.eq_ignore_ascii_case("PingFang SC") {
+        "PingFangSC"
+    } else if name.eq_ignore_ascii_case("PingFang TC") {
+        "PingFangTC"
+    } else if name.eq_ignore_ascii_case("PingFang HK") {
+        "PingFangHK"
+    } else if name.eq_ignore_ascii_case("PingFang MO") {
+        "PingFangMO"
+    } else {
+        return name.to_string();
+    };
+    let suffix = if weight.0 <= 150.0 {
+        "Ultralight"
+    } else if weight.0 <= 250.0 {
+        "Thin"
+    } else if weight.0 <= 350.0 {
+        "Light"
+    } else if weight.0 <= 450.0 {
+        "Regular"
+    } else if weight.0 <= 550.0 {
+        "Medium"
+    } else {
+        "Semibold"
+    };
+    format!("{prefix}-{suffix}")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn normalize_fallback_family(name: &str, _weight: FontWeight) -> String {
+    name.to_string()
+}
+
+/// 为斜体替代字族构建回退列表，保证非拉丁字符仍回退到原正文字族。
+fn build_italic_fallbacks(base: &Font) -> Option<FontFallbacks> {
+    let mut families = Vec::with_capacity(8);
+    families.push(normalize_fallback_family(&base.family, base.weight));
+    if let Some(fallbacks) = &base.fallbacks {
+        for name in fallbacks.fallback_list() {
+            let normalized = normalize_fallback_family(name, base.weight);
+            if !families.iter().any(|existing| existing == &normalized) {
+                families.push(normalized);
+            }
+        }
+    }
+    Some(FontFallbacks::from_fonts(families))
+}
+
 fn resolve_italic_font(text_system: &TextSystem, base: &Font) -> Font {
     let mut direct = base.clone();
     direct.style = FontStyle::Italic;
@@ -90,20 +141,72 @@ fn resolve_italic_font(text_system: &TextSystem, base: &Font) -> Font {
         if !has_distinct_italic_face(text_system, base, &candidate) {
             continue;
         }
-        let mut families = Vec::with_capacity(8);
-        families.push(base.family.to_string());
-        if let Some(fallbacks) = &base.fallbacks {
-            families.extend(
-                fallbacks
-                    .fallback_list()
-                    .iter()
-                    .filter(|name| **name != base.family.as_ref())
-                    .cloned(),
-            );
-        }
-        candidate.fallbacks = Some(FontFallbacks::from_fonts(families));
+        candidate.fallbacks = build_italic_fallbacks(base);
         return candidate;
     }
 
     direct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_italic_pingfang_uses_postscript_fallback_matching_weight() {
+        for (family, weight, expected_ps) in [
+            ("PingFang SC", FontWeight::THIN, "PingFangSC-Ultralight"),
+            ("PingFang SC", FontWeight::EXTRA_LIGHT, "PingFangSC-Thin"),
+            ("PingFang SC", FontWeight::LIGHT, "PingFangSC-Light"),
+            ("PingFang SC", FontWeight::NORMAL, "PingFangSC-Regular"),
+            ("PingFang SC", FontWeight::MEDIUM, "PingFangSC-Medium"),
+            ("PingFang SC", FontWeight::SEMIBOLD, "PingFangSC-Semibold"),
+            ("PingFang SC", FontWeight::BOLD, "PingFangSC-Semibold"),
+            ("PingFang TC", FontWeight::NORMAL, "PingFangTC-Regular"),
+            ("PingFang HK", FontWeight::NORMAL, "PingFangHK-Regular"),
+            ("PingFang MO", FontWeight::NORMAL, "PingFangMO-Regular"),
+        ] {
+            let mut base = gpui::font(family);
+            base.weight = weight;
+            let list = build_italic_fallbacks(&base)
+                .map(|fb| fb.fallback_list().to_vec())
+                .unwrap_or_default();
+            assert!(
+                !list.iter().any(|name| name.eq_ignore_ascii_case(family)),
+                "fallback 列表不应包含易解析到 PingFangUI.ttc 的家族名 `{family}`: {list:?}"
+            );
+            assert!(
+                list.iter().any(|name| name == expected_ps),
+                "fallback 列表应包含指向 PingFang.ttc 的 PostScript 名 `{expected_ps}`: {list:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_italic_normalizes_inherited_pingfang_fallbacks() {
+        let mut base = gpui::font("Menlo");
+        base.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Menlo".to_string(),
+            "PingFang SC".to_string(),
+        ]));
+        let list = build_italic_fallbacks(&base)
+            .map(|fb| fb.fallback_list().to_vec())
+            .unwrap_or_default();
+        assert_eq!(list, vec!["Menlo", "PingFangSC-Regular"]);
+    }
+
+    #[test]
+    fn italic_fallbacks_preserve_non_pingfang_family_and_deduplicate() {
+        let mut base = gpui::font("Songti SC");
+        base.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Songti SC".to_string(),
+            "Helvetica Neue".to_string(),
+        ]));
+        let list = build_italic_fallbacks(&base)
+            .map(|fb| fb.fallback_list().to_vec())
+            .unwrap_or_default();
+        assert_eq!(list, vec!["Songti SC", "Helvetica Neue"]);
+    }
 }
