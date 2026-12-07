@@ -4708,6 +4708,7 @@ impl ZeroViewApp {
                             this.overlays
                                 .font_filter_input
                                 .update(cx, |inp, cx| inp.set_text("", cx));
+                            let _ = this.overlays.core.take_pending_focus();
                             let focus = this
                                 .overlays
                                 .font_filter_input

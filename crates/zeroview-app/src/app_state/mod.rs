@@ -1682,7 +1682,7 @@ impl ZeroViewApp {
         let Some(confirm) = self.overlays.close_confirm().cloned() else {
             return;
         };
-        let _ = self.overlays.core.close_modal();
+        self.close_modal(Some(window), cx);
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => {
                 let ed = self.tabs[ix].clone();
@@ -2585,6 +2585,9 @@ impl ZeroViewApp {
 
     /// 打开偏好设置弹窗并回填当前图片保存目录至输入框。
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.open_modal(ActiveModal::Preferences { font_picker: None }, cx);
     }
 
@@ -5178,6 +5181,9 @@ impl ZeroViewApp {
         self.request_delete_entry(path, false, cx);
     }
     fn on_toggle_about(&mut self, _: &ToggleAbout, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         if self.overlays.is_about_open() {
             self.close_modal(Some(window), cx);
         } else {
@@ -5232,8 +5238,11 @@ impl ZeroViewApp {
 
     /// 异步从磁盘强制全量重载指定标签页，覆盖内存内容并清理冲突标记。
     pub fn force_reload_tab(&mut self, doc_id: u64, cx: &mut Context<Self>) {
-        if self.overlays.reload_confirm().is_some() {
-            let _ = self.overlays.core.close_modal();
+        if matches!(
+            self.overlays.core.modal,
+            Some(ActiveModal::ReloadConfirm(_))
+        ) {
+            self.close_modal(None, cx);
         }
         self.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
         let Some(ed) = self
@@ -5572,6 +5581,9 @@ impl ZeroViewApp {
     }
 
     pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.open_modal(ActiveModal::QuickOpen, cx);
         self.quick_open.selected = 0;
         let _ = self.overlays.core.take_pending_focus();
@@ -5646,6 +5658,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         if self.overlays.is_preferences_open() {
             self.close_modal(Some(window), cx);
         } else {
