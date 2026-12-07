@@ -1,0 +1,1747 @@
+//! GFM 表格数据结构、布局探针、单元格编辑/导航、行列增删、拖拽排序与双视图渲染。
+
+use super::live_line::LiveLineSpec;
+use super::{DocumentChangeMeta, EditorEvent, MarkdownEditor, compute_inner_row_window};
+use crate::html_render::{render_inline_markup_text, split_table_cell_br_lines};
+use crate::icons::{UiIcon, ui_icon};
+use crate::theme_ext::RgbaExt;
+use gpui::{
+    App, Bounds, BoxShadow, Context, CursorStyle, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    Pixels, Point, SharedString, Style, Window, div, hsla, point, prelude::*, px, relative,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use unicode_width::UnicodeWidthStr;
+use zeroview_core::{
+    BlockKind, Document, HtmlAlign, InlineSpanKind, MarkdownBlock, TableAlign, TableModel,
+    parse_inline_spans,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTableCell {
+    pub block_ix: usize,
+    pub is_header: bool,
+    pub row_ix: usize,
+    pub col_ix: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTableSource {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub known_total_lines: usize,
+}
+
+/// 表格拖动的方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableDragAxis {
+    Row,
+    Col,
+}
+
+/// 正在拖动的表格行/列：`from` 是原下标，`target` 是松手后的最终下标。
+#[derive(Clone, Debug)]
+pub struct TableDrag {
+    pub block_ix: usize,
+    pub axis: TableDragAxis,
+    pub from: usize,
+    pub target: usize,
+    /// 按下时的指针位置。
+    pub(in crate::editor_view) press: Point<Pixels>,
+    /// 最近一次指针位置。
+    pub(in crate::editor_view) pointer: Point<Pixels>,
+    /// 被拖行高（行）/ 被拖列宽（列）。
+    pub(in crate::editor_view) extent: f32,
+    /// 拖动开始时各槽位的位置与厚度快照（行：top/height，列：left/width）。
+    pub(in crate::editor_view) slots: Vec<(f32, f32)>,
+    /// 被拖元素换到末尾后的自然槽位（行：top，列：left）。
+    pub(in crate::editor_view) end_slot: f32,
+    /// 其余行/列的让位位移，逐帧缓动到目标值。
+    pub(in crate::editor_view) shifts: Vec<f32>,
+}
+
+impl TableDrag {
+    /// 被拖元素当前的视觉偏移（相对它换到末尾后的自然槽位）。
+    pub(in crate::editor_view) fn drag_offset(&self) -> f32 {
+        let Some(&(start, _)) = self.slots.get(self.from) else {
+            return 0.0;
+        };
+        let (table_start, table_end) = match self.slots.first().zip(self.slots.last()) {
+            Some((&(first, _), &(last, last_thick))) => (first, last + last_thick),
+            None => return 0.0,
+        };
+        // 指针位移限制在表格首尾之间，避免幽灵元素飞出去。
+        let mut delta = match self.axis {
+            TableDragAxis::Row => f32::from(self.pointer.y) - f32::from(self.press.y),
+            TableDragAxis::Col => f32::from(self.pointer.x) - f32::from(self.press.x),
+        };
+        let lo = table_start - start;
+        // 量到的布局异常时（上下界反了）clamp 会 panic，保底夹一下。
+        let hi = (table_end - start - self.extent).max(lo);
+        delta = delta.clamp(lo, hi);
+        (start + delta) - self.end_slot
+    }
+}
+
+/// 松手后的过渡：让被拖行/列从指针位置滑回目标槽位，不要一下子跳过去。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::editor_view) struct TableSettle {
+    pub(in crate::editor_view) block_ix: usize,
+    pub(in crate::editor_view) axis: TableDragAxis,
+    /// 松手后的最终下标（取消拖动时就是原下标）。
+    pub(in crate::editor_view) ix: usize,
+    /// 相对最终槽位的剩余位移，逐帧衰减到 0。
+    pub(in crate::editor_view) offset: f32,
+}
+
+/// 表格行/列的实测布局（窗口坐标，上一帧由探针写入）。
+#[derive(Clone, Debug, Default)]
+pub(in crate::editor_view) struct TableLayoutInfo {
+    row_tops: Vec<f32>,
+    row_heights: Vec<f32>,
+    col_lefts: Vec<f32>,
+    col_widths: Vec<f32>,
+}
+
+impl TableLayoutInfo {
+    /// 行槽位（top, height）：相邻行的 top 差就是含分隔线的整行高度。
+    fn row_slots(&self, count: usize) -> Vec<(f32, f32)> {
+        (0..count.min(self.row_tops.len()))
+            .map(|i| {
+                let top = self.row_tops[i];
+                let height = if i + 1 < self.row_tops.len() && i + 1 < count {
+                    self.row_tops[i + 1] - top
+                } else {
+                    self.row_heights[i]
+                };
+                (top, height.max(1.0))
+            })
+            .collect()
+    }
+
+    /// 列槽位（left, width）：单元格内容区两侧还有内边距与分隔线，
+    /// 用相邻探针之间的空隙补回来，得到整列占位。
+    fn col_slots(&self, count: usize) -> Vec<(f32, f32)> {
+        let n = count.min(self.col_lefts.len());
+        let mut half_gap = 12.0_f32;
+        if let (Some(&l0), Some(&w0), Some(&l1)) = (
+            self.col_lefts.first(),
+            self.col_widths.first(),
+            self.col_lefts.get(1),
+        ) {
+            let gap = l1 - (l0 + w0);
+            if gap > 0.0 {
+                half_gap = gap / 2.0;
+            }
+        }
+        (0..n)
+            .map(|i| {
+                (
+                    self.col_lefts[i] - half_gap,
+                    (self.col_widths[i] + half_gap * 2.0).max(1.0),
+                )
+            })
+            .collect()
+    }
+}
+
+/// 探针种类：记录行/列的实测位置。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::editor_view) enum ProbeKind {
+    Row,
+    Col,
+}
+
+/// 零尺寸探针元素：在 prepaint 时把自身布局位置写进 `TableLayoutInfo`，
+/// 供表格拖动计算行高、列宽与落点（GPUI 没有可直接查询子元素 bounds 的 API）。
+pub(in crate::editor_view) struct SlotProbe {
+    store: Rc<RefCell<HashMap<usize, TableLayoutInfo>>>,
+    block_ix: usize,
+    kind: ProbeKind,
+    ix: usize,
+}
+
+impl Element for SlotProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        match self.kind {
+            // 行探针只占 0 宽，靠 flex 交叉轴拉伸拿到整行高度。
+            ProbeKind::Row => style.size.width = px(0.0).into(),
+            // 列探针只占 0 高，靠拉伸拿到单元格内容宽度。
+            ProbeKind::Col => style.size.height = px(0.0).into(),
+        }
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        let mut store = self.store.borrow_mut();
+        let info = store.entry(self.block_ix).or_default();
+        match self.kind {
+            ProbeKind::Row => {
+                if info.row_tops.len() <= self.ix {
+                    info.row_tops.resize(self.ix + 1, 0.0);
+                    info.row_heights.resize(self.ix + 1, 0.0);
+                }
+                info.row_tops[self.ix] = f32::from(bounds.origin.y);
+                info.row_heights[self.ix] = f32::from(bounds.size.height);
+            }
+            ProbeKind::Col => {
+                if info.col_lefts.len() <= self.ix {
+                    info.col_lefts.resize(self.ix + 1, 0.0);
+                    info.col_widths.resize(self.ix + 1, 0.0);
+                }
+                info.col_lefts[self.ix] = f32::from(bounds.origin.x);
+                info.col_widths[self.ix] = f32::from(bounds.size.width);
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+impl IntoElement for SlotProbe {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// 提取表格单元格 Markdown 文本中的第一个可点击超链接地址：
+/// 逐段按 `<br>` 拆分后复用 `parse_inline_spans`，仅匹配 `InlineSpanKind::Link` 且 `url` 非空的项，
+/// 避免误把图片 `![alt](pic.png)` 判为链接，并自动跳过行内代码同时支持 `[![](badge.png)](url)` 与 `[](url)`。
+pub(in crate::editor_view) fn first_link_in_markdown_cell(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    for seg in split_table_cell_br_lines(raw) {
+        for span in parse_inline_spans(seg, 0) {
+            if span.kind == InlineSpanKind::Link
+                && let Some(url) = span.url
+            {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 无头文档级表格操作：在指定单元格上方或下方插入空行（拒绝在表头上方插行）。
+pub(in crate::editor_view) fn doc_table_insert_row_relative(
+    doc: &mut Document,
+    cell: ActiveTableCell,
+    below: bool,
+) -> bool {
+    if doc.is_loading_full || (cell.is_header && !below) {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let idx = if cell.is_header {
+        0
+    } else if below {
+        (cell.row_ix + 1).min(model.rows.len())
+    } else {
+        cell.row_ix.min(model.rows.len())
+    };
+    model.insert_row(idx);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：删除指定数据行（拒绝删除表头或越界行）。
+pub(in crate::editor_view) fn doc_table_delete_row_at(
+    doc: &mut Document,
+    cell: ActiveTableCell,
+) -> bool {
+    if doc.is_loading_full || cell.is_header {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    if cell.row_ix >= model.rows.len() {
+        return false;
+    }
+    model.remove_row(cell.row_ix);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：在指定单元格左侧或右侧插入空列。
+pub(in crate::editor_view) fn doc_table_insert_col_relative(
+    doc: &mut Document,
+    cell: ActiveTableCell,
+    right: bool,
+) -> bool {
+    if doc.is_loading_full {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let cols = model.col_count();
+    if cols == 0 {
+        return false;
+    }
+    let idx = if right {
+        (cell.col_ix + 1).min(cols)
+    } else {
+        cell.col_ix.min(cols)
+    };
+    model.insert_col(idx);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+/// 无头文档级表格操作：删除指定列（单列表格或越界列直接拒绝，防止破坏 Markdown 表格结构）。
+pub(in crate::editor_view) fn doc_table_delete_col_at(
+    doc: &mut Document,
+    cell: ActiveTableCell,
+) -> bool {
+    if doc.is_loading_full {
+        return false;
+    }
+    let Some(BlockKind::Table { mut model, .. }) =
+        doc.blocks.get(cell.block_ix).map(|b| b.kind.clone())
+    else {
+        return false;
+    };
+    let cols = model.col_count();
+    if cols <= 1 || cell.col_ix >= cols {
+        return false;
+    }
+    model.remove_col(cell.col_ix);
+    doc.update_table_block(cell.block_ix, &model)
+}
+
+pub(in crate::editor_view) fn table_row_line_index(
+    block: &MarkdownBlock,
+    cell: ActiveTableCell,
+) -> usize {
+    if cell.is_header {
+        block.line_range.start
+    } else {
+        (block.line_range.start + 2 + cell.row_ix).min(block.line_range.end.saturating_sub(1))
+    }
+}
+
+pub(in crate::editor_view) fn table_cell_fraction(
+    block: &MarkdownBlock,
+    cell: ActiveTableCell,
+) -> f32 {
+    let total_visual = match &block.kind {
+        BlockKind::Table { model, .. } => (model.rows.len() + 1).max(1),
+        _ => block.line_range.len().max(1),
+    };
+    let visual_ix = if cell.is_header { 0 } else { cell.row_ix + 1 };
+    (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0)
+}
+
+/// 单个 Markdown 表格超过该数据行数时启用块内行虚拟化与列宽抽样估算。
+const TABLE_VIRTUAL_ROW_THRESHOLD: usize = 80;
+const TABLE_WIDTH_SAMPLE_ROWS: usize = 64;
+
+/// 将 Markdown 表格单元格文本转换为编辑框多行文本：
+/// 复用行内代码跨度跳过逻辑，仅将行内代码外的 `<br>` / `<br/>` / `<br />`（大小写不敏感）还原为 `\n`，
+/// 并按反斜杠奇偶对称反转义竖线（仅 `|` 前有奇数个连续 `\` 时去掉最后 1 个 `\`）。
+pub(in crate::editor_view) fn table_cell_markdown_to_edit_text(md: &str) -> String {
+    let joined = split_table_cell_br_lines(md).join("\n");
+    let mut out = String::with_capacity(joined.len());
+    let mut backslashes = 0usize;
+    for ch in joined.chars() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                backslashes += 1;
+            }
+            '|' => {
+                if !backslashes.is_multiple_of(2) {
+                    out.pop();
+                }
+                out.push('|');
+                backslashes = 0;
+            }
+            other => {
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out
+}
+
+/// 将表格单元格多行编辑文本序列化回 Markdown 单元格语法：
+/// 将 `\r\n` / `\r` / `\n` 统一序列化为 `<br>`，并将未转义的 `|` 转义为 `\|`（避免对已有 `\|` 二次转义）。
+pub(in crate::editor_view) fn table_cell_edit_text_to_markdown(edit: &str) -> String {
+    let mut out = String::with_capacity(edit.len());
+    let mut chars = edit.chars().peekable();
+    let mut backslashes = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+                backslashes = 0;
+            }
+            '\n' => {
+                out.push_str("<br>");
+                backslashes = 0;
+            }
+            '\\' => {
+                out.push('\\');
+                backslashes += 1;
+            }
+            '|' => {
+                if backslashes.is_multiple_of(2) {
+                    out.push('\\');
+                }
+                out.push('|');
+                backslashes = 0;
+            }
+            other => {
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out
+}
+
+/// 将核心层表格列对齐映射为行内 HTML 排版对齐枚举。
+fn table_align_to_html(align: TableAlign) -> HtmlAlign {
+    match align {
+        TableAlign::Center => HtmlAlign::Center,
+        TableAlign::Right => HtmlAlign::Right,
+        TableAlign::Left => HtmlAlign::Left,
+        TableAlign::None => HtmlAlign::Default,
+    }
+}
+
+impl MarkdownEditor {
+    pub(in crate::editor_view) fn commit_active_table_cell(
+        &mut self,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let Some(cell) = self.table.active_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let sanitized = table_cell_edit_text_to_markdown(new_text);
+            if cell.is_header {
+                if let Some(slot) = model.headers.get_mut(cell.col_ix) {
+                    *slot = sanitized;
+                }
+            } else if let Some(row) = model.rows.get_mut(cell.row_ix)
+                && let Some(slot) = row.get_mut(cell.col_ix)
+            {
+                *slot = sanitized;
+            }
+            if self.doc.update_table_block(cell.block_ix, &model) {
+                cx.emit(EditorEvent::DocumentChanged(
+                    DocumentChangeMeta::from_document(&self.doc),
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn focus_table_cell(
+        &mut self,
+        cell: ActiveTableCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { model, .. } = block.kind {
+            let text = if cell.is_header {
+                model.headers.get(cell.col_ix).cloned().unwrap_or_default()
+            } else {
+                model
+                    .rows
+                    .get(cell.row_ix)
+                    .and_then(|r| r.get(cell.col_ix))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            self.table.active_cell = Some(cell);
+            self.doc.set_cursor(block.range.start, false);
+            self.table.cell_input.update(cx, |i, cx| {
+                i.set_text(table_cell_markdown_to_edit_text(&text), cx);
+            });
+            window.focus(&self.table.cell_input.read(cx).focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::editor_view) fn advance_table_cell_row(&mut self, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let Some(mut cell) = self.table.active_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let mut inserted_row = false;
+            if cell.is_header {
+                if model.rows.is_empty() {
+                    model.insert_row(0);
+                    if !self.doc.update_table_block(cell.block_ix, &model) {
+                        return;
+                    }
+                    inserted_row = true;
+                }
+                cell.is_header = false;
+                cell.row_ix = 0;
+            } else if cell.row_ix + 1 < model.rows.len() {
+                cell.row_ix += 1;
+            } else {
+                model.insert_row(model.rows.len());
+                if !self.doc.update_table_block(cell.block_ix, &model) {
+                    return;
+                }
+                inserted_row = true;
+                cell.row_ix = model.rows.len().saturating_sub(1);
+            }
+            let text = model
+                .rows
+                .get(cell.row_ix)
+                .and_then(|r| r.get(cell.col_ix))
+                .cloned()
+                .unwrap_or_default();
+            self.table.active_cell = Some(cell);
+            self.table.cell_input.update(cx, |i, cx| {
+                i.set_text(table_cell_markdown_to_edit_text(&text), cx)
+            });
+            if inserted_row {
+                cx.emit(EditorEvent::DocumentChanged(
+                    DocumentChangeMeta::from_document(&self.doc),
+                ));
+            }
+            cx.notify();
+        }
+    }
+
+    pub(in crate::editor_view) fn move_table_cell_tab(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let Some(cell) = self.table.active_cell else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let cols = model.col_count().max(1);
+            let total_rows = 1 + model.rows.len();
+            let cur_row = if cell.is_header { 0 } else { cell.row_ix + 1 };
+            let flat = cur_row * cols + cell.col_ix;
+            let total_cells = total_rows * cols;
+            let next_flat = if forward {
+                if flat + 1 < total_cells {
+                    flat + 1
+                } else {
+                    model.insert_row(model.rows.len());
+                    if !self.doc.update_table_block(cell.block_ix, &model) {
+                        return;
+                    }
+                    cx.emit(EditorEvent::DocumentChanged(
+                        DocumentChangeMeta::from_document(&self.doc),
+                    ));
+                    flat + 1
+                }
+            } else {
+                flat.saturating_sub(1)
+            };
+            let nr = next_flat / cols;
+            let nc = next_flat % cols;
+            let next_cell = ActiveTableCell {
+                block_ix: cell.block_ix,
+                is_header: nr == 0,
+                row_ix: nr.saturating_sub(1),
+                col_ix: nc,
+            };
+            self.focus_table_cell(next_cell, window, cx);
+        }
+    }
+
+    /// 结构变更后将主文档光标稳在目标表格块内，避免表格上方工具栏闪烁消失。
+    fn keep_cursor_in_table_block(&mut self, block_ix: usize) {
+        if let Some(range) = self.doc.blocks.get(block_ix).map(|b| b.range.clone())
+            && !range.contains(&self.doc.cursor_byte())
+        {
+            self.doc.set_cursor(range.start, false);
+        }
+    }
+
+    /// 在指定表格单元格上方或下方插入一行（表头上方无法插入数据行，直接忽略）。
+    pub fn table_insert_row_relative(
+        &mut self,
+        cell: ActiveTableCell,
+        below: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full || (cell.is_header && !below) {
+            return;
+        }
+        self.table.active_cell = None;
+        if doc_table_insert_row_relative(&mut self.doc, cell, below) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 删除指定表格数据行（拒绝删除表头或越界行）。
+    pub fn table_delete_row_at(&mut self, cell: ActiveTableCell, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full || cell.is_header {
+            return;
+        }
+        self.table.active_cell = None;
+        if doc_table_delete_row_at(&mut self.doc, cell) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 在指定表格单元格左侧或右侧插入一列。
+    pub fn table_insert_col_relative(
+        &mut self,
+        cell: ActiveTableCell,
+        right: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        self.table.active_cell = None;
+        if doc_table_insert_col_relative(&mut self.doc, cell, right) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    /// 删除指定表格列（仅剩 1 列时拒绝删除）。
+    pub fn table_delete_col_at(&mut self, cell: ActiveTableCell, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        self.table.active_cell = None;
+        if doc_table_delete_col_at(&mut self.doc, cell) {
+            self.keep_cursor_in_table_block(cell.block_ix);
+            self.emit_table_changed(cx);
+        }
+    }
+
+    pub(in crate::editor_view) fn sync_active_table_source_lines(&mut self) {
+        let Some(src) = &mut self.table.active_source else {
+            return;
+        };
+        let cur_total = self.doc.buffer.len_lines().max(1);
+        let delta = cur_total as isize - src.known_total_lines as isize;
+        if delta != 0 {
+            let cur_line = self.doc.cursor_line();
+            if cur_line < src.start_line {
+                src.start_line = (src.start_line as isize + delta).max(0) as usize;
+                src.end_line =
+                    (src.end_line as isize + delta).max(src.start_line as isize + 1) as usize;
+            } else {
+                src.end_line = (src.end_line as isize + delta)
+                    .clamp(src.start_line as isize + 1, cur_total as isize)
+                    as usize;
+            }
+            src.known_total_lines = cur_total;
+        }
+        if src.start_line >= cur_total {
+            self.table.active_source = None;
+        }
+    }
+
+    /// 表格结构调整（加/删行列、拖动排序）只通知变化，不跟着光标滚页面，
+    /// 否则点一下加号整屏就会跳。
+    fn emit_table_changed(&mut self, cx: &mut Context<Self>) {
+        self.emit_document_changed(false, cx);
+    }
+
+    pub(in crate::editor_view) fn edit_table_model(
+        &mut self,
+        block_ix: usize,
+        mutate: impl FnOnce(&mut TableModel),
+    ) {
+        let Some(BlockKind::Table { mut model, .. }) =
+            self.doc.blocks.get(block_ix).map(|b| b.kind.clone())
+        else {
+            return;
+        };
+        mutate(&mut model);
+        self.doc.update_table_block(block_ix, &model);
+    }
+
+    pub(in crate::editor_view) fn table_btn(
+        &self,
+        id_prefix: &'static str,
+        block_ix: usize,
+        label: &'static str,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, usize) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id((id_prefix, block_ix))
+            .px_2()
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.theme.colors.border.gpui())
+            .bg(self.theme.colors.editor_bg.gpui())
+            .cursor_pointer()
+            .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                action(this, block_ix);
+                // 结构变化后光标可能被挤到表格外面，工具栏会跟着消失、整页抽一下；
+                // 固定把光标留在表格块内。
+                if let Some(range) = this.doc.blocks.get(block_ix).map(|b| b.range.clone())
+                    && !range.contains(&this.doc.cursor_byte())
+                {
+                    this.doc.set_cursor(range.start, false);
+                }
+                this.emit_table_changed(cx);
+            }))
+            .child(label)
+    }
+
+    /// 开始拖动某行/某列：快照各槽位位置与厚度，之后的落点全用指针坐标推算。
+    fn begin_table_drag(
+        &mut self,
+        block_ix: usize,
+        axis: TableDragAxis,
+        ix: usize,
+        press: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let had_block_state = self.has_any_block_drag_state();
+        self.clear_block_drag_state();
+        let Some(block) = self.doc.blocks.get(block_ix) else {
+            if had_block_state {
+                cx.notify();
+            }
+            return;
+        };
+        let BlockKind::Table { model, .. } = &block.kind else {
+            if had_block_state {
+                cx.notify();
+            }
+            return;
+        };
+        let info = self
+            .table
+            .layout
+            .borrow()
+            .get(&block_ix)
+            .cloned()
+            .unwrap_or_default();
+        let (slots, count) = match axis {
+            TableDragAxis::Row => (info.row_slots(model.rows.len()), model.rows.len()),
+            TableDragAxis::Col => (info.col_slots(model.col_count()), model.col_count()),
+        };
+        if count < 2 || ix >= slots.len() || slots.len() < count {
+            if had_block_state {
+                cx.notify();
+            }
+            return;
+        }
+        let extent = slots[ix].1;
+        let end_slot = slots
+            .last()
+            .map(|&(last, thick)| last + thick - extent)
+            .unwrap_or(0.0);
+        self.table.drag = Some(TableDrag {
+            block_ix,
+            axis,
+            from: ix,
+            target: ix,
+            press,
+            pointer: press,
+            extent,
+            slots,
+            end_slot,
+            // 被拖元素一移走，后面的行/列会自然上移，先补回去保持画面不动。
+            shifts: (0..count)
+                .map(|i| if i > ix { extent } else { 0.0 })
+                .collect(),
+        });
+        cx.notify();
+    }
+
+    /// 松手完成行/列重排，写回 Markdown 源码。
+    pub(in crate::editor_view) fn finish_table_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.table.drag.take() else {
+            return;
+        };
+        // 拖完后的 mouse-up 会被当成点击，不要让单元格进入编辑。
+        self.table.suppress_cell_click = true;
+        // 幽灵当前停在指针处，松手后逐帧滑到目标槽位，避免一下子跳过去。
+        let ghost = drag.end_slot + drag.drag_offset();
+        // 落点槽位在重排后的实际位置：往后拖时被拖元素排在原落点元素之后，
+        // 要加上那个元素的厚度；往前拖时它直接顶到原槽位。行高/列宽不等时
+        // 必须算准，否则清掉滑回过渡的那一帧还会再跳一下。
+        let settled = match drag.slots.get(drag.target).map(|s| (s.0, s.1)) {
+            Some((top, thick)) if drag.from < drag.target => top + thick - drag.extent,
+            Some((top, _)) => top,
+            None => ghost,
+        };
+        self.table.settle = Some(TableSettle {
+            block_ix: drag.block_ix,
+            axis: drag.axis,
+            ix: drag.target,
+            offset: ghost - settled,
+        });
+        self.schedule_table_frames(window, cx);
+        if drag.from != drag.target
+            && let Some(block) = self.doc.blocks.get(drag.block_ix).cloned()
+            && let BlockKind::Table { model, .. } = block.kind
+        {
+            let mut model = model;
+            match drag.axis {
+                TableDragAxis::Row => model.move_row(drag.from, drag.target),
+                TableDragAxis::Col => model.move_col(drag.from, drag.target),
+            }
+            if self.doc.update_table_block(drag.block_ix, &model) {
+                self.table.active_cell = None;
+                self.emit_table_changed(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 指针位置对应的落点：被拖元素的中线落在哪个槽位里就排到第几位。
+    pub(in crate::editor_view) fn table_drag_target_at(
+        drag: &TableDrag,
+        pointer: Point<Pixels>,
+    ) -> usize {
+        let n = drag.slots.len();
+        let Some(&(start, _)) = drag.slots.get(drag.from) else {
+            return drag.from;
+        };
+        if n < 2 {
+            return drag.from;
+        }
+        let (cursor, press) = match drag.axis {
+            TableDragAxis::Row => (f32::from(pointer.y), f32::from(drag.press.y)),
+            TableDragAxis::Col => (f32::from(pointer.x), f32::from(drag.press.x)),
+        };
+        // 用被拖元素的中线而不是指针：列很宽时指针贴着左沿，直接比较会拖不动。
+        let center = start + drag.extent * 0.5 + (cursor - press);
+        let mut target = 0;
+        for (ix, &(pos, _)) in drag.slots.iter().enumerate().skip(1) {
+            if center > pos {
+                target = ix;
+            }
+        }
+        target.min(n - 1)
+    }
+
+    /// 其他行/列让位后的目标位移（相对它们在被拖元素换到末尾后的自然位置）。
+    /// 让位后的画面要和松手后的最终排版一致，这样松手不会跳一下。
+    pub(in crate::editor_view) fn table_drag_goal(drag: &TableDrag, ix: usize) -> f32 {
+        let (from, target, extent) = (drag.from, drag.target, drag.extent);
+        if ix == from {
+            0.0
+        } else if ix > from {
+            // 被拖元素移走后它们自然上移，落在落点之后的还要补回来。
+            if ix > target { extent } else { 0.0 }
+        } else if ix >= target {
+            // 落点之前的行/列整体后移，把落点腾出来。
+            extent
+        } else {
+            0.0
+        }
+    }
+
+    /// 某个行/列的视觉位移：被拖的那个跟着指针，其余的让位位移。
+    fn table_drag_offset(drag: &TableDrag, ix: usize) -> f32 {
+        if ix == drag.from {
+            drag.drag_offset()
+        } else {
+            drag.shifts.get(ix).copied().unwrap_or(0.0)
+        }
+    }
+
+    /// 登记下一帧：推进让位缓动与松手滑回，直到动画全部结束。
+    pub(in crate::editor_view) fn schedule_table_frames(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.table.frame_pending {
+            return;
+        }
+        self.table.frame_pending = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.table.frame_pending = false;
+            let mut alive = false;
+            if let Some(drag) = this.table.drag.as_mut() {
+                for ix in 0..drag.shifts.len() {
+                    let goal = Self::table_drag_goal(drag, ix);
+                    let cur = drag.shifts[ix];
+                    let next = cur + (goal - cur) * 0.35;
+                    if (goal - next).abs() < 0.4 {
+                        drag.shifts[ix] = goal;
+                    } else {
+                        drag.shifts[ix] = next;
+                        alive = true;
+                    }
+                }
+            }
+            if this.advance_table_settle() {
+                alive = true;
+            }
+            cx.notify();
+            if alive {
+                this.schedule_table_frames(window, cx);
+            }
+        });
+    }
+
+    /// 推进松手后的滑回过渡，返回是否还需要继续刷新。
+    fn advance_table_settle(&mut self) -> bool {
+        let Some(settle) = self.table.settle.as_mut() else {
+            return false;
+        };
+        settle.offset *= 0.62;
+        if settle.offset.abs() < 0.5 {
+            self.table.settle = None;
+            return false;
+        }
+        true
+    }
+
+    /// 表格行/列的布局探针：把实测位置写回 `table_layout`，供拖动计算落点。
+    fn table_slot_probe(&self, block_ix: usize, kind: ProbeKind, ix: usize) -> gpui::AnyElement {
+        SlotProbe {
+            store: Rc::clone(&self.table.layout),
+            block_ix,
+            kind,
+            ix,
+        }
+        .into_any_element()
+    }
+
+    /// 行拖动把手：绝对定位叠在表格左边框之外（不占布局），高度随行高。
+    fn table_row_grip(
+        &self,
+        block_ix: usize,
+        row_ix: usize,
+        group: SharedString,
+        dragging: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let accent = self.theme.colors.accent.gpui();
+        let fg = self.theme.colors.editor_bg.gpui();
+        let muted = self.theme.colors.text_muted.gpui();
+        let dot_color = if dragging { fg } else { muted };
+        let mut dots = div().flex().flex_col().gap(px(2.0)).items_center();
+        for _ in 0..3 {
+            dots = dots.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color)),
+            );
+        }
+        let mut grip = div()
+            .id(("tbl-row-grip", (block_ix << 16) ^ row_ix))
+            .absolute()
+            .left(px(-17.0))
+            .top(px(1.0))
+            .bottom(px(0.0))
+            .w(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            // 整条都是热区：指针移到六个点上就变手，按下变成抓取。
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .when(!dragging, |d| {
+                d.opacity(0.0)
+                    .hover(|s| s.opacity(1.0))
+                    .group_hover(group, |s| s.opacity(1.0))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.table.suppress_cell_click = true;
+                    this.begin_table_drag(block_ix, TableDragAxis::Row, row_ix, event.position, cx);
+                }),
+            );
+        if dragging {
+            // 拖动中把把手拉成一条竖条，明确当前拖的是这一行。
+            grip = grip.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .bottom(px(2.0))
+                    .left(px(3.0))
+                    .right(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(accent),
+            );
+        }
+        grip.child(dots).into_any_element()
+    }
+
+    /// 列拖动把手：绝对定位叠在表格上边框之外（不占布局），宽度随列宽。
+    fn table_col_grip(
+        &self,
+        block_ix: usize,
+        col_ix: usize,
+        group: SharedString,
+        dragging: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let accent = self.theme.colors.accent.gpui();
+        let fg = self.theme.colors.editor_bg.gpui();
+        let muted = self.theme.colors.text_muted.gpui();
+        let dot_color = if dragging { fg } else { muted };
+        // 横排六个点：两行三列。
+        let mut dots = div().flex().flex_col().gap(px(2.0)).items_center();
+        for _ in 0..2 {
+            dots = dots.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .items_center()
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color))
+                    .child(div().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(dot_color)),
+            );
+        }
+        let mut grip = div()
+            .id(("tbl-col-grip", (block_ix << 16) ^ col_ix))
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            // 盖在表头上边框之上（表格外），高度 10px。
+            .top(px(-10.0))
+            .h(px(10.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .when(!dragging, |d| {
+                d.opacity(0.0)
+                    .hover(|s| s.opacity(1.0))
+                    .group_hover(group, |s| s.opacity(1.0))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.table.suppress_cell_click = true;
+                    this.begin_table_drag(block_ix, TableDragAxis::Col, col_ix, event.position, cx);
+                }),
+            );
+        if dragging {
+            // 拖动中把把手拉成一条横条，横跨整列。
+            grip = grip.child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .bottom(px(1.0))
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(accent),
+            );
+        }
+        grip.child(dots).into_any_element()
+    }
+
+    pub(in crate::editor_view) fn render_visual_table(
+        &self,
+        block_ix: usize,
+        start_byte: usize,
+        model: &TableModel,
+        base_sz: f32,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let border = self.theme.colors.border.gpui();
+        let accent = self.theme.colors.accent.gpui();
+        let editor_bg = self.theme.colors.editor_bg.gpui();
+        let header_bg = self.theme.colors.table_header_bg.gpui();
+        let stripe_bg = self.theme.colors.table_stripe_bg.gpui();
+        let text_primary = self.theme.colors.text_primary.gpui();
+        let body_font = self.body_font();
+        let mono_font = self.mono_font();
+        let italic_body_font = self.cache.italic_body_font.clone();
+        // 只有按住跳转修饰键时，单元格内的链接才可点击（否则保持普通文本）。
+        let on_link = self.link_click_handler(cx);
+        let cols = model.col_count().max(1);
+        let total_rows = model.rows.len();
+
+        // 拖动与松手滑回的共享状态。
+        let drag = self.table.drag.as_ref().filter(|d| d.block_ix == block_ix);
+        let settle = self.table.settle.filter(|s| s.block_ix == block_ix);
+
+        // 超巨型表格（>80 行且非拖拽状态）启用块内可视行虚拟化，避免单表数百行一次性构造数千单元格元素。
+        let est_row_h = (base_sz * 0.92 * 1.45 + 16.0).max(32.0);
+        let virtualize_rows =
+            total_rows > TABLE_VIRTUAL_ROW_THRESHOLD && drag.is_none() && settle.is_none();
+        let (row_vis_start, row_vis_end) = if virtualize_rows {
+            let scrolled = (-f32::from(self.viewport.scroll_handle.offset().y)).max(0.0);
+            let vp_h = f32::from(self.viewport.scroll_handle.bounds().size.height);
+            let block_top = self.viewport.vlayout.borrow().top_of(block_ix);
+            let pin_row = self
+                .table
+                .active_cell
+                .filter(|c| c.block_ix == block_ix && !c.is_header)
+                .map(|c| c.row_ix);
+            compute_inner_row_window(
+                total_rows, block_top, est_row_h, est_row_h, scrolled, vp_h, 16, pin_row,
+            )
+        } else {
+            (0, total_rows)
+        };
+
+        // 列宽估算：小表扫全表，超巨型表只抽样前 64 行 + 当前视口行，将 O(全表) 压到 O(1)。
+        let mut col_widths = Vec::with_capacity(cols);
+        for col_ix in 0..cols {
+            let hdr_chars = model
+                .headers
+                .get(col_ix)
+                .map(|s| s.width() + 2)
+                .unwrap_or(4);
+            let mut max_w_chars = hdr_chars;
+            if virtualize_rows {
+                for row in model.rows.iter().take(TABLE_WIDTH_SAMPLE_ROWS) {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
+                }
+                for row in &model.rows
+                    [row_vis_start.max(TABLE_WIDTH_SAMPLE_ROWS).min(total_rows)..row_vis_end]
+                {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
+                }
+            } else {
+                for row in &model.rows {
+                    if let Some(c) = row.get(col_ix) {
+                        max_w_chars = max_w_chars.max(c.width());
+                    }
+                }
+            }
+            let est =
+                (max_w_chars.clamp(4, 52) as f32 * (base_sz * 0.65) + 36.0).clamp(84.0, 340.0);
+            col_widths.push(est);
+        }
+        let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
+        let max_w =
+            self.effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0));
+        let use_horizontal_scroll = cols >= 7 && (cols as f32 * 84.0) > max_w;
+
+        fn size_table_cell<E: Styled>(
+            cell: E,
+            col_w: f32,
+            total_w: f32,
+            horizontal_scroll: bool,
+        ) -> E {
+            if horizontal_scroll {
+                cell.w(px(col_w)).flex_shrink_0()
+            } else {
+                cell.w(relative(col_w / total_w)).min_w(px(48.0))
+            }
+        }
+
+        let mut table_grid = div()
+            .w_full()
+            .when(use_horizontal_scroll, |d| d.min_w(px(total_est)))
+            .min_w_0()
+            .flex()
+            .flex_col();
+
+        let settle_offset = |axis: TableDragAxis, ix: usize| -> f32 {
+            settle
+                .filter(|s| s.axis == axis && s.ix == ix)
+                .map(|s| s.offset)
+                .unwrap_or(0.0)
+        };
+        let row_offsets: Vec<f32> = if virtualize_rows {
+            Vec::new()
+        } else {
+            (0..model.rows.len())
+                .map(|ix| {
+                    drag.filter(|d| d.axis == TableDragAxis::Row)
+                        .map(|d| Self::table_drag_offset(d, ix))
+                        .unwrap_or(0.0)
+                        + settle_offset(TableDragAxis::Row, ix)
+                })
+                .collect()
+        };
+        let col_offsets: Vec<f32> = (0..cols)
+            .map(|ix| {
+                drag.filter(|d| d.axis == TableDragAxis::Col)
+                    .map(|d| Self::table_drag_offset(d, ix))
+                    .unwrap_or(0.0)
+                    + settle_offset(TableDragAxis::Col, ix)
+            })
+            .collect();
+        let dragged_row = drag
+            .filter(|d| d.axis == TableDragAxis::Row)
+            .map(|d| d.from);
+        let dragged_col = drag
+            .filter(|d| d.axis == TableDragAxis::Col)
+            .map(|d| d.from);
+        let accent_soft = self.theme.colors.accent_soft.gpui();
+        let drag_shadow = vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.18),
+            offset: point(px(0.0), px(5.0)),
+            blur_radius: px(18.0),
+            spread_radius: px(0.0),
+        }];
+
+        // 表头行
+        let mut header_row = div()
+            .w_full()
+            .min_w_0()
+            .relative()
+            .flex()
+            .flex_row()
+            .bg(header_bg)
+            .border_b_1()
+            .border_color(border);
+        let mut header_cells: Vec<gpui::AnyElement> = Vec::with_capacity(cols);
+        let mut floating_header: Option<gpui::AnyElement> = None;
+        for (col_ix, h) in model.headers.iter().enumerate() {
+            let align = model
+                .alignments
+                .get(col_ix)
+                .copied()
+                .unwrap_or(TableAlign::None);
+            let html_align = table_align_to_html(align);
+            let cell_id = ActiveTableCell {
+                block_ix,
+                is_header: true,
+                row_ix: 0,
+                col_ix,
+            };
+            let is_editing = self.table.active_cell == Some(cell_id);
+            let mut hdr_font = body_font.clone();
+            hdr_font.weight = FontWeight::SEMIBOLD;
+
+            let cell_body: gpui::AnyElement = if is_editing {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .px_1p5()
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(editor_bg)
+                    .overflow_hidden()
+                    .font(hdr_font)
+                    .text_size(px(base_sz * 0.92))
+                    .line_height(px(base_sz * 0.92 * 1.45))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.table.cell_input.clone())
+                    .into_any_element()
+            } else {
+                render_inline_markup_text(
+                    ("tbl-hdr", (block_ix << 10) ^ col_ix),
+                    h,
+                    hdr_font.clone(),
+                    self.italic_for_font(&hdr_font, cx),
+                    mono_font.clone(),
+                    base_sz * 0.92,
+                    1.45,
+                    text_primary,
+                    &self.theme,
+                    html_align,
+                    on_link.clone(),
+                )
+            };
+
+            let dragging_col = dragged_col == Some(col_ix);
+            let col_shift = col_offsets.get(col_ix).copied().unwrap_or(0.0);
+            let last_col = col_ix + 1 == model.headers.len();
+            let cell_group: SharedString = format!("tbl-hdr-{block_ix}-{col_ix}").into();
+
+            let mut cell_box = div()
+                .id(("tbl-hdr-cell", (block_ix << 10) ^ col_ix))
+                .group(cell_group.clone())
+                .relative()
+                .flex()
+                .flex_col()
+                .px_3()
+                .py_2()
+                // 不能在这里裁剪：列把手叠在本单元格上方（表格边框之外），会被切掉。
+                // 文本超长由内层包裹层裁剪。
+                .when(col_ix > 0, |d| {
+                    d.border_l_1()
+                        .border_color(if dragging_col { accent } else { border })
+                })
+                .when(last_col && dragging_col, |d| {
+                    d.border_r_1().border_color(accent)
+                })
+                .when(dragging_col, |d| {
+                    d.bg(accent_soft)
+                        .shadow(drag_shadow.clone())
+                        .cursor(CursorStyle::ClosedHand)
+                })
+                .when(col_shift.abs() > 0.02, |d| d.left(px(col_shift)))
+                .when(!dragging_col, |d| {
+                    d.cursor_text().hover(|s| s.bg(accent_soft.opacity(0.35)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = start_byte;
+                        this.table.suppress_cell_click = false;
+                        this.links.click_consumed = false;
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle);
+                        this.open_context_menu_at(event.position, Some(cell_id), cx);
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.links.click_consumed || this.table.suppress_cell_click {
+                        this.links.click_consumed = false;
+                        this.table.suppress_cell_click = false;
+                        return;
+                    }
+                    this.focus_table_cell(cell_id, window, cx);
+                }))
+                .child(div().w_full().min_w_0().overflow_hidden().child(cell_body))
+                .child(self.table_slot_probe(block_ix, ProbeKind::Col, col_ix));
+            // 列把手叠在表格上边框之外，不占布局空间。
+            cell_box =
+                cell_box.child(self.table_col_grip(block_ix, col_ix, cell_group, dragging_col, cx));
+            // 被拖的列换到最后渲染，否则会被右侧单元格盖住。
+            let cell_el = size_table_cell(
+                cell_box,
+                col_widths[col_ix],
+                total_est,
+                use_horizontal_scroll,
+            )
+            .into_any_element();
+            if dragging_col {
+                floating_header = Some(cell_el);
+            } else {
+                header_cells.push(cell_el);
+            }
+        }
+        for cell in header_cells {
+            header_row = header_row.child(cell);
+        }
+        if let Some(cell) = floating_header {
+            header_row = header_row.child(cell);
+        }
+        table_grid = table_grid.child(header_row);
+
+        // Body rows：被拖的行换到末尾渲染（叠在其他行之上），超巨型表仅渲染可视行区间。
+        if virtualize_rows && row_vis_start > 0 {
+            table_grid = table_grid.child(
+                div()
+                    .w_full()
+                    .h(px(row_vis_start as f32 * est_row_h))
+                    .flex_shrink_0(),
+            );
+        }
+        let mut body_rows: Vec<gpui::AnyElement> =
+            Vec::with_capacity(row_vis_end.saturating_sub(row_vis_start));
+        let mut floating_row: Option<gpui::AnyElement> = None;
+        for row_ix in row_vis_start..row_vis_end {
+            let row = &model.rows[row_ix];
+            let row_group: SharedString = format!("tbl-row-{block_ix}-{row_ix}").into();
+            let dragging_this = dragged_row == Some(row_ix);
+            let row_shift = row_offsets.get(row_ix).copied().unwrap_or(0.0);
+            // 行把手叠在表格左边框之外，不占布局空间。
+            let mut r = div()
+                .id(("tbl-row", (block_ix << 16) ^ (row_ix << 2)))
+                .group(row_group.clone())
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .when(row_ix % 2 == 1 && !dragging_this, |d| d.bg(stripe_bg))
+                // 分隔线一直保留：少一根底边行高就少 1px，幽灵会比快照厚度矮一点。
+                .when(row_ix + 1 < model.rows.len(), |d| {
+                    d.border_b_1().border_color(border)
+                })
+                // 选中样式只画在覆盖层上，直接给行加 border 会改变行高，
+                // 让幽灵和落点的厚度对不上，松手时会跳一下。
+                .when(dragging_this, |d| {
+                    d.bg(accent_soft)
+                        .rounded(px(5.0))
+                        .shadow(drag_shadow.clone())
+                        .cursor(CursorStyle::ClosedHand)
+                })
+                .when(row_shift.abs() > 0.02, |d| d.top(px(row_shift)));
+            let mut cells: Vec<gpui::AnyElement> = Vec::with_capacity(cols + 1);
+            let mut floating_cell: Option<gpui::AnyElement> = None;
+            for (col_ix, &col_w) in col_widths.iter().enumerate() {
+                let cell = row.get(col_ix).cloned().unwrap_or_default();
+                let align = model
+                    .alignments
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(TableAlign::None);
+                let html_align = table_align_to_html(align);
+                let cell_id = ActiveTableCell {
+                    block_ix,
+                    is_header: false,
+                    row_ix,
+                    col_ix,
+                };
+                let is_editing = self.table.active_cell == Some(cell_id);
+                let unique_ix = (block_ix << 16) ^ ((row_ix + 1) << 6) ^ col_ix;
+
+                let cell_body: gpui::AnyElement = if is_editing {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .px_1p5()
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(accent)
+                        .bg(editor_bg)
+                        .overflow_hidden()
+                        .font(body_font.clone())
+                        .text_size(px(base_sz * 0.92))
+                        .line_height(px(base_sz * 0.92 * 1.45))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.table.cell_input.clone())
+                        .into_any_element()
+                } else {
+                    render_inline_markup_text(
+                        ("tbl-cell", unique_ix),
+                        &cell,
+                        body_font.clone(),
+                        italic_body_font.clone(),
+                        mono_font.clone(),
+                        base_sz * 0.92,
+                        1.45,
+                        text_primary,
+                        &self.theme,
+                        html_align,
+                        on_link.clone(),
+                    )
+                };
+
+                let dragging_col = dragged_col == Some(col_ix);
+                let col_shift = col_offsets.get(col_ix).copied().unwrap_or(0.0);
+                let last_col = col_ix + 1 == cols;
+                let cell_group: SharedString =
+                    format!("tbl-cell-{block_ix}-{row_ix}-{col_ix}").into();
+
+                let mut cell_box = div()
+                    .id(("tbl-cell-box", unique_ix))
+                    .group(cell_group)
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .py_2()
+                    .overflow_hidden()
+                    .when(col_ix > 0, |d| {
+                        d.border_l_1()
+                            .border_color(if dragging_col { accent } else { border })
+                    })
+                    .when(last_col && dragging_col, |d| {
+                        d.border_r_1().border_color(accent)
+                    })
+                    .when(dragging_col, |d| {
+                        d.bg(accent_soft).cursor(CursorStyle::ClosedHand)
+                    })
+                    .when(col_shift.abs() > 0.02, |d| d.left(px(col_shift)))
+                    .when(!dragging_col, |d| {
+                        d.cursor_text().hover(|s| s.bg(accent_soft.opacity(0.28)))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.table.suppress_cell_click = false;
+                            this.links.click_consumed = false;
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus_handle);
+                            this.open_context_menu_at(event.position, Some(cell_id), cx);
+                        }),
+                    )
+                    // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.links.click_consumed || this.table.suppress_cell_click {
+                            this.links.click_consumed = false;
+                            this.table.suppress_cell_click = false;
+                            return;
+                        }
+                        this.focus_table_cell(cell_id, window, cx);
+                    }))
+                    .child(cell_body);
+                cell_box = size_table_cell(cell_box, col_w, total_est, use_horizontal_scroll);
+                if dragging_col {
+                    floating_cell = Some(cell_box.into_any_element());
+                } else {
+                    cells.push(cell_box.into_any_element());
+                }
+            }
+            for cell in cells {
+                r = r.child(cell);
+            }
+            if let Some(cell) = floating_cell {
+                r = r.child(cell);
+            }
+            // 探针最后画，才能盖在单元格上面不被遮挡（零宽，不影响布局）。
+            r = r.child(self.table_slot_probe(block_ix, ProbeKind::Row, row_ix));
+            if dragging_this {
+                r = r.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(accent),
+                );
+            }
+            r = r.child(self.table_row_grip(block_ix, row_ix, row_group, dragging_this, cx));
+            if dragging_this {
+                floating_row = Some(r.into_any_element());
+            } else {
+                body_rows.push(r.into_any_element());
+            }
+        }
+        for row in body_rows {
+            table_grid = table_grid.child(row);
+        }
+        if virtualize_rows && row_vis_end < total_rows {
+            table_grid = table_grid.child(
+                div()
+                    .w_full()
+                    .h(px((total_rows - row_vis_end) as f32 * est_row_h))
+                    .flex_shrink_0(),
+            );
+        }
+        if let Some(row) = floating_row {
+            table_grid = table_grid.child(row);
+        }
+
+        // 容器画外框但不做纵向裁剪：行/列把手要叠到框外去。
+        // 只有超宽表格横向滚动时才裁剪（仅裁 x 轴，所以上方把手仍然可见）。
+        div()
+            .id(("table-scroll", block_ix))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(border)
+            .when(use_horizontal_scroll, |d| d.overflow_x_scroll())
+            .when(drag.is_some(), |d| d.cursor(CursorStyle::ClosedHand))
+            .child(table_grid)
+            .into_any_element()
+    }
+
+    pub(in crate::editor_view) fn render_table_source_card(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        base_sz: f32,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono_font = self.mono_font();
+        let text_primary = self.theme.colors.text_primary.gpui();
+        let clamped_end = end_line.min(self.doc.buffer.len_lines());
+        if start_line >= clamped_end {
+            return div().into_any_element();
+        }
+        let line_count = clamped_end - start_line;
+        let make_back_btn = |id_name: &'static str| {
+            div()
+                .id((id_name, start_line))
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(self.theme.colors.accent.gpui())
+                .bg(self.theme.colors.accent_soft.gpui())
+                .text_color(self.theme.colors.accent.gpui())
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.table.active_source = None;
+                    this.active_source_block = None;
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }))
+                .child(ui_icon(
+                    UiIcon::ArrowLeft,
+                    11.5,
+                    self.theme.colors.accent.gpui(),
+                ))
+                .child("表格视图")
+        };
+
+        let mut container = div()
+            .w_full()
+            .min_w_0()
+            .my_2()
+            .p_3()
+            .rounded(px(6.0))
+            .bg(self.theme.colors.code_bg.gpui())
+            .border_1()
+            .border_color(self.theme.colors.border.gpui())
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .id(("tbl-src-hdr", start_line))
+                    .w_full()
+                    .min_w_0()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child("表格源码 · 点击任意行可直接编辑")
+                    .child(make_back_btn("tbl-visual")),
+            );
+
+        for li in start_line..clamped_end {
+            container = container.child(self.make_live_line(
+                LiveLineSpec::raw(li, mono_font.clone(), base_sz * 0.88, text_primary),
+                cx,
+            ));
+        }
+        if line_count >= 8 {
+            container = container.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(make_back_btn("tbl-visual-btm")),
+            );
+        }
+        container.into_any_element()
+    }
+}

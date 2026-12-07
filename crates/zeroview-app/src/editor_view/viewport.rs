@@ -1,8 +1,9 @@
 //! 编辑器虚拟滚动引擎、块高度估算、模式切换锚点、Scroll Spy、打字机居中与垂直滚动条渲染。
 
 use super::live_line::wrapped_lines_position_for_index;
+use super::table::{table_cell_fraction, table_row_line_index};
 use super::{
-    ActiveTableCell, EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint,
+    EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint,
     buffer_line_has_inline_image_hint_with_prefix, clamp_collapsed_cursor_after_mode_switch,
 };
 use crate::theme_ext::RgbaExt;
@@ -173,29 +174,6 @@ pub(in crate::editor_view) fn resolve_scroll_spy_outline_idx(
     } else {
         top_idx
     }
-}
-
-pub(in crate::editor_view) fn table_row_line_index(
-    block: &MarkdownBlock,
-    cell: ActiveTableCell,
-) -> usize {
-    if cell.is_header {
-        block.line_range.start
-    } else {
-        (block.line_range.start + 2 + cell.row_ix).min(block.line_range.end.saturating_sub(1))
-    }
-}
-
-pub(in crate::editor_view) fn table_cell_fraction(
-    block: &MarkdownBlock,
-    cell: ActiveTableCell,
-) -> f32 {
-    let total_visual = match &block.kind {
-        BlockKind::Table { model, .. } => (model.rows.len() + 1).max(1),
-        _ => block.line_range.len().max(1),
-    };
-    let visual_ix = if cell.is_header { 0 } else { cell.row_ix + 1 };
-    (visual_ix as f32 / total_visual as f32).clamp(0.0, 1.0)
 }
 
 pub(in crate::editor_view) fn block_fraction_for_line(
