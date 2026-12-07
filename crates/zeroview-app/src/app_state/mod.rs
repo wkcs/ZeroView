@@ -3,14 +3,13 @@ pub(crate) mod state;
 #[cfg(not(target_os = "macos"))]
 pub use state::TopMenuKind;
 pub use state::{
-    ActiveModal, ActivePopover, AppTooltip, CloseConfirm, CloseScope, DeleteConfirm,
-    DeleteConfirmMode, FontPickTarget, ReloadConfirm, SidebarDragEntry, SidebarInlineEdit,
-    ToastNotice,
+    ActiveModal, ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode,
+    FontPickTarget, ReloadConfirm, SidebarInlineEdit, ToastNotice,
 };
 pub(crate) use state::{
-    EscapeAction, EscapeContext, FindBarState, GlobalSearchState, OutlineDrag, OutlineDropTarget,
-    OutlineSettle, OverlayState, PendingFocusTarget, QuickOpenState, SaveAfter, SidebarUiState,
-    WorkspaceSyncState, decide_escape_action, should_commit_outline_drag,
+    EscapeAction, EscapeContext, FindBarState, GlobalSearchState, OutlineDrag, OutlineDragState,
+    OutlineDropTarget, OutlineSettle, OverlayState, PendingFocusTarget, QuickOpenState,
+    SidebarUiState, WorkspaceSyncState, decide_escape_action,
 };
 
 use crate::actions::*;
@@ -26,14 +25,15 @@ use crate::text_input::{SimpleInputEvent, SimpleTextInput};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Action, AnyView, App, BoxShadow, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer, Window, deferred, div, hsla,
-    point, prelude::*, px,
+    Focusable, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, ScrollStrategy, SharedString, Subscription, Timer, UniformListScrollHandle,
+    Window, deferred, div, hsla, point, prelude::*, px,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zeroview_core::search::{next_match_index, prev_match_index};
 use zeroview_core::{
@@ -57,6 +57,88 @@ use zeroview_workspace::{
 };
 
 const BUILTIN_README_MD: &str = include_str!("../../../../README.md");
+
+#[cfg(not(target_os = "macos"))]
+impl TopMenuKind {
+    pub const ALL: &'static [Self] = &[
+        Self::File,
+        Self::Edit,
+        Self::Paragraph,
+        Self::Format,
+        Self::View,
+        Self::Theme,
+        Self::Help,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::File => "文件",
+            Self::Edit => "编辑",
+            Self::Paragraph => "段落",
+            Self::Format => "格式",
+            Self::View => "视图",
+            Self::Theme => "主题",
+            Self::Help => "帮助",
+        }
+    }
+}
+
+/// 另存为成功后需要继续执行的收尾动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveAfter {
+    Nothing,
+    CloseTab,
+    CloseTabs(Vec<usize>),
+    CloseWindow,
+    Quit,
+}
+
+/// 文件树拖拽条目载荷。
+#[derive(Debug, Clone)]
+pub struct SidebarDragEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// 落盘前校验大纲拖动会话是否仍与当前文档、修订号及交互模式一致。
+pub(crate) fn should_commit_outline_drag(
+    drag_doc_id: u64,
+    drag_edit_revision: u64,
+    active_doc_id: u64,
+    active_edit_revision: u64,
+    is_loading_full: bool,
+    is_filtering: bool,
+) -> bool {
+    !is_loading_full
+        && !is_filtering
+        && drag_doc_id == active_doc_id
+        && drag_edit_revision == active_edit_revision
+}
+
+/// 窗口级 Tooltip 视图。
+pub struct AppTooltip {
+    pub text: SharedString,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+}
+
+impl gpui::Render for AppTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_xs()
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
 
 pub struct ZeroViewApp {
     pub tabs: Vec<Entity<MarkdownEditor>>,
@@ -387,15 +469,40 @@ impl ZeroViewApp {
             tab_scroll: ScrollHandle::new(),
             tab_scroll_revealed: Cell::new(None),
             workspace: WorkspaceSyncState::new(watcher_tx),
-            find: FindBarState::new(find_input, replace_input),
-            quick_open: QuickOpenState::new(quick_open_input),
-            global_search: GlobalSearchState::new(global_search_input),
-            sidebar: SidebarUiState::new(
-                initial_sidebar_open,
-                init_sidebar_progress,
-                sidebar_inline_input,
+            find: FindBarState {
+                core: Default::default(),
+                find_input,
+                replace_input,
+            },
+            quick_open: QuickOpenState {
+                core: Default::default(),
+                input: quick_open_input,
+                scroll: UniformListScrollHandle::new(),
+            },
+            global_search: GlobalSearchState {
+                core: Default::default(),
+                input: global_search_input,
+                scroll: UniformListScrollHandle::new(),
+            },
+            sidebar: SidebarUiState {
+                open: initial_sidebar_open,
+                is_resizing: false,
+                resize_start_x: px(0.0),
+                resize_start_w: 256.0,
+                anim_progress: init_sidebar_progress,
+                anim_start: init_sidebar_progress,
+                anim_target: init_sidebar_progress,
+                anim_started_at: None,
+                inline_edit: None,
+                inline_input: sidebar_inline_input,
+                inline_bounds: Rc::new(Cell::new(None)),
+                hovered_tree_path: None,
+                selected_tree_dir: None,
+                files_scroll: UniformListScrollHandle::new(),
+                outline_scroll: UniformListScrollHandle::new(),
                 outline_filter_input,
-            ),
+                outline_drag: OutlineDragState::default(),
+            },
             overlays: OverlayState::new(
                 font_filter_input,
                 image_folder_input,
@@ -1618,9 +1725,10 @@ impl ZeroViewApp {
 
     /// “不保存”。
     pub fn confirm_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ActiveModal::CloseConfirm(confirm)) = self.overlays.core.close_modal() else {
+        let Some(confirm) = self.overlays.close_confirm().cloned() else {
             return;
         };
+        self.close_modal(None, cx);
         match confirm.scope {
             CloseScope::Tab(ix) if ix < self.tabs.len() => self.close_tab_now(ix, window, cx),
             CloseScope::Tab(_) => {}
@@ -2234,6 +2342,9 @@ impl ZeroViewApp {
         self.overlays
             .font_filter_input
             .update(cx, |inp, cx| inp.set_text("", cx));
+        if self.overlays.is_preferences_open() {
+            self.request_focus(PendingFocusTarget::WindowBody);
+        }
     }
 
     /// 用户自选的字族；`None` 表示跟随主题。
@@ -2319,6 +2430,9 @@ impl ZeroViewApp {
         next: Option<ActivePopover>,
         cx: &mut Context<Self>,
     ) {
+        if next.is_some() && self.overlays.core.modal.is_some() {
+            return;
+        }
         if next.is_some() {
             self.clear_all_drag_sessions(cx);
         }
@@ -3666,10 +3780,16 @@ impl ZeroViewApp {
     // --- Find & Replace ---
 
     pub fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         // 空状态下没有可搜索的文档，保持空状态页不弹出查找条。
         let Some(ed) = self.active_editor() else {
             return;
         };
+        if self.overlays.core.modal.is_some() {
+            self.close_modal(None, cx);
+        }
         let selected_seed = {
             let doc = &ed.read(cx).doc;
             let range = doc.selection.range();
@@ -5391,9 +5511,14 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
-        self.close_quick_open();
+        if self.overlays.core.modal.is_some() {
+            self.close_modal(None, cx);
+        }
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Search;
         self.schedule_config_save(cx);
@@ -5508,14 +5633,6 @@ impl ZeroViewApp {
         .detach();
     }
 
-    /// 关闭 Quick Open 弹窗；若后台索引尚未完成，立即协作取消以释放低优 I/O 线程与 Samba 带宽。
-    pub(crate) fn close_quick_open(&mut self) {
-        if self.overlays.is_quick_open() {
-            let _ = self.overlays.core.close_modal();
-        }
-        self.quick_open.core.cancel_scan();
-    }
-
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         if !self.overlays.is_quick_open() {
             self.open_quick_open(window, cx);
@@ -5558,9 +5675,14 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
-        self.close_quick_open();
+        if self.overlays.core.modal.is_some() {
+            self.close_modal(None, cx);
+        }
         self.set_sidebar_open(true);
         self.config.sidebar_tab = SidebarTab::Search;
         self.schedule_config_save(cx);
@@ -5635,6 +5757,8 @@ impl ZeroViewApp {
             }
             EscapeAction::CloseFontPicker => {
                 self.close_font_picker(cx);
+                let _ = self.overlays.core.take_pending_focus();
+                window.focus(&self.focus_handle);
             }
             EscapeAction::CloseQuickOpen | EscapeAction::CloseModal => {
                 self.close_modal(Some(window), cx);
@@ -5682,20 +5806,29 @@ impl Render for ZeroViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(target) = self.overlays.core.take_pending_focus() {
             match target {
+                PendingFocusTarget::WindowBody => {
+                    window.focus(&self.focus_handle);
+                }
                 PendingFocusTarget::Editor => {
-                    self.focus_active_editor(window, cx);
+                    if !self.overlays.has_active() {
+                        self.focus_active_editor(window, cx);
+                    }
                 }
                 PendingFocusTarget::Find => {
-                    self.find
-                        .find_input
-                        .update(cx, |inp, cx| inp.select_all_text(cx));
-                    window.focus(&self.find.find_input.read(cx).focus_handle);
+                    if self.find.visible && self.overlays.core.modal.is_none() {
+                        self.find
+                            .find_input
+                            .update(cx, |inp, cx| inp.select_all_text(cx));
+                        window.focus(&self.find.find_input.read(cx).focus_handle);
+                    }
                 }
                 PendingFocusTarget::Replace => {
-                    self.find
-                        .replace_input
-                        .update(cx, |inp, cx| inp.select_all_text(cx));
-                    window.focus(&self.find.replace_input.read(cx).focus_handle);
+                    if self.find.visible && self.overlays.core.modal.is_none() {
+                        self.find
+                            .replace_input
+                            .update(cx, |inp, cx| inp.select_all_text(cx));
+                        window.focus(&self.find.replace_input.read(cx).focus_handle);
+                    }
                 }
                 PendingFocusTarget::CodeLangPicker => {
                     if matches!(
