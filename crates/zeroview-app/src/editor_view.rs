@@ -829,92 +829,6 @@ impl ScrollbarGeometry {
 /// 内容未变时可直接沿用上一帧的高度，避免编辑时全量重估。
 type BlockSig = (u8, u32, u32);
 
-/// 用户自选字族：把平台惯用字族放进 fallback 列表，
-/// 避免选中只有拉丁字形的字体后中文变成豆腐块。
-/// 若平台无需显式 fallback（如 macOS 依赖 CoreText 原生级联表），则保持 `fallbacks = None`。
-fn user_font(family: &str, fallbacks: &[&str]) -> gpui::Font {
-    let mut font = gpui::font(family.to_string());
-    if fallbacks.is_empty() {
-        return font;
-    }
-    let mut families = vec![family.to_string()];
-    families.extend(
-        fallbacks
-            .iter()
-            .filter(|name| !name.eq_ignore_ascii_case(family))
-            .map(|name| (*name).to_string()),
-    );
-    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(families));
-    font
-}
-
-fn platform_body_fallbacks() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
-    const FAMILIES: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Arial"];
-    // macOS 下 CoreText 原生级联表已包含 PingFang.ttc 并能按字重自动匹配（如 Semibold）；
-    // 显式写入 "PingFang SC" 会被 gpui 0.2.2 的 CTFontDescriptorCreateWithNameAndSize 解析到
-    // 字形编号表（GID）不兼容的 PingFangUI.ttc，并与已缓存的 PingFang.ttc 发生 PostScript 名冲突导致中文乱码。
-    #[cfg(target_os = "macos")]
-    const FAMILIES: &[&str] = &[];
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    const FAMILIES: &[&str] = &["Noto Sans CJK SC", "DejaVu Sans"];
-    FAMILIES
-}
-
-fn platform_mono_fallbacks() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
-    const FAMILIES: &[&str] = &["Consolas", "Cascadia Mono"];
-    // macOS 下同样保留 CoreText 原生级联表，避免覆盖系统回退链与字重匹配。
-    #[cfg(target_os = "macos")]
-    const FAMILIES: &[&str] = &[];
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    const FAMILIES: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono"];
-    FAMILIES
-}
-
-fn resolve_body_font(theme: &Theme, config: &AppConfig) -> Font {
-    // 用户在偏好设置里选了字族时直接用它，主题的 sans_font 只作为默认值。
-    if let Some(family) = config.body_font.as_deref().filter(|f| !f.is_empty()) {
-        return user_font(family, platform_body_fallbacks());
-    }
-    #[cfg(target_os = "windows")]
-    let family = theme.sans_font.clone();
-    #[cfg(target_os = "macos")]
-    let family = if theme.sans_font == "Microsoft YaHei UI" {
-        "PingFang SC".to_string()
-    } else {
-        theme.sans_font.clone()
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = if theme.sans_font == "Microsoft YaHei UI" {
-        "Noto Sans CJK SC".to_string()
-    } else {
-        theme.sans_font.clone()
-    };
-    gpui::font(family)
-}
-
-fn resolve_mono_font(theme: &Theme, config: &AppConfig) -> Font {
-    if let Some(family) = config.code_font.as_deref().filter(|f| !f.is_empty()) {
-        return user_font(family, platform_mono_fallbacks());
-    }
-    #[cfg(target_os = "windows")]
-    let family = theme.mono_font.clone();
-    #[cfg(target_os = "macos")]
-    let family = if theme.mono_font == "Consolas" {
-        "Menlo".to_string()
-    } else {
-        theme.mono_font.clone()
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = if theme.mono_font == "Consolas" {
-        "monospace".to_string()
-    } else {
-        theme.mono_font.clone()
-    };
-    gpui::font(family)
-}
-
 fn block_sig(block: &MarkdownBlock) -> BlockSig {
     let kind = match &block.kind {
         BlockKind::Frontmatter { .. } => 0,
@@ -1593,10 +1507,10 @@ impl MarkdownEditor {
             }
             _ => {}
         });
-        let cached_body_font = resolve_body_font(&theme, &config);
+        let cached_body_font = crate::fonts::resolve_body_font(&theme, &config);
         let cached_italic_body_font =
             crate::fonts::italic_font(cx.text_system(), &cached_body_font);
-        let cached_mono_font = resolve_mono_font(&theme, &config);
+        let cached_mono_font = crate::fonts::resolve_mono_font(&theme, &config);
         let initial_outline = doc.active_outline();
         Self {
             doc,
@@ -1684,10 +1598,10 @@ impl MarkdownEditor {
         if !self.config.typewriter_mode {
             self.set_pending_typewriter_center(false);
         }
-        self.cached_body_font = resolve_body_font(&self.theme, &self.config);
+        self.cached_body_font = crate::fonts::resolve_body_font(&self.theme, &self.config);
         self.cached_italic_body_font =
             crate::fonts::italic_font(cx.text_system(), &self.cached_body_font);
-        self.cached_mono_font = resolve_mono_font(&self.theme, &self.config);
+        self.cached_mono_font = crate::fonts::resolve_mono_font(&self.theme, &self.config);
         self.table_cell_input
             .update(cx, |i, _| i.apply_theme(&theme));
     }
@@ -11668,14 +11582,12 @@ mod tests {
         expand_image_save_folder, has_url_scheme, heading_slug, hit_test_editor_block_drop,
         link_modifier_held, loose_slug, percent_decode, point, px,
         resolve_active_block_drag_handle_ix, resolve_anchor_scroll_offset,
-        resolve_block_tap_selection_range, resolve_body_font, resolve_mono_font,
-        table_cell_fraction, table_row_line_index, user_font, visible_gap_slots_at,
+        resolve_block_tap_selection_range, table_cell_fraction, table_row_line_index,
+        visible_gap_slots_at,
     };
     use crate::block_drag::VisibleDropItemGeometry;
     use gpui::Modifiers;
     use zeroview_core::{BlockKind, MarkdownBlock, TableModel};
-    use zeroview_theme::find_theme;
-    use zeroview_workspace::AppConfig;
 
     #[test]
     fn link_modifier_is_platform_specific() {
@@ -14004,53 +13916,5 @@ title: test
         let _ = visible_gap_slots_at(&sub_pixel_anim, doc.blocks.len(), &mut pushed_sub);
         assert_eq!(pushed_sub.closing, None);
         assert_eq!(pushed_sub.opening, Some((doc.blocks.len(), 34.0)));
-    }
-
-    #[test]
-    fn user_font_with_empty_fallbacks_keeps_fallbacks_none() {
-        let font = user_font("FiraCode Nerd Font", &[]);
-        assert_eq!(font.family.as_ref(), "FiraCode Nerd Font");
-        assert!(
-            font.fallbacks.is_none(),
-            "空 fallback 列表不应构造自定义 FontFallbacks 覆盖平台原生级联表"
-        );
-    }
-
-    #[test]
-    fn user_font_with_non_empty_fallbacks_deduplicates_primary_family() {
-        let font = user_font("Segoe UI", &["Microsoft YaHei UI", "segoe ui", "Arial"]);
-        let list = font
-            .fallbacks
-            .as_ref()
-            .expect("非空 fallback 列表应写入 FontFallbacks")
-            .fallback_list();
-        assert_eq!(list, &["Segoe UI", "Microsoft YaHei UI", "Arial"]);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_user_body_and_mono_fonts_do_not_override_native_cascade() {
-        let theme = find_theme("github", None);
-        for family in ["FiraCode Nerd Font", "Menlo", "Georgia", "PingFang SC"] {
-            let cfg = AppConfig {
-                body_font: Some(family.to_string()),
-                code_font: Some(family.to_string()),
-                ..AppConfig::default()
-            };
-
-            let body_font = resolve_body_font(&theme, &cfg);
-            assert_eq!(body_font.family.as_ref(), family);
-            assert!(
-                body_font.fallbacks.is_none(),
-                "macOS 自选正文字体 `{family}` 不应挂自定义 FontFallbacks（会触发 PingFangUI.ttc GID 错配）"
-            );
-
-            let mono_font = resolve_mono_font(&theme, &cfg);
-            assert_eq!(mono_font.family.as_ref(), family);
-            assert!(
-                mono_font.fallbacks.is_none(),
-                "macOS 自选代码字体 `{family}` 不应挂自定义 FontFallbacks"
-            );
-        }
     }
 }

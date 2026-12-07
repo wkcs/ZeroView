@@ -1,4 +1,4 @@
-//! 字体辅助：为缺少真斜体字面的字体挑选可用的斜体替代字体。
+//! 字体解析与回退辅助：集中管理全应用正文字体、代码字体及斜体替代策略。
 //!
 //! PingFang SC（macOS）与 Microsoft YaHei UI（Windows）都只有正体字面，直接请求
 //! `FontStyle::Italic` 会被平台字体匹配静默回退成正体，导致 Markdown 斜体不生效。
@@ -9,6 +9,96 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use gpui::{Font, FontFallbacks, FontStyle, FontWeight, TextSystem};
+use zeroview_theme::Theme;
+use zeroview_workspace::AppConfig;
+
+/// 用户自选字族：把平台惯用字族放进 fallback 列表，
+/// 避免选中只有拉丁字形的字体后中文变成豆腐块。
+/// 若平台无需显式 fallback（如 macOS 依赖 CoreText 原生级联表），则保持 `fallbacks = None`。
+fn user_font(family: &str, fallbacks: &[&str]) -> Font {
+    let mut font = gpui::font(family.to_string());
+    if fallbacks.is_empty() {
+        return font;
+    }
+    let mut families = vec![family.to_string()];
+    families.extend(
+        fallbacks
+            .iter()
+            .filter(|name| !name.eq_ignore_ascii_case(family))
+            .map(|name| (*name).to_string()),
+    );
+    font.fallbacks = Some(FontFallbacks::from_fonts(families));
+    font
+}
+
+fn platform_body_fallbacks() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    const FAMILIES: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Arial"];
+    // macOS 下 CoreText 原生级联表已包含 PingFang.ttc 并能按字重自动匹配（如 Semibold）；
+    // 显式写入 "PingFang SC" 会被 gpui 0.2.2 的 CTFontDescriptorCreateWithNameAndSize 解析到
+    // 字形编号表（GID）不兼容的 PingFangUI.ttc，并与已缓存的 PingFang.ttc 发生 PostScript 名冲突导致中文乱码。
+    #[cfg(target_os = "macos")]
+    const FAMILIES: &[&str] = &[];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILIES: &[&str] = &["Noto Sans CJK SC", "DejaVu Sans"];
+    FAMILIES
+}
+
+fn platform_mono_fallbacks() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    const FAMILIES: &[&str] = &["Consolas", "Cascadia Mono"];
+    // macOS 下同样保留 CoreText 原生级联表，避免覆盖系统回退链与字重匹配。
+    #[cfg(target_os = "macos")]
+    const FAMILIES: &[&str] = &[];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILIES: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono"];
+    FAMILIES
+}
+
+/// 根据主题与用户配置解析正文字体；自选字族附加平台 CJK/西文回退链，默认主题字族按平台映射。
+pub fn resolve_body_font(theme: &Theme, config: &AppConfig) -> Font {
+    // 用户在偏好设置里选了字族时直接用它，主题的 sans_font 只作为默认值。
+    if let Some(family) = config.body_font.as_deref().filter(|f| !f.is_empty()) {
+        return user_font(family, platform_body_fallbacks());
+    }
+    #[cfg(target_os = "windows")]
+    let family = theme.sans_font.clone();
+    #[cfg(target_os = "macos")]
+    let family = if theme.sans_font == "Microsoft YaHei UI" {
+        "PingFang SC".to_string()
+    } else {
+        theme.sans_font.clone()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let family = if theme.sans_font == "Microsoft YaHei UI" {
+        "Noto Sans CJK SC".to_string()
+    } else {
+        theme.sans_font.clone()
+    };
+    gpui::font(family)
+}
+
+/// 根据主题与用户配置解析代码等宽字体；自选字族附加平台等宽回退链，默认主题字族按平台映射。
+pub fn resolve_mono_font(theme: &Theme, config: &AppConfig) -> Font {
+    if let Some(family) = config.code_font.as_deref().filter(|f| !f.is_empty()) {
+        return user_font(family, platform_mono_fallbacks());
+    }
+    #[cfg(target_os = "windows")]
+    let family = theme.mono_font.clone();
+    #[cfg(target_os = "macos")]
+    let family = if theme.mono_font == "Consolas" {
+        "Menlo".to_string()
+    } else {
+        theme.mono_font.clone()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let family = if theme.mono_font == "Consolas" {
+        "monospace".to_string()
+    } else {
+        theme.mono_font.clone()
+    };
+    gpui::font(family)
+}
 
 /// 备选斜体字族，按平台常见程度排序。只使用系统自带字体，不引入额外字体文件。
 const FALLBACK_ITALIC_FAMILIES: &[&str] = &[
@@ -208,5 +298,67 @@ mod tests {
             .map(|fb| fb.fallback_list().to_vec())
             .unwrap_or_default();
         assert_eq!(list, vec!["Songti SC", "Helvetica Neue"]);
+    }
+
+    #[test]
+    fn user_font_with_empty_fallbacks_keeps_fallbacks_none() {
+        let font = user_font("FiraCode Nerd Font", &[]);
+        assert_eq!(font.family.as_ref(), "FiraCode Nerd Font");
+        assert!(
+            font.fallbacks.is_none(),
+            "空 fallback 列表不应构造自定义 FontFallbacks 覆盖平台原生级联表"
+        );
+    }
+
+    #[test]
+    fn user_font_with_non_empty_fallbacks_deduplicates_primary_family() {
+        let font = user_font("Segoe UI", &["Microsoft YaHei UI", "segoe ui", "Arial"]);
+        let list = font
+            .fallbacks
+            .as_ref()
+            .expect("非空 fallback 列表应写入 FontFallbacks")
+            .fallback_list();
+        assert_eq!(list, &["Segoe UI", "Microsoft YaHei UI", "Arial"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_user_body_and_mono_fonts_do_not_override_native_cascade() {
+        let theme = zeroview_theme::find_theme("github", None);
+        for family in ["FiraCode Nerd Font", "Menlo", "Georgia", "PingFang SC"] {
+            let cfg = zeroview_workspace::AppConfig {
+                body_font: Some(family.to_string()),
+                code_font: Some(family.to_string()),
+                ..zeroview_workspace::AppConfig::default()
+            };
+
+            let body_font = resolve_body_font(&theme, &cfg);
+            assert_eq!(body_font.family.as_ref(), family);
+            assert!(
+                body_font.fallbacks.is_none(),
+                "macOS 自选正文字体 `{family}` 不应挂自定义 FontFallbacks（会触发 PingFangUI.ttc GID 错配）"
+            );
+
+            let mono_font = resolve_mono_font(&theme, &cfg);
+            assert_eq!(mono_font.family.as_ref(), family);
+            assert!(
+                mono_font.fallbacks.is_none(),
+                "macOS 自选代码字体 `{family}` 不应挂自定义 FontFallbacks"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_body_font_maps_default_theme_font_for_platform() {
+        let theme = zeroview_theme::find_theme("github", None);
+        let cfg = zeroview_workspace::AppConfig::default();
+        let body = resolve_body_font(&theme, &cfg);
+        #[cfg(target_os = "macos")]
+        assert_eq!(body.family.as_ref(), "PingFang SC");
+        #[cfg(target_os = "windows")]
+        assert_eq!(body.family.as_ref(), "Microsoft YaHei UI");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert_eq!(body.family.as_ref(), "Noto Sans CJK SC");
+        assert!(body.fallbacks.is_none());
     }
 }
