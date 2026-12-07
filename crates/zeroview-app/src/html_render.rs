@@ -359,7 +359,10 @@ pub fn render_inline_markup_text(
         .enumerate()
         .map(|(sub_ix, segment)| {
             let mixed = id_base.1.wrapping_mul(0x9E37_79B9).wrapping_add(sub_ix);
-            let sub_id = (id_base.0, MULTILINE_SUB_ID_BIT | (mixed & !MULTILINE_SUB_ID_BIT));
+            let sub_id = (
+                id_base.0,
+                MULTILINE_SUB_ID_BIT | (mixed & !MULTILINE_SUB_ID_BIT),
+            );
             render_single_inline_markup_line(
                 sub_id,
                 segment,
@@ -1126,7 +1129,11 @@ impl<'a> HtmlRenderer<'a> {
                         .on_click(move |_, _, cx| {
                             open_badge_target(&href, doc_dir.as_deref(), cx);
                         })
-                        .child(render_shields_badge_pill(&fallback, self.theme, self.base_sz)),
+                        .child(render_shields_badge_pill(
+                            &fallback,
+                            self.theme,
+                            self.base_sz,
+                        )),
                 );
             }
         }
@@ -1672,8 +1679,7 @@ impl<'a> HtmlRenderer<'a> {
     ) -> AnyElement {
         let safe_max_w = max_w.max(80.0);
         if let Some((iw, ih)) = intrinsic.filter(|(w, h)| *w > 0 && *h > 0) {
-            let (w, h) =
-                compute_html_img_display_size((iw as f32, ih as f32), hints, safe_max_w);
+            let (w, h) = compute_html_img_display_size((iw as f32, ih as f32), hints, safe_max_w);
             let (w, h) = clamp_html_img_render_size(w, h);
             return fast_local_img(path.to_path_buf())
                 .w(px(w))
@@ -1931,9 +1937,10 @@ impl<'a> HtmlRenderer<'a> {
                     } else if cell_is_caption(c.nodes) {
                         // `<sub>` / `<small>` 图注：小号灰字，贴近 GitHub / Zed 的图注排版。
                         // `<sub>` 节点本身会在 `flush_inline` 缩至 `0.78x`，此处不重复缩以免二次变小。
-                        let has_sub = c.nodes.iter().any(|n| {
-                            matches!(n, HtmlNode::Element { tag, .. } if tag == "sub")
-                        });
+                        let has_sub = c
+                            .nodes
+                            .iter()
+                            .any(|n| matches!(n, HtmlNode::Element { tag, .. } if tag == "sub"));
                         let caption_sz = if has_sub {
                             self.base_sz
                         } else {
@@ -2116,7 +2123,14 @@ impl<'a> HtmlRenderer<'a> {
             );
         }
 
-        trim_text_segment_edges(&mut text, &mut runs, &mut clickable_ranges, &mut urls, false, true);
+        trim_text_segment_edges(
+            &mut text,
+            &mut runs,
+            &mut clickable_ranges,
+            &mut urls,
+            false,
+            true,
+        );
         if text.trim().is_empty() {
             return None;
         }
@@ -2233,8 +2247,8 @@ impl<'a> HtmlRenderer<'a> {
                             self.active_script = st.script;
                         }
                         let before_len = self.text_buf.len();
-                        let trim_leading = self.prev_ends_ws
-                            || self.text_buf.ends_with([' ', '\n']);
+                        let trim_leading =
+                            self.prev_ends_ws || self.text_buf.ends_with([' ', '\n']);
                         append_styled_html_text(
                             t,
                             trim_leading,
@@ -2386,12 +2400,9 @@ impl<'a> HtmlRenderer<'a> {
                         };
 
                         let (seg_sz, seg_lh, top_pad, bottom_pad) = match script {
-                            ScriptKind::Normal => (
-                                font_size,
-                                font_size * self.line_height_mult,
-                                0.0f32,
-                                0.0f32,
-                            ),
+                            ScriptKind::Normal => {
+                                (font_size, font_size * self.line_height_mult, 0.0f32, 0.0f32)
+                            }
                             ScriptKind::Sub => {
                                 let sz = (font_size * 0.78).max(9.0);
                                 (sz, sz * self.line_height_mult, 3.0, 0.0)
@@ -2618,8 +2629,7 @@ fn nodes_need_rich_inline_flow(nodes: &[&HtmlNode]) -> bool {
     fn has_rich_node(node: &HtmlNode) -> bool {
         match node {
             HtmlNode::Element { tag, children, .. } => {
-                matches!(tag.as_str(), "img" | "sub" | "sup")
-                    || children.iter().any(has_rich_node)
+                matches!(tag.as_str(), "img" | "sub" | "sup") || children.iter().any(has_rich_node)
             }
             HtmlNode::Text(_) | HtmlNode::Comment => false,
         }
@@ -3178,7 +3188,11 @@ pub(crate) fn render_shields_badge_pill(
 }
 
 fn is_shields_io_url(raw: &str) -> bool {
-    let cleaned = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
     let bytes = cleaned.as_bytes();
     // 使用字节切片做 ASCII 大小写不敏感前缀校验，避免对含多字节 UTF-8 的路径切字 panic。
     let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
@@ -3223,7 +3237,10 @@ fn parse_shields_query_color(url: &str) -> Option<u32> {
 fn extract_shields_dynamic_label(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let path_start = rest.find('/')?;
-    let path = rest[path_start + 1..].split(['?', '#']).next().unwrap_or("");
+    let path = rest[path_start + 1..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
     let trimmed = path
         .trim_matches('/')
         .strip_suffix(".svg")
@@ -3728,7 +3745,10 @@ mod tests {
     #[test]
     fn split_table_cell_br_lines_handles_trailing_empty_unclosed_backtick_and_non_br_tags() {
         // 尾随/前导/连续 <br> 保留空行片段
-        assert_eq!(split_table_cell_br_lines("末尾换行<br>"), vec!["末尾换行", ""]);
+        assert_eq!(
+            split_table_cell_br_lines("末尾换行<br>"),
+            vec!["末尾换行", ""]
+        );
         assert_eq!(split_table_cell_br_lines("<br>首行空"), vec!["", "首行空"]);
         assert_eq!(split_table_cell_br_lines("a<br><br>b"), vec!["a", "", "b"]);
         // 未闭合反引号视为普通文本，不应吞掉后续 <br>
@@ -3749,17 +3769,15 @@ mod tests {
     }
 
     #[test]
-    fn split_table_cell_br_lines_handles_trailing_backslash_before_br_and_escaped_backslash_before_code() {
+    fn split_table_cell_br_lines_handles_trailing_backslash_before_br_and_escaped_backslash_before_code()
+     {
         // 行末反斜杠（如 Windows 路径）紧邻 <br> 必须正常拆行，不得误将 \< 视为转义
         assert_eq!(
             split_table_cell_br_lines("C:\\Users\\<br>docs"),
             vec!["C:\\Users\\", "docs"]
         );
         // 双反斜杠转义自身后紧跟反引号应正常开启代码跨度，保护其中的 <br>
-        assert_eq!(
-            split_table_cell_br_lines("\\\\`<br>`"),
-            vec!["\\\\`<br>`"]
-        );
+        assert_eq!(split_table_cell_br_lines("\\\\`<br>`"), vec!["\\\\`<br>`"]);
         // 双反斜杠后的代码跨度结束后再遇 <br> 应正常拆分
         assert_eq!(
             split_table_cell_br_lines("\\\\`<br>`<br>after"),
@@ -3802,7 +3820,13 @@ mod tests {
         assert!((h3 - 300.0).abs() < 0.5);
 
         // 非法 / 非正 / NaN zoom 忽略；超界 zoom 钳位至 0.05..=4.0
-        for bad in ["zoom: 0", "zoom: -50%", "zoom: NaN", "zoom: inf", "zoom: normal"] {
+        for bad in [
+            "zoom: 0",
+            "zoom: -50%",
+            "zoom: NaN",
+            "zoom: inf",
+            "zoom: normal",
+        ] {
             let attrs = vec![("style".to_string(), bad.to_string())];
             assert_eq!(
                 parse_img_style_hints(&attrs).zoom,
@@ -3860,11 +3884,9 @@ mod tests {
         assert_eq!(badge.message.as_deref(), Some("1.85"));
         assert!(badge.color.is_some());
 
-        let dyn_badge = parse_shields_badge_fallback(
-            "https://img.shields.io/github/stars/foo/bar",
-            "Stars",
-        )
-        .expect("img.shields.io 动态徽章应命中离线降级");
+        let dyn_badge =
+            parse_shields_badge_fallback("https://img.shields.io/github/stars/foo/bar", "Stars")
+                .expect("img.shields.io 动态徽章应命中离线降级");
         assert_eq!(dyn_badge.label, "Stars");
 
         assert!(

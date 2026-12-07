@@ -323,10 +323,7 @@ fn is_fuzzy_word_start(t_orig: &[char], idx: usize) -> bool {
         return true;
     }
     cur.is_uppercase()
-        && (!prev.is_uppercase()
-            || t_orig
-                .get(idx + 1)
-                .is_some_and(|next| next.is_lowercase()))
+        && (!prev.is_uppercase() || t_orig.get(idx + 1).is_some_and(|next| next.is_lowercase()))
 }
 
 fn fuzzy_match_greedy_fallback(
@@ -426,11 +423,7 @@ pub fn fuzzy_match_subsequence(query: &str, target: &str) -> Option<FuzzyMatch> 
                 FUZZY_WORD_START_BONUS
             } else {
                 0
-            } + if j == 0 {
-                FUZZY_FIRST_CHAR_BONUS
-            } else {
-                0
-            };
+            } + if j == 0 { FUZZY_FIRST_CHAR_BONUS } else { 0 };
             dp_prev[j] = Some(FUZZY_BASE_MATCH + bonus);
         }
     }
@@ -456,8 +449,7 @@ pub fn fuzzy_match_subsequence(query: &str, target: &str) -> Option<FuzzyMatch> 
                 if j > 0
                     && let Some(prev_adj) = dp_prev[j - 1]
                 {
-                    let consec =
-                        prev_adj + FUZZY_BASE_MATCH + FUZZY_CONSECUTIVE_BONUS + word_bonus;
+                    let consec = prev_adj + FUZZY_BASE_MATCH + FUZZY_CONSECUTIVE_BONUS + word_bonus;
                     if best_for_j.is_none_or(|(best_val, _)| consec >= best_val) {
                         best_for_j = Some((consec, j - 1));
                     }

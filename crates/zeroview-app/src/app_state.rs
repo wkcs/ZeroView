@@ -541,7 +541,8 @@ impl ZeroViewApp {
                 SimpleInputEvent::Changed(_) => {
                     this.quick_open_selected = 0;
                     this.refresh_quick_open_candidates(cx);
-                    this.quick_open_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.quick_open_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                 }
                 SimpleInputEvent::MoveUp => {
                     if let Some((next, wrapped)) = step_cyclic_selection(
@@ -949,9 +950,9 @@ impl ZeroViewApp {
                         let should_sync_active = sync_any_active
                             || this.active_editor().is_some_and(|ed| {
                                 ed.read(cx).doc.path.as_ref().is_some_and(|active_p| {
-                                    changed_paths
-                                        .iter()
-                                        .any(|p| p == active_p || p.file_name() == active_p.file_name())
+                                    changed_paths.iter().any(|p| {
+                                        p == active_p || p.file_name() == active_p.file_name()
+                                    })
                                 })
                             });
                         if should_sync_active {
@@ -1072,9 +1073,13 @@ impl ZeroViewApp {
                 dirs.extend(self.workspace_tree.visible_watch_dirs());
             }
             if !self.workspace_is_remote
-                && let Some(active_parent) = self
-                    .active_editor()
-                    .and_then(|ed| ed.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+                && let Some(active_parent) = self.active_editor().and_then(|ed| {
+                    ed.read(cx)
+                        .doc
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                })
                 && !dirs.contains(&active_parent)
             {
                 dirs.push(active_parent);
@@ -1089,7 +1094,11 @@ impl ZeroViewApp {
         // 无工作区打开时，只监听当前激活文档所在目录（若为远程文件则停止原生监听）。
         let active_target = self.active_editor().and_then(|ed| {
             let r = ed.read(cx);
-            let is_remote = self.doc_remote_flags.get(&r.doc.id).copied().unwrap_or(false);
+            let is_remote = self
+                .doc_remote_flags
+                .get(&r.doc.id)
+                .copied()
+                .unwrap_or(false);
             let parent = r.doc.path.as_ref()?.parent()?.to_path_buf();
             Some((parent, is_remote))
         });
@@ -1274,8 +1283,14 @@ impl ZeroViewApp {
             self.saving_doc_ids.insert(doc_id);
             cx.spawn(async move |this, cx| {
                 let res = run_blocking_io(move || {
-                    let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
-                    (payload.revision, payload.saved_len, payload.saved_hash, stamp)
+                    let stamp =
+                        save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
+                    (
+                        payload.revision,
+                        payload.saved_len,
+                        payload.saved_hash,
+                        stamp,
+                    )
                 })
                 .await;
 
@@ -1303,9 +1318,7 @@ impl ZeroViewApp {
 
     /// 异步检测并同步**当前激活展示的标签页**的外部磁盘变更（不扫描后台未展示标签页）。
     pub(crate) fn sync_active_document_async(&mut self, cx: &mut Context<Self>) {
-        if self.pending_close.is_some()
-            || self.pending_reload.is_some()
-            || self.doc_sync_in_flight
+        if self.pending_close.is_some() || self.pending_reload.is_some() || self.doc_sync_in_flight
         {
             return;
         }
@@ -1326,9 +1339,10 @@ impl ZeroViewApp {
         self.doc_sync_in_flight = true;
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
-            let probe =
-                run_background_io(move || probe_external_file_change(&path, known_stamp, was_missing))
-                    .await;
+            let probe = run_background_io(move || {
+                probe_external_file_change(&path, known_stamp, was_missing)
+            })
+            .await;
             let elapsed = started.elapsed();
 
             let _ = this.update(cx, |this, cx| {
@@ -1372,7 +1386,9 @@ impl ZeroViewApp {
                     }
                     ReloadOutcome::Missing => {
                         this.notify_error_toast(
-                            format!("「{title}」已在磁盘上被删除或移走，已保留当前内容并标为未保存"),
+                            format!(
+                                "「{title}」已在磁盘上被删除或移走，已保留当前内容并标为未保存"
+                            ),
                             cx,
                         );
                     }
@@ -1681,7 +1697,10 @@ impl ZeroViewApp {
         self.dismiss_active_popover(cx);
         let (doc_id, closed_readme) = {
             let r = self.tabs[ix].read(cx);
-            (r.doc.id, r.doc.virtual_title.as_deref() == Some("README.md"))
+            (
+                r.doc.id,
+                r.doc.virtual_title.as_deref() == Some("README.md"),
+            )
         };
         if closed_readme && !self.config.welcome_shown {
             self.config.welcome_shown = true;
@@ -1937,10 +1956,8 @@ impl ZeroViewApp {
                         window,
                         cx,
                         move |this, window, cx| {
-                            if let Some(cur_ix) = this
-                                .tabs
-                                .iter()
-                                .position(|t| t.read(cx).doc.id == doc_id)
+                            if let Some(cur_ix) =
+                                this.tabs.iter().position(|t| t.read(cx).doc.id == doc_id)
                             {
                                 this.close_tab_now(cur_ix, window, cx);
                             }
@@ -2018,7 +2035,8 @@ impl ZeroViewApp {
                             .cloned()
                         {
                             tab.update(cx, |e, _| {
-                                e.doc.finish_async_save(rev, saved_len, saved_hash, Some(stamp));
+                                e.doc
+                                    .finish_async_save(rev, saved_len, saved_hash, Some(stamp));
                             });
                         }
                     }
@@ -2479,9 +2497,13 @@ impl ZeroViewApp {
             Vec::new()
         };
         if !is_remote
-            && let Some(active_parent) = self
-                .active_editor()
-                .and_then(|ed| ed.read(cx).doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+            && let Some(active_parent) = self.active_editor().and_then(|ed| {
+                ed.read(cx)
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            })
             && !watch_dirs.contains(&active_parent)
         {
             watch_dirs.push(active_parent);
@@ -2729,9 +2751,7 @@ impl ZeroViewApp {
             }
         }
         let should_dismiss = match &self.active_popover {
-            Some(ActivePopover::CodeLangPicker(req)) => {
-                doc_id.is_none_or(|id| req.doc_id == id)
-            }
+            Some(ActivePopover::CodeLangPicker(req)) => doc_id.is_none_or(|id| req.doc_id == id),
             Some(ActivePopover::HeadingLevelPicker(req)) => {
                 doc_id.is_none_or(|id| req.doc_id == id)
             }
@@ -3183,84 +3203,82 @@ impl ZeroViewApp {
             return;
         }
 
-        cx.spawn(async move |this, cx| {
-            match edit {
-                SidebarInlineEdit::CreateFile { parent_dir } => {
-                    let pd = parent_dir.clone();
-                    let name = raw_name.clone();
-                    let res = run_blocking_io(move || create_markdown_file(&pd, &name)).await;
-                    let _ = this.update(cx, |this, cx| {
-                        match res {
-                            Ok(path) => {
-                                this.sidebar_inline_edit = None;
-                                this.sidebar_inline_bounds.set(None);
-                                this.workspace_tree.expanded_dirs.insert(parent_dir);
-                                this.request_workspace_refresh_async(cx);
-                                this.sync_watcher_targets(cx);
-                                this.open_path_impl(path.clone(), true, cx);
-                                this.pending_focus_editor = true;
-                                let file_label =
-                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
-                                this.notify_toast(format!("已新建文档 {file_label}"), cx);
-                            }
-                            Err(err) => {
-                                this.notify_error_toast(format!("新建文档失败: {err}"), cx);
-                            }
+        cx.spawn(async move |this, cx| match edit {
+            SidebarInlineEdit::CreateFile { parent_dir } => {
+                let pd = parent_dir.clone();
+                let name = raw_name.clone();
+                let res = run_blocking_io(move || create_markdown_file(&pd, &name)).await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(path) => {
+                            this.sidebar_inline_edit = None;
+                            this.sidebar_inline_bounds.set(None);
+                            this.workspace_tree.expanded_dirs.insert(parent_dir);
+                            this.request_workspace_refresh_async(cx);
+                            this.sync_watcher_targets(cx);
+                            this.open_path_impl(path.clone(), true, cx);
+                            this.pending_focus_editor = true;
+                            let file_label =
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
+                            this.notify_toast(format!("已新建文档 {file_label}"), cx);
                         }
-                        cx.notify();
-                    });
-                }
-                SidebarInlineEdit::CreateFolder { parent_dir } => {
-                    let pd = parent_dir.clone();
-                    let name = raw_name.clone();
-                    let res = run_blocking_io(move || create_folder(&pd, &name)).await;
-                    let _ = this.update(cx, |this, cx| {
-                        match res {
-                            Ok(dir_path) => {
-                                this.sidebar_inline_edit = None;
-                                this.sidebar_inline_bounds.set(None);
-                                this.workspace_tree.expanded_dirs.insert(parent_dir);
-                                this.workspace_tree.expanded_dirs.insert(dir_path.clone());
-                                this.request_workspace_refresh_async(cx);
-                                this.sync_watcher_targets(cx);
-                                this.pending_focus_editor = true;
-                                let dir_label = dir_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("文件夹");
-                                this.notify_toast(format!("已新建文件夹 {dir_label}"), cx);
-                            }
-                            Err(err) => {
-                                this.notify_error_toast(format!("新建文件夹失败: {err}"), cx);
-                            }
+                        Err(err) => {
+                            this.notify_error_toast(format!("新建文档失败: {err}"), cx);
                         }
-                        cx.notify();
-                    });
-                }
-                SidebarInlineEdit::Rename { target, is_dir } => {
-                    let tgt = target.clone();
-                    let name = raw_name.clone();
-                    let res = run_blocking_io(move || rename_entry(&tgt, &name)).await;
-                    let _ = this.update(cx, |this, cx| {
-                        match res {
-                            Ok(dest) => {
-                                this.sidebar_inline_edit = None;
-                                this.sidebar_inline_bounds.set(None);
-                                this.sync_paths_after_rename(&target, &dest, is_dir, cx);
-                                this.request_workspace_refresh_async(cx);
-                                this.sync_watcher_targets(cx);
-                                this.pending_focus_editor = true;
-                                let new_label =
-                                    dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
-                                this.notify_toast(format!("已重命名为 {new_label}"), cx);
-                            }
-                            Err(err) => {
-                                this.notify_error_toast(format!("重命名失败: {err}"), cx);
-                            }
+                    }
+                    cx.notify();
+                });
+            }
+            SidebarInlineEdit::CreateFolder { parent_dir } => {
+                let pd = parent_dir.clone();
+                let name = raw_name.clone();
+                let res = run_blocking_io(move || create_folder(&pd, &name)).await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(dir_path) => {
+                            this.sidebar_inline_edit = None;
+                            this.sidebar_inline_bounds.set(None);
+                            this.workspace_tree.expanded_dirs.insert(parent_dir);
+                            this.workspace_tree.expanded_dirs.insert(dir_path.clone());
+                            this.request_workspace_refresh_async(cx);
+                            this.sync_watcher_targets(cx);
+                            this.pending_focus_editor = true;
+                            let dir_label = dir_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("文件夹");
+                            this.notify_toast(format!("已新建文件夹 {dir_label}"), cx);
                         }
-                        cx.notify();
-                    });
-                }
+                        Err(err) => {
+                            this.notify_error_toast(format!("新建文件夹失败: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            SidebarInlineEdit::Rename { target, is_dir } => {
+                let tgt = target.clone();
+                let name = raw_name.clone();
+                let res = run_blocking_io(move || rename_entry(&tgt, &name)).await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(dest) => {
+                            this.sidebar_inline_edit = None;
+                            this.sidebar_inline_bounds.set(None);
+                            this.sync_paths_after_rename(&target, &dest, is_dir, cx);
+                            this.request_workspace_refresh_async(cx);
+                            this.sync_watcher_targets(cx);
+                            this.pending_focus_editor = true;
+                            let new_label =
+                                dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
+                            this.notify_toast(format!("已重命名为 {new_label}"), cx);
+                        }
+                        Err(err) => {
+                            this.notify_error_toast(format!("重命名失败: {err}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -3615,7 +3633,12 @@ impl ZeroViewApp {
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || {
                 let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
-                (payload.revision, payload.saved_len, payload.saved_hash, stamp)
+                (
+                    payload.revision,
+                    payload.saved_len,
+                    payload.saved_hash,
+                    stamp,
+                )
             })
             .await;
 
@@ -3631,7 +3654,8 @@ impl ZeroViewApp {
                             .cloned()
                         {
                             target_ed.update(cx, |e, _| {
-                                e.doc.finish_async_save(rev, saved_len, saved_hash, Some(stamp));
+                                e.doc
+                                    .finish_async_save(rev, saved_len, saved_hash, Some(stamp));
                             });
                         }
                         if was_missing {
@@ -3811,10 +3835,9 @@ impl ZeroViewApp {
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
                     let dest_bg = dest.clone();
-                    let res = run_blocking_io(move || {
-                        export_html_file(&dest_bg, &title, &md, &theme)
-                    })
-                    .await;
+                    let res =
+                        run_blocking_io(move || export_html_file(&dest_bg, &title, &md, &theme))
+                            .await;
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
@@ -3860,10 +3883,9 @@ impl ZeroViewApp {
                 if let Some(file) = dialog.save_file().await {
                     let dest = file.path().to_path_buf();
                     let dest_bg = dest.clone();
-                    let res = run_blocking_io(move || {
-                        export_pdf_file(&dest_bg, &doc_clone, &theme)
-                    })
-                    .await;
+                    let res =
+                        run_blocking_io(move || export_pdf_file(&dest_bg, &doc_clone, &theme))
+                            .await;
                     let _ = cx.update(|_, cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |this, cx| match res {
@@ -4387,8 +4409,9 @@ impl ZeroViewApp {
         let row_h = f32::from(crate::ui_scale::metric(
             crate::sidebar::OUTLINE_ROW_BASE_HEIGHT,
         ));
-        let row_top =
-            f32::from(list_bounds.top()) + f32::from(scroll_offset.y) + (src_vis_row as f32) * row_h;
+        let row_top = f32::from(list_bounds.top())
+            + f32::from(scroll_offset.y)
+            + (src_vis_row as f32) * row_h;
         let grab_offset_y = (f32::from(press.y) - row_top).clamp(0.0, row_h);
 
         let drag = {
@@ -4526,7 +4549,11 @@ impl ZeroViewApp {
     }
 
     /// 根据当前悬浮条中线与 `drag_rows` 原始快照槽位重算投放目标，并在空槽位变化时触发挤压缓动。
-    fn recompute_outline_drag_target(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn recompute_outline_drag_target(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some((
             drag_doc_id,
             drag_rev,
@@ -4800,7 +4827,10 @@ impl ZeroViewApp {
                             &doc.outline,
                             &doc.outline_collapsed,
                         );
-                        crate::sidebar::visible_outline_row_for_index(&rows, outcome.new_outline_idx)
+                        crate::sidebar::visible_outline_row_for_index(
+                            &rows,
+                            outcome.new_outline_idx,
+                        )
                     };
                     if let Some(vis_row) = landed_vis_row {
                         let landed_y = f32::from(list_bounds.top())
@@ -5700,7 +5730,8 @@ impl ZeroViewApp {
         self.pending_focus_input = None;
         self.ensure_quick_open_index_async(cx);
         self.refresh_quick_open_candidates(cx);
-        self.quick_open_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.quick_open_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
         self.quick_open_input
             .update(cx, |inp, cx| inp.select_all_text(cx));
         window.focus(&self.quick_open_input.read(cx).focus_handle);
@@ -5775,7 +5806,12 @@ impl ZeroViewApp {
             cx.notify();
         }
     }
-    fn on_toggle_prefs(&mut self, _: &TogglePreferences, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_toggle_prefs(
+        &mut self,
+        _: &TogglePreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.show_preferences {
             self.show_preferences = false;
             self.close_font_picker(cx);
@@ -5802,7 +5838,12 @@ impl ZeroViewApp {
         self.scroll_outline_to_active(cx);
         cx.notify();
     }
-    pub fn on_show_search(&mut self, _: &ShowSearchTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_show_search(
+        &mut self,
+        _: &ShowSearchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_all_drag_sessions(cx);
         self.dismiss_active_popover(cx);
         self.close_quick_open();
@@ -5888,8 +5929,16 @@ impl ZeroViewApp {
             self.pending_focus_input = None;
             self.clear_find_highlights(cx);
             self.focus_active_editor(window, cx);
-        } else if self.global_search_input.read(cx).focus_handle.is_focused(window)
-            || self.outline_filter_input.read(cx).focus_handle.is_focused(window)
+        } else if self
+            .global_search_input
+            .read(cx)
+            .focus_handle
+            .is_focused(window)
+            || self
+                .outline_filter_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window)
         {
             self.focus_active_editor(window, cx);
         } else if let Some(ed) = self.active_editor() {
@@ -6368,7 +6417,11 @@ fn find_match_index_for_selection(
 }
 
 /// 列表键盘上下循环移动辅助：返回 `Some((下一索引, 是否发生边界回绕))`。
-pub(crate) fn step_cyclic_selection(current: usize, len: usize, forward: bool) -> Option<(usize, bool)> {
+pub(crate) fn step_cyclic_selection(
+    current: usize,
+    len: usize,
+    forward: bool,
+) -> Option<(usize, bool)> {
     if len == 0 {
         return None;
     }
@@ -6461,11 +6514,7 @@ mod tests {
             Duration::from_secs(24)
         );
         assert_eq!(
-            adaptive_tree_reconcile_interval(
-                WatchMode::PollingOnly,
-                true,
-                Duration::from_secs(10)
-            ),
+            adaptive_tree_reconcile_interval(WatchMode::PollingOnly, true, Duration::from_secs(10)),
             Duration::from_secs(60)
         );
 
@@ -6622,15 +6671,21 @@ mod tests {
 
     #[test]
     fn find_match_anchor_keeps_current_hit_on_seed_and_typing_while_find_next_advances() {
-        let matches = vec![
-            FindMatch { range: 0..3 },
-            FindMatch { range: 10..13 },
-        ];
+        let matches = vec![FindMatch { range: 0..3 }, FindMatch { range: 10..13 }];
         // 选中 "foo" (0..3) 按 Cmd+F 回填或增量键入 "f"->"fo"->"foo" 时，以 start=0 为锚点应稳停第 0 项
-        assert_eq!(find_match_index_for_selection(&matches, 0..3, false), Some(0));
-        assert_eq!(find_match_index_for_selection(&matches, 0..2, false), Some(0));
+        assert_eq!(
+            find_match_index_for_selection(&matches, 0..3, false),
+            Some(0)
+        );
+        assert_eq!(
+            find_match_index_for_selection(&matches, 0..2, false),
+            Some(0)
+        );
         // 显式「查找下一个」以 end=3 为锚点应推进到第 1 项 (10..13)
-        assert_eq!(find_match_index_for_selection(&matches, 0..3, true), Some(1));
+        assert_eq!(
+            find_match_index_for_selection(&matches, 0..3, true),
+            Some(1)
+        );
         // 单次替换后选区折叠在替换末尾 (3..3)，refresh_find 仍能前进至后续匹配
         let after_replace = vec![FindMatch { range: 10..13 }];
         assert_eq!(

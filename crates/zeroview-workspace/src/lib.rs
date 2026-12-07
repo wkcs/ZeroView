@@ -155,7 +155,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(tree.refresh_with_grace(t0, Duration::from_millis(1500)));
         assert!(tree.expanded_dirs.contains(&base.join("sub")));
-        assert!(!tree.refresh_with_grace(t0 + Duration::from_millis(1600), Duration::from_millis(1500)));
+        assert!(!tree.refresh_with_grace(
+            t0 + Duration::from_millis(1600),
+            Duration::from_millis(1500)
+        ));
         assert!(!tree.expanded_dirs.contains(&base.join("sub")));
 
         let _ = std::fs::remove_dir_all(&base);
@@ -193,7 +196,11 @@ mod tests {
 
         let mut tree = WorkspaceTree::default();
         tree.set_root(root.clone());
-        assert!(tree.visible_nodes.iter().any(|n| n.is_dir && n.path == link_path));
+        assert!(
+            tree.visible_nodes
+                .iter()
+                .any(|n| n.is_dir && n.path == link_path)
+        );
 
         tree.toggle_dir(&link_path);
         assert!(tree.visible_nodes.iter().any(|n| n.name == "linked.md"));
@@ -439,10 +446,8 @@ mod tests {
         use notify::event::{Flag, MetadataKind, ModifyKind};
         use notify::{Event, EventKind};
 
-        let base = std::env::temp_dir().join(format!(
-            "zeroview_plan_watches_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zeroview_plan_watches_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         // 先规范化 base，使普通子目录的原始路径与 canonical 路径一致（避免 macOS /var -> /private/var 干扰断言）。
@@ -493,8 +498,12 @@ mod tests {
         assert!(visible_extra.is_empty());
 
         // 若 root 已不存在，VisibleDirsOnly 不再保留失效的 root。
-        let (ghost_dirs, _) =
-            watcher::plan_visible_watches(WatchMode::VisibleDirsOnly, &missing_dir, &missing_dir, &[]);
+        let (ghost_dirs, _) = watcher::plan_visible_watches(
+            WatchMode::VisibleDirsOnly,
+            &missing_dir,
+            &missing_dir,
+            &[],
+        );
         assert!(ghost_dirs.is_empty());
 
         // Flag::Rescan 无论 EventKind 与路径是否被忽略，都应直接触发 WatchSignal::Rescan。
@@ -560,10 +569,8 @@ mod tests {
 
     #[test]
     fn scan_visible_tree_skips_collapsed_subdirs_and_optimistic_toggle_works() {
-        let base = std::env::temp_dir().join(format!(
-            "zeroview_scan_visible_only_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zeroview_scan_visible_only_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sub = base.join("folder");
         std::fs::create_dir_all(&sub).unwrap();
@@ -582,7 +589,11 @@ mod tests {
         // 乐观折叠应立即在内存中移除子节点而不扫盘。
         assert!(!tree.toggle_dir_optimistic(&sub));
         assert!(!tree.visible_nodes.iter().any(|n| n.name == "inner.md"));
-        assert!(tree.visible_nodes.iter().any(|n| n.name == "folder" && !n.expanded));
+        assert!(
+            tree.visible_nodes
+                .iter()
+                .any(|n| n.name == "folder" && !n.expanded)
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -599,10 +610,8 @@ mod tests {
     fn collect_markdown_files_cancellable_stops_immediately_when_cancelled() {
         use std::sync::atomic::AtomicBool;
 
-        let base = std::env::temp_dir().join(format!(
-            "zeroview_cancel_collect_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zeroview_cancel_collect_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("sub")).unwrap();
         std::fs::write(base.join("a.md"), "# a").unwrap();
@@ -610,7 +619,10 @@ mod tests {
 
         let cancelled = AtomicBool::new(true);
         let aborted = collect_markdown_files_cancellable(&base, 100, 8, &cancelled);
-        assert!(aborted.is_empty(), "已取消状态应立即中止目录遍历并返回空列表");
+        assert!(
+            aborted.is_empty(),
+            "已取消状态应立即中止目录遍历并返回空列表"
+        );
 
         let active = AtomicBool::new(false);
         let found = collect_markdown_files_cancellable(&base, 100, 8, &active);
@@ -694,10 +706,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn permanently_delete_entry_unlinks_dangling_and_directory_symlinks_safely() {
-        let base = std::env::temp_dir().join(format!(
-            "zeroview_del_symlink_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("zeroview_del_symlink_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
@@ -823,8 +833,7 @@ mod tests {
 
     #[test]
     fn workspace_search_dedups_canonical_paths_handles_multiline_and_cjk_snippets() {
-        let dir =
-            std::env::temp_dir().join(format!("zeroview-ws-edge-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("zeroview-ws-edge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
 
@@ -833,17 +842,13 @@ mod tests {
 
         // 通过规范化路径（如 macOS /private/var）及相对点路径与磁盘路径去重，内存 Rope 必须胜出
         let canon_file_a = std::fs::canonicalize(&file_a).unwrap();
-        let outside = std::env::temp_dir().join(format!(
-            "zeroview-ws-outside-{}.md",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("zeroview-ws-outside-{}.md", std::process::id()));
         let _ = std::fs::remove_file(&outside);
 
         let long_prefix = "🚀".repeat(60);
         let long_suffix = "中文".repeat(60);
-        let rope_a_text = format!(
-            "第一行\n{long_prefix} needle {long_suffix}\nalpha\nbeta\n"
-        );
+        let rope_a_text = format!("第一行\n{long_prefix} needle {long_suffix}\nalpha\nbeta\n");
         let open_docs = vec![
             (canon_file_a.clone(), ropey::Rope::from_str(&rope_a_text)),
             (
@@ -944,8 +949,7 @@ mod tests {
 
     #[test]
     fn workspace_search_respects_per_file_cap_and_max_files_and_gb18030() {
-        let dir =
-            std::env::temp_dir().join(format!("zeroview-ws-caps-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("zeroview-ws-caps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

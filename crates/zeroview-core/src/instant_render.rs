@@ -521,7 +521,8 @@ impl ProjectedLine {
         }
 
         let mut display_text = String::with_capacity(line_text.len());
-        let mut segments = Vec::with_capacity(visible_buf_intervals.len() + clean_replacements.len());
+        let mut segments =
+            Vec::with_capacity(visible_buf_intervals.len() + clean_replacements.len());
         let mut runs = Vec::new();
         let mut rep_idx = 0usize;
 

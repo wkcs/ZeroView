@@ -27,12 +27,11 @@ use gpui::{
     App, AvailableSpace, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight,
-    GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle,
-    Style, Subscription, TextAlign, TextRun, Timer, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, div, fill, hsla, point, prelude::*, px, relative, size,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
+    StrikethroughStyle, Style, Subscription, TextAlign, TextRun, Timer, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, div, fill, hsla, point, prelude::*, px, relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -430,11 +429,7 @@ fn clamp_collapsed_cursor_after_mode_switch(doc: &mut Document) {
 fn strict_link_at_display_offset(projected: &ProjectedLine, disp: usize) -> Option<String> {
     for run in &projected.runs {
         if disp >= run.display_range.start && disp < run.display_range.end {
-            return run
-                .style
-                .link_url
-                .clone()
-                .filter(|u| !u.trim().is_empty());
+            return run.style.link_url.clone().filter(|u| !u.trim().is_empty());
         }
     }
     None
@@ -1086,11 +1081,7 @@ fn buffer_line_has_inline_image_hint_with_prefix(
         };
         bytes_have_inline_image_hint(scan.as_bytes(), true)
     } else {
-        chunks_have_inline_image_hint(
-            slice.chunks().map(str::as_bytes),
-            line_len,
-            prefix_len,
-        )
+        chunks_have_inline_image_hint(slice.chunks().map(str::as_bytes), line_len, prefix_len)
     }
 }
 
@@ -2154,8 +2145,8 @@ impl MarkdownEditor {
             let path = PathBuf::from(percent_decode(rest));
             let fallback_url = target.to_string();
             cx.spawn(async move |this, cx| {
-                let exists = crate::io_pool::run_blocking_io(move || path.exists().then_some(path))
-                    .await;
+                let exists =
+                    crate::io_pool::run_blocking_io(move || path.exists().then_some(path)).await;
                 let _ = this.update(cx, |_, cx| {
                     if let Some(existing) = exists {
                         cx.emit(EditorEvent::OpenExternalFile(existing));
@@ -2179,8 +2170,7 @@ impl MarkdownEditor {
             let fallback_url = target.to_string();
             cx.spawn(async move |this, cx| {
                 let resolved = crate::io_pool::run_blocking_io(move || {
-                    resolve_image_path(doc_path.as_deref(), &path_part_owned)
-                        .filter(|p| p.exists())
+                    resolve_image_path(doc_path.as_deref(), &path_part_owned).filter(|p| p.exists())
                 })
                 .await;
                 let _ = this.update(cx, |_, cx| {
@@ -2594,7 +2584,8 @@ impl MarkdownEditor {
     }
 
     fn italic_for_font(&self, font: &Font, cx: &Context<Self>) -> Font {
-        if font.family == self.cached_body_font.family && font.weight == self.cached_body_font.weight
+        if font.family == self.cached_body_font.family
+            && font.weight == self.cached_body_font.weight
         {
             self.cached_italic_body_font.clone()
         } else {
@@ -2690,12 +2681,8 @@ impl MarkdownEditor {
                 continue;
             }
             let local = pos - rec.bounds.origin;
-            let disp = wrapped_lines_index_for_position(
-                &rec.wrapped_lines,
-                local,
-                rec.line_height,
-                true,
-            )?;
+            let disp =
+                wrapped_lines_index_for_position(&rec.wrapped_lines, local, rec.line_height, true)?;
             return strict_link_at_display_offset(&rec.projected, disp);
         }
         None
@@ -2802,10 +2789,9 @@ impl MarkdownEditor {
                         let seg_pos = wl
                             .position_for_index(local_idx, rec.line_height)
                             .unwrap_or_default();
-                        let row_in_seg = (((f32::from(seg_pos.y) + lh * 0.25) / lh)
-                            .floor()
-                            .max(0.0) as usize)
-                            .min(wl.wrap_boundaries.len());
+                        let row_in_seg =
+                            (((f32::from(seg_pos.y) + lh * 0.25) / lh).floor().max(0.0) as usize)
+                                .min(wl.wrap_boundaries.len());
                         let cur_row = (rows_before + row_in_seg).min(total_rows - 1);
                         let target_row_isize = cur_row as isize + delta;
                         if target_row_isize < 0 || target_row_isize >= total_rows as isize {
@@ -3016,12 +3002,7 @@ impl MarkdownEditor {
         self.finish_cursor_move(next, false, true, cx);
     }
 
-    fn on_select_word_left(
-        &mut self,
-        _: &SelectWordLeft,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
         if self.active_table_cell.is_some() {
             return;
         }
@@ -3076,12 +3057,7 @@ impl MarkdownEditor {
         self.finish_cursor_move(start, true, true, cx);
     }
 
-    fn on_select_doc_end(
-        &mut self,
-        _: &SelectDocumentEnd,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_select_doc_end(&mut self, _: &SelectDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
         if self.active_table_cell.is_some() {
             return;
         }
@@ -3114,12 +3090,7 @@ impl MarkdownEditor {
         self.move_vertical(-step, true, cx);
     }
 
-    fn on_select_page_down(
-        &mut self,
-        _: &SelectPageDown,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
         if self.active_table_cell.is_some() {
             return;
         }
@@ -4530,10 +4501,8 @@ impl MarkdownEditor {
                         ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
                         _ => None,
                     };
-                    match resolve_cached_remote_or_data_image(
-                        &spec.url,
-                        &mut pending.remote_images,
-                    ) {
+                    match resolve_cached_remote_or_data_image(&spec.url, &mut pending.remote_images)
+                    {
                         RemoteOrDataImageState::Ready(render_img, sz) => {
                             let (w, h) = compute_inline_strip_img_size(
                                 (sz.width, sz.height),
@@ -4855,8 +4824,8 @@ impl MarkdownEditor {
                 let badge_interactive = !self.doc.is_loading_full;
                 let row_group = SharedString::from(format!("heading-row-{line_idx}"));
                 // 左侧外挂 H1–H6 徽标垂直居中对齐标题首行，不占正文宽度、不触发水平位移。
-                let badge_top =
-                    top_pad_px + ((base_sz * scale * self.config.line_height) - 18.0).max(0.0) * 0.5;
+                let badge_top = top_pad_px
+                    + ((base_sz * scale * self.config.line_height) - 18.0).max(0.0) * 0.5;
                 let badge_text_color = if is_picker_open {
                     self.theme.colors.accent.gpui()
                 } else {
@@ -4924,9 +4893,13 @@ impl MarkdownEditor {
                                         })
                                         .on_click(cx.listener(
                                             move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                                let anchor =
-                                                    point(ev.position().x, ev.position().y + px(8.0));
-                                                this.open_heading_level_picker(line_idx, anchor, cx);
+                                                let anchor = point(
+                                                    ev.position().x,
+                                                    ev.position().y + px(8.0),
+                                                );
+                                                this.open_heading_level_picker(
+                                                    line_idx, anchor, cx,
+                                                );
                                             },
                                         ))
                                 })
@@ -5265,12 +5238,12 @@ impl MarkdownEditor {
                         .cursor_pointer()
                         .hover(move |s| s.bg(lang_hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(
-                            move |this, ev: &gpui::ClickEvent, _window, cx| {
+                        .on_click(
+                            cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                 cx.stop_propagation();
                                 this.open_code_lang_picker(block_ix, ev.position(), cx);
-                            },
-                        ))
+                            }),
+                        )
                         .child(div().min_w_0().truncate().child(lang_display))
                         .child(div().flex_shrink_0().text_color(chevron_color).child(" ▾"))
                         .into_any_element()
@@ -5703,7 +5676,8 @@ impl MarkdownEditor {
                         let scrolled = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
                         let vp_h = f32::from(self.scroll_handle.bounds().size.height);
                         let block_top = self.vlayout.borrow().top_of(block_ix);
-                        let pin_rel = (doc_cursor_line >= inner_start && doc_cursor_line < inner_end)
+                        let pin_rel = (doc_cursor_line >= inner_start
+                            && doc_cursor_line < inner_end)
                             .then(|| doc_cursor_line - inner_start);
                         let (vis_start, vis_end) = compute_inner_row_window(
                             inner_line_count,
@@ -5969,9 +5943,10 @@ impl MarkdownEditor {
                                                 cx,
                                                 move |this, bx| {
                                                     this.edit_table_model(bx, |m| {
-                                                        let del_ix = active_row.unwrap_or_else(|| {
-                                                            m.rows.len().saturating_sub(1)
-                                                        });
+                                                        let del_ix =
+                                                            active_row.unwrap_or_else(|| {
+                                                                m.rows.len().saturating_sub(1)
+                                                            });
                                                         m.remove_row(del_ix);
                                                     });
                                                     this.active_table_cell = None;
@@ -6409,7 +6384,8 @@ impl MarkdownEditor {
                             }
                         }
                     }
-                    source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
+                    source_kind
+                    @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
                         let remote_state =
                             resolve_cached_remote_or_data_image(url, &mut pending.remote_images);
                         let remote_http_url = match &source_kind {
@@ -6431,9 +6407,11 @@ impl MarkdownEditor {
                             if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
                                 let preview_max_w = (base_sz * 26.0).max(80.0);
                                 let mut img_el = gpui::img(render_img).rounded_md();
-                                if let Some((w, h)) =
-                                    fitted_image_box_f32((sz.width, sz.height), preview_max_w, 220.0)
-                                {
+                                if let Some((w, h)) = fitted_image_box_f32(
+                                    (sz.width, sz.height),
+                                    preview_max_w,
+                                    220.0,
+                                ) {
                                     img_el = img_el.w(px(w)).h(px(h));
                                 } else {
                                     img_el = img_el.max_w(px(preview_max_w)).max_h(px(220.0));
@@ -6540,9 +6518,7 @@ impl MarkdownEditor {
                                                         self.theme.colors.border_subtle.gpui(),
                                                     )
                                                     .text_xs()
-                                                    .text_color(
-                                                        self.theme.colors.text_muted.gpui(),
-                                                    )
+                                                    .text_color(self.theme.colors.text_muted.gpui())
                                                     .cursor_pointer()
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
@@ -6619,9 +6595,7 @@ impl MarkdownEditor {
                                                     .justify_center()
                                                     .gap_2()
                                                     .text_xs()
-                                                    .text_color(
-                                                        self.theme.colors.text_muted.gpui(),
-                                                    )
+                                                    .text_color(self.theme.colors.text_muted.gpui())
                                                     .cursor_pointer()
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
@@ -7316,7 +7290,9 @@ impl MarkdownEditor {
                         max_w_chars = max_w_chars.max(c.width());
                     }
                 }
-                for row in &model.rows[row_vis_start.max(TABLE_WIDTH_SAMPLE_ROWS).min(total_rows)..row_vis_end] {
+                for row in &model.rows
+                    [row_vis_start.max(TABLE_WIDTH_SAMPLE_ROWS).min(total_rows)..row_vis_end]
+                {
                     if let Some(c) = row.get(col_ix) {
                         max_w_chars = max_w_chars.max(c.width());
                     }
@@ -7776,11 +7752,7 @@ impl MarkdownEditor {
 
 /// 根据当前已渲染的行布局记录命中坐标 `pos` 对应的缓冲区字节偏移，
 /// 并统一经 `clamp_offset_out_of_hidden_prefix` 钳位以防落入打字机顶部留白或空标题/列表/引用隐藏前缀。
-fn hit_test_in_records(
-    doc: &Document,
-    records: &[LineLayoutRecord],
-    pos: Point<Pixels>,
-) -> usize {
+fn hit_test_in_records(doc: &Document, records: &[LineLayoutRecord], pos: Point<Pixels>) -> usize {
     let raw = if records.is_empty() {
         doc.cursor_byte()
     } else if pos.y < records[0].bounds.top() {
@@ -8313,12 +8285,7 @@ impl MarkdownEditor {
     }
 
     /// 悬停在左槽 `⋮⋮` 手柄上时，刷新将要搬移的完整语义块/选区范围高亮预览。
-    fn handle_block_grip_hover(
-        &mut self,
-        block_ix: usize,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_block_grip_hover(&mut self, block_ix: usize, hovered: bool, cx: &mut Context<Self>) {
         if self.block_drag.is_some()
             || self.doc.view_mode != ViewMode::LivePreview
             || self.doc.is_loading_full
@@ -8426,7 +8393,8 @@ impl MarkdownEditor {
                 (
                     d.doc_id,
                     d.edit_revision,
-                    self.block_drag_grabbed_ix.unwrap_or(d.source.block_range.start),
+                    self.block_drag_grabbed_ix
+                        .unwrap_or(d.source.block_range.start),
                     d.activated,
                 )
             })
@@ -8468,7 +8436,8 @@ impl MarkdownEditor {
             cx.emit(EditorEvent::DocumentChanged);
         }
 
-        let Some((source, drop_items, summary)) = self.build_block_drag_payload(lead_block_ix) else {
+        let Some((source, drop_items, summary)) = self.build_block_drag_payload(lead_block_ix)
+        else {
             self.clear_active_block_drag_fields();
             return false;
         };
@@ -8485,16 +8454,16 @@ impl MarkdownEditor {
     }
 
     /// 扣除已渲染双空槽高度后执行去抖命中测试，同步目标落点与双空槽动画目标。
-    fn recompute_block_drag_target(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((drag_doc_id, drag_rev, pointer, src_line_range)) = self
-            .block_drag
-            .as_ref()
-            .filter(|d| d.activated)
-            .map(|d| (d.doc_id, d.edit_revision, d.pointer, d.source.line_range.clone()))
+    fn recompute_block_drag_target(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some((drag_doc_id, drag_rev, pointer, src_line_range)) =
+            self.block_drag.as_ref().filter(|d| d.activated).map(|d| {
+                (
+                    d.doc_id,
+                    d.edit_revision,
+                    d.pointer,
+                    d.source.line_range.clone(),
+                )
+            })
         else {
             return;
         };
@@ -8794,9 +8763,8 @@ impl MarkdownEditor {
         let is_dragging_this = active_handle_ix == Some(block_ix);
         let is_activated_this = self.has_active_block_drag() && active_handle_ix == Some(block_ix);
         let is_hovered_grip = self.hovered_grip_head == Some(block_ix);
-        let always_visible = is_dragging_this
-            || is_hovered_grip
-            || self.hovered_drag_unit_head == Some(block_ix);
+        let always_visible =
+            is_dragging_this || is_hovered_grip || self.hovered_drag_unit_head == Some(block_ix);
 
         let accent = self.theme.colors.accent.gpui();
         let accent_soft = self.theme.colors.accent_soft.gpui();
@@ -8827,9 +8795,10 @@ impl MarkdownEditor {
                 CursorStyle::OpenHand
             })
             .when(is_activated_this, |d| d.bg(accent))
-            .when(!is_activated_this && (is_hovered_grip || is_dragging_this), |d| {
-                d.bg(grip_hover_bg)
-            })
+            .when(
+                !is_activated_this && (is_hovered_grip || is_dragging_this),
+                |d| d.bg(grip_hover_bg),
+            )
             .when(!always_visible, |d| {
                 d.opacity(0.0)
                     .hover(move |s| s.opacity(1.0).bg(grip_hover_bg))
@@ -9227,9 +9196,7 @@ fn block_drag_handle_allowed(
     let Some(block) = blocks.get(block_ix) else {
         return false;
     };
-    if matches!(block.kind, BlockKind::Table { .. })
-        && gate.active_source_block == Some(block_ix)
-    {
+    if matches!(block.kind, BlockKind::Table { .. }) && gate.active_source_block == Some(block_ix) {
         return false;
     }
     editor_drag_unit_at_block(blocks, block_ix).is_some_and(|u| u.block_range.start == block_ix)
@@ -9276,8 +9243,11 @@ fn collect_visible_drop_items_bounds(
         return Vec::new();
     }
     let first_item = drop_items.partition_point(|it| it.block_range.end <= win_range.start);
-    let mut out =
-        Vec::with_capacity(win_range.len().min(drop_items.len().saturating_sub(first_item)));
+    let mut out = Vec::with_capacity(
+        win_range
+            .len()
+            .min(drop_items.len().saturating_sub(first_item)),
+    );
     for (item_ix, item) in drop_items.iter().enumerate().skip(first_item) {
         if item.block_range.start >= win_range.end {
             break;
@@ -9375,7 +9345,12 @@ fn wrap_scroll_block(
     };
 
     let body = if deco.drag_source {
-        div().w_full().min_w_0().opacity(0.35).child(content).into_any_element()
+        div()
+            .w_full()
+            .min_w_0()
+            .opacity(0.35)
+            .child(content)
+            .into_any_element()
     } else {
         content
     };
@@ -9440,9 +9415,10 @@ impl Render for MarkdownEditor {
                             });
                             return;
                         }
-                        let stats =
-                            crate::io_pool::run_compute(move || zeroview_core::compute_stats_rope(&rope))
-                                .await;
+                        let stats = crate::io_pool::run_compute(move || {
+                            zeroview_core::compute_stats_rope(&rope)
+                        })
+                        .await;
                         let _ = this.update(cx, |this, cx| {
                             if this.stats_in_flight_rev == Some(rev) {
                                 this.stats_in_flight_rev = None;
@@ -9684,12 +9660,9 @@ impl Render for MarkdownEditor {
                     SharedString::from(format!("block-row-{ix}"))
                 }
             });
-            let left_handle = block_drag_handle_allowed(&self.doc.blocks, ix, handle_gate).then(|| {
-                self.render_block_drag_handle(ix, block, base_sz, row_group.as_ref(), cx)
-            });
-            let is_drag_source = drag_source_range
-                .as_ref()
-                .is_some_and(|r| r.contains(&ix));
+            let left_handle = block_drag_handle_allowed(&self.doc.blocks, ix, handle_gate)
+                .then(|| self.render_block_drag_handle(ix, block, base_sz, row_group.as_ref(), cx));
+            let is_drag_source = drag_source_range.as_ref().is_some_and(|r| r.contains(&ix));
             let is_hover_preview = !is_drag_source
                 && !block_drag_active
                 && self
@@ -10057,14 +10030,15 @@ impl Render for MarkdownEditor {
                             vscroll_cover_ref.set(cover);
                         }
                         // 等待目标块跨屏挂载或本帧 EnsureBlockVisible 刚跳出旧窗口时，禁止把视口拉回旧窗口。
-                        let snapped =
-                            if cov.outside && !awaiting_typewriter_mount && !ensure_visible_jumped_out
-                            {
-                                let btc = block_to_child_ref.borrow();
-                                snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
-                            } else {
-                                false
-                            };
+                        let snapped = if cov.outside
+                            && !awaiting_typewriter_mount
+                            && !ensure_visible_jumped_out
+                        {
+                            let btc = block_to_child_ref.borrow();
+                            snap_viewport_to_blocks(&sb_for_sync, &btc, window_range)
+                        } else {
+                            false
+                        };
                         let new_metrics = ScrollbarGeometry::snapshot_of(&sb_for_sync);
                         let prev = metrics_ref.get();
                         let changed = anchor_moved
@@ -10536,9 +10510,9 @@ fn extract_inline_images_from_line(line_text: &str, line_start: usize) -> Vec<In
         };
         let (alt, style_hints) = if raw_slice.starts_with('<') {
             let nodes = parse_html_nodes(raw_slice);
-            if let Some(HtmlNode::Element { attrs, .. }) = nodes.iter().find(|n| {
-                matches!(n, HtmlNode::Element { tag, .. } if tag.eq_ignore_ascii_case("img"))
-            }) {
+            if let Some(HtmlNode::Element { attrs, .. }) = nodes.iter().find(
+                |n| matches!(n, HtmlNode::Element { tag, .. } if tag.eq_ignore_ascii_case("img")),
+            ) {
                 let alt = attrs
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("alt"))
@@ -11943,7 +11917,8 @@ mod tests {
     fn inner_row_window_virtualizes_huge_code_block_and_table_accurately() {
         use super::compute_inner_row_window;
         // 3000 行巨型代码块：块顶 y=100、头高 28px、行高 20px、滚动到 y=2000、视口高 800px、上下缓冲 10 行
-        let (start, end) = compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, None);
+        let (start, end) =
+            compute_inner_row_window(3000, 100.0, 28.0, 20.0, 2000.0, 800.0, 10, None);
         assert!(start > 70 && end < 160);
         assert!(end - start <= 70, "块内虚拟化每帧渲染行数应严格有界");
 
@@ -12016,7 +11991,10 @@ mod tests {
         // 空组合区间或 None 不触发下划线
         let none_runs =
             split_code_line_highlight_runs(10, &[(0..4, kw)], base, &[], None, Some(5..5));
-        assert_eq!(none_runs, vec![run(0..4, kw, false), run(4..10, base, false)]);
+        assert_eq!(
+            none_runs,
+            vec![run(0..4, kw, false), run(4..10, base, false)]
+        );
     }
 
     #[test]
@@ -12109,10 +12087,7 @@ mod tests {
             Some(2)
         );
         // 未滚到底部且视口滚到首个标题之前时返回 None
-        assert_eq!(
-            resolve_scroll_spy_outline_idx(None, Some(1), false),
-            None
-        );
+        assert_eq!(resolve_scroll_spy_outline_idx(None, Some(1), false), None);
     }
 
     #[test]
@@ -12260,7 +12235,8 @@ mod tests {
         // 每个中文字符 3 字节："标题"(0..6) "中文"(6..12) "测试"(12..18)
         let line = "标题中文测试";
         let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_live(line, 100, 0, false, &sel, false, 0, true, true);
+        let projected =
+            ProjectedLine::project_live(line, 100, 0, false, &sel, false, 0, true, true);
         let style_font = gpui::font("Inter");
         let style_mono = gpui::font("Menlo");
         let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
@@ -12361,8 +12337,13 @@ mod tests {
         };
 
         // 非激活查找命中公式内部 `a^` (3..5)，与 `3..6` 相交但不完全覆盖
-        let runs =
-            build_projected_line_runs(&projected, std::slice::from_ref(&(3..5)), None, None, &style);
+        let runs = build_projected_line_runs(
+            &projected,
+            std::slice::from_ref(&(3..5)),
+            None,
+            None,
+            &style,
+        );
         let math_run = runs
             .iter()
             .find(|r| r.background_color == Some(find_bg))
@@ -12805,7 +12786,10 @@ mod tests {
         use super::{compute_typewriter_padding, compute_typewriter_scroll_offset};
 
         // 关闭打字机模式返回默认留白
-        assert_eq!(compute_typewriter_padding(800.0, 26.0, false), (32.0, 140.0));
+        assert_eq!(
+            compute_typewriter_padding(800.0, 26.0, false),
+            (32.0, 140.0)
+        );
         // 开启打字机模式按视口半高动态留白
         let (top, bot) = compute_typewriter_padding(800.0, 26.0, true);
         assert!((top - 387.0).abs() < 0.5);
@@ -12832,8 +12816,7 @@ mod tests {
             None
         );
         // 超过滚动上界钳位到 0.0；已在 0.0 时不再重复返回
-        let clamped_top =
-            compute_typewriter_scroll_offset(-50.0, 100.0, 126.0, 0.0, 800.0, 2000.0);
+        let clamped_top = compute_typewriter_scroll_offset(-50.0, 100.0, 126.0, 0.0, 800.0, 2000.0);
         assert_eq!(clamped_top, Some(0.0));
         assert_eq!(
             compute_typewriter_scroll_offset(0.0, 100.0, 126.0, 0.0, 800.0, 2000.0),
@@ -13005,8 +12988,8 @@ mod tests {
         let r0 = doc.buffer.line_byte_range(0);
         let r1 = doc.buffer.line_byte_range(1);
         let r2 = doc.buffer.line_byte_range(2);
-        let make_empty_record = |line_index: usize, range: std::ops::Range<usize>, y: f32| {
-            LineLayoutRecord {
+        let make_empty_record =
+            |line_index: usize, range: std::ops::Range<usize>, y: f32| LineLayoutRecord {
                 line_index,
                 buffer_range: range.clone(),
                 projected: ProjectedLine::project(
@@ -13021,8 +13004,7 @@ mod tests {
                 bounds: Bounds::new(point(px(40.0), px(y)), size(px(600.0), px(28.0))),
                 line_height: px(28.0),
                 wrapped_lines: SmallVec::new(),
-            }
-        };
+            };
         let records = vec![
             make_empty_record(0, r0.clone(), 380.0),
             make_empty_record(1, r1.clone(), 412.0),
@@ -13081,7 +13063,8 @@ mod tests {
 
         // 空目标 `[文本]()` 与空白目标 `[文本](   )` 必须被过滤返回 None
         for line in ["前缀 [文本]() 后缀", "前缀 [文本](   ) 后缀"] {
-            let proj = ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(0), false, 0);
+            let proj =
+                ProjectedLine::project(line, 0, 0, false, &Selection::collapsed(0), false, 0);
             let label_start = proj.display_text.find("文本").unwrap();
             assert_eq!(
                 strict_link_at_display_offset(&proj, label_start),
@@ -13107,7 +13090,8 @@ mod tests {
     fn copy_image_on_drop_false_builds_direct_refs_without_copying_files() {
         use super::build_direct_drop_image_snippet;
 
-        let root = std::env::temp_dir().join(format!("zv_drop_no_copy_test_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("zv_drop_no_copy_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let doc_dir = root.join("docs");
         let assets_dir = doc_dir.join("assets");
@@ -13125,7 +13109,10 @@ mod tests {
             build_direct_drop_image_snippet(&[img1.clone(), img2.clone()], Some(&doc_path));
 
         // 绝不创建 assets 复制目录，也不移动或复制源文件
-        assert!(!assets_dir.exists(), "copy_image_on_drop=false 不应创建 assets 目录");
+        assert!(
+            !assets_dir.exists(),
+            "copy_image_on_drop=false 不应创建 assets 目录"
+        );
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0], "![my chart](<../pics/my chart.png>)");
         assert_eq!(refs[1], "![banner\\[v1\\]](banner[v1].png)");
@@ -13159,9 +13146,7 @@ mod tests {
 
     #[test]
     fn multi_segment_display_offset_mapping_handles_br_newlines_accurately() {
-        use super::{
-            hit_wrapped_segment_by_y, locate_visual_row_segment, locate_wrapped_segment,
-        };
+        use super::{hit_wrapped_segment_by_y, locate_visual_row_segment, locate_wrapped_segment};
 
         // 模拟 "第一行\n\n第三行" 三段（字节长度 9, 0, 9，段高 24, 24, 48，其中第 3 段软折两行）
         let segs = [(9usize, 24.0f32), (0, 24.0), (9, 48.0)];
@@ -13177,11 +13162,26 @@ mod tests {
         assert_eq!(locate_wrapped_segment(&[], 5), (0, 0, 0.0));
 
         // Y 坐标命中测试（含非严格钳位与严格越界拒绝）
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 10.0, false), Some((0, 0, 0.0)));
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 30.0, false), Some((1, 10, 24.0)));
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 70.0, false), Some((2, 11, 48.0)));
-        assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, false), Some((0, 0, 0.0)));
-        assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, false), Some((2, 11, 48.0)));
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 10.0, false),
+            Some((0, 0, 0.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 30.0, false),
+            Some((1, 10, 24.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 70.0, false),
+            Some((2, 11, 48.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, -5.0, false),
+            Some((0, 0, 0.0))
+        );
+        assert_eq!(
+            hit_wrapped_segment_by_y(&segs, 120.0, false),
+            Some((2, 11, 48.0))
+        );
         assert_eq!(hit_wrapped_segment_by_y(&segs, -5.0, true), None);
         assert_eq!(hit_wrapped_segment_by_y(&segs, 96.0, true), None);
         assert_eq!(hit_wrapped_segment_by_y(&segs, 120.0, true), None);
@@ -13322,7 +13322,10 @@ mod tests {
             "![徽章](https://a.test/b.svg)"
         );
 
-        assert_eq!(specs[1].url, "https://img.shields.io/badge/build-pass-green");
+        assert_eq!(
+            specs[1].url,
+            "https://img.shields.io/badge/build-pass-green"
+        );
         assert_eq!(specs[1].alt, "Build");
         assert_eq!(
             &line[specs[1].full_range.start - 100..specs[1].full_range.end - 100],
@@ -13338,8 +13341,12 @@ mod tests {
         assert!(specs[3].style_hints.width.is_some());
 
         // 行内代码中的图片语法与空 URL 必须被过滤
-        assert!(extract_inline_images_from_line("`![代码](a.png)` `<img src=\"b.png\">`", 0).is_empty());
-        assert!(extract_inline_images_from_line("![空]() <img src=\"   \" alt=\"空\">", 0).is_empty());
+        assert!(
+            extract_inline_images_from_line("`![代码](a.png)` `<img src=\"b.png\">`", 0).is_empty()
+        );
+        assert!(
+            extract_inline_images_from_line("![空]() <img src=\"   \" alt=\"空\">", 0).is_empty()
+        );
 
         // 4. 预览带单图高度超 240px 时必须等比同步缩宽防变形
         let (w, h) =
@@ -13383,14 +13390,8 @@ mod tests {
         use zeroview_core::{Document, INLINE_PARSE_MAX_BYTES};
 
         // 1. 超过 INLINE_PARSE_MAX_BYTES 的压缩长行即使包含 `![a](b.png)` 也必须 O(1) 剪枝，不误加 120px 预估高
-        let long_with_img = format!(
-            "![a](b.png) {}",
-            "x".repeat(INLINE_PARSE_MAX_BYTES + 32)
-        );
-        let long_plain = format!(
-            "plain_text! {}",
-            "x".repeat(INLINE_PARSE_MAX_BYTES + 32)
-        );
+        let long_with_img = format!("![a](b.png) {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
+        let long_plain = format!("plain_text! {}", "x".repeat(INLINE_PARSE_MAX_BYTES + 32));
         let doc_long_img = Document::new(10, &long_with_img, None);
         let doc_long_plain = Document::new(11, &long_plain, None);
         assert!(
@@ -13642,8 +13643,16 @@ title: test
             .iter()
             .position(|b| matches!(b.kind, BlockKind::ListItem { indent: 1, .. }))
             .unwrap();
-        assert!(block_drag_handle_allowed(&doc.blocks, list_parent_ix, base_gate));
-        assert!(block_drag_handle_allowed(&doc.blocks, list_child_ix, base_gate));
+        assert!(block_drag_handle_allowed(
+            &doc.blocks,
+            list_parent_ix,
+            base_gate
+        ));
+        assert!(block_drag_handle_allowed(
+            &doc.blocks,
+            list_child_ix,
+            base_gate
+        ));
 
         // 源码模式 / 加载态 / 表格或滚动条拖动 / 框选 / 表格源码卡均禁止
         assert!(!block_drag_handle_allowed(
@@ -13804,7 +13813,10 @@ title: test
         assert_eq!(outcome.new_start_byte, 0);
         let safe = clamp_offset_out_of_hidden_prefix(&doc, doc.cursor_byte());
         assert_eq!(safe, "## ".len());
-        assert_eq!(doc.buffer.slice_string(safe..outcome.new_end_byte), "目标标题");
+        assert_eq!(
+            doc.buffer.slice_string(safe..outcome.new_end_byte),
+            "目标标题"
+        );
     }
 
     #[test]
@@ -13818,7 +13830,8 @@ title: test
             .expect("跨块选区应解析成功");
         assert_eq!(source.block_range, 0..5);
 
-        let active_head = resolve_active_block_drag_handle_ix(Some(source.block_range.start), Some(4));
+        let active_head =
+            resolve_active_block_drag_handle_ix(Some(source.block_range.start), Some(4));
         assert_eq!(active_head, Some(4));
         assert_eq!(
             resolve_active_block_drag_handle_ix(Some(source.block_range.start), None),
@@ -13870,8 +13883,14 @@ title: test
             pushed_gap_anim.opening,
             Some((drop_items[2].block_range.start, 14.0))
         );
-        assert_eq!(pushed_gap_anim.height_before(drop_items[1].block_range.start), 0.0);
-        assert_eq!(pushed_gap_anim.height_before(drop_items[2].block_range.start), 14.0);
+        assert_eq!(
+            pushed_gap_anim.height_before(drop_items[1].block_range.start),
+            0.0
+        );
+        assert_eq!(
+            pushed_gap_anim.height_before(drop_items[2].block_range.start),
+            14.0
+        );
 
         // 屏幕坐标仅叠加实际推入的 opening (14px)，未推入的 closing (20px) 不产生偏移
         // 基准坐标：item 1 (100..150), item 2 (160..210) -> item 2 实际屏上在 174..224

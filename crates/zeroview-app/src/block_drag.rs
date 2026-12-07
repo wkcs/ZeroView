@@ -70,8 +70,7 @@ impl BlockGapAnim {
                         self.closing = Some((c_a, clamped_c));
                         self.opening = Some((
                             new_a,
-                            (BLOCK_DROP_SLOT_HEIGHT - clamped_c)
-                                .clamp(0.0, BLOCK_DROP_SLOT_HEIGHT),
+                            (BLOCK_DROP_SLOT_HEIGHT - clamped_c).clamp(0.0, BLOCK_DROP_SLOT_HEIGHT),
                         ));
                     }
                 } else {
@@ -101,8 +100,8 @@ impl BlockGapAnim {
                     false
                 } else {
                     let clamped_ch = next_ch.clamp(0.0, BLOCK_DROP_SLOT_HEIGHT);
-                    let next_oh = (BLOCK_DROP_SLOT_HEIGHT - clamped_ch)
-                        .clamp(0.0, BLOCK_DROP_SLOT_HEIGHT);
+                    let next_oh =
+                        (BLOCK_DROP_SLOT_HEIGHT - clamped_ch).clamp(0.0, BLOCK_DROP_SLOT_HEIGHT);
                     self.closing = Some((ca, clamped_ch));
                     self.opening = Some((oa, next_oh));
                     true
@@ -357,7 +356,8 @@ pub(crate) fn compute_block_drag_autoscroll_delta(
         if scroll_offset_y >= -0.5 {
             return 0.0;
         }
-        let ratio = ((vp_top + BLOCK_DRAG_AUTOSCROLL_EDGE - pointer_y) / BLOCK_DRAG_AUTOSCROLL_EDGE)
+        let ratio = ((vp_top + BLOCK_DRAG_AUTOSCROLL_EDGE - pointer_y)
+            / BLOCK_DRAG_AUTOSCROLL_EDGE)
             .clamp(0.0, 1.0);
         let speed = MIN_SPEED + (MAX_SPEED - MIN_SPEED) * ratio;
         speed.min(-scroll_offset_y)
@@ -393,9 +393,11 @@ pub(crate) fn editor_drag_kind_label(kind: EditorDragKind) -> String {
 
 /// 从 `TextBuffer` 安全截取首段受限长度文本，避免超大行导致多余拷贝。
 fn slice_summary_prefix(buffer: &TextBuffer, range: &std::ops::Range<usize>) -> String {
-    let end = range
-        .end
-        .min(range.start.saturating_add(BLOCK_DRAG_SUMMARY_SLICE_MAX_BYTES));
+    let end = range.end.min(
+        range
+            .start
+            .saturating_add(BLOCK_DRAG_SUMMARY_SLICE_MAX_BYTES),
+    );
     if range.start >= end {
         String::new()
     } else {
@@ -480,15 +482,15 @@ fn truncate_summary_chars(raw: &str, max_chars: usize) -> String {
 /// 提取内容块用于拖动悬浮条展示的首行摘要（去掉首行 Markdown 装饰符并安全截断至 28 字符）。
 pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBlock) -> String {
     match &block.kind {
-        BlockKind::Heading { text, .. } => {
-            truncate_summary_chars(strip_leading_markdown_markers(text), BLOCK_DRAG_SUMMARY_MAX_CHARS)
-        }
+        BlockKind::Heading { text, .. } => truncate_summary_chars(
+            strip_leading_markdown_markers(text),
+            BLOCK_DRAG_SUMMARY_MAX_CHARS,
+        ),
         BlockKind::Paragraph { content_range } => {
             let raw = slice_summary_prefix(buffer, content_range);
             truncate_summary_chars(&raw, BLOCK_DRAG_SUMMARY_MAX_CHARS)
         }
-        BlockKind::Blockquote { content_range, .. }
-        | BlockKind::ListItem { content_range, .. } => {
+        BlockKind::Blockquote { content_range, .. } | BlockKind::ListItem { content_range, .. } => {
             let raw = slice_summary_prefix(buffer, content_range);
             truncate_summary_chars(
                 strip_leading_markdown_markers(&raw),
@@ -693,9 +695,13 @@ pub(crate) fn render_block_drag_ghost(
 ) -> AnyElement {
     let vp_w = f32::from(viewport.width);
     let vp_h = f32::from(viewport.height);
-    let extra_badge_w = if drag.source.unit_count > 1 { 46.0 } else { 0.0 };
-    let est_w = (168.0 + (drag.summary.chars().count() as f32) * 8.5 + extra_badge_w)
-        .clamp(240.0, 360.0);
+    let extra_badge_w = if drag.source.unit_count > 1 {
+        46.0
+    } else {
+        0.0
+    };
+    let est_w =
+        (168.0 + (drag.summary.chars().count() as f32) * 8.5 + extra_badge_w).clamp(240.0, 360.0);
     let bar_w = est_w.min((vp_w - 16.0).max(240.0));
     let bar_h = 32.0;
     let max_x = (vp_w - bar_w - 8.0).max(8.0);
@@ -897,7 +903,10 @@ mod tests {
         let mut close_frames = 0usize;
         while anim.step() {
             close_frames += 1;
-            assert!(close_frames < 64, "closing anim should converge in bounded frames");
+            assert!(
+                close_frames < 64,
+                "closing anim should converge in bounded frames"
+            );
         }
         assert_eq!(anim.opening, None);
         assert_eq!(anim.closing, None);
@@ -1153,7 +1162,9 @@ title: test
 
         // 视口安全中部 -> 0.0
         assert_eq!(
-            compute_block_drag_autoscroll_delta(300.0, 300.0, vp_l, vp_r, vp_t, vp_b, -200.0, 500.0),
+            compute_block_drag_autoscroll_delta(
+                300.0, 300.0, vp_l, vp_r, vp_t, vp_b, -200.0, 500.0
+            ),
             0.0
         );
 
@@ -1181,7 +1192,9 @@ title: test
             0.0
         );
         assert_eq!(
-            compute_block_drag_autoscroll_delta(300.0, 550.0, vp_l, vp_r, vp_t, vp_b, -500.0, 500.0),
+            compute_block_drag_autoscroll_delta(
+                300.0, 550.0, vp_l, vp_r, vp_t, vp_b, -500.0, 500.0
+            ),
             0.0
         );
         let top_clamped =
@@ -1331,7 +1344,10 @@ $$
         let rust_code = codes.next().unwrap();
         let plain_code = codes.next().unwrap();
         assert_eq!(extract_block_drag_summary(&doc.buffer, rust_code), "rust");
-        assert_eq!(extract_block_drag_summary(&doc.buffer, plain_code), "纯文本");
+        assert_eq!(
+            extract_block_drag_summary(&doc.buffer, plain_code),
+            "纯文本"
+        );
 
         let math = doc
             .blocks
@@ -1661,11 +1677,13 @@ let x = 1;
         );
 
         // 3. 窄视口（高度 < 88px，上下热区重叠）按中线正确切换滚向；超窄视口绘制悬浮条不 panic
-        let narrow_top =
-            compute_block_drag_autoscroll_delta(200.0, 20.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0);
+        let narrow_top = compute_block_drag_autoscroll_delta(
+            200.0, 20.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0,
+        );
         assert!(narrow_top > 0.0);
-        let narrow_bot =
-            compute_block_drag_autoscroll_delta(200.0, 40.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0);
+        let narrow_bot = compute_block_drag_autoscroll_delta(
+            200.0, 40.0, 100.0, 170.0, 0.0, 60.0, -100.0, 200.0,
+        );
         assert!(narrow_bot < 0.0);
 
         let colors = &zeroview_theme::builtin_themes()[0].colors;
@@ -1688,6 +1706,7 @@ let x = 1;
             target: None,
             gap_anim: BlockGapAnim::default(),
         };
-        let _narrow_ghost = render_block_drag_ghost(&drag, false, gpui::size(px(64.0), px(40.0)), colors);
+        let _narrow_ghost =
+            render_block_drag_ghost(&drag, false, gpui::size(px(64.0), px(40.0)), colors);
     }
 }

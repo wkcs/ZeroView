@@ -176,10 +176,7 @@ fn is_monospace_font_family(val_lower: &str) -> bool {
         "dejavu sans mono",
     ];
     for entry in val_lower.split(',') {
-        let family = entry
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim();
+        let family = entry.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if family.is_empty() {
             continue;
         }
@@ -546,12 +543,7 @@ fn flush_inline_block(
 }
 
 /// 渲染单个块级 HTML 元素，并把产生的 Markdown 块追加到 `blocks`。
-fn render_block_element(
-    node: &HtmlNode,
-    ctx: ConvertCtx,
-    depth: usize,
-    blocks: &mut Vec<String>,
-) {
+fn render_block_element(node: &HtmlNode, ctx: ConvertCtx, depth: usize, blocks: &mut Vec<String>) {
     if depth > MAX_DOM_DEPTH {
         return;
     }
@@ -774,7 +766,9 @@ fn render_pre_block(pre_node: &HtmlNode, depth: usize) -> String {
     let normalized = raw_code.replace("\r\n", "\n").replace('\r', "\n");
     // 按 HTML 规范剥离紧邻 `<pre>` 开标签后的单个前导换行，同时去掉闭合标签前的一个尾随换行。
     let without_leading = normalized.strip_prefix('\n').unwrap_or(&normalized);
-    let code = without_leading.strip_suffix('\n').unwrap_or(without_leading);
+    let code = without_leading
+        .strip_suffix('\n')
+        .unwrap_or(without_leading);
     let fence_len = max_consecutive_backticks(code).max(2) + 1;
     let fence = "`".repeat(fence_len);
 
@@ -1314,7 +1308,8 @@ fn render_inline_node(node: &HtmlNode, ctx: ConvertCtx, depth: usize) -> String 
                 _ => {
                     let css = parse_inline_css(node.attr("style"));
                     let next_mono = ctx.in_monospace || css.monospace;
-                    let tag_bold = matches!(tag.as_str(), "strong" | "b") && css.bold != Some(false);
+                    let tag_bold =
+                        matches!(tag.as_str(), "strong" | "b") && css.bold != Some(false);
                     let tag_italic =
                         matches!(tag.as_str(), "em" | "i") && css.italic != Some(false);
                     let tag_strike = matches!(tag.as_str(), "del" | "s" | "strike")
@@ -1619,10 +1614,7 @@ pub fn detect_paste_url(raw: &str) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
 
@@ -1857,8 +1849,7 @@ mod tests {
         }
 
         // 非等宽字体名含 "hack" 子串（如 "LifeHack Sans"）不应误判为等宽代码容器
-        let non_mono_hack =
-            r#"<div style="font-family: 'LifeHack Sans', sans-serif;"><span style="font-weight:bold;">重点</span></div>"#;
+        let non_mono_hack = r#"<div style="font-family: 'LifeHack Sans', sans-serif;"><span style="font-weight:bold;">重点</span></div>"#;
         assert_eq!(
             html_to_markdown_if_rich(non_mono_hack).as_deref(),
             Some("**重点**")
@@ -1895,8 +1886,7 @@ mod tests {
     #[test]
     fn html_without_body_and_non_block_wrappers_preserve_block_structure() {
         // C1: 无 `<body>` 的 `<html>` 保留完整标题/代码块/段落结构
-        let no_body =
-            "<html><h1>标题</h1><pre><code>let x = 1;</code></pre><p>正文</p></html>";
+        let no_body = "<html><h1>标题</h1><pre><code>let x = 1;</code></pre><p>正文</p></html>";
         assert_eq!(
             html_to_markdown_if_rich(no_body).as_deref(),
             Some("# 标题\n\n```\nlet x = 1;\n```\n\n正文")
@@ -1938,11 +1928,7 @@ mod tests {
     #[test]
     fn deeply_nested_and_malformed_html_never_overflows_stack_or_panics() {
         // I2: 1500 层深嵌套 HTML 解析深度受 `MAX_HTML_NESTING_DEPTH` 限制，零 panic、无栈溢出
-        let deep = format!(
-            "{}核心文本{}",
-            "<div>".repeat(1500),
-            "</div>".repeat(1500)
-        );
+        let deep = format!("{}核心文本{}", "<div>".repeat(1500), "</div>".repeat(1500));
         let nodes = parse_html_nodes(&deep);
         fn measure_depth(nodes: &[HtmlNode]) -> usize {
             nodes
@@ -2064,19 +2050,20 @@ mod tests {
         );
 
         let lang_class_html = "<pre><code class=\"hljs lang-ts\">const n = 1;</code></pre>";
-        assert_eq!(html_to_markdown(lang_class_html), "```ts\nconst n = 1;\n```");
+        assert_eq!(
+            html_to_markdown(lang_class_html),
+            "```ts\nconst n = 1;\n```"
+        );
 
         // I4: 围栏代码块内部的双空行必须完整保留，不得被 normalize_markdown_output 压缩
-        let py_double_blank =
-            "<pre><code class=\"language-python\">def a():\n    pass\n\n\ndef b():\n    pass</code></pre>";
+        let py_double_blank = "<pre><code class=\"language-python\">def a():\n    pass\n\n\ndef b():\n    pass</code></pre>";
         assert_eq!(
             html_to_markdown(py_double_blank),
             "```python\ndef a():\n    pass\n\n\ndef b():\n    pass\n```"
         );
 
         // blockquote 内的代码块同样保留双空行
-        let quoted_py =
-            "<blockquote><pre><code>def a():\n    pass\n\n\ndef b():\n    pass</code></pre></blockquote>";
+        let quoted_py = "<blockquote><pre><code>def a():\n    pass\n\n\ndef b():\n    pass</code></pre></blockquote>";
         assert_eq!(
             html_to_markdown(quoted_py),
             "> ```\n> def a():\n>     pass\n>\n>\n> def b():\n>     pass\n> ```"
@@ -2236,8 +2223,8 @@ mod tests {
         let text = utf8_doc.buffer.text();
         assert!(text.contains("](https://zeroview.dev)"));
         assert!(utf8_doc.selection.is_collapsed());
-        let after_link = text.find("](https://zeroview.dev)").unwrap()
-            + "](https://zeroview.dev)".len();
+        let after_link =
+            text.find("](https://zeroview.dev)").unwrap() + "](https://zeroview.dev)".len();
         assert_eq!(utf8_doc.cursor_byte(), after_link);
 
         // 反向选区 + URL 含括号自动转义 + 光标落至末尾 + 可单步撤销

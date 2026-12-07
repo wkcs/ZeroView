@@ -770,15 +770,9 @@ impl ZeroViewApp {
                             .child(div().flex_1().min_w_0().child(self.find_input.clone())),
                     )
                     .child(
-                        self.flag_btn(
-                            "f-case",
-                            "Aa",
-                            self.find_options.case_sensitive,
-                            cx,
-                            |o| {
-                                o.case_sensitive = !o.case_sensitive;
-                            },
-                        )
+                        self.flag_btn("f-case", "Aa", self.find_options.case_sensitive, cx, |o| {
+                            o.case_sensitive = !o.case_sensitive;
+                        })
                         .tooltip(self.build_tooltip("区分大小写")),
                     )
                     .child(
@@ -1747,9 +1741,17 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         if enabled {
-            self.menu_entry(id, icon, label, shortcut, checked, cx, move |this, w, cx| {
-                this.dispatch_editor_action(action.clone(), w, cx);
-            })
+            self.menu_entry(
+                id,
+                icon,
+                label,
+                shortcut,
+                checked,
+                cx,
+                move |this, w, cx| {
+                    this.dispatch_editor_action(action.clone(), w, cx);
+                },
+            )
             .into_any_element()
         } else {
             self.menu_entry_disabled(id, icon, label, shortcut)
@@ -3175,14 +3177,7 @@ impl ZeroViewApp {
                     InsertTable,
                     cx,
                 ))
-                .child(self.editor_menu_entry(
-                    "ed-ctx-hr",
-                    None,
-                    "插入分割线",
-                    "",
-                    InsertHr,
-                    cx,
-                ));
+                .child(self.editor_menu_entry("ed-ctx-hr", None, "插入分割线", "", InsertHr, cx));
         }
 
         anchored()
@@ -3202,9 +3197,7 @@ impl ZeroViewApp {
         let query = self.code_lang_input.read(cx).text().to_string();
         let items = Rc::new(build_code_lang_picker_items(&query, &req.current_lang));
         let item_count = items.len();
-        let selected_ix = self
-            .code_lang_selected
-            .min(item_count.saturating_sub(1));
+        let selected_ix = self.code_lang_selected.min(item_count.saturating_sub(1));
         let position = req.position;
         let req_for_list = Rc::new(req);
         const ROW_H: f32 = 28.0;
@@ -3225,12 +3218,7 @@ impl ZeroViewApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.code_lang_input.clone()),
-            );
+            .child(div().flex_1().min_w_0().child(self.code_lang_input.clone()));
 
         let mut box_el = self
             .popup_menu_box("code-lang-picker", 240.0)
@@ -3254,132 +3242,110 @@ impl ZeroViewApp {
         } else {
             let items_for_list = Rc::clone(&items);
             box_el = box_el.child(
-                div()
-                    .w_full()
-                    .h(px(list_h))
-                    .min_h_0()
-                    .child(
-                        uniform_list(
-                            "code-lang-list",
-                            item_count,
-                            cx.processor(
-                                move |this, range: std::ops::Range<usize>, _window, cx| {
-                                    let c = &this.theme.colors;
-                                    let accent = c.accent.gpui();
-                                    let accent_soft = c.accent_soft.gpui();
-                                    let hover_bg = c.border_subtle.gpui();
-                                    let border_subtle = c.border_subtle.gpui();
-                                    let text_primary = c.text_primary.gpui();
-                                    let text_muted = c.text_muted.gpui();
-                                    let mono_font =
-                                        this.current_font_family(FontPickTarget::Code);
+                div().w_full().h(px(list_h)).min_h_0().child(
+                    uniform_list(
+                        "code-lang-list",
+                        item_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let c = &this.theme.colors;
+                            let accent = c.accent.gpui();
+                            let accent_soft = c.accent_soft.gpui();
+                            let hover_bg = c.border_subtle.gpui();
+                            let border_subtle = c.border_subtle.gpui();
+                            let text_primary = c.text_primary.gpui();
+                            let text_muted = c.text_muted.gpui();
+                            let mono_font = this.current_font_family(FontPickTarget::Code);
 
-                                    let mut rows: Vec<AnyElement> = Vec::with_capacity(
-                                        range.end.saturating_sub(range.start),
-                                    );
-                                    for ix in range {
-                                        let Some(item) = items_for_list.get(ix) else {
-                                            continue;
-                                        };
-                                        let is_selected = ix == selected_ix;
-                                        let lang_id_click = item.lang_id.clone();
-                                        let req_click = req_for_list.as_ref().clone();
-                                        let label_color = if item.is_current || is_selected {
-                                            accent
-                                        } else if item.is_clear {
-                                            text_muted
-                                        } else {
-                                            text_primary
-                                        };
-                                        let show_id = !item.is_clear
-                                            && !item.is_custom
-                                            && !item.lang_id.is_empty();
+                            let mut rows: Vec<AnyElement> =
+                                Vec::with_capacity(range.end.saturating_sub(range.start));
+                            for ix in range {
+                                let Some(item) = items_for_list.get(ix) else {
+                                    continue;
+                                };
+                                let is_selected = ix == selected_ix;
+                                let lang_id_click = item.lang_id.clone();
+                                let req_click = req_for_list.as_ref().clone();
+                                let label_color = if item.is_current || is_selected {
+                                    accent
+                                } else if item.is_clear {
+                                    text_muted
+                                } else {
+                                    text_primary
+                                };
+                                let show_id =
+                                    !item.is_clear && !item.is_custom && !item.lang_id.is_empty();
 
-                                        rows.push(
+                                rows.push(
+                                    div()
+                                        .id(("code-lang-item", ix))
+                                        .w_full()
+                                        .h(px(ROW_H))
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .when(item.is_clear, |d| {
+                                            d.border_b_1().border_color(border_subtle)
+                                        })
+                                        .when(is_selected, |d| d.bg(accent_soft))
+                                        .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_code_lang_picker_choice(
+                                                &req_click,
+                                                &lang_id_click,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
                                             div()
-                                                .id(("code-lang-item", ix))
-                                                .w_full()
-                                                .h(px(ROW_H))
-                                                .flex_shrink_0()
-                                                .px_2()
-                                                .rounded(px(4.0))
+                                                .flex_1()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .when(item.is_clear, |d| {
-                                                    d.border_b_1().border_color(border_subtle)
+                                                .gap_1p5()
+                                                .when(item.is_current, |d| {
+                                                    d.child(ui_icon(UiIcon::Check, 12.0, accent))
                                                 })
-                                                .when(is_selected, |d| d.bg(accent_soft))
-                                                .when(!is_selected, |d| {
-                                                    d.hover(move |s| s.bg(hover_bg))
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.apply_code_lang_picker_choice(
-                                                            &req_click,
-                                                            &lang_id_click,
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .when(item.is_current, |d| {
-                                                            d.child(ui_icon(
-                                                                UiIcon::Check,
-                                                                12.0,
-                                                                accent,
-                                                            ))
+                                                        .truncate()
+                                                        .text_color(label_color)
+                                                        .when(item.is_current || is_selected, |d| {
+                                                            d.font_weight(FontWeight::SEMIBOLD)
                                                         })
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_color(label_color)
-                                                                .when(
-                                                                    item.is_current || is_selected,
-                                                                    |d| {
-                                                                        d.font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .child(item.label.clone()),
-                                                        ),
-                                                )
-                                                .when(show_id, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .font_family(mono_font.clone())
-                                                            .text_size(px(11.0))
-                                                            .text_color(text_muted)
-                                                            .child(item.lang_id.clone()),
-                                                    )
-                                                })
-                                                .into_any_element(),
-                                        );
-                                    }
-                                    rows
-                                },
-                            ),
-                        )
-                        .w_full()
-                        .h_full()
-                        .track_scroll(self.code_lang_scroll.clone()),
-                    ),
+                                                        .child(item.label.clone()),
+                                                ),
+                                        )
+                                        .when(show_id, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(11.0))
+                                                    .text_color(text_muted)
+                                                    .child(item.lang_id.clone()),
+                                            )
+                                        })
+                                        .into_any_element(),
+                                );
+                            }
+                            rows
+                        }),
+                    )
+                    .w_full()
+                    .h_full()
+                    .track_scroll(self.code_lang_scroll.clone()),
+                ),
             );
         }
 
@@ -3415,47 +3381,49 @@ impl ZeroViewApp {
             .popup_menu_box("heading-level-picker", 204.0)
             .track_focus(&self.heading_picker_focus)
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                let m = &ev.keystroke.modifiers;
-                let has_cmd_or_ctrl = m.platform || m.control;
-                let has_alt_or_shift_or_fn = m.alt || m.shift || m.function;
-                match resolve_heading_picker_key(
-                    ev.keystroke.key.as_str(),
-                    has_cmd_or_ctrl,
-                    has_alt_or_shift_or_fn,
-                    this.heading_picker_selected,
-                    HEADING_PICKER_ITEMS.len(),
-                ) {
-                    HeadingPickerKeyAction::Move(next) => {
-                        cx.stop_propagation();
-                        this.heading_picker_selected = next;
-                        cx.notify();
+            .on_key_down(
+                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    let m = &ev.keystroke.modifiers;
+                    let has_cmd_or_ctrl = m.platform || m.control;
+                    let has_alt_or_shift_or_fn = m.alt || m.shift || m.function;
+                    match resolve_heading_picker_key(
+                        ev.keystroke.key.as_str(),
+                        has_cmd_or_ctrl,
+                        has_alt_or_shift_or_fn,
+                        this.heading_picker_selected,
+                        HEADING_PICKER_ITEMS.len(),
+                    ) {
+                        HeadingPickerKeyAction::Move(next) => {
+                            cx.stop_propagation();
+                            this.heading_picker_selected = next;
+                            cx.notify();
+                        }
+                        HeadingPickerKeyAction::Apply(level) => {
+                            cx.stop_propagation();
+                            this.apply_heading_level_picker_choice(
+                                &req_for_key,
+                                level,
+                                Some(window),
+                                cx,
+                            );
+                        }
+                        HeadingPickerKeyAction::ConfirmSelected => {
+                            cx.stop_propagation();
+                            let ix = this
+                                .heading_picker_selected
+                                .min(HEADING_PICKER_ITEMS.len().saturating_sub(1));
+                            let level = HEADING_PICKER_ITEMS[ix].level;
+                            this.apply_heading_level_picker_choice(
+                                &req_for_key,
+                                level,
+                                Some(window),
+                                cx,
+                            );
+                        }
+                        HeadingPickerKeyAction::Ignored => {}
                     }
-                    HeadingPickerKeyAction::Apply(level) => {
-                        cx.stop_propagation();
-                        this.apply_heading_level_picker_choice(
-                            &req_for_key,
-                            level,
-                            Some(window),
-                            cx,
-                        );
-                    }
-                    HeadingPickerKeyAction::ConfirmSelected => {
-                        cx.stop_propagation();
-                        let ix = this
-                            .heading_picker_selected
-                            .min(HEADING_PICKER_ITEMS.len().saturating_sub(1));
-                        let level = HEADING_PICKER_ITEMS[ix].level;
-                        this.apply_heading_level_picker_choice(
-                            &req_for_key,
-                            level,
-                            Some(window),
-                            cx,
-                        );
-                    }
-                    HeadingPickerKeyAction::Ignored => {}
-                }
-            }));
+                }),
+            );
 
         for (ix, item) in HEADING_PICKER_ITEMS.iter().enumerate() {
             // 在 H6 与「正文段落」之间放置视觉分割线
@@ -3533,7 +3501,9 @@ impl ZeroViewApp {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .when(is_current, |d| d.child(ui_icon(UiIcon::Check, 12.0, accent)))
+                            .when(is_current, |d| {
+                                d.child(ui_icon(UiIcon::Check, 12.0, accent))
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -5680,7 +5650,12 @@ mod tests {
 
         // 以本地覆盖保存成功后应自动关闭冲突横幅。
         let payload = doc.prepare_async_save().unwrap();
-        doc.finish_async_save(payload.revision, payload.saved_len, payload.saved_hash, None);
+        doc.finish_async_save(
+            payload.revision,
+            payload.saved_len,
+            payload.saved_hash,
+            None,
+        );
         assert!(!should_show_conflict_banner(&doc));
         assert!(!doc.external_conflict);
 
@@ -6030,7 +6005,10 @@ mod tests {
         assert_eq!(exact_rust.first().map(|i| i.lang_id.as_str()), Some("rust"));
         assert!(!exact_rust.iter().any(|i| i.is_custom));
         let exact_upper = build_code_lang_picker_items("RUST", "rust");
-        assert_eq!(exact_upper.first().map(|i| i.lang_id.as_str()), Some("rust"));
+        assert_eq!(
+            exact_upper.first().map(|i| i.lang_id.as_str()),
+            Some("rust")
+        );
         assert!(!exact_upper.iter().any(|i| i.is_custom));
 
         // 7. 带尾随词且首 token 已属内置常用语言（如 "rust foo"）-> 不误产出自定义语言项

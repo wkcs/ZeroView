@@ -138,9 +138,7 @@ pub struct OutlineMoveOutcome {
 /// 文档末尾是否带 `\n`。
 fn has_trailing_newline(buffer: &TextBuffer) -> bool {
     let len = buffer.len_bytes();
-    len > 0
-        && buffer.is_char_boundary(len - 1)
-        && buffer.slice_string((len - 1)..len) == "\n"
+    len > 0 && buffer.is_char_boundary(len - 1) && buffer.slice_string((len - 1)..len) == "\n"
 }
 
 /// 去除 `ropey` 末尾 `\n` 产生的空哨兵行后，文档实际包含的内容行数。
@@ -173,7 +171,11 @@ fn content_line_start_byte(buffer: &TextBuffer, line: usize, n: usize) -> usize 
 }
 
 /// 返回覆盖 `[start_line, end_line)` 的纯正文切片字节范围（不含最后一行末尾 `\n`）。
-fn lines_content_byte_range(buffer: &TextBuffer, start_line: usize, end_line: usize) -> Range<usize> {
+fn lines_content_byte_range(
+    buffer: &TextBuffer,
+    start_line: usize,
+    end_line: usize,
+) -> Range<usize> {
     debug_assert!(start_line < end_line);
     let start = buffer.line_to_byte(start_line);
     let end = buffer.line_byte_range(end_line - 1).end;
@@ -440,8 +442,7 @@ fn section_boundary_line(
     let Some(item) = outline.get(idx) else {
         return n;
     };
-    let is_first_in_block =
-        idx == 0 || outline[idx - 1].block_index != item.block_index;
+    let is_first_in_block = idx == 0 || outline[idx - 1].block_index != item.block_index;
     if is_first_in_block && let Some(block) = blocks.get(item.block_index) {
         block.line_range.start.min(n)
     } else {
@@ -483,9 +484,7 @@ fn resolve_outline_move(
 
     let (insert_outline_idx, new_root_level, auto_expand_old_target_idx) = match drop {
         OutlineDropPosition::Before(t) => (t, target_item.level, None),
-        OutlineDropPosition::After(t) => {
-            (outline_subtree_end(outline, t), target_item.level, None)
-        }
+        OutlineDropPosition::After(t) => (outline_subtree_end(outline, t), target_item.level, None),
         OutlineDropPosition::Inside(t) => {
             if target_item.level >= 6 {
                 return None;
@@ -607,14 +606,21 @@ pub fn preview_outline_section_move(
     drop: OutlineDropPosition,
 ) -> Option<OutlineMovePreview> {
     let resolved = resolve_outline_move(buffer, blocks, outline, src_idx, drop)?;
-    let core_end =
-        trim_trailing_blank_lines(blocks, resolved.src_line_range.start, resolved.src_line_range.end);
+    let core_end = trim_trailing_blank_lines(
+        blocks,
+        resolved.src_line_range.start,
+        resolved.src_line_range.end,
+    );
     if core_end <= resolved.src_line_range.start {
         return None;
     }
 
-    let moves_position =
-        line_move_changes_position(blocks, resolved.src_line_range.start, core_end, resolved.insert_line);
+    let moves_position = line_move_changes_position(
+        blocks,
+        resolved.src_line_range.start,
+        core_end,
+        resolved.insert_line,
+    );
 
     if !moves_position && resolved.level_delta == 0 {
         return None;
@@ -636,8 +642,11 @@ pub fn plan_outline_section_move(
     drop: OutlineDropPosition,
 ) -> Option<OutlineSectionMovePlan> {
     let resolved = resolve_outline_move(buffer, blocks, outline, src_idx, drop)?;
-    let core_end =
-        trim_trailing_blank_lines(blocks, resolved.src_line_range.start, resolved.src_line_range.end);
+    let core_end = trim_trailing_blank_lines(
+        blocks,
+        resolved.src_line_range.start,
+        resolved.src_line_range.end,
+    );
     if core_end <= resolved.src_line_range.start {
         return None;
     }
@@ -861,8 +870,7 @@ pub fn resolve_editor_drag_source(
         None
     };
     let lead_kind = block_drag_kind(&blocks[union_start].kind).unwrap_or(base.kind);
-    let line_range =
-        blocks[union_start].line_range.start..blocks[union_end - 1].line_range.end;
+    let line_range = blocks[union_start].line_range.start..blocks[union_end - 1].line_range.end;
     Some(EditorDragSource {
         block_range: union_start..union_end,
         line_range,
@@ -1115,7 +1123,9 @@ print(1)
         )
         .unwrap();
         let moved_top = apply_line_plan(src, &plan_top.line_plan);
-        assert!(moved_top.starts_with("---\ntitle: ZeroView\n---\n\n导语段落\n\n# 第二章\n\n第二章正文\n\n# 第一章"));
+        assert!(moved_top.starts_with(
+            "---\ntitle: ZeroView\n---\n\n导语段落\n\n# 第二章\n\n第二章正文\n\n# 第一章"
+        ));
     }
 
     #[test]
@@ -1201,19 +1211,76 @@ print(1)
         )
         .unwrap();
         let res_promote = apply_line_plan(src, &plan_promote.line_plan);
-        assert_eq!(res_promote, "# A\n\n# A1\n\n# B\n\n##### Deep\n\n###### Max\n");
+        assert_eq!(
+            res_promote,
+            "# A\n\n# A1\n\n# B\n\n##### Deep\n\n###### Max\n"
+        );
 
         // 3. 拖至自身或自身子孙 -> 拒绝
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 0, OutlineDropPosition::Before(0)).is_none());
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 0, OutlineDropPosition::After(1)).is_none());
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 0, OutlineDropPosition::Inside(1)).is_none());
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                0,
+                OutlineDropPosition::Before(0)
+            )
+            .is_none()
+        );
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                0,
+                OutlineDropPosition::After(1)
+            )
+            .is_none()
+        );
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                0,
+                OutlineDropPosition::Inside(1)
+            )
+            .is_none()
+        );
 
         // 4. 目标为 H6 的 Inside 嵌套 -> 拒绝
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 1, OutlineDropPosition::Inside(4)).is_none());
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                1,
+                OutlineDropPosition::Inside(4)
+            )
+            .is_none()
+        );
 
         // 5. 同级相邻原位 no-op（# A 拖到 # B 之前 / # B 拖到 # A 之后）-> 拒绝
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 0, OutlineDropPosition::Before(2)).is_none());
-        assert!(preview_outline_section_move(&doc.buffer, &doc.blocks, &doc.outline, 2, OutlineDropPosition::After(0)).is_none());
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                0,
+                OutlineDropPosition::Before(2)
+            )
+            .is_none()
+        );
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                2,
+                OutlineDropPosition::After(0)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1227,14 +1294,16 @@ print(1)
         assert!(is_outline_item_draggable(&doc.blocks, &doc.outline, 3));
 
         // 严禁把 # Last 插到 HtmlA 与 HtmlB 之间（会腰斩 <div>...</div>）
-        assert!(preview_outline_section_move(
-            &doc.buffer,
-            &doc.blocks,
-            &doc.outline,
-            3,
-            OutlineDropPosition::Before(2),
-        )
-        .is_none());
+        assert!(
+            preview_outline_section_move(
+                &doc.buffer,
+                &doc.blocks,
+                &doc.outline,
+                3,
+                OutlineDropPosition::Before(2),
+            )
+            .is_none()
+        );
 
         // 可以把 # Last 插到整个 <div> HTML 块之前（Before(HtmlA) 自动对齐到 <div> 起始行）
         let plan = plan_outline_section_move(
@@ -1489,7 +1558,8 @@ k: v
 
         // 5. 反向选区（anchor > head）与跨列表单/多子项识别
         let rev_sel = crate::Selection::new(sel_end_with_nl, 4);
-        let src_rev = resolve_editor_drag_source(&doc.buffer, &doc.blocks, p1_ix, &rev_sel).unwrap();
+        let src_rev =
+            resolve_editor_drag_source(&doc.buffer, &doc.blocks, p1_ix, &rev_sel).unwrap();
         assert_eq!(src_rev, src_multi);
 
         let list_doc = Document::new(2, "- 父\n  - 子1\n  - 子2\n", None);
@@ -1518,8 +1588,7 @@ k: v
         assert_eq!(two_children.single_list_indent, None);
 
         // 6. 跨选区扩展后恰收敛为单棵缩进列表子树时，保留其 single_list_indent 以允许同级重排
-        let deep_list_doc =
-            Document::new(3, "- 父\n  - 子1\n    - 孙1\n  - 子2\n", None);
+        let deep_list_doc = Document::new(3, "- 父\n  - 子1\n    - 孙1\n  - 子2\n", None);
         let child1_start = deep_list_doc.blocks[1].range.start;
         let grand1_end = deep_list_doc.blocks[2].range.end;
         let expanded_single_subtree = resolve_editor_drag_source(
@@ -1580,12 +1649,32 @@ k: v
         assert_eq!(after_last.gap_before_block, top_items[2].block_range.end);
 
         // 禁止投放到 Frontmatter 上方（line 0）或紧邻原位（no-op）
-        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 6..9, 0));
-        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 6..9, 6));
-        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 6..9, 9));
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            6..9,
+            0
+        ));
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            6..9,
+            6
+        ));
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            6..9,
+            9
+        ));
         // 合法：父项 A 子树拖到段落一之前（line 4）或父项 B 之后（line 10）
         assert!(preview_editor_block_move(&doc.buffer, &doc.blocks, 6..9, 4));
-        assert!(preview_editor_block_move(&doc.buffer, &doc.blocks, 6..9, 10));
+        assert!(preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            6..9,
+            10
+        ));
 
         // 缩进子项拖动（max_list_split_indent = 1）：允许在子项 A1 与子项 A2 之间投放
         let nested_items = build_editor_drop_items(&doc.blocks, 1);
@@ -1670,7 +1759,8 @@ k: v
 
         // 3. 原地变换
         let in_place_plan =
-            plan_move_line_range(&doc.buffer, &doc.blocks, 0..3, 0, Some("## A\n\npara A")).unwrap();
+            plan_move_line_range(&doc.buffer, &doc.blocks, 0..3, 0, Some("## A\n\npara A"))
+                .unwrap();
         let in_place_res = apply_line_plan(src, &in_place_plan);
         assert_eq!(
             &in_place_res[in_place_plan.new_moved_start_byte..in_place_plan.new_moved_end_byte],

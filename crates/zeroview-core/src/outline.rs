@@ -98,7 +98,10 @@ pub fn extract_outline(blocks: &[MarkdownBlock]) -> Vec<OutlineItem> {
 }
 
 /// 仅对局部块切片提取大纲项，`base_block_index` 为切片首块在全局 `blocks` 中的下标。
-pub fn extract_outline_slice(blocks: &[MarkdownBlock], base_block_index: usize) -> Vec<OutlineItem> {
+pub fn extract_outline_slice(
+    blocks: &[MarkdownBlock],
+    base_block_index: usize,
+) -> Vec<OutlineItem> {
     let mut out = Vec::new();
     for (rel_idx, block) in blocks.iter().enumerate() {
         let idx = base_block_index + rel_idx;
@@ -373,8 +376,8 @@ pub fn filter_outline_indices(outline: &[OutlineItem], query: &str) -> Vec<Outli
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_outline, filter_outline_indices, remap_collapsed_offsets,
-        shift_collapsed_offsets, strip_inline_markdown,
+        extract_outline, filter_outline_indices, remap_collapsed_offsets, shift_collapsed_offsets,
+        strip_inline_markdown,
     };
     use std::collections::HashSet;
 
@@ -396,10 +399,7 @@ mod tests {
             strip_inline_markdown("<span class=\"tag\">标签</span> 与 <kbd>Ctrl+P</kbd>"),
             "标签 与 Ctrl+P"
         );
-        assert_eq!(
-            strip_inline_markdown("标题<!-- hidden -->"),
-            "标题"
-        );
+        assert_eq!(strip_inline_markdown("标题<!-- hidden -->"), "标题");
     }
 
     #[test]
@@ -419,7 +419,12 @@ mod tests {
         let rows = filter_outline_indices(&doc.outline, "引擎");
         let titles: Vec<(&str, bool)> = rows
             .iter()
-            .map(|r| (doc.outline[r.outline_index].title.as_str(), r.is_direct_match))
+            .map(|r| {
+                (
+                    doc.outline[r.outline_index].title.as_str(),
+                    r.is_direct_match,
+                )
+            })
             .collect();
         assert_eq!(
             titles,
@@ -430,7 +435,11 @@ mod tests {
         // 空查询返回全部大纲项并标记为直接匹配
         let all_rows = filter_outline_indices(&doc.outline, "   ");
         assert_eq!(all_rows.len(), doc.outline.len());
-        assert!(all_rows.iter().all(|r| r.is_direct_match && r.matched_char_indices.is_empty()));
+        assert!(
+            all_rows
+                .iter()
+                .all(|r| r.is_direct_match && r.matched_char_indices.is_empty())
+        );
     }
 
     #[test]
@@ -445,7 +454,8 @@ mod tests {
         assert_eq!(insert_collapsed, HashSet::from([5, 14, 24]));
 
         let old_doc = crate::Document::new(1, "# 重复\n## 子项\n# 重复\n## 子项二\n", None);
-        let new_doc = crate::Document::new(1, "前置段落\n\n# 重复\n## 子项\n# 重复\n## 子项二\n", None);
+        let new_doc =
+            crate::Document::new(1, "前置段落\n\n# 重复\n## 子项\n# 重复\n## 子项二\n", None);
         let mut remapped = HashSet::from([old_doc.outline[2].byte_offset]);
         remap_collapsed_offsets(&mut remapped, &old_doc.outline, &new_doc.outline);
         assert_eq!(remapped, HashSet::from([new_doc.outline[2].byte_offset]));

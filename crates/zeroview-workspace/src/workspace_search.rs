@@ -200,13 +200,12 @@ fn hit_from_byte_range(
     } else {
         text.len()
     };
-    let line_end = if raw_line_end > line_start
-        && text.as_bytes().get(raw_line_end - 1) == Some(&b'\r')
-    {
-        raw_line_end - 1
-    } else {
-        raw_line_end
-    };
+    let line_end =
+        if raw_line_end > line_start && text.as_bytes().get(raw_line_end - 1) == Some(&b'\r') {
+            raw_line_end - 1
+        } else {
+            raw_line_end
+        };
     let line_text = &text[line_start..line_end];
 
     // 跨行正则匹配或命中落在行尾 `\r` 上时，将预览高亮范围安全钳位至首行内。
@@ -287,12 +286,7 @@ impl OpenDocIndex {
 
     /// 依次按精确路径、词法规范化路径、工作区规范根拼接路径及同文件名 `canonicalize` 匹配。
     /// 先做零 syscall 检查与文件名守卫，避免在远程盘对无关文件产生额外 `stat` RPC。
-    fn lookup(
-        &self,
-        path: &Path,
-        root: Option<&Path>,
-        canon_root: Option<&Path>,
-    ) -> Option<usize> {
+    fn lookup(&self, path: &Path, root: Option<&Path>, canon_root: Option<&Path>) -> Option<usize> {
         if let Some(&idx) = self.exact.get(path) {
             return Some(idx);
         }

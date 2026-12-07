@@ -575,7 +575,8 @@ mod tests {
 
         // 无并发新编辑时提交写盘应清除 dirty
         let payload2 = doc.prepare_async_save().expect("should build payload2");
-        let stamp2 = save_rope_to_disk(&payload2.path, &payload2.rope, payload2.file_format).unwrap();
+        let stamp2 =
+            save_rope_to_disk(&payload2.path, &payload2.rope, payload2.file_format).unwrap();
         doc.finish_async_save(
             payload2.revision,
             payload2.saved_len,
@@ -723,7 +724,8 @@ mod tests {
 
     #[test]
     fn incremental_outline_and_undo_redo_match_full_reparse() {
-        let sample = "# Title 1\n\nParagraph A\n\n<div>\n<h2>HTML H2</h2>\n</div>\n\n## Title 2\n\nTail\n";
+        let sample =
+            "# Title 1\n\nParagraph A\n\n<div>\n<h2>HTML H2</h2>\n</div>\n\n## Title 2\n\nTail\n";
         let mut doc = Document::new(1, sample, None);
 
         // 在普通段落中编辑（含换行增块、删除减块、修改标题）
@@ -832,15 +834,8 @@ mod tests {
         while !long_line.is_char_boundary(mid) {
             mid += 1;
         }
-        let proj = ProjectedLine::project(
-            &long_line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(mid),
-            true,
-            0,
-        );
+        let proj =
+            ProjectedLine::project(&long_line, 0, 0, false, &Selection::collapsed(mid), true, 0);
         assert!(proj.is_long_line_clipped);
         assert!(proj.display_text.len() <= DISPLAY_LINE_MAX_BYTES + 256);
         assert!(proj.display_text.starts_with("… "));
@@ -1143,7 +1138,10 @@ mod tests {
         let pi_math_runs: Vec<&StyledRun> = pi_split.iter().filter(|r| r.style.math).collect();
         assert_eq!(pi_math_runs.len(), 1);
         assert_eq!(pi_math_runs[0].buffer_range, 3..6);
-        assert_eq!(&pi_proj.display_text[pi_math_runs[0].display_range.clone()], "π");
+        assert_eq!(
+            &pi_proj.display_text[pi_math_runs[0].display_range.clone()],
+            "π"
+        );
         for r in &pi_split {
             let _ = &pi_proj.display_text[r.display_range.clone()];
         }
@@ -1157,16 +1155,46 @@ mod tests {
 
         let sample = "# 标题 Title\n第二行 🚀\n第三行 end";
         let formats = [
-            FileFormat { encoding: FileEncoding::Utf8, line_ending: LineEnding::Lf },
-            FileFormat { encoding: FileEncoding::Utf8, line_ending: LineEnding::Crlf },
-            FileFormat { encoding: FileEncoding::Utf8Bom, line_ending: LineEnding::Lf },
-            FileFormat { encoding: FileEncoding::Utf8Bom, line_ending: LineEnding::Crlf },
-            FileFormat { encoding: FileEncoding::Utf16Le, line_ending: LineEnding::Lf },
-            FileFormat { encoding: FileEncoding::Utf16Le, line_ending: LineEnding::Crlf },
-            FileFormat { encoding: FileEncoding::Utf16Be, line_ending: LineEnding::Lf },
-            FileFormat { encoding: FileEncoding::Utf16Be, line_ending: LineEnding::Crlf },
-            FileFormat { encoding: FileEncoding::Gb18030, line_ending: LineEnding::Lf },
-            FileFormat { encoding: FileEncoding::Gb18030, line_ending: LineEnding::Crlf },
+            FileFormat {
+                encoding: FileEncoding::Utf8,
+                line_ending: LineEnding::Lf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf8,
+                line_ending: LineEnding::Crlf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf8Bom,
+                line_ending: LineEnding::Lf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf8Bom,
+                line_ending: LineEnding::Crlf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf16Le,
+                line_ending: LineEnding::Lf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf16Le,
+                line_ending: LineEnding::Crlf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf16Be,
+                line_ending: LineEnding::Lf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Utf16Be,
+                line_ending: LineEnding::Crlf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Gb18030,
+                line_ending: LineEnding::Lf,
+            },
+            FileFormat {
+                encoding: FileEncoding::Gb18030,
+                line_ending: LineEnding::Crlf,
+            },
         ];
 
         for (ix, fmt) in formats.iter().enumerate() {
@@ -1212,7 +1240,12 @@ mod tests {
             let rope = ropey::Rope::from_str("v2\n");
             save_rope_to_disk(&link_file, &rope, FileFormat::default()).unwrap();
 
-            assert!(std::fs::symlink_metadata(&link_file).unwrap().file_type().is_symlink());
+            assert!(
+                std::fs::symlink_metadata(&link_file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "v2\n");
             let mode = std::fs::metadata(&real_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640);
@@ -1297,7 +1330,8 @@ mod tests {
         assert!(doc.external_conflict);
         doc.conflict_banner_dismissed = true;
         let payload = doc.prepare_async_save().unwrap();
-        let async_stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format).unwrap();
+        let async_stamp =
+            save_rope_to_disk(&payload.path, &payload.rope, payload.file_format).unwrap();
         doc.finish_async_save(
             payload.revision,
             payload.saved_len,
@@ -1425,7 +1459,9 @@ mod tests {
             use_regex: true,
         };
         let text = "item-12 and box-34";
-        let (count, replaced) = replace_all_with_options(text, &opts, "$2:$1").unwrap().unwrap();
+        let (count, replaced) = replace_all_with_options(text, &opts, "$2:$1")
+            .unwrap()
+            .unwrap();
         assert_eq!(count, 2);
         assert_eq!(replaced, "12:item and 34:box");
 
@@ -1515,7 +1551,11 @@ mod tests {
             whole_word: false,
             use_regex: true,
         };
-        assert!(replace_all_with_options("abc", &zero_opts, "X").unwrap().is_none());
+        assert!(
+            replace_all_with_options("abc", &zero_opts, "X")
+                .unwrap()
+                .is_none()
+        );
 
         // 非法区间（反向或越界）报错，使用 Range { start, end } 避开 clippy::reversed_empty_ranges
         let rev_range = std::ops::Range { start: 3, end: 1 };
@@ -2149,7 +2189,10 @@ mod tests {
         assert_eq!(parse_markdown_link_dest("a(b.png"), None);
         assert_eq!(
             parse_markdown_link_dest("<C:\\Users\\nick\\my pic.png> \"win\""),
-            Some(("C:\\Users\\nick\\my pic.png".to_string(), Some("win".to_string())))
+            Some((
+                "C:\\Users\\nick\\my pic.png".to_string(),
+                Some("win".to_string())
+            ))
         );
     }
 
@@ -2201,8 +2244,7 @@ mod tests {
         }));
 
         // 2. 段落内 <img ... />、HTML5 <img ...>、大小写与无引号属性归入 Image 且投影为可见芯片；无 src 不误吞
-        let html_img_line =
-            "前 <img src=\"a.png\" alt=\"图标\" /> 中 <IMG SRC='b.png'> 与 <img src=c.png alt=无引号> 空 <img alt=\"无源\" /> 后";
+        let html_img_line = "前 <img src=\"a.png\" alt=\"图标\" /> 中 <IMG SRC='b.png'> 与 <img src=c.png alt=无引号> 空 <img alt=\"无源\" /> 后";
         let spans = parse_inline_spans(html_img_line, 0);
         let imgs: Vec<_> = spans
             .iter()
@@ -2229,7 +2271,12 @@ mod tests {
         assert!(proj_img.display_text.contains("[图片]"));
         assert!(proj_img.display_text.contains("[无引号]"));
         assert!(proj_img.display_text.contains("<img alt=\"无源\" />"));
-        assert!(proj_img.runs.iter().any(|r| r.style.inline_image && r.style.is_replaced));
+        assert!(
+            proj_img
+                .runs
+                .iter()
+                .any(|r| r.style.inline_image && r.style.is_replaced)
+        );
 
         // Markdown 行内图片：有 alt 保留 alt 并置 inline_image，无 alt 替换为 [图片]
         let md_img_line = "看 ![封面](cover.png) 和 ![](empty.png)";
@@ -2263,8 +2310,10 @@ mod tests {
         assert_eq!(try_to_unicode_subscript("q"), None);
         assert_eq!(try_to_unicode_subscript(""), None);
         assert_eq!(
-            try_to_unicode_superscript("0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW")
-                .as_deref(),
+            try_to_unicode_superscript(
+                "0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW"
+            )
+            .as_deref(),
             Some("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ")
         );
         assert_eq!(try_to_unicode_superscript("q"), None);
@@ -2286,8 +2335,16 @@ mod tests {
         assert!(proj.display_text.contains("x²"));
         assert!(proj.display_text.contains("ₙ"));
         assert!(proj.display_text.contains("注"));
-        assert!(proj.runs.iter().any(|r| r.style.superscript && !r.style.is_replaced));
-        assert!(proj.runs.iter().any(|r| r.style.subscript && r.style.is_replaced));
+        assert!(
+            proj.runs
+                .iter()
+                .any(|r| r.style.superscript && !r.style.is_replaced)
+        );
+        assert!(
+            proj.runs
+                .iter()
+                .any(|r| r.style.subscript && r.style.is_replaced)
+        );
 
         // 校验任意 buffer 偏移映射到 display 均落在合法 UTF-8 字符边界
         for b in 0..=sub_sup.len() {
@@ -2313,15 +2370,26 @@ mod tests {
         // 4. 冲突隔离验证（~~删除线~~、未闭合 ~~、[^1] 脚注、$x^2$ 公式、空白、转义、行内代码）
         let conflict = "~~删除~~ 未闭~~a~ 见[^1]和[^2] 区间 ~10 ~ 20 公式 $a^2+b^2$ 转义 \\~1~ \\^2^ 代码 `~x~ ^y^` 括号 x^a[1]^";
         let c_spans = parse_inline_spans(conflict, 0);
-        assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::Strikethrough));
+        assert!(
+            c_spans
+                .iter()
+                .any(|s| s.kind == InlineSpanKind::Strikethrough)
+        );
         assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::InlineMath));
         assert!(c_spans.iter().any(|s| s.kind == InlineSpanKind::InlineCode));
-        assert!(!c_spans.iter().any(|s| s.kind == InlineSpanKind::Superscript));
+        assert!(
+            !c_spans
+                .iter()
+                .any(|s| s.kind == InlineSpanKind::Superscript)
+        );
         assert!(!c_spans.iter().any(|s| s.kind == InlineSpanKind::Subscript));
 
         // 5. 大纲剥离在 <br>/上下标/<img> 下保持整洁
         assert_eq!(strip_inline_markdown("Hello<br>World"), "Hello World");
-        assert_eq!(strip_inline_markdown("H~2~O 与 x^2^ 与 <sup>注</sup>"), "H2O 与 x2 与 注");
+        assert_eq!(
+            strip_inline_markdown("H~2~O 与 x^2^ 与 <sup>注</sup>"),
+            "H2O 与 x2 与 注"
+        );
         assert_eq!(
             strip_inline_markdown("标题 <img src=\"a.png\" alt=\"图标\" />"),
             "标题 图标"
@@ -2341,7 +2409,8 @@ mod tests {
             "```typescript title=\"main.rs\"\nlet x = 1;\n```\n"
         );
         assert_eq!(
-            doc.buffer.slice_string(doc.cursor_byte()..(doc.cursor_byte() + 5)),
+            doc.buffer
+                .slice_string(doc.cursor_byte()..(doc.cursor_byte() + 5)),
             "x = 1"
         );
 
@@ -2443,9 +2512,25 @@ mod tests {
         // 1. 徽章链接 `[![alt](img.png)](https://x.test)` 保留内层 Image 且链接优先指向外层
         let b1 = "[![alt](img.png)](https://x.test)";
         let s1 = parse_inline_spans(b1, 0);
-        assert!(s1.iter().any(|s| s.kind == InlineSpanKind::Link && s.url.as_deref() == Some("https://x.test")));
-        assert!(s1.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png")));
-        let p1 = ProjectedLine::project_with_mode(b1, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert!(
+            s1.iter()
+                .any(|s| s.kind == InlineSpanKind::Link
+                    && s.url.as_deref() == Some("https://x.test"))
+        );
+        assert!(
+            s1.iter()
+                .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png"))
+        );
+        let p1 = ProjectedLine::project_with_mode(
+            b1,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
         assert_eq!(p1.display_text, "alt");
         assert_eq!(p1.runs[0].style.link_url.as_deref(), Some("https://x.test"));
         assert!(p1.runs[0].style.inline_image);
@@ -2453,8 +2538,20 @@ mod tests {
         // 2. 空 alt 徽章链接 `[![](img.png)](https://x.test)`
         let b2 = "[![](img.png)](https://x.test)";
         let s2 = parse_inline_spans(b2, 0);
-        assert!(s2.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png")));
-        let p2 = ProjectedLine::project_with_mode(b2, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert!(
+            s2.iter()
+                .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png"))
+        );
+        let p2 = ProjectedLine::project_with_mode(
+            b2,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
         assert_eq!(p2.display_text, "[图片]");
         assert_eq!(p2.runs[0].style.link_url.as_deref(), Some("https://x.test"));
         assert!(p2.runs[0].style.inline_image && p2.runs[0].style.is_replaced);
@@ -2462,8 +2559,20 @@ mod tests {
         // 3. 加粗包裹图片的链接 `[**![icon](a.png)**](https://x.test)`
         let b3 = "[**![icon](a.png)**](https://x.test)";
         let s3 = parse_inline_spans(b3, 0);
-        assert!(s3.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png")));
-        let p3 = ProjectedLine::project_with_mode(b3, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert!(
+            s3.iter()
+                .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png"))
+        );
+        let p3 = ProjectedLine::project_with_mode(
+            b3,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
         assert_eq!(p3.display_text, "icon");
         assert!(p3.runs[0].style.bold && p3.runs[0].style.inline_image);
         assert_eq!(p3.runs[0].style.link_url.as_deref(), Some("https://x.test"));
@@ -2471,8 +2580,20 @@ mod tests {
         // 4. HTML `<a href="https://x.test"><img src="a.png" alt="图标"></a>` 外层链接不被内层图片覆盖
         let h4 = "<a href=\"https://x.test\"><img src=\"a.png\" alt=\"图标\"></a>";
         let s4 = parse_inline_spans(h4, 0);
-        assert!(s4.iter().any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png")));
-        let p4 = ProjectedLine::project_with_mode(h4, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        assert!(
+            s4.iter()
+                .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png"))
+        );
+        let p4 = ProjectedLine::project_with_mode(
+            h4,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
         assert_eq!(p4.display_text, "[图标]");
         assert_eq!(p4.runs[0].style.link_url.as_deref(), Some("https://x.test"));
         assert!(p4.runs[0].style.inline_image && p4.runs[0].style.is_replaced);
@@ -2480,10 +2601,22 @@ mod tests {
         // 5. HTML `<img>` 无引号属性末尾斜杠不被误删
         let h5 = "图 <img src=https://example.com/ > 与 <img src=\"a.png\" alt=foo/ > 尾";
         let s5 = parse_inline_spans(h5, 0);
-        let imgs5: Vec<_> = s5.iter().filter(|s| s.kind == InlineSpanKind::Image).collect();
+        let imgs5: Vec<_> = s5
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Image)
+            .collect();
         assert_eq!(imgs5.len(), 2);
         assert_eq!(imgs5[0].url.as_deref(), Some("https://example.com/"));
-        let p5 = ProjectedLine::project_with_mode(h5, 0, 0, false, &Selection::collapsed(0), false, 0, false);
+        let p5 = ProjectedLine::project_with_mode(
+            h5,
+            0,
+            0,
+            false,
+            &Selection::collapsed(0),
+            false,
+            0,
+            false,
+        );
         assert!(p5.display_text.contains("[foo/]"));
 
         // 6. `<sub>a<br>b</sub>` 内含子 `<br>` 不误整体替换，保留真实换行并继承 subscript
@@ -2517,7 +2650,10 @@ mod tests {
         assert!(!tilde_doc.set_code_block_language(0, "~rust"));
         assert!(!tilde_doc.dirty);
         assert!(tilde_doc.set_code_block_language(0, "python"));
-        assert_eq!(tilde_doc.buffer.text(), "~~~python\nlet a = 1;\n~~~\n后文\n");
+        assert_eq!(
+            tilde_doc.buffer.text(),
+            "~~~python\nlet a = 1;\n~~~\n后文\n"
+        );
 
         // 2. 缩进围栏保持前导缩进不破坏块结构
         let mut indented_doc = Document::new(2, "  ```rust\n  fn f() {}\n  ```\n", None);
@@ -3015,10 +3151,7 @@ fn a() {}
         assert!(moved_slice.starts_with("```rust"));
         assert!(moved_slice.ends_with("段落一第二行"));
         assert_eq!(multi_out.new_block_start..multi_out.new_block_end, 6..10);
-        assert!(matches!(
-            doc.blocks[6].kind,
-            BlockKind::CodeBlock { .. }
-        ));
+        assert!(matches!(doc.blocks[6].kind, BlockKind::CodeBlock { .. }));
         assert!(matches!(doc.blocks[7].kind, BlockKind::BlankLine));
         assert!(matches!(doc.blocks[8].kind, BlockKind::Paragraph { .. }));
         assert!(matches!(doc.blocks[9].kind, BlockKind::Paragraph { .. }));
@@ -3068,7 +3201,8 @@ fn a() {}
             .move_editor_block_range(2..3, 0, true)
             .expect("标题上移应成功");
         assert_eq!(
-            doc.buffer.slice_string(h_out.new_start_byte..h_out.new_end_byte),
+            doc.buffer
+                .slice_string(h_out.new_start_byte..h_out.new_end_byte),
             "### 三级标题"
         );
         assert_eq!(
@@ -3100,7 +3234,11 @@ fn a() {}
                 ..
             }
         ));
-        assert!(doc.buffer.text().contains("2. 第二项\n1. 第一项\n- [ ] 待办项"));
+        assert!(
+            doc.buffer
+                .text()
+                .contains("2. 第二项\n1. 第一项\n- [ ] 待办项")
+        );
 
         // 连续两次 Undo 完整回到初始原文与未脏状态
         assert!(doc.undo());
@@ -3111,7 +3249,7 @@ fn a() {}
 
     #[test]
     fn document_move_editor_block_range_normalizes_blank_boundaries_frontmatter_and_eof_without_newline()
-    {
+     {
         // 1. Frontmatter 后紧跟空行时，外部直接传入 insert_line == fm_end 必须规范化到首块正文前，绝不生成 `\n\n\n`
         let fm_blank_src = "\
 ---
@@ -3127,7 +3265,12 @@ title: demo
         let mut doc = Document::new(1, fm_blank_src, None);
         let fm_end = frontmatter_end_line(&doc.blocks);
         assert_eq!(fm_end, 3);
-        assert!(preview_editor_block_move(&doc.buffer, &doc.blocks, 8..9, fm_end));
+        assert!(preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            8..9,
+            fm_end
+        ));
         let out_fm_blank = doc
             .move_editor_block_range(8..9, fm_end, false)
             .expect("insert_line == fm_end 应规范化并成功上移");
@@ -3149,7 +3292,10 @@ title: demo
                 .slice_string(out_fm_blank.new_start_byte..out_fm_blank.new_end_byte),
             "段落二"
         );
-        assert_eq!(out_fm_blank.new_block_start..out_fm_blank.new_block_end, 2..3);
+        assert_eq!(
+            out_fm_blank.new_block_start..out_fm_blank.new_block_end,
+            2..3
+        );
         assert!(doc.undo());
         assert_eq!(doc.buffer.text(), fm_blank_src);
 
@@ -3174,9 +3320,19 @@ title: demo
 
         // 3. 部分跨 Frontmatter（2..5）与纯空行源区间必须拒绝
         let rev_before = doc.edit_revision;
-        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 2..5, 8));
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            2..5,
+            8
+        ));
         assert!(doc.move_editor_block_range(2..5, 8, false).is_none());
-        assert!(!preview_editor_block_move(&doc.buffer, &doc.blocks, 3..4, 8));
+        assert!(!preview_editor_block_move(
+            &doc.buffer,
+            &doc.blocks,
+            3..4,
+            8
+        ));
         assert!(doc.move_editor_block_range(3..4, 8, false).is_none());
         // Frontmatter 后首个空行向紧随其后的首块（4..5）传入 insert_line == fm_end 规范化后属于原位 no-op
         assert!(!preview_editor_block_move(

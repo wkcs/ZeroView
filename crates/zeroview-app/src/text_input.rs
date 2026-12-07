@@ -287,9 +287,7 @@ fn line_start_at(text: &str, byte_idx: usize) -> usize {
 /// 返回 `byte_idx` 所在逻辑行的结束字节偏移（不含 `\n`，UTF-8 字符边界安全）。
 fn line_end_at(text: &str, byte_idx: usize) -> usize {
     let idx = clamp_char_boundary(text, byte_idx);
-    text[idx..]
-        .find('\n')
-        .map_or(text.len(), |rel| idx + rel)
+    text[idx..].find('\n').map_or(text.len(), |rel| idx + rel)
 }
 
 /// 单个逻辑行（由 `shape_text` 按 `\n` 拆分出的一个 `WrappedLine`）的字节长度与总高度。
@@ -461,11 +459,10 @@ fn wrapped_index_for_position(
             local_y,
         } => {
             let wl = &wrapped[line_idx];
-            let in_line = match wl
-                .closest_index_for_position(point(local.x, px(local_y)), line_height)
-            {
-                Ok(i) | Err(i) => i.min(wl.len()),
-            };
+            let in_line =
+                match wl.closest_index_for_position(point(local.x, px(local_y)), line_height) {
+                    Ok(i) | Err(i) => i.min(wl.len()),
+                };
             line_start_byte + in_line
         }
     };
@@ -1022,8 +1019,11 @@ impl EntityInputHandler for SimpleTextInput {
         cx: &mut Context<Self>,
     ) {
         let explicit_range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
-        let range =
-            resolve_replacement_range(explicit_range, self.marked_range.as_ref(), &self.selected_range);
+        let range = resolve_replacement_range(
+            explicit_range,
+            self.marked_range.as_ref(),
+            &self.selected_range,
+        );
         let updated = format!(
             "{}{}{}",
             &self.content[..range.start],
@@ -1329,13 +1329,8 @@ impl Element for SimpleInputElement {
 
             if selected_range.is_empty() || layout.is_empty {
                 let pos = if !layout.is_empty {
-                    wrapped_position_for_index(
-                        &wrapped,
-                        &layout.display_text,
-                        cursor,
-                        line_height,
-                    )
-                    .unwrap_or_default()
+                    wrapped_position_for_index(&wrapped, &layout.display_text, cursor, line_height)
+                        .unwrap_or_default()
                 } else {
                     Point::default()
                 };

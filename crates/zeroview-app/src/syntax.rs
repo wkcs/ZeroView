@@ -62,11 +62,7 @@ impl SyntaxEngine {
         })
     }
 
-    fn build_key(
-        lang: Option<&str>,
-        lines: &[&str],
-        syntect_theme_name: &str,
-    ) -> SyntaxCacheKey {
+    fn build_key(lang: Option<&str>, lines: &[&str], syntect_theme_name: &str) -> SyntaxCacheKey {
         let mut hasher = DefaultHasher::new();
         let mut total_bytes = 0usize;
         for &line in lines {
@@ -82,7 +78,11 @@ impl SyntaxEngine {
         }
     }
 
-    fn lookup_cached(&self, key: &SyntaxCacheKey, lines: &[&str]) -> Option<Arc<Vec<Vec<(Range<usize>, Hsla)>>>> {
+    fn lookup_cached(
+        &self,
+        key: &SyntaxCacheKey,
+        lines: &[&str],
+    ) -> Option<Arc<Vec<Vec<(Range<usize>, Hsla)>>>> {
         let guard = self.cache.lock().ok()?;
         let entry = guard.get(key)?;
         if entry.lines.len() == lines.len()
@@ -147,7 +147,12 @@ impl SyntaxEngine {
         Arc::new(out)
     }
 
-    fn store_cached(&self, key: SyntaxCacheKey, owned_lines: Vec<String>, arc: Arc<Vec<Vec<(Range<usize>, Hsla)>>>) {
+    fn store_cached(
+        &self,
+        key: SyntaxCacheKey,
+        owned_lines: Vec<String>,
+        arc: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
+    ) {
         if let Ok(mut guard) = self.cache.lock() {
             let existed = guard.contains_key(&key);
             if !existed {
@@ -339,10 +344,26 @@ mod tests {
         ));
 
         let cases: &[(&str, &[&str])] = &[
-            ("tsx", &["const App = (): JSX.Element => <div className=\"a\">{42}</div>;"]),
-            ("toml", &["[package]", "name = \"zeroview\"", "edition = \"2024\""]),
-            ("dockerfile", &["FROM rust:1.85-slim", "WORKDIR /app", "RUN cargo build --release"]),
-            ("rust,no_run", &["pub fn answer(x: usize) -> usize { x + 42 }"]),
+            (
+                "tsx",
+                &["const App = (): JSX.Element => <div className=\"a\">{42}</div>;"],
+            ),
+            (
+                "toml",
+                &["[package]", "name = \"zeroview\"", "edition = \"2024\""],
+            ),
+            (
+                "dockerfile",
+                &[
+                    "FROM rust:1.85-slim",
+                    "WORKDIR /app",
+                    "RUN cargo build --release",
+                ],
+            ),
+            (
+                "rust,no_run",
+                &["pub fn answer(x: usize) -> usize { x + 42 }"],
+            ),
         ];
 
         for &(lang, lines) in cases {

@@ -101,8 +101,7 @@ static CACHE: LazyLock<Mutex<FifoCache<CacheKey, Option<Arc<MermaidImage>>>>> =
     LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
 static SVG_CACHE: LazyLock<Mutex<FifoCache<SvgKey, Option<Arc<str>>>>> =
     LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
-static IN_FLIGHT: LazyLock<Mutex<HashSet<CacheKey>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static IN_FLIGHT: LazyLock<Mutex<HashSet<CacheKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static FONT_DB: LazyLock<Mutex<Option<Arc<usvg::fontdb::Database>>>> =
     LazyLock::new(|| Mutex::new(None));
 

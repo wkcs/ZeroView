@@ -183,11 +183,7 @@ pub fn normalize_workspace_root(root: PathBuf) -> PathBuf {
             other => out.push(other),
         }
     }
-    if out.as_os_str().is_empty() {
-        abs
-    } else {
-        out
-    }
+    if out.as_os_str().is_empty() { abs } else { out }
 }
 
 impl WorkspaceTree {
@@ -554,7 +550,15 @@ pub fn should_ignore_entry(name: &str) -> bool {
 pub fn search_markdown_files(root: &Path, query: &str, max_results: usize) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let needle = query.trim().to_ascii_lowercase();
-    walk_search(root, &needle, max_results, usize::MAX, 0, None, &mut results);
+    walk_search(
+        root,
+        &needle,
+        max_results,
+        usize::MAX,
+        0,
+        None,
+        &mut results,
+    );
     results
 }
 

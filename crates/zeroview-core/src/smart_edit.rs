@@ -231,7 +231,10 @@ fn has_unmatched_closing_fence(
                     Some((open_len, is_bare)) => {
                         if lang.is_none() && len >= open_len {
                             open_inner = None;
-                        } else if is_bare && open_len >= min_len && lang.is_some() && len >= open_len
+                        } else if is_bare
+                            && open_len >= min_len
+                            && lang.is_some()
+                            && len >= open_len
                         {
                             // 先前未闭合的裸围栏在遇到同级别带语言新开围栏前仍孤立存在，判定为当前开围栏的闭合。
                             return true;
@@ -895,7 +898,8 @@ impl Document {
         let anchor_line = self.buffer.byte_to_line(anchor);
         let head_line = self.buffer.byte_to_line(head);
 
-        let mut replacement = String::with_capacity((span_end - span_start) + (end_line - start_line + 1) * 2);
+        let mut replacement =
+            String::with_capacity((span_end - span_start) + (end_line - start_line + 1) * 2);
         let mut cumulative_added = 0usize;
         let mut next_anchor = anchor;
         let mut next_head = head;
@@ -1480,7 +1484,10 @@ let s = `keep_backticks`;
             plain,
             "主标题\n引用内的 任务 与 行内代码\n第一项 删除 高亮\n\n# 这不是标题\nlet mul = a * b;\nlet s = `keep_backticks`;\n> 不是引用"
         );
-        assert_eq!(strip_markdown_to_plain_text("## 标题 ##\n## C#"), "标题\nC#");
+        assert_eq!(
+            strip_markdown_to_plain_text("## 标题 ##\n## C#"),
+            "标题\nC#"
+        );
     }
 
     #[test]
@@ -1550,10 +1557,7 @@ let s = `keep_backticks`;
         let mut with_isolated = Document::new(2, "```rust\nlet a = 1;\n```", None);
         with_isolated.set_cursor(7, false);
         with_isolated.smart_enter();
-        assert_eq!(
-            with_isolated.buffer.text(),
-            "```rust\n\nlet a = 1;\n```"
-        );
+        assert_eq!(with_isolated.buffer.text(), "```rust\n\nlet a = 1;\n```");
 
         // 3. 上方已有孤立闭合围栏且下方另有完整带语言代码块时，不重复插入闭合行
         let mut isolated_plus_block =

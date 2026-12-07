@@ -928,10 +928,7 @@ pub fn parse_markdown_link_dest(raw: &str) -> Option<(String, Option<String>)> {
         if ch.is_control() {
             return None;
         }
-        if ch == '\\'
-            && i + 1 < bytes.len()
-            && matches!(bytes[i + 1], b'(' | b')' | b'\\')
-        {
+        if ch == '\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'(' | b')' | b'\\') {
             i += 2;
             continue;
         }
@@ -1085,10 +1082,7 @@ fn scan_link_dest_close_paren(text: &str, open_paren: usize) -> Option<usize> {
             if ch == '\n' || ch == '\r' {
                 return None;
             }
-            if ch == '\\'
-                && j + 1 < bytes.len()
-                && matches!(bytes[j + 1], b'(' | b')' | b'\\')
-            {
+            if ch == '\\' && j + 1 < bytes.len() && matches!(bytes[j + 1], b'(' | b')' | b'\\') {
                 j += 2;
                 continue;
             }
@@ -1453,10 +1447,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // 下标 `~...~`（严格置于 `~~删除线~~` 之后；前后均不可紧邻 `~`，内容非空且不含空白）
-        if b == b'~'
-            && bytes.get(i + 1) != Some(&b'~')
-            && (i == 0 || bytes[i - 1] != b'~')
-        {
+        if b == b'~' && bytes.get(i + 1) != Some(&b'~') && (i == 0 || bytes[i - 1] != b'~') {
             let content_start = i + 1;
             if let Some(content_end) = find_closing_subscript(text, content_start) {
                 let span_end = content_end + 1;

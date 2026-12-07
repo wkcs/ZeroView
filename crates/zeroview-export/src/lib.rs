@@ -200,11 +200,23 @@ mod tests {
         assert_eq!(find_syntax_for_lang(ss, "sass").unwrap().name, "Sass");
         assert_eq!(find_syntax_for_lang(ss, "c").unwrap().name, "C");
         assert_eq!(find_syntax_for_lang(ss, "cpp").unwrap().name, "C++");
-        assert_eq!(find_syntax_for_lang(ss, "objc").unwrap().name, "Objective-C");
-        assert_eq!(find_syntax_for_lang(ss, "tsx").unwrap().name, "TypeScriptReact");
-        assert_eq!(find_syntax_for_lang(ss, "typescript").unwrap().name, "TypeScript");
+        assert_eq!(
+            find_syntax_for_lang(ss, "objc").unwrap().name,
+            "Objective-C"
+        );
+        assert_eq!(
+            find_syntax_for_lang(ss, "tsx").unwrap().name,
+            "TypeScriptReact"
+        );
+        assert_eq!(
+            find_syntax_for_lang(ss, "typescript").unwrap().name,
+            "TypeScript"
+        );
         assert_eq!(find_syntax_for_lang(ss, "toml").unwrap().name, "TOML");
-        assert_eq!(find_syntax_for_lang(ss, "dockerfile").unwrap().name, "Dockerfile");
+        assert_eq!(
+            find_syntax_for_lang(ss, "dockerfile").unwrap().name,
+            "Dockerfile"
+        );
 
         // 校验共享主题集合非空且包含默认内置主题
         let ts = shared_theme_set();
@@ -261,8 +273,16 @@ mod tests {
 
         // 常用语言列表应有 36+ 项、无重复 lang_id，且除 mermaid 外每项都能命中真实语法
         assert!(POPULAR_CODE_LANGUAGES.len() >= 36);
-        assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "mermaid"));
-        assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "typescript"));
+        assert!(
+            POPULAR_CODE_LANGUAGES
+                .iter()
+                .any(|(id, _)| *id == "mermaid")
+        );
+        assert!(
+            POPULAR_CODE_LANGUAGES
+                .iter()
+                .any(|(id, _)| *id == "typescript")
+        );
         assert!(POPULAR_CODE_LANGUAGES.iter().any(|(id, _)| *id == "tsx"));
         let mut seen_lang_ids = std::collections::HashSet::new();
         for &(lang_id, label) in POPULAR_CODE_LANGUAGES {
@@ -282,14 +302,26 @@ mod tests {
         // HTML 片段渲染 tsx / toml / dockerfile / rust,no_run 均应输出语法高亮 <span>
         for (lang, code) in [
             ("tsx", "const App = (): JSX.Element => <div>{1 + 2}</div>;"),
-            ("toml", "[package]\nname = \"zeroview\"\nversion = \"0.1.0\""),
-            ("dockerfile", "FROM rust:1.85-slim\nWORKDIR /app\nRUN cargo build"),
+            (
+                "toml",
+                "[package]\nname = \"zeroview\"\nversion = \"0.1.0\"",
+            ),
+            (
+                "dockerfile",
+                "FROM rust:1.85-slim\nWORKDIR /app\nRUN cargo build",
+            ),
             ("rust,no_run", "fn f() { let n: usize = 42; }"),
         ] {
             let md = format!("```{lang}\n{code}\n```");
             let frag = markdown_to_html_fragment(&md, "InspiredGitHub");
-            assert!(frag.contains("zv-code-block"), "语言 `{lang}` 缺少代码块容器");
-            assert!(frag.contains("<span"), "语言 `{lang}` 未输出高亮 <span>: {frag}");
+            assert!(
+                frag.contains("zv-code-block"),
+                "语言 `{lang}` 缺少代码块容器"
+            );
+            assert!(
+                frag.contains("<span"),
+                "语言 `{lang}` 未输出高亮 <span>: {frag}"
+            );
         }
     }
 
@@ -330,7 +362,10 @@ mod tests {
         assert_eq!(percent_decode_path("tail%2"), "tail%2");
         assert_eq!(percent_decode_path("tail%"), "tail%");
         assert_eq!(percent_decode_path("bad%FF.png"), "bad%FF.png");
-        assert_eq!(percent_decode_path("mix%20%FF%20c++.png"), "mix %FF c++.png");
+        assert_eq!(
+            percent_decode_path("mix%20%FF%20c++.png"),
+            "mix %FF c++.png"
+        );
         assert_eq!(percent_decode_path("%E4%B8%AD%FF%20"), "中%FF ");
         assert_eq!(percent_decode_path("%E4%B8%20"), "%E4%B8 ");
 
@@ -347,7 +382,11 @@ mod tests {
             win_cands.first().map(|p| p.as_path()),
             Some(std::path::Path::new("C:/Users/me/my pic.png"))
         );
-        assert!(win_cands.iter().any(|p| p == std::path::Path::new("C:/Users/me/my%20pic.png")));
+        assert!(
+            win_cands
+                .iter()
+                .any(|p| p == std::path::Path::new("C:/Users/me/my%20pic.png"))
+        );
         assert!(
             win_cands.iter().all(|p| !p.starts_with("/docs")),
             "file:// URI 不应拼接 doc_dir: {win_cands:?}"
@@ -470,16 +509,14 @@ mod tests {
         );
 
         // 端到端喂给 zeroview_core::Document::new 确认全部特殊 alt 都能解析回 BlockKind::ImageBlock
-        for tricky_alt in [
-            "图[1]",
-            "图\\[1\\]",
-            "图[未闭合",
-            "结尾\\",
-            "双斜杠\\\\]",
-        ] {
+        for tricky_alt in ["图[1]", "图\\[1\\]", "图[未闭合", "结尾\\", "双斜杠\\\\]"] {
             let md_line = format_image_ref(&img_paren, Some(&doc_f), tricky_alt);
             let doc = Document::new(1, &md_line, None);
-            assert_eq!(doc.blocks.len(), 1, "alt `{tricky_alt}` 生成 `{md_line}` 应为单块");
+            assert_eq!(
+                doc.blocks.len(),
+                1,
+                "alt `{tricky_alt}` 生成 `{md_line}` 应为单块"
+            );
             match &doc.blocks[0].kind {
                 zeroview_core::BlockKind::ImageBlock { url, .. } => {
                     assert_eq!(url, "assets/chart(1).png");

@@ -207,9 +207,7 @@ pub enum StagedOpenResult {
 }
 
 /// 仅在后台 I/O 线程中读取原始磁盘字节与文件戳（与 CPU 解析解耦，便于分别调度至 I/O 池与计算池）。
-pub fn read_disk_bytes_with_stamp(
-    path: &Path,
-) -> std::io::Result<(Option<DiskStamp>, Vec<u8>)> {
+pub fn read_disk_bytes_with_stamp(path: &Path) -> std::io::Result<(Option<DiskStamp>, Vec<u8>)> {
     let stamp = disk_stamp(path);
     let bytes = fs::read(path)?;
     Ok((stamp, bytes))
@@ -372,7 +370,11 @@ fn write_rope_formatted(
                 for ch in chunk.chars() {
                     if ch == '\n' && format.line_ending == LineEnding::Crlf {
                         let cr: u16 = '\r' as u16;
-                        writer.write_all(&if le { cr.to_le_bytes() } else { cr.to_be_bytes() })?;
+                        writer.write_all(&if le {
+                            cr.to_le_bytes()
+                        } else {
+                            cr.to_be_bytes()
+                        })?;
                     }
                     let encoded = ch.encode_utf16(&mut buf);
                     for &unit in encoded.iter() {
@@ -397,8 +399,7 @@ fn write_rope_formatted(
                     };
                 let mut src = piece.as_ref();
                 while !src.is_empty() {
-                    let (res, read, written, _) =
-                        encoder.encode_from_utf8(src, &mut out, false);
+                    let (res, read, written, _) = encoder.encode_from_utf8(src, &mut out, false);
                     if written > 0 {
                         writer.write_all(&out[..written])?;
                     }
@@ -457,10 +458,7 @@ pub fn save_rope_to_disk(
 
     let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
     let seq = TMP_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let raw_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("doc");
+    let raw_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
     // 按 UTF-8 字符边界截断原始文件名前缀（最多保留 64 字节），避免超长文件名拼接后缀触发 ENAMETOOLONG。
     let safe_prefix = if raw_name.is_empty() {
         "doc"
@@ -738,11 +736,7 @@ impl Document {
     }
 
     /// 应用两阶段打开后台加载完成的完整文档快照（O(1) 字段交换，保留用户当前光标偏移）。
-    pub fn finish_staged_load(
-        &mut self,
-        stamp: Option<DiskStamp>,
-        snapshot: ParsedDiskSnapshot,
-    ) {
+    pub fn finish_staged_load(&mut self, stamp: Option<DiskStamp>, snapshot: ParsedDiskSnapshot) {
         self.replace_with_disk_snapshot(snapshot);
         if stamp.is_some() {
             self.disk_stamp = stamp;
@@ -1116,8 +1110,11 @@ impl Document {
         if !self.outline_collapsed.is_empty() {
             shift_collapsed_offsets(&mut self.outline_collapsed, edit_range, byte_delta);
             // 剔除已不存在于最新大纲中的陈旧偏移，防止后续新标题恰好落到该偏移时误折叠。
-            self.outline_collapsed
-                .retain(|off| self.outline.binary_search_by_key(off, |item| item.byte_offset).is_ok());
+            self.outline_collapsed.retain(|off| {
+                self.outline
+                    .binary_search_by_key(off, |item| item.byte_offset)
+                    .is_ok()
+            });
         }
 
         let tail_start = region.first_block + fresh_len;
@@ -1138,7 +1135,8 @@ impl Document {
             }
         } else {
             // 块数量变化时原地 splice 一次，并同步修正后半段块偏移与块 id
-            self.blocks.splice(region.first_block..=region.last_block, fresh);
+            self.blocks
+                .splice(region.first_block..=region.last_block, fresh);
             for (rel_ix, block) in self.blocks[tail_start..].iter_mut().enumerate() {
                 block.id = tail_start + rel_ix;
                 if line_delta != 0 {
@@ -1350,9 +1348,7 @@ impl Document {
                 let old_lines = self.buffer.len_lines();
                 let old_bytes = self.buffer.len_bytes();
                 let comp_range = self.buffer.composition_range();
-                let region = comp_range
-                    .as_ref()
-                    .and_then(|r| self.reparse_region_for(r));
+                let region = comp_range.as_ref().and_then(|r| self.reparse_region_for(r));
                 if let Some(session) = self.buffer.take_and_restore_composition() {
                     self.selection = session.before_selection;
                     self.selection_reversed = self.selection.head < self.selection.anchor;
@@ -1502,9 +1498,7 @@ impl Document {
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let undo_range = self.buffer.peek_undo_range();
-        let region = undo_range
-            .as_ref()
-            .and_then(|r| self.reparse_region_for(r));
+        let region = undo_range.as_ref().and_then(|r| self.reparse_region_for(r));
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
@@ -1533,9 +1527,7 @@ impl Document {
         let old_lines = self.buffer.len_lines();
         let old_bytes = self.buffer.len_bytes();
         let redo_range = self.buffer.peek_redo_range();
-        let region = redo_range
-            .as_ref()
-            .and_then(|r| self.reparse_region_for(r));
+        let region = redo_range.as_ref().and_then(|r| self.reparse_region_for(r));
         if let Some(sel) = self.buffer.redo() {
             self.selection = sel;
             self.selection_reversed = self.selection.head < self.selection.anchor;
@@ -1804,8 +1796,13 @@ impl Document {
         if self.is_loading_full {
             return None;
         }
-        let plan =
-            plan_move_line_range(&self.buffer, &self.blocks, src_line_range, insert_line, None)?;
+        let plan = plan_move_line_range(
+            &self.buffer,
+            &self.blocks,
+            src_line_range,
+            insert_line,
+            None,
+        )?;
         let new_start = plan.new_moved_start_byte;
         self.replace_range_with_selection(
             plan.replace_byte_range,
@@ -1885,20 +1882,19 @@ impl Document {
         if self.is_loading_full {
             return None;
         }
-        let plan = plan_outline_section_move(
-            &self.buffer,
-            &self.blocks,
-            &self.outline,
-            src_idx,
-            drop,
-        )?;
+        let plan =
+            plan_outline_section_move(&self.buffer, &self.blocks, &self.outline, src_idx, drop)?;
 
         // 搬移前按旧大纲下标快照折叠状态，确保跨区搬移和存在重复标题时均无损保真。
         let old_outline = self.outline.clone();
         let old_collapsed_indices: Vec<usize> = old_outline
             .iter()
             .enumerate()
-            .filter_map(|(ix, item)| self.outline_collapsed.contains(&item.byte_offset).then_some(ix))
+            .filter_map(|(ix, item)| {
+                self.outline_collapsed
+                    .contains(&item.byte_offset)
+                    .then_some(ix)
+            })
             .collect();
 
         let new_heading_byte_offset = plan.line_plan.new_moved_start_byte;

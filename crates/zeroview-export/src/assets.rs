@@ -224,9 +224,7 @@ pub fn resolve_image_path_candidates(doc_path: Option<&Path>, raw_url: &str) -> 
     let mut out = Vec::with_capacity(variants.len() * 2);
 
     // file:// URI 始终代表绝对或 UNC 路径，禁止再用 doc_dir.join(...) 误拼相对路径。
-    if !was_file_uri
-        && let Some(parent) = doc_dir
-    {
+    if !was_file_uri && let Some(parent) = doc_dir {
         for path_str in &variants {
             if !is_absolute_or_windows_drive(path_str) {
                 push_unique(&mut out, parent.join(path_str));
@@ -452,7 +450,11 @@ fn compute_preferred_relative(source_path: &Path, doc_dir: &Path) -> Option<Path
     }
 
     let up_count = dir_comps.len() - common;
-    if up_count > 2 || dir_comps[common..].iter().any(|c| matches!(c, Component::ParentDir)) {
+    if up_count > 2
+        || dir_comps[common..]
+            .iter()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
         return None;
     }
 

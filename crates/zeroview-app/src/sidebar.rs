@@ -183,7 +183,10 @@ pub(crate) fn hit_test_outline_drop_zone(
     visible_row_count: usize,
     row_level_at: impl Fn(usize) -> u8,
 ) -> Option<(usize, OutlineRowHitZone)> {
-    if visible_row_count == 0 || row_height <= 0.0 || list_right <= list_left || list_bottom <= list_top
+    if visible_row_count == 0
+        || row_height <= 0.0
+        || list_right <= list_left
+        || list_bottom <= list_top
     {
         return None;
     }
@@ -350,7 +353,10 @@ pub(crate) fn format_global_search_status(outcome: &WorkspaceSearchOutcome) -> S
             outcome.skipped_large_files
         ),
         (true, false) => format!("{base}（结果已达上限截断）"),
-        (false, true) => format!("{base}（已跳过 {} 个超大文件）", outcome.skipped_large_files),
+        (false, true) => format!(
+            "{base}（已跳过 {} 个超大文件）",
+            outcome.skipped_large_files
+        ),
         (false, false) => base,
     }
 }
@@ -1577,94 +1583,97 @@ impl ZeroViewApp {
         let settle_glow = drag_state.map(|ds| ds.settle_glow).unwrap_or(0.0);
         let drop_inside_level = drag_state.and_then(|ds| ds.drop_inside_level);
 
-        div().w_full().h(row_h).child(
-            div()
-                .relative()
-                .when(shift_y.abs() >= 0.05, |d| d.top(px(shift_y)))
-                .w_full()
-                .h(row_h)
-                .px_1p5()
-                .py(px(0.5))
-                .child(
-                    div()
-                        .id((id_prefix, ix))
-                        .group(row_group)
-                        .w_full()
-                        .h_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .pr_2()
-                        .rounded(px(4.0))
-                        .when(!any_drag_active, |d| d.cursor_pointer())
-                        .text_xs()
-                        .when(drop_inside_level.is_some(), |d| {
-                            d.bg(accent_soft).border_1().border_color(accent)
-                        })
-                        .when(drop_inside_level.is_none() && settle_glow > 0.01, |d| {
-                            d.bg(accent_soft.opacity(0.55 * settle_glow))
-                        })
-                        .font_weight(if is_direct && (active || level == 1) {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .when(active && drop_inside_level.is_none(), |d| {
-                            d.border_l_2().border_color(accent)
-                        })
-                        .text_color(if active || drop_inside_level.is_some() {
-                            accent
-                        } else if is_direct {
-                            text_secondary
-                        } else {
-                            text_muted
-                        })
-                        .when(!any_drag_active, |d| {
-                            d.hover(move |s| s.bg(border_subtle).text_color(text_primary))
-                        })
-                        .when(can_grab_row, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_outline_drag(ix, grab_vis_row, ev.position, cx);
-                                }),
-                            )
-                        })
-                        .children(grip_slot)
-                        .child(div().w(indent).flex_shrink_0())
-                        .child(left_slot)
-                        .child(div().flex_1().min_w_0().truncate().child(title_el))
-                        .when_some(drop_inside_level, |d, new_lvl| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .ml_1()
-                                    .px_1()
-                                    .rounded(px(3.0))
-                                    .bg(accent)
-                                    .text_color(c.editor_bg.gpui())
-                                    .text_xs()
-                                    .child(format!("子级 → H{new_lvl}")),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.suppress_outline_click {
-                                this.suppress_outline_click = false;
-                                return;
-                            }
-                            if this.outline_drag.as_ref().is_some_and(|d| d.activated) {
-                                return;
-                            }
-                            if let Some(ed) = this.active_editor() {
-                                ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
-                                this.focus_active_editor(window, cx);
-                                cx.notify();
-                            }
-                        })),
-                ),
-        )
-        .into_any_element()
+        div()
+            .w_full()
+            .h(row_h)
+            .child(
+                div()
+                    .relative()
+                    .when(shift_y.abs() >= 0.05, |d| d.top(px(shift_y)))
+                    .w_full()
+                    .h(row_h)
+                    .px_1p5()
+                    .py(px(0.5))
+                    .child(
+                        div()
+                            .id((id_prefix, ix))
+                            .group(row_group)
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .pr_2()
+                            .rounded(px(4.0))
+                            .when(!any_drag_active, |d| d.cursor_pointer())
+                            .text_xs()
+                            .when(drop_inside_level.is_some(), |d| {
+                                d.bg(accent_soft).border_1().border_color(accent)
+                            })
+                            .when(drop_inside_level.is_none() && settle_glow > 0.01, |d| {
+                                d.bg(accent_soft.opacity(0.55 * settle_glow))
+                            })
+                            .font_weight(if is_direct && (active || level == 1) {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .when(active && drop_inside_level.is_none(), |d| {
+                                d.border_l_2().border_color(accent)
+                            })
+                            .text_color(if active || drop_inside_level.is_some() {
+                                accent
+                            } else if is_direct {
+                                text_secondary
+                            } else {
+                                text_muted
+                            })
+                            .when(!any_drag_active, |d| {
+                                d.hover(move |s| s.bg(border_subtle).text_color(text_primary))
+                            })
+                            .when(can_grab_row, |d| {
+                                d.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_outline_drag(ix, grab_vis_row, ev.position, cx);
+                                    }),
+                                )
+                            })
+                            .children(grip_slot)
+                            .child(div().w(indent).flex_shrink_0())
+                            .child(left_slot)
+                            .child(div().flex_1().min_w_0().truncate().child(title_el))
+                            .when_some(drop_inside_level, |d, new_lvl| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .ml_1()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(accent)
+                                        .text_color(c.editor_bg.gpui())
+                                        .text_xs()
+                                        .child(format!("子级 → H{new_lvl}")),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.suppress_outline_click {
+                                    this.suppress_outline_click = false;
+                                    return;
+                                }
+                                if this.outline_drag.as_ref().is_some_and(|d| d.activated) {
+                                    return;
+                                }
+                                if let Some(ed) = this.active_editor() {
+                                    ed.update(cx, |e, cx| e.jump_to_byte(byte_offset, cx));
+                                    this.focus_active_editor(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar_outline_tab(&self, cx: &Context<Self>) -> AnyElement {
@@ -1761,23 +1770,23 @@ impl ZeroViewApp {
                 },
             ));
 
-        let (has_outline, active_outline_idx, normal_rows, filter_rows) =
-            if let Some(ed_handle) = self.active_editor() {
-                let ed = ed_handle.read(cx);
-                let active_idx = ed
-                    .viewport_active_outline_idx
-                    .or_else(|| ed.doc.active_outline());
-                if is_filtering {
-                    let frows = filter_outline_indices(&ed.doc.outline, &filter_trimmed);
-                    (!ed.doc.outline.is_empty(), active_idx, Vec::new(), frows)
-                } else {
-                    let vrows =
-                        build_visible_outline_rows(&ed.doc.outline, &ed.doc.outline_collapsed);
-                    (!ed.doc.outline.is_empty(), active_idx, vrows, Vec::new())
-                }
+        let (has_outline, active_outline_idx, normal_rows, filter_rows) = if let Some(ed_handle) =
+            self.active_editor()
+        {
+            let ed = ed_handle.read(cx);
+            let active_idx = ed
+                .viewport_active_outline_idx
+                .or_else(|| ed.doc.active_outline());
+            if is_filtering {
+                let frows = filter_outline_indices(&ed.doc.outline, &filter_trimmed);
+                (!ed.doc.outline.is_empty(), active_idx, Vec::new(), frows)
             } else {
-                (false, None, Vec::new(), Vec::new())
-            };
+                let vrows = build_visible_outline_rows(&ed.doc.outline, &ed.doc.outline_collapsed);
+                (!ed.doc.outline.is_empty(), active_idx, vrows, Vec::new())
+            }
+        } else {
+            (false, None, Vec::new(), Vec::new())
+        };
 
         let list_body: AnyElement = if !has_outline {
             div()
@@ -1840,7 +1849,8 @@ impl ZeroViewApp {
                                     |(ix, is_direct, matched_chars, level, byte_offset, title)| {
                                         let active = active_outline_idx == Some(ix);
                                         let title_el: AnyElement = if is_direct {
-                                            let base_col = if active { accent } else { text_secondary };
+                                            let base_col =
+                                                if active { accent } else { text_secondary };
                                             let base_weight = if active || level == 1 {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -1948,45 +1958,55 @@ impl ZeroViewApp {
                                 let doc_id = ed.doc.id;
                                 let allow_drag = !ed.doc.is_loading_full;
                                 if let Some(slots) = active_drag_slots.as_ref()
-                                    && let Some(drag) =
-                                        this.outline_drag.as_ref().filter(|d| d.activated && d.doc_id == doc_id)
+                                    && let Some(drag) = this
+                                        .outline_drag
+                                        .as_ref()
+                                        .filter(|d| d.activated && d.doc_id == doc_id)
                                 {
-                                    let inside_target = drag.target.and_then(|t| match t.position {
-                                        OutlineDropPosition::Inside(_) => {
-                                            Some((t.target_outline_idx, t.new_root_level))
-                                        }
-                                        _ => None,
-                                    });
+                                    let inside_target =
+                                        drag.target.and_then(|t| match t.position {
+                                            OutlineDropPosition::Inside(_) => {
+                                                Some((t.target_outline_idx, t.new_root_level))
+                                            }
+                                            _ => None,
+                                        });
                                     range
-                                        .filter_map(|slot_ix| match slots.get(slot_ix).copied()? {
-                                            OutlineDragSlot::Gap => Some(VisibleOutlineSlotItem::Gap {
-                                                src_level: drag.src_level,
-                                                target: drag.target,
-                                            }),
-                                            OutlineDragSlot::Row(row) => {
-                                                let item = ed.doc.outline.get(row.outline_index)?;
-                                                let shift_y = drag
-                                                    .row_shifts
-                                                    .get(&row.outline_index)
-                                                    .copied()
-                                                    .unwrap_or(0.0);
-                                                let drop_inside_level = inside_target
-                                                    .filter(|(t_ix, _)| *t_ix == row.outline_index)
-                                                    .map(|(_, lvl)| lvl);
-                                                Some(VisibleOutlineSlotItem::Row {
-                                                    vis_row_ix: slot_ix,
-                                                    ix: row.outline_index,
-                                                    draggable: false,
-                                                    is_collapsed: row.is_collapsed,
-                                                    show_toggle: row.show_toggle,
-                                                    level: item.level,
-                                                    byte_offset: item.byte_offset,
-                                                    title: item.title.clone(),
-                                                    any_drag_active: true,
-                                                    shift_y,
-                                                    settle_glow: 0.0,
-                                                    drop_inside_level,
-                                                })
+                                        .filter_map(|slot_ix| {
+                                            match slots.get(slot_ix).copied()? {
+                                                OutlineDragSlot::Gap => {
+                                                    Some(VisibleOutlineSlotItem::Gap {
+                                                        src_level: drag.src_level,
+                                                        target: drag.target,
+                                                    })
+                                                }
+                                                OutlineDragSlot::Row(row) => {
+                                                    let item =
+                                                        ed.doc.outline.get(row.outline_index)?;
+                                                    let shift_y = drag
+                                                        .row_shifts
+                                                        .get(&row.outline_index)
+                                                        .copied()
+                                                        .unwrap_or(0.0);
+                                                    let drop_inside_level = inside_target
+                                                        .filter(|(t_ix, _)| {
+                                                            *t_ix == row.outline_index
+                                                        })
+                                                        .map(|(_, lvl)| lvl);
+                                                    Some(VisibleOutlineSlotItem::Row {
+                                                        vis_row_ix: slot_ix,
+                                                        ix: row.outline_index,
+                                                        draggable: false,
+                                                        is_collapsed: row.is_collapsed,
+                                                        show_toggle: row.show_toggle,
+                                                        level: item.level,
+                                                        byte_offset: item.byte_offset,
+                                                        title: item.title.clone(),
+                                                        any_drag_active: true,
+                                                        shift_y,
+                                                        settle_glow: 0.0,
+                                                        drop_inside_level,
+                                                    })
+                                                }
                                             }
                                         })
                                         .collect()
@@ -2006,7 +2026,8 @@ impl ZeroViewApp {
                                                 .filter(|s| s.outline_idx == row.outline_index)
                                                 .map(|s| s.offset)
                                                 .unwrap_or(0.0);
-                                            let settle_glow = (shift_y.abs() / 36.0).clamp(0.0, 1.0);
+                                            let settle_glow =
+                                                (shift_y.abs() / 36.0).clamp(0.0, 1.0);
                                             Some(VisibleOutlineSlotItem::Row {
                                                 vis_row_ix: row_ix,
                                                 ix: row.outline_index,
@@ -2304,7 +2325,9 @@ impl ZeroViewApp {
                 .text_color(c.text_muted.gpui())
                 .child(hint)
                 .into_any_element()
-        } else if rows.is_empty() && !self.global_search_in_flight && self.global_search_error.is_none()
+        } else if rows.is_empty()
+            && !self.global_search_in_flight
+            && self.global_search_error.is_none()
         {
             div()
                 .flex_1()
@@ -2826,7 +2849,10 @@ mod tests {
 
     #[test]
     fn split_rel_path_name_and_dir_handles_nested_and_root_files() {
-        assert_eq!(split_rel_path_name_and_dir("README.md"), ("README.md", None));
+        assert_eq!(
+            split_rel_path_name_and_dir("README.md"),
+            ("README.md", None)
+        );
         assert_eq!(
             split_rel_path_name_and_dir("docs/guide/intro.md"),
             ("intro.md", Some("docs/guide"))
@@ -2840,79 +2866,141 @@ mod tests {
         // list_x: 0..240, list_y: 100..300, row_h = 25.0, pad_top = 0.0, scroll_y = 0.0
         // 第 0 行 (H1, y: 100..125)：上 28% (<107) -> Before，中 44% (107..118) -> Inside，下 28% (>118) -> After
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 103.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 103.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((0, OutlineRowHitZone::Before))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((0, OutlineRowHitZone::Inside))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 122.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 122.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((0, OutlineRowHitZone::After))
         );
 
         // 第 2 行 (H6, y: 150..175)：二分无 Inside
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 160.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 160.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((2, OutlineRowHitZone::Before))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 164.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 164.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((2, OutlineRowHitZone::After))
         );
 
         // 末尾空白区 (y = 220) 吸附至最后一行 After；顶部容差负偏移 (y = 90) 吸附至第 0 行 Before
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 220.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 220.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((2, OutlineRowHitZone::After))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 90.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 90.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             Some((0, OutlineRowHitZone::Before))
         );
 
         // 向下滚动 25px (scroll_offset_y = -25.0) 后，y = 112 应命中第 1 行 (H2) 的 Inside
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, -25.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 112.0, 0.0, 240.0, 100.0, 300.0, -25.0, 0.0, 25.0, 3, level_at
+            ),
             Some((1, OutlineRowHitZone::Inside))
         );
 
         // 超出水平容差 (x < list_left - 24 或 x > list_right + 48) 或垂直容差 (y < list_top - 40 或 y > list_bottom + 40) -> 返回 None（松手取消）
         assert_eq!(
-            hit_test_outline_drop_zone(-25.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                -25.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             None
         );
         assert_eq!(
-            hit_test_outline_drop_zone(300.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                300.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             None
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 59.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 59.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             None
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 350.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 350.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at
+            ),
             None
         );
 
         // 空大纲列表 (visible_row_count == 0) 始终返回 None
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 0, level_at),
+            hit_test_outline_drop_zone(
+                60.0, 112.0, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 0, level_at
+            ),
             None
         );
 
         // 精确比例边界（0.28 / 0.72 / H6 0.5）
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 100.0 + 25.0 * 0.28, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0,
+                100.0 + 25.0 * 0.28,
+                0.0,
+                240.0,
+                100.0,
+                300.0,
+                0.0,
+                0.0,
+                25.0,
+                3,
+                level_at
+            ),
             Some((0, OutlineRowHitZone::Inside))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 100.0 + 25.0 * 0.72, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0,
+                100.0 + 25.0 * 0.72,
+                0.0,
+                240.0,
+                100.0,
+                300.0,
+                0.0,
+                0.0,
+                25.0,
+                3,
+                level_at
+            ),
             Some((0, OutlineRowHitZone::Inside))
         );
         assert_eq!(
-            hit_test_outline_drop_zone(60.0, 150.0 + 25.0 * 0.5, 0.0, 240.0, 100.0, 300.0, 0.0, 0.0, 25.0, 3, level_at),
+            hit_test_outline_drop_zone(
+                60.0,
+                150.0 + 25.0 * 0.5,
+                0.0,
+                240.0,
+                100.0,
+                300.0,
+                0.0,
+                0.0,
+                25.0,
+                3,
+                level_at
+            ),
             Some((2, OutlineRowHitZone::After))
         );
 
@@ -3050,13 +3138,8 @@ mod tests {
         assert_eq!(ids, vec![0, 3, 4, 5]);
 
         // 2. 将 A (src_drag_row=0) 拖入 B (target_drag_row=1) 内部：空槽开在 B1 之后的 slot 2（B→0, B1→1, Gap→2, C→3）
-        let gap_inside_b = compute_outline_gap_slot(
-            &drag_rows,
-            &outline,
-            0,
-            1,
-            OutlineDropPosition::Inside(3),
-        );
+        let gap_inside_b =
+            compute_outline_gap_slot(&drag_rows, &outline, 0, 1, OutlineDropPosition::Inside(3));
         assert_eq!(gap_inside_b, 2);
         let slots_inside_b = build_outline_drag_slots(&drag_rows, 0, gap_inside_b);
         assert_eq!(
@@ -3086,7 +3169,12 @@ mod tests {
         // B 与 B1 瞬间获得 +25.0px 视觉补偿（原地不跳），随后逐帧缓动归零
         let initial_slots = build_outline_drag_slots(&drag_rows, 0, 0);
         let mut shifts = std::collections::HashMap::new();
-        update_outline_row_shifts_for_transition(&initial_slots, &slots_inside_b, 25.0, &mut shifts);
+        update_outline_row_shifts_for_transition(
+            &initial_slots,
+            &slots_inside_b,
+            25.0,
+            &mut shifts,
+        );
         assert_eq!(shifts.get(&3).copied(), Some(25.0));
         assert_eq!(shifts.get(&4).copied(), Some(25.0));
         assert!(!shifts.contains_key(&5));

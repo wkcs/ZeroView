@@ -175,9 +175,18 @@ pub fn spawn_watcher_service() -> (Sender<WatcherCmd>, Receiver<WatcherEvent>) {
                 while let Ok(next_cmd) = cmd_rx.try_recv() {
                     match (&latest_cmd, &next_cmd) {
                         (_, WatcherCmd::SetRoot { .. }) => latest_cmd = next_cmd,
-                        (WatcherCmd::SetRoot { generation, root, is_remote, .. }, WatcherCmd::SyncDirs { generation: sg, watch_dirs })
-                            if sg == generation =>
-                        {
+                        (
+                            WatcherCmd::SetRoot {
+                                generation,
+                                root,
+                                is_remote,
+                                ..
+                            },
+                            WatcherCmd::SyncDirs {
+                                generation: sg,
+                                watch_dirs,
+                            },
+                        ) if sg == generation => {
                             latest_cmd = WatcherCmd::SetRoot {
                                 generation: *generation,
                                 root: root.clone(),
@@ -286,8 +295,7 @@ mod tests {
         let (hi_name, cpu_name) = smol::block_on(async {
             let hi = run_interactive_io(|| std::thread::current().name().unwrap_or("").to_string())
                 .await;
-            let cpu =
-                run_compute(|| std::thread::current().name().unwrap_or("").to_string()).await;
+            let cpu = run_compute(|| std::thread::current().name().unwrap_or("").to_string()).await;
             (hi, cpu)
         });
         assert!(

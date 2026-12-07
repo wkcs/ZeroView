@@ -166,10 +166,7 @@ pub fn try_begin_local_image_probe(key: &ImageProbeKey) -> bool {
 }
 
 /// 在专用阻塞 I/O 线程池上探测本地图片路径与尺寸（只读文件头，不阻塞 UI 主线程）。
-pub fn probe_local_image_blocking(
-    doc_dir: Option<&Path>,
-    raw_url: &str,
-) -> CachedLocalImage {
+pub fn probe_local_image_blocking(doc_dir: Option<&Path>, raw_url: &str) -> CachedLocalImage {
     let doc_dummy = doc_dir.map(|d| d.join("__anchor__"));
     let candidates = resolve_image_path_candidates(doc_dummy.as_deref(), raw_url);
     for candidate in candidates {
@@ -652,24 +649,26 @@ fn remote_img_pool() -> &'static Arc<NetImgPoolQueue> {
             let q = Arc::clone(&queue);
             let _ = std::thread::Builder::new()
                 .name(format!("zv-net-img-{idx}"))
-                .spawn(move || loop {
-                    let job = {
-                        let mut guard = match q.jobs.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        loop {
-                            if let Some(job) = guard.pop_front() {
-                                break job;
-                            }
-                            guard = match q.cv.wait(guard) {
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = match q.jobs.lock() {
                                 Ok(g) => g,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
-                        }
-                    };
-                    // 捕获任务内部意外 panic，确保常驻工作线程持续可用。
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            loop {
+                                if let Some(job) = guard.pop_front() {
+                                    break job;
+                                }
+                                guard = match q.cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                        };
+                        // 捕获任务内部意外 panic，确保常驻工作线程持续可用。
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
                 });
         }
         queue
@@ -1175,7 +1174,11 @@ fn decode_image_bytes_bounded_with_pixels(
         })
         .sum();
     let render_img = Arc::new(RenderImage::new(SmallVec::from_iter(frames)));
-    Ok((render_img, gpui::size(orig_w as f32, orig_h as f32), total_pixels))
+    Ok((
+        render_img,
+        gpui::size(orig_w as f32, orig_h as f32),
+        total_pixels,
+    ))
 }
 
 fn bounded_raster_limits() -> Limits {
@@ -1544,7 +1547,9 @@ pub(crate) fn prune_disk_cache_lru(dir: &Path, max_bytes: u64, target_bytes: u64
 
         if name.starts_with(".tmp-") {
             if let Ok(mtime) = meta.modified()
-                && now.duration_since(mtime).is_ok_and(|age| age > orphan_max_age)
+                && now
+                    .duration_since(mtime)
+                    .is_ok_and(|age| age > orphan_max_age)
             {
                 let _ = std::fs::remove_file(&path);
             }
@@ -1662,7 +1667,10 @@ mod tests {
             oversize_b64.push('A');
         }
         let err_b64 = decode_data_uri_image(&oversize_b64).expect_err("超 15MB Base64 应被拒绝");
-        assert!(err_b64.contains("15MB"), "错误信息应明确提示 15MB: {err_b64}");
+        assert!(
+            err_b64.contains("15MB"),
+            "错误信息应明确提示 15MB: {err_b64}"
+        );
 
         let mut oversize_raw = String::with_capacity(32 + MAX_REMOTE_IMAGE_BYTES + 16);
         oversize_raw.push_str("data:image/svg+xml,");
@@ -1670,7 +1678,10 @@ mod tests {
             oversize_raw.push('a');
         }
         let err_raw = decode_data_uri_image(&oversize_raw).expect_err("超 15MB 原始载荷应被拒绝");
-        assert!(err_raw.contains("15MB"), "错误信息应明确提示 15MB: {err_raw}");
+        assert!(
+            err_raw.contains("15MB"),
+            "错误信息应明确提示 15MB: {err_raw}"
+        );
     }
 
     #[test]
@@ -1681,13 +1692,16 @@ mod tests {
         DynamicImage::ImageRgba8(red_img)
             .write_to(&mut Cursor::new(&mut red_png_bytes), ImageFormat::Png)
             .unwrap();
-        let (png_render, png_size) =
-            decode_image_bytes_bounded(&red_png_bytes, Some("image/png"))
-                .expect("1x1 PNG 应解码成功");
+        let (png_render, png_size) = decode_image_bytes_bounded(&red_png_bytes, Some("image/png"))
+            .expect("1x1 PNG 应解码成功");
         assert_eq!(png_render.frame_count(), 1);
         assert_eq!(png_size, gpui::size(1.0, 1.0));
         let png_px = png_render.as_bytes(0).expect("应有首帧像素");
-        assert_eq!(png_px, &[0, 0, 255, 255], "纯红 RGBA(255,0,0,255) 转为 BGRA 应为 [0,0,255,255]");
+        assert_eq!(
+            png_px,
+            &[0, 0, 255, 255],
+            "纯红 RGBA(255,0,0,255) 转为 BGRA 应为 [0,0,255,255]"
+        );
 
         // 2. 真实彩色 SVG（含半透明红块），验证 2x 栅格化、逻辑尺寸、BGRA 通道及反预乘无黑边
         let svg_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
@@ -1709,15 +1723,21 @@ mod tests {
         // 右侧半透明纯绿区中心像素 (x=60, y=10) 反预乘后 G 通道应接近 255（而非预乘的 ~128）
         let green_idx = (10 * 80 + 60) * 4;
         assert!(svg_px[green_idx] < 5, "B 通道应接近 0");
-        assert!(svg_px[green_idx + 1] > 240, "反预乘后 G 通道应接近 255，实际: {}", svg_px[green_idx + 1]);
+        assert!(
+            svg_px[green_idx + 1] > 240,
+            "反预乘后 G 通道应接近 255，实际: {}",
+            svg_px[green_idx + 1]
+        );
         assert!(svg_px[green_idx + 2] < 5, "R 通道应接近 0");
-        assert!((120..=135).contains(&svg_px[green_idx + 3]), "Alpha 应约为 128");
+        assert!(
+            (120..=135).contains(&svg_px[green_idx + 3]),
+            "Alpha 应约为 128"
+        );
 
         // 3. 无 hint 的 SVG 嗅探 + 超大画布长边钳位至 MAX_DISPLAY_EDGE_PX + URL 含 "svg" 的 PNG 防误判
         let big_svg = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1200"><rect width="2400" height="1200" fill="#0000ff"/></svg>"##;
-        let (big_render, big_size) =
-            decode_image_bytes_bounded(big_svg.as_bytes(), None)
-                .expect("无 hint 的 XML 头 SVG 应通过嗅探识别");
+        let (big_render, big_size) = decode_image_bytes_bounded(big_svg.as_bytes(), None)
+            .expect("无 hint 的 XML 头 SVG 应通过嗅探识别");
         assert!((big_size.width - 2400.0).abs() < 0.01);
         assert!((big_size.height - 1200.0).abs() < 0.01);
         let big_px = big_render.as_bytes(0).unwrap();
@@ -1733,7 +1753,9 @@ mod tests {
         assert_eq!(png_from_svg_url.as_bytes(0).unwrap(), &[0, 0, 255, 255]);
 
         // 含大量中文导致第 2048 字节落在多字节 UTF-8 中间的 SVG 也能正确嗅探
-        let mut cn_svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><!-- ");
+        let mut cn_svg = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><!-- ",
+        );
         for _ in 0..800 {
             cn_svg.push('中');
         }
@@ -1811,7 +1833,8 @@ mod tests {
         let orphan_tmp = dir.join(".tmp-stale-orphan.part");
         std::fs::write(&orphan_tmp, vec![4u8; 80]).unwrap();
         if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&orphan_tmp) {
-            let stale_time = SystemTime::now() - Duration::from_secs(ORPHAN_TMP_FILE_MAX_AGE_SECS + 60);
+            let stale_time =
+                SystemTime::now() - Duration::from_secs(ORPHAN_TMP_FILE_MAX_AGE_SECS + 60);
             let _ = file.set_modified(stale_time);
         }
 
@@ -1821,9 +1844,18 @@ mod tests {
         assert!(dir.join(".DS_Store").exists(), ".DS_Store 不得被删除");
         assert!(dir.join(".hidden.img").exists(), "隐藏文件不得被删除");
         assert!(dir.join("readme.txt").exists(), "非 .img 文件不得被删除");
-        assert!(dir.join("nested").join("keep.img").exists(), "子目录及其文件不得被删除");
-        assert!(dir.join(".tmp-inflight.part").exists(), "新鲜写入中的临时文件不应被误删");
-        assert!(!orphan_tmp.exists(), "超过 10 分钟的孤儿 .tmp- 文件应被清理");
+        assert!(
+            dir.join("nested").join("keep.img").exists(),
+            "子目录及其文件不得被删除"
+        );
+        assert!(
+            dir.join(".tmp-inflight.part").exists(),
+            "新鲜写入中的临时文件不应被误删"
+        );
+        assert!(
+            !orphan_tmp.exists(),
+            "超过 10 分钟的孤儿 .tmp- 文件应被清理"
+        );
 
         // 验证原子写盘、读取命中刷新 mtime 及触发配额淘汰
         let u1 = "https://example.com/lru-1.png";
@@ -1835,13 +1867,25 @@ mod tests {
         write_disk_cache_atomic_in(&atomic_dir, u2, &[20u8; 60], 150, 120);
         std::thread::sleep(std::time::Duration::from_millis(30));
         // 读取 u1 刷新其 mtime，使 u2 成为最旧文件
-        assert_eq!(read_disk_cache_hit_in(&atomic_dir, u1), Some(vec![10u8; 60]));
+        assert_eq!(
+            read_disk_cache_hit_in(&atomic_dir, u1),
+            Some(vec![10u8; 60])
+        );
         std::thread::sleep(std::time::Duration::from_millis(30));
         // 写入 u3 后总大小 180 > 150，应淘汰最旧的 u2，保留 u1 与 u3
         write_disk_cache_atomic_in(&atomic_dir, u3, &[30u8; 60], 150, 120);
-        assert!(atomic_dir.join(remote_cache_key_filename(u1)).exists(), "刚读命中的 u1 应刷新 mtime 并保留");
-        assert!(!atomic_dir.join(remote_cache_key_filename(u2)).exists(), "最久未读的 u2 应被淘汰");
-        assert!(atomic_dir.join(remote_cache_key_filename(u3)).exists(), "新写入的 u3 应保留");
+        assert!(
+            atomic_dir.join(remote_cache_key_filename(u1)).exists(),
+            "刚读命中的 u1 应刷新 mtime 并保留"
+        );
+        assert!(
+            !atomic_dir.join(remote_cache_key_filename(u2)).exists(),
+            "最久未读的 u2 应被淘汰"
+        );
+        assert!(
+            atomic_dir.join(remote_cache_key_filename(u3)).exists(),
+            "新写入的 u3 应保留"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1864,7 +1908,10 @@ mod tests {
 
         // 模拟后台失败写回后，再次查询应返回 Failed
         let req = pending.pop().unwrap();
-        finish_remote_image_load(req.cache_key.clone(), RemoteCacheEntry::Failed("模拟网络超时".to_string()));
+        finish_remote_image_load(
+            req.cache_key.clone(),
+            RemoteCacheEntry::Failed("模拟网络超时".to_string()),
+        );
         match resolve_cached_remote_or_data_image(test_url, &mut pending) {
             RemoteOrDataImageState::Failed(msg) => assert!(msg.contains("模拟网络超时")),
             _ => panic!("失败写回后应返回 Failed"),
@@ -1879,12 +1926,16 @@ mod tests {
         assert_eq!(pending.len(), 1, "重试清除失败记录后应重新入队");
         // 清理测试态 inflight
         let req2 = pending.pop().unwrap();
-        finish_remote_image_load(req2.cache_key, RemoteCacheEntry::Failed("cleanup".to_string()));
+        finish_remote_image_load(
+            req2.cache_key,
+            RemoteCacheEntry::Failed("cleanup".to_string()),
+        );
         retry_remote_image(test_url);
 
         // 通过独立 zv-net-img 池真实离线加载 data: PNG 并验证线程名与缓存命中
         let mut data_pending = Vec::new();
-        let data_state = resolve_cached_remote_or_data_image(SAMPLE_PNG_DATA_URI, &mut data_pending);
+        let data_state =
+            resolve_cached_remote_or_data_image(SAMPLE_PNG_DATA_URI, &mut data_pending);
         if matches!(data_state, RemoteOrDataImageState::Loading) {
             let data_req = data_pending.pop().expect("应生成 data URI 加载请求");
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1936,11 +1987,7 @@ mod tests {
         // 读命中 k1，使 k2 变成最久未使用
         let mut pending = Vec::new();
         assert!(matches!(
-            lru.lookup_or_begin(
-                "k1",
-                || panic!("应命中缓存"),
-                &mut pending
-            ),
+            lru.lookup_or_begin("k1", || panic!("应命中缓存"), &mut pending),
             RemoteOrDataImageState::Ready(_, _)
         ));
         lru.finish_load(
@@ -2098,40 +2145,55 @@ mod tests {
         });
 
         // 正常下载
-        let (downloaded, ct) =
-            fetch_remote_image_bytes(&format!("http://{addr}/ok.png")).expect("本地环回 PNG 应下载成功");
+        let (downloaded, ct) = fetch_remote_image_bytes(&format!("http://{addr}/ok.png"))
+            .expect("本地环回 PNG 应下载成功");
         assert_eq!(downloaded, png_bytes);
         assert_eq!(ct.as_deref(), Some("image/png"));
 
         // 302 正常相对跳转成功
-        let (redir_bytes, redir_ct) =
-            fetch_remote_image_bytes(&format!("http://{addr}/redir-ok")).expect("302 跳转至 PNG 应成功");
+        let (redir_bytes, redir_ct) = fetch_remote_image_bytes(&format!("http://{addr}/redir-ok"))
+            .expect("302 跳转至 PNG 应成功");
         assert_eq!(redir_bytes, png_bytes);
         assert_eq!(redir_ct.as_deref(), Some("image/png"));
 
         // 302 -> socks5:// 与 file:// 事前拦截
         let err_socks = fetch_remote_image_bytes(&format!("http://{addr}/redir-socks"))
             .expect_err("重定向到 socks5:// 应被事前拦截");
-        assert!(err_socks.contains("协议"), "错误信息应指明协议受限: {err_socks}");
+        assert!(
+            err_socks.contains("协议"),
+            "错误信息应指明协议受限: {err_socks}"
+        );
 
         let err_file = fetch_remote_image_bytes(&format!("http://{addr}/redir-file"))
             .expect_err("重定向到 file:// 应被事前拦截");
-        assert!(err_file.contains("协议"), "错误信息应指明协议受限: {err_file}");
+        assert!(
+            err_file.contains("协议"),
+            "错误信息应指明协议受限: {err_file}"
+        );
 
         // 超过 5 跳重定向被拦截
         let err_loop = fetch_remote_image_bytes(&format!("http://{addr}/redir-loop"))
             .expect_err("超过 5 跳重定向应被拦截");
-        assert!(err_loop.contains("重定向"), "错误信息应指明重定向超限: {err_loop}");
+        assert!(
+            err_loop.contains("重定向"),
+            "错误信息应指明重定向超限: {err_loop}"
+        );
 
         // 200 text/html 非图片 Content-Type 早停拒绝
         let err_html = fetch_remote_image_bytes(&format!("http://{addr}/page.html"))
             .expect_err("200 text/html 应在读 body 前早停拒绝");
-        assert!(err_html.contains("不是图片"), "错误信息应指明非图片响应: {err_html}");
+        assert!(
+            err_html.contains("不是图片"),
+            "错误信息应指明非图片响应: {err_html}"
+        );
 
         // 超 15 MiB 流式拦截
         let err_big = fetch_remote_image_bytes(&format!("http://{addr}/huge.png"))
             .expect_err("超过 15MB 的流式响应应被立即中止");
-        assert!(err_big.contains("15MB"), "错误信息应包含 15MB 提示，实际: {err_big}");
+        assert!(
+            err_big.contains("15MB"),
+            "错误信息应包含 15MB 提示，实际: {err_big}"
+        );
 
         stop.store(true, AtomicOrdering::Relaxed);
         let _ = server.join();
