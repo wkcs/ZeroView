@@ -19,7 +19,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use zeroview_core::{HtmlAlign, HtmlNode, ProjectedLine, Selection, parse_html_nodes};
+use zeroview_core::{
+    HtmlAlign, HtmlNode, LineProjectionOpts, ProjectedLine, Selection, parse_html_nodes,
+};
 use zeroview_export::{ImageSourceKind, classify_image_source};
 use zeroview_theme::Theme;
 
@@ -248,15 +250,14 @@ fn render_single_inline_markup_line(
     align: HtmlAlign,
     on_link: Option<LinkClickHandler>,
 ) -> AnyElement {
-    let projected = ProjectedLine::project_with_mode(
+    let projected = ProjectedLine::project_with_options(
         raw,
         0,
-        0,
-        true,
         &Selection::collapsed(0),
-        false,
-        0,
-        false,
+        LineProjectionOpts {
+            hide_prefix_when_inactive: true,
+            ..Default::default()
+        },
     );
     if projected.display_text.is_empty() {
         return div()
@@ -2739,15 +2740,14 @@ fn append_styled_html_text(
     }
 
     // 渲染 HTML 文本中的 Markdown 行内语法（`**bold**`, `*italic*`, `` `code` ``, `[link](url)`）。
-    let projected = ProjectedLine::project_with_mode(
+    let projected = ProjectedLine::project_with_options(
         &normalized,
         0,
-        0,
-        true,
         &Selection::collapsed(0),
-        false,
-        0,
-        false,
+        LineProjectionOpts {
+            hide_prefix_when_inactive: true,
+            ..Default::default()
+        },
     );
     for prun in &projected.runs {
         let seg = &projected.display_text[prun.display_range.clone()];
@@ -4054,7 +4054,7 @@ mod tests {
         use super::build_inline_markup_runs;
         use crate::theme_ext::RgbaExt;
         use gpui::font;
-        use zeroview_core::{ProjectedLine, Selection};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
 
         let theme = zeroview_theme::builtin_themes()
             .into_iter()
@@ -4070,15 +4070,14 @@ mod tests {
         let hl_bg = theme.colors.highlight_bg.gpui();
 
         let project = |raw: &str| {
-            ProjectedLine::project_with_mode(
+            ProjectedLine::project_with_options(
                 raw,
                 0,
-                0,
-                true,
                 &Selection::collapsed(0),
-                false,
-                0,
-                false,
+                LineProjectionOpts {
+                    hide_prefix_when_inactive: true,
+                    ..Default::default()
+                },
             )
         };
 

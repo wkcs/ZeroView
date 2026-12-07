@@ -1272,44 +1272,45 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Image `![alt](url)`
-        if b == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, true) {
-                spans.push(span);
-                i = next_i;
-                continue;
-            }
+        if b == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, true)
+        {
+            spans.push(span);
+            i = next_i;
+            continue;
         }
 
         // Link `[text](url)`：标准保留外层标记并递归解析内部图片与样式（遵守 CommonMark 禁止 link-in-link）
-        if b == b'[' {
-            if let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false) {
-                let content_start = span.content_range.start - base_offset;
-                let content_end = span.content_range.end - base_offset;
-                spans.push(span);
-                if depth < 3 && content_start < content_end {
-                    let nested = parse_inline_spans_nested(
-                        &text[content_start..content_end],
-                        base_offset + content_start,
-                        depth + 1,
-                    );
-                    spans.extend(
-                        nested
-                            .into_iter()
-                            .filter(|s| s.kind != InlineSpanKind::Link),
-                    );
-                }
-                i = next_i;
-                continue;
+        if b == b'['
+            && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false)
+        {
+            let content_start = span.content_range.start - base_offset;
+            let content_end = span.content_range.end - base_offset;
+            spans.push(span);
+            if depth < 3 && content_start < content_end {
+                let nested = parse_inline_spans_nested(
+                    &text[content_start..content_end],
+                    base_offset + content_start,
+                    depth + 1,
+                );
+                spans.extend(
+                    nested
+                        .into_iter()
+                        .filter(|s| s.kind != InlineSpanKind::Link),
+                );
             }
+            i = next_i;
+            continue;
         }
 
         // 行内 HTML（`<b>`、`<i>`、`<u>`、`<s>`、`<del>`、`<code>`、`<kbd>`、`<mark>`、`<a>`、`<br>`、`<img ...>`、`<sub>`/`<sup>`、`<!-- -->`）
-        if b == b'<' {
-            if let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset, depth) {
-                spans.extend(html_spans);
-                i = next_i;
-                continue;
-            }
+        if b == b'<'
+            && let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset, depth)
+        {
+            spans.extend(html_spans);
+            i = next_i;
+            continue;
         }
 
         // Inline Math `$...$` (single `$`, non-empty, no space adjacent to delimiters)
@@ -1318,21 +1319,20 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
             if content_start < bytes.len()
                 && bytes[content_start] != b' '
                 && bytes[content_start] != b'$'
+                && let Some(close_rel) = find_closing_inline_math(&text[content_start..])
             {
-                if let Some(close_rel) = find_closing_inline_math(&text[content_start..]) {
-                    let content_end = content_start + close_rel;
-                    let full_end = content_end + 1;
-                    spans.push(InlineSpan {
-                        kind: InlineSpanKind::InlineMath,
-                        full_range: (base_offset + i)..(base_offset + full_end),
-                        open_marker: (base_offset + i)..(base_offset + content_start),
-                        content_range: (base_offset + content_start)..(base_offset + content_end),
-                        close_marker: (base_offset + content_end)..(base_offset + full_end),
-                        url: None,
-                    });
-                    i = full_end;
-                    continue;
-                }
+                let content_end = content_start + close_rel;
+                let full_end = content_end + 1;
+                spans.push(InlineSpan {
+                    kind: InlineSpanKind::InlineMath,
+                    full_range: (base_offset + i)..(base_offset + full_end),
+                    open_marker: (base_offset + i)..(base_offset + content_start),
+                    content_range: (base_offset + content_start)..(base_offset + content_end),
+                    close_marker: (base_offset + content_end)..(base_offset + full_end),
+                    url: None,
+                });
+                i = full_end;
+                continue;
             }
         }
 
@@ -1395,55 +1395,57 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
         }
 
         // Strikethrough `~~...~~`
-        if b == b'~' && bytes[i..].starts_with(b"~~") {
-            if let Some(span_end) = find_closing_delim(text, i + 2, "~~", false) {
-                let content_start = i + 2;
-                let content_end = span_end - 2;
-                spans.push(InlineSpan {
-                    kind: InlineSpanKind::Strikethrough,
-                    full_range: (base_offset + i)..(base_offset + span_end),
-                    open_marker: (base_offset + i)..(base_offset + content_start),
-                    content_range: (base_offset + content_start)..(base_offset + content_end),
-                    close_marker: (base_offset + content_end)..(base_offset + span_end),
-                    url: None,
-                });
-                push_nested_spans(
-                    &mut spans,
-                    text,
-                    base_offset,
-                    content_start,
-                    content_end,
-                    depth,
-                );
-                i = span_end;
-                continue;
-            }
+        if b == b'~'
+            && bytes[i..].starts_with(b"~~")
+            && let Some(span_end) = find_closing_delim(text, i + 2, "~~", false)
+        {
+            let content_start = i + 2;
+            let content_end = span_end - 2;
+            spans.push(InlineSpan {
+                kind: InlineSpanKind::Strikethrough,
+                full_range: (base_offset + i)..(base_offset + span_end),
+                open_marker: (base_offset + i)..(base_offset + content_start),
+                content_range: (base_offset + content_start)..(base_offset + content_end),
+                close_marker: (base_offset + content_end)..(base_offset + span_end),
+                url: None,
+            });
+            push_nested_spans(
+                &mut spans,
+                text,
+                base_offset,
+                content_start,
+                content_end,
+                depth,
+            );
+            i = span_end;
+            continue;
         }
 
         // Highlight `==...==`
-        if b == b'=' && bytes[i..].starts_with(b"==") {
-            if let Some(span_end) = find_closing_delim(text, i + 2, "==", false) {
-                let content_start = i + 2;
-                let content_end = span_end - 2;
-                spans.push(InlineSpan {
-                    kind: InlineSpanKind::Highlight,
-                    full_range: (base_offset + i)..(base_offset + span_end),
-                    open_marker: (base_offset + i)..(base_offset + content_start),
-                    content_range: (base_offset + content_start)..(base_offset + content_end),
-                    close_marker: (base_offset + content_end)..(base_offset + span_end),
-                    url: None,
-                });
-                push_nested_spans(
-                    &mut spans,
-                    text,
-                    base_offset,
-                    content_start,
-                    content_end,
-                    depth,
-                );
-                i = span_end;
-                continue;
-            }
+        if b == b'='
+            && bytes[i..].starts_with(b"==")
+            && let Some(span_end) = find_closing_delim(text, i + 2, "==", false)
+        {
+            let content_start = i + 2;
+            let content_end = span_end - 2;
+            spans.push(InlineSpan {
+                kind: InlineSpanKind::Highlight,
+                full_range: (base_offset + i)..(base_offset + span_end),
+                open_marker: (base_offset + i)..(base_offset + content_start),
+                content_range: (base_offset + content_start)..(base_offset + content_end),
+                close_marker: (base_offset + content_end)..(base_offset + span_end),
+                url: None,
+            });
+            push_nested_spans(
+                &mut spans,
+                text,
+                base_offset,
+                content_start,
+                content_end,
+                depth,
+            );
+            i = span_end;
+            continue;
         }
 
         // 下标 `~...~`（严格置于 `~~删除线~~` 之后；前后均不可紧邻 `~`，内容非空且不含空白）

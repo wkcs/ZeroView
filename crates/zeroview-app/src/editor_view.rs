@@ -46,12 +46,12 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockEditDelta, BlockKind, CoalesceKind, DiskProbeResult, DiskStamp, Document, FindMatch,
-    HtmlAlign, HtmlNode, INLINE_PARSE_MAX_BYTES, InlineSpanKind, InlineStyle, MarkdownBlock,
-    OutlineDropPosition, OutlineMoveOutcome, ParsedDiskSnapshot, ProjectedLine, ReloadOutcome,
-    TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex, build_editor_drop_items,
-    editor_drag_unit_at_block, html_to_markdown_if_rich, parse_html_nodes, parse_inline_spans,
-    preview_editor_block_move, resolve_editor_drag_source, strip_markdown_to_plain_text,
-    visible_line_content_start,
+    HtmlAlign, HtmlNode, INLINE_PARSE_MAX_BYTES, InlineSpanKind, InlineStyle, LineProjectionOpts,
+    MarkdownBlock, OutlineDropPosition, OutlineMoveOutcome, ParsedDiskSnapshot, ProjectedLine,
+    ReloadOutcome, TableAlign, TableModel, TextBuffer, ViewMode, VirtualHeightIndex,
+    build_editor_drop_items, editor_drag_unit_at_block, html_to_markdown_if_rich, parse_html_nodes,
+    parse_inline_spans, preview_editor_block_move, resolve_editor_drag_source,
+    strip_markdown_to_plain_text, visible_line_content_start,
 };
 use zeroview_export::{
     ImageSourceKind, classify_image_source, format_image_ref, import_image_file, is_image_path,
@@ -4269,16 +4269,18 @@ impl MarkdownEditor {
         let line_range = self.doc.buffer.line_byte_range(line_index);
         let line_text = self.doc.buffer.line_text(line_index);
         let source_mode = force_source || self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project_live(
+        let projected = ProjectedLine::project_with_options(
             &line_text,
             line_range.start,
-            prefix_len,
-            hide_prefix,
             &self.doc.selection,
-            source_mode,
-            inline_parse_rel,
-            reveal_prefix_on_cursor,
-            reveal_inline_on_cursor,
+            LineProjectionOpts {
+                prefix_marker_len: prefix_len,
+                hide_prefix_when_inactive: hide_prefix,
+                source_mode,
+                inline_parse_start_rel: inline_parse_rel,
+                reveal_prefix_on_cursor,
+                reveal_inline_on_cursor,
+            },
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == line_index;
@@ -12093,12 +12095,21 @@ mod tests {
     #[test]
     fn normal_line_runs_layer_active_find_over_find_highlight_and_inline_code() {
         use super::{LiveLineRunStyle, build_projected_line_runs};
-        use zeroview_core::{ProjectedLine, Selection};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
 
         // 构造包含普通文本、行内高亮 `==mark==`、行内代码 `` `code` `` 的行，光标在 0 保持折叠
         let line = "ab ==mark== `code` xy";
         let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            0,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
         // 展示文本为 "ab mark code xy"（去掉了 `==` 与 `` ` ``）
         // "ab " -> 0..3; "mark" -> 5..9; " " -> 11..12; "code" -> 13..17; " xy" -> 18..21
         let active_bg = gpui::hsla(0.1, 0.9, 0.5, 0.36);
@@ -12230,13 +12241,21 @@ mod tests {
             LiveLineRunStyle, build_projected_line_runs, map_buf_range_to_display,
             split_code_line_highlight_runs,
         };
-        use zeroview_core::{ProjectedLine, Selection};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
 
         // 每个中文字符 3 字节："标题"(0..6) "中文"(6..12) "测试"(12..18)
         let line = "标题中文测试";
         let sel = Selection::collapsed(0);
-        let projected =
-            ProjectedLine::project_live(line, 100, 0, false, &sel, false, 0, true, true);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            100,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
         let style_font = gpui::font("Inter");
         let style_mono = gpui::font("Menlo");
         let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
@@ -12285,8 +12304,15 @@ mod tests {
 
         // 代码行映射同样必须对落入多字节字符内部的偏移做安全边界兜底
         let code_line = "// 中文注释";
-        let code_proj =
-            ProjectedLine::project_live(code_line, 50, 0, false, &sel, true, 0, false, false);
+        let code_proj = ProjectedLine::project_with_options(
+            code_line,
+            50,
+            &sel,
+            LineProjectionOpts {
+                source_mode: true,
+                ..Default::default()
+            },
+        );
         let mapped_find = map_buf_range_to_display(&code_proj, &(54..61)).expect("non-empty");
         assert!(code_proj.display_text.is_char_boundary(mapped_find.start));
         assert!(code_proj.display_text.is_char_boundary(mapped_find.end));
@@ -12311,12 +12337,21 @@ mod tests {
     #[test]
     fn collapsed_replaced_math_run_highlights_on_partial_find_match() {
         use super::{LiveLineRunStyle, build_projected_line_runs};
-        use zeroview_core::{ProjectedLine, Selection};
+        use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection};
 
         // 光标在 0，`$a^2$` (2..7, 内容 3..6) 处于折叠替换态 `a²` (`is_replaced == true`)
         let line = "x $a^2$ y";
         let sel = Selection::collapsed(0);
-        let projected = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
+        let projected = ProjectedLine::project_with_options(
+            line,
+            0,
+            &sel,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
+        );
         let style_font = gpui::font("Inter");
         let style_mono = gpui::font("Menlo");
         let find_bg = gpui::hsla(0.15, 0.8, 0.6, 0.25);
@@ -13207,7 +13242,7 @@ mod tests {
         use crate::html_render::ImgStyleHints;
         use gpui::{Font, FontFeatures, TextRun};
         use std::sync::Arc;
-        use zeroview_core::{Document, ProjectedLine, Selection};
+        use zeroview_core::{Document, LineProjectionOpts, ProjectedLine, Selection};
 
         // 1. runs_signature 必须对 FontFeatures 敏感，避免上下标 OpenType 特性串缓存
         let f1 = gpui::font("Inter");
@@ -13252,16 +13287,15 @@ mod tests {
             active_find_highlight_bg: gpui::hsla(0.1, 0.9, 0.5, 0.36),
         };
         let rich = "前 <sup>注</sup> <sub>明</sub> H~2~O ![标](a.png)";
-        let proj = ProjectedLine::project_live(
+        let proj = ProjectedLine::project_with_options(
             rich,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            true,
-            true,
+            LineProjectionOpts {
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+                ..Default::default()
+            },
         );
         let rich_runs = build_projected_line_runs(&proj, &[], None, None, &style);
         let find_run_for = |needle: &str| -> &TextRun {

@@ -195,6 +195,17 @@ pub struct OffsetSegment {
 /// 既保留底层完整缓冲区无损读写与编辑映射，又彻底避免 CoreText/DirectWrite 排版卡死。
 pub const DISPLAY_LINE_MAX_BYTES: usize = 16 * 1024;
 
+/// 单行即时渲染投影选项。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LineProjectionOpts {
+    pub prefix_marker_len: usize,
+    pub hide_prefix_when_inactive: bool,
+    pub source_mode: bool,
+    pub inline_parse_start_rel: usize,
+    pub reveal_prefix_on_cursor: bool,
+    pub reveal_inline_on_cursor: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectedLine {
     pub buffer_range: Range<usize>,
@@ -218,53 +229,36 @@ impl ProjectedLine {
         source_mode: bool,
         inline_parse_start_rel: usize,
     ) -> Self {
-        Self::project_with_mode(
+        Self::project_with_options(
             line_text,
             line_start_byte,
-            prefix_marker_len,
-            hide_prefix_when_inactive,
             selection,
-            source_mode,
-            inline_parse_start_rel,
-            true,
+            LineProjectionOpts {
+                prefix_marker_len,
+                hide_prefix_when_inactive,
+                source_mode,
+                inline_parse_start_rel,
+                reveal_prefix_on_cursor: true,
+                reveal_inline_on_cursor: true,
+            },
         )
     }
 
-    pub fn project_with_mode(
+    /// 按显式 [`LineProjectionOpts`] 将单行源码投影为即时渲染展示行与无损偏移映射。
+    pub fn project_with_options(
         line_text: &str,
         line_start_byte: usize,
-        prefix_marker_len: usize,
-        hide_prefix_when_inactive: bool,
         selection: &Selection,
-        source_mode: bool,
-        inline_parse_start_rel: usize,
-        reveal_on_cursor: bool,
+        opts: LineProjectionOpts,
     ) -> Self {
-        Self::project_live(
-            line_text,
-            line_start_byte,
+        let LineProjectionOpts {
             prefix_marker_len,
             hide_prefix_when_inactive,
-            selection,
             source_mode,
             inline_parse_start_rel,
-            reveal_on_cursor,
-            reveal_on_cursor,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn project_live(
-        line_text: &str,
-        line_start_byte: usize,
-        prefix_marker_len: usize,
-        hide_prefix_when_inactive: bool,
-        selection: &Selection,
-        source_mode: bool,
-        inline_parse_start_rel: usize,
-        reveal_prefix_on_cursor: bool,
-        reveal_inline_on_cursor: bool,
-    ) -> Self {
+            reveal_prefix_on_cursor,
+            reveal_inline_on_cursor,
+        } = opts;
         let line_end_byte = line_start_byte + line_text.len();
         let buffer_range = line_start_byte..line_end_byte;
         let sel_range = selection.range();
@@ -751,10 +745,11 @@ impl ProjectedLine {
     /// Returns the URL if the display offset falls inside a Link run.
     pub fn link_at_display_offset(&self, disp_byte: usize) -> Option<&str> {
         for run in &self.runs {
-            if disp_byte >= run.display_range.start && disp_byte <= run.display_range.end {
-                if let Some(url) = &run.style.link_url {
-                    return Some(url.as_str());
-                }
+            if disp_byte >= run.display_range.start
+                && disp_byte <= run.display_range.end
+                && let Some(url) = &run.style.link_url
+            {
+                return Some(url.as_str());
             }
         }
         None

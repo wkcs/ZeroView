@@ -92,6 +92,12 @@ impl Default for TextBuffer {
     }
 }
 
+impl From<&str> for TextBuffer {
+    fn from(text: &str) -> Self {
+        Self::from_text(text)
+    }
+}
+
 impl TextBuffer {
     pub fn new() -> Self {
         Self {
@@ -102,7 +108,7 @@ impl TextBuffer {
         }
     }
 
-    pub fn from_str(text: &str) -> Self {
+    pub fn from_text(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
             undo_stack: Vec::new(),
@@ -403,26 +409,24 @@ impl TextBuffer {
             false
         };
 
-        if can_coalesce {
-            if let Some(prev) = self.undo_stack.last_mut() {
-                match coalesce_kind {
-                    CoalesceKind::InsertWord => {
-                        prev.new_text.push_str(new_text);
-                        prev.after_selection = after_selection.clone();
-                        prev.timestamp = now;
-                        return after_selection;
-                    }
-                    CoalesceKind::DeleteBackward => {
-                        let mut combined = old_text;
-                        combined.push_str(&prev.old_text);
-                        prev.old_text = combined;
-                        prev.range.start = range.start;
-                        prev.after_selection = after_selection.clone();
-                        prev.timestamp = now;
-                        return after_selection;
-                    }
-                    CoalesceKind::None => {}
+        if can_coalesce && let Some(prev) = self.undo_stack.last_mut() {
+            match coalesce_kind {
+                CoalesceKind::InsertWord => {
+                    prev.new_text.push_str(new_text);
+                    prev.after_selection = after_selection.clone();
+                    prev.timestamp = now;
+                    return after_selection;
                 }
+                CoalesceKind::DeleteBackward => {
+                    let mut combined = old_text;
+                    combined.push_str(&prev.old_text);
+                    prev.old_text = combined;
+                    prev.range.start = range.start;
+                    prev.after_selection = after_selection.clone();
+                    prev.timestamp = now;
+                    return after_selection;
+                }
+                CoalesceKind::None => {}
             }
         }
 

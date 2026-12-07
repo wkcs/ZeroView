@@ -188,9 +188,9 @@ impl TableModel {
         // Body rows
         for row in &self.rows {
             out.push('|');
-            for i in 0..cols {
+            for (i, width) in widths.iter().enumerate() {
                 let cell = row.get(i).map(|s| s.trim()).unwrap_or("");
-                let pad = widths[i].saturating_sub(cell.width());
+                let pad = width.saturating_sub(cell.width());
                 out.push(' ');
                 out.push_str(cell);
                 out.push_str(&" ".repeat(pad));

@@ -89,7 +89,7 @@ impl VirtualHeightIndex {
         let mut idx = block_ix + 1;
         while idx <= n {
             self.bit[idx] += delta;
-            idx += idx & idx.wrapping_neg();
+            idx += idx.isolate_lowest_one();
         }
     }
 
@@ -123,7 +123,7 @@ impl VirtualHeightIndex {
         let mut acc = 0.0f64;
         while idx > 0 {
             acc += self.bit[idx];
-            idx -= idx & idx.wrapping_neg();
+            idx -= idx.isolate_lowest_one();
         }
         acc
     }

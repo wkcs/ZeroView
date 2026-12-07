@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 use zeroview_core::Document;
-use zeroview_core::instant_render::ProjectedLine;
+use zeroview_core::instant_render::{LineProjectionOpts, ProjectedLine};
 
 fn load(path: &str) -> String {
     let bytes = std::fs::read(path).expect("read file");
@@ -103,20 +103,15 @@ fn perf_probe() {
     // 单个"投影"（即时渲染的语法显隐）成本，按全文档行数外推每帧渲染开销
     let t = Instant::now();
     let mut runs = 0usize;
+    let opts = LineProjectionOpts {
+        reveal_prefix_on_cursor: true,
+        reveal_inline_on_cursor: true,
+        ..Default::default()
+    };
     for line in 0..doc.buffer.len_lines() {
         let line_text = doc.buffer.line_text(line);
         let start = doc.buffer.line_byte_range(line).start;
-        let p = ProjectedLine::project_live(
-            &line_text,
-            start,
-            0,
-            false,
-            &doc.selection,
-            false,
-            0,
-            true,
-            true,
-        );
+        let p = ProjectedLine::project_with_options(&line_text, start, &doc.selection, opts);
         runs += p.runs.len();
     }
     let el = t.elapsed().as_secs_f64() * 1e3;

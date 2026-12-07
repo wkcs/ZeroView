@@ -216,7 +216,7 @@ pub fn read_disk_bytes_with_stamp(path: &Path) -> std::io::Result<(Option<DiskSt
 /// 在 CPU 计算池中将磁盘原始字节解码并构建完整文档快照（零 I/O）。
 pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
     let (normalized, file_format) = decode_markdown_bytes_with_format(bytes);
-    let buffer = TextBuffer::from_str(&normalized);
+    let buffer = TextBuffer::from_text(&normalized);
     let blocks = parse_blocks(&buffer);
     let outline = extract_outline(&blocks);
     let stats = compute_stats_buffer(&buffer);
@@ -638,7 +638,7 @@ pub struct Document {
 
 impl Document {
     pub fn new(id: u64, content: &str, path: Option<PathBuf>) -> Self {
-        let buffer = TextBuffer::from_str(content);
+        let buffer = TextBuffer::from_text(content);
         let blocks = parse_blocks(&buffer);
         let outline = extract_outline(&blocks);
         let stats = compute_stats_buffer(&buffer);

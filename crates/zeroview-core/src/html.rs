@@ -49,14 +49,14 @@ impl HtmlNode {
         if let Some(style) = self.attr("style") {
             let lower = style.to_ascii_lowercase();
             for decl in lower.split(';') {
-                if let Some((prop, val)) = decl.split_once(':') {
-                    if prop.trim() == "text-align" {
-                        match val.trim() {
-                            "center" => return HtmlAlign::Center,
-                            "right" => return HtmlAlign::Right,
-                            "left" => return HtmlAlign::Left,
-                            _ => {}
-                        }
+                if let Some((prop, val)) = decl.split_once(':')
+                    && prop.trim() == "text-align"
+                {
+                    match val.trim() {
+                        "center" => return HtmlAlign::Center,
+                        "right" => return HtmlAlign::Right,
+                        "left" => return HtmlAlign::Left,
+                        _ => {}
                     }
                 }
             }
@@ -215,8 +215,8 @@ pub fn detect_html_block_end_from_line(
     }
 
     // HTML comment block `<!-- ... -->`
-    if trimmed.starts_with("<!--") {
-        if trimmed[4..].contains("-->") {
+    if let Some(after_comment) = trimmed.strip_prefix("<!--") {
+        if after_comment.contains("-->") {
             return Some(start_line + 1);
         }
         for li in (start_line + 1)..total_lines {
@@ -272,20 +272,20 @@ fn update_tag_depth(line: &str, root_tag: &str, depth: &mut isize) {
                 }
                 break;
             }
-            if let Some((tag, is_closing)) = peek_html_tag_name(&line[i..]) {
-                if let Some(gt_rel) = find_tag_close(&line[i..]) {
-                    let tag_slice = &line[i..i + gt_rel + 1];
-                    let self_closing = tag_slice.trim_end_matches('>').trim_end().ends_with('/');
-                    if tag == root_tag {
-                        if is_closing {
-                            *depth -= 1;
-                        } else if !is_void_tag(&tag) && !self_closing {
-                            *depth += 1;
-                        }
+            if let Some((tag, is_closing)) = peek_html_tag_name(&line[i..])
+                && let Some(gt_rel) = find_tag_close(&line[i..])
+            {
+                let tag_slice = &line[i..i + gt_rel + 1];
+                let self_closing = tag_slice.trim_end_matches('>').trim_end().ends_with('/');
+                if tag == root_tag {
+                    if is_closing {
+                        *depth -= 1;
+                    } else if !is_void_tag(&tag) && !self_closing {
+                        *depth += 1;
                     }
-                    i += gt_rel + 1;
-                    continue;
                 }
+                i += gt_rel + 1;
+                continue;
             }
         }
         i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -373,16 +373,15 @@ pub fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < input.len() {
-        if input.as_bytes()[i] == b'&' {
-            if let Some(semi_rel) = input[i + 1..].find(';') {
-                if semi_rel <= 12 {
-                    let entity = &input[i + 1..i + 1 + semi_rel];
-                    if let Some(decoded) = decode_single_entity(entity) {
-                        out.push_str(&decoded);
-                        i += 2 + semi_rel;
-                        continue;
-                    }
-                }
+        if input.as_bytes()[i] == b'&'
+            && let Some(semi_rel) = input[i + 1..].find(';')
+            && semi_rel <= 12
+        {
+            let entity = &input[i + 1..i + 1 + semi_rel];
+            if let Some(decoded) = decode_single_entity(entity) {
+                out.push_str(&decoded);
+                i += 2 + semi_rel;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -467,70 +466,70 @@ pub fn parse_html_nodes(input: &str) -> Vec<HtmlNode> {
                 }
             }
             // Processing / doctype `<!...>` or `<?...>`
-            if bytes.get(i + 1).is_some_and(|&b| b == b'!' || b == b'?') {
-                if let Some(gt) = find_tag_close(&input[i..]) {
-                    i += gt + 1;
-                    continue;
-                }
+            if bytes.get(i + 1).is_some_and(|&b| b == b'!' || b == b'?')
+                && let Some(gt) = find_tag_close(&input[i..])
+            {
+                i += gt + 1;
+                continue;
             }
-            if let Some((tag, is_closing)) = peek_html_tag_name(&input[i..]) {
-                if let Some(gt_rel) = find_tag_close(&input[i..]) {
-                    let close_pos = i + gt_rel;
-                    if is_closing {
-                        if overflow_depth > 0 {
-                            overflow_depth -= 1;
-                        } else if let Some(match_ix) = stack.iter().rposition(|f| f.tag == tag) {
-                            if match_ix > 0 {
-                                while stack.len() > match_ix {
-                                    let frame = stack.pop().unwrap();
-                                    let node = HtmlNode::Element {
-                                        tag: frame.tag,
-                                        attrs: frame.attrs,
-                                        children: frame.children,
-                                    };
-                                    stack.last_mut().unwrap().children.push(node);
-                                }
-                            }
+            if let Some((tag, is_closing)) = peek_html_tag_name(&input[i..])
+                && let Some(gt_rel) = find_tag_close(&input[i..])
+            {
+                let close_pos = i + gt_rel;
+                if is_closing {
+                    if overflow_depth > 0 {
+                        overflow_depth -= 1;
+                    } else if let Some(match_ix) = stack.iter().rposition(|f| f.tag == tag)
+                        && match_ix > 0
+                    {
+                        while stack.len() > match_ix {
+                            let frame = stack.pop().unwrap();
+                            let node = HtmlNode::Element {
+                                tag: frame.tag,
+                                attrs: frame.attrs,
+                                children: frame.children,
+                            };
+                            stack.last_mut().unwrap().children.push(node);
                         }
-                        i = close_pos + 1;
-                        continue;
-                    } else {
-                        let raw_inner = &input[i + 1..close_pos];
-                        let self_closing = raw_inner.trim_end().ends_with('/');
-                        let after_name_start = tag.len().min(raw_inner.len());
-                        let attr_slice = raw_inner[after_name_start..]
-                            .trim_end()
-                            .strip_suffix('/')
-                            .unwrap_or(&raw_inner[after_name_start..]);
-                        let attrs = parse_tag_attrs(attr_slice);
-                        i = close_pos + 1;
+                    }
+                    i = close_pos + 1;
+                    continue;
+                } else {
+                    let raw_inner = &input[i + 1..close_pos];
+                    let self_closing = raw_inner.trim_end().ends_with('/');
+                    let after_name_start = tag.len().min(raw_inner.len());
+                    let attr_slice = raw_inner[after_name_start..]
+                        .trim_end()
+                        .strip_suffix('/')
+                        .unwrap_or(&raw_inner[after_name_start..]);
+                    let attrs = parse_tag_attrs(attr_slice);
+                    i = close_pos + 1;
 
-                        // Raw text tags (`script`, `style`) consume until `</tag>`
-                        if tag == "script" || tag == "style" {
-                            if let Some(end_rel) = find_closing_tag_ci(&input[i..], &tag) {
-                                i += end_rel.1;
-                            }
-                            continue;
-                        }
-
-                        if self_closing || is_void_tag(&tag) {
-                            stack.last_mut().unwrap().children.push(HtmlNode::Element {
-                                tag,
-                                attrs,
-                                children: Vec::new(),
-                            });
-                        } else if stack.len() <= MAX_HTML_NESTING_DEPTH {
-                            stack.push(Frame {
-                                tag,
-                                attrs,
-                                children: Vec::new(),
-                            });
-                        } else {
-                            // 达到最大嵌套深度上限后不再压新栈帧，避免构出超深树。
-                            overflow_depth += 1;
+                    // Raw text tags (`script`, `style`) consume until `</tag>`
+                    if tag == "script" || tag == "style" {
+                        if let Some(end_rel) = find_closing_tag_ci(&input[i..], &tag) {
+                            i += end_rel.1;
                         }
                         continue;
                     }
+
+                    if self_closing || is_void_tag(&tag) {
+                        stack.last_mut().unwrap().children.push(HtmlNode::Element {
+                            tag,
+                            attrs,
+                            children: Vec::new(),
+                        });
+                    } else if stack.len() <= MAX_HTML_NESTING_DEPTH {
+                        stack.push(Frame {
+                            tag,
+                            attrs,
+                            children: Vec::new(),
+                        });
+                    } else {
+                        // 达到最大嵌套深度上限后不再压新栈帧，避免构出超深树。
+                        overflow_depth += 1;
+                    }
+                    continue;
                 }
             }
         }
@@ -569,14 +568,13 @@ pub fn find_closing_tag_ci(haystack: &str, tag: &str) -> Option<(usize, usize)> 
     let bytes = haystack.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
-            if let Some((found_tag, true)) = peek_html_tag_name(&haystack[i..]) {
-                if found_tag == tag {
-                    if let Some(gt_rel) = find_tag_close(&haystack[i..]) {
-                        return Some((i, i + gt_rel + 1));
-                    }
-                }
-            }
+        if bytes[i] == b'<'
+            && bytes.get(i + 1) == Some(&b'/')
+            && let Some((found_tag, true)) = peek_html_tag_name(&haystack[i..])
+            && found_tag == tag
+            && let Some(gt_rel) = find_tag_close(&haystack[i..])
+        {
+            return Some((i, i + gt_rel + 1));
         }
         i += haystack[i..]
             .chars()

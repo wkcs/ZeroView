@@ -27,8 +27,8 @@ pub use html_to_md::{
     detect_paste_url, html_to_markdown, html_to_markdown_if_rich, is_semantic_rich_html,
 };
 pub use instant_render::{
-    DISPLAY_LINE_MAX_BYTES, InlineStyle, OffsetSegment, ProjectedLine, StyledRun,
-    split_styled_runs, try_to_unicode_subscript, try_to_unicode_superscript,
+    DISPLAY_LINE_MAX_BYTES, InlineStyle, LineProjectionOpts, OffsetSegment, ProjectedLine,
+    StyledRun, split_styled_runs, try_to_unicode_subscript, try_to_unicode_superscript,
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
@@ -221,15 +221,14 @@ mod tests {
         }
 
         let line = "Press <kbd>Ctrl+B</kbd> and <a href=\"https://rust-lang.org\">link</a>!";
-        let wysiwyg = ProjectedLine::project_with_mode(
+        let wysiwyg = ProjectedLine::project_with_options(
             line,
             0,
-            0,
-            true,
             &Selection::collapsed(10),
-            false,
-            0,
-            false,
+            LineProjectionOpts {
+                hide_prefix_when_inactive: true,
+                ..Default::default()
+            },
         );
         assert_eq!(wysiwyg.display_text, "Press Ctrl+B and link!");
         assert!(!wysiwyg.markers_revealed);
@@ -267,15 +266,14 @@ mod tests {
         }
 
         let badge = "[![Agents](https://img.shields.io/badge/Agents-Claude-99C9BF.svg)](https://modelcontextprotocol.io/)";
-        let wysiwyg = ProjectedLine::project_with_mode(
+        let wysiwyg = ProjectedLine::project_with_options(
             badge,
             0,
-            0,
-            true,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts {
+                hide_prefix_when_inactive: true,
+                ..Default::default()
+            },
         );
         assert_eq!(wysiwyg.display_text, "Agents");
         assert_eq!(
@@ -327,34 +325,39 @@ mod tests {
     #[test]
     fn cursor_and_selection_reveal_inline_and_heading_markdown() {
         let heading = "## Title **bold**";
+        let heading_opts = LineProjectionOpts {
+            prefix_marker_len: 3,
+            hide_prefix_when_inactive: true,
+            source_mode: false,
+            inline_parse_start_rel: 3,
+            reveal_prefix_on_cursor: true,
+            reveal_inline_on_cursor: true,
+        };
         let off_line = Selection::collapsed(heading.len() + 5);
-        let h_inactive =
-            ProjectedLine::project_live(heading, 0, 3, true, &off_line, false, 3, true, true);
+        let h_inactive = ProjectedLine::project_with_options(heading, 0, &off_line, heading_opts);
         assert_eq!(h_inactive.display_text, "Title bold");
 
         let caret_on_title = Selection::collapsed(5);
         let h_line_active =
-            ProjectedLine::project_live(heading, 0, 3, true, &caret_on_title, false, 3, true, true);
+            ProjectedLine::project_with_options(heading, 0, &caret_on_title, heading_opts);
         assert_eq!(h_line_active.display_text, "## Title bold");
 
         let caret_on_bold = Selection::collapsed(heading.find("bold").unwrap() + 1);
         let h_span_active =
-            ProjectedLine::project_live(heading, 0, 3, true, &caret_on_bold, false, 3, true, true);
+            ProjectedLine::project_with_options(heading, 0, &caret_on_bold, heading_opts);
         assert_eq!(h_span_active.display_text, "## Title **bold**");
 
         let list_line = "- item [link](https://example.com) and **strong**";
+        let list_opts = LineProjectionOpts {
+            prefix_marker_len: 2,
+            hide_prefix_when_inactive: true,
+            source_mode: false,
+            inline_parse_start_rel: 2,
+            reveal_prefix_on_cursor: false,
+            reveal_inline_on_cursor: true,
+        };
         let caret_in_link = Selection::collapsed(list_line.find("link").unwrap() + 1);
-        let l_active = ProjectedLine::project_live(
-            list_line,
-            0,
-            2,
-            true,
-            &caret_in_link,
-            false,
-            2,
-            false,
-            true,
-        );
+        let l_active = ProjectedLine::project_with_options(list_line, 0, &caret_in_link, list_opts);
         assert_eq!(
             l_active.display_text,
             "item [link](https://example.com) and strong"
@@ -364,8 +367,7 @@ mod tests {
             anchor: list_line.find("link").unwrap(),
             head: list_line.len(),
         };
-        let l_sel =
-            ProjectedLine::project_live(list_line, 0, 2, true, &sel_both, false, 2, false, true);
+        let l_sel = ProjectedLine::project_with_options(list_line, 0, &sel_both, list_opts);
         assert_eq!(
             l_sel.display_text,
             "item [link](https://example.com) and **strong**"
@@ -980,7 +982,7 @@ mod tests {
 
     #[test]
     fn word_range_and_line_select_and_delete_helpers_work() {
-        let buf = TextBuffer::from_str("hello foo_bar  中文!\nsecond");
+        let buf = TextBuffer::from_text("hello foo_bar  中文!\nsecond");
         // 选中英文与下划线标识符
         let r_hello = buf.word_range_at(2);
         assert_eq!(buf.slice_string(r_hello), "hello");
@@ -1053,10 +1055,15 @@ mod tests {
     fn split_styled_runs_precisely_slices_by_overlay_ranges() {
         let line = "Hello **world** test";
         let sel = Selection::collapsed(0);
-        let proj = ProjectedLine::project_live(line, 100, 0, false, &sel, false, 0, true, true);
+        let live_opts = LineProjectionOpts {
+            reveal_prefix_on_cursor: true,
+            reveal_inline_on_cursor: true,
+            ..Default::default()
+        };
+        let proj = ProjectedLine::project_with_options(line, 100, &sel, live_opts);
         // 原始 runs: "Hello " (100..106), "world" (108..113, bold), " test" (115..120)
         // 用跨越第 1 个和第 2 个 run 的 overlay [102..111] 切分
-        let split = split_styled_runs(&proj.runs, &[102..111]);
+        let split = split_styled_runs(&proj.runs, std::slice::from_ref(&(102..111)));
         let slices: Vec<(Range<usize>, &str, bool)> = split
             .iter()
             .map(|r| {
@@ -1083,7 +1090,10 @@ mod tests {
 
         // 空 overlay 切片或空字节区间（如 102..102）应保持原 runs 不变
         assert_eq!(split_styled_runs(&proj.runs, &[]), proj.runs);
-        assert_eq!(split_styled_runs(&proj.runs, &[102..102]), proj.runs);
+        assert_eq!(
+            split_styled_runs(&proj.runs, std::slice::from_ref(&(102..102))),
+            proj.runs
+        );
 
         // 重叠多区间 [101..104, 102..111, 109..112] 应正确去重排序切分
         let multi = split_styled_runs(&proj.runs, &[101..104, 102..111, 109..112]);
@@ -1116,11 +1126,16 @@ mod tests {
     #[test]
     fn split_styled_runs_preserves_collapsed_math_runs() {
         let sel = Selection::collapsed(0);
+        let live_opts = LineProjectionOpts {
+            reveal_prefix_on_cursor: true,
+            reveal_inline_on_cursor: true,
+            ..Default::default()
+        };
 
         // 等长替换型折叠公式：`a^2` (3 字节) -> `a²` (3 字节)，不得按字节切入 `'²'` 中间
         let line = "x $a^2$ y";
-        let proj = ProjectedLine::project_live(line, 0, 0, false, &sel, false, 0, true, true);
-        let split = split_styled_runs(&proj.runs, &[3..5]);
+        let proj = ProjectedLine::project_with_options(line, 0, &sel, live_opts);
+        let split = split_styled_runs(&proj.runs, std::slice::from_ref(&(3..5)));
         let math_slices: Vec<&str> = split
             .iter()
             .filter_map(|r| {
@@ -1133,8 +1148,8 @@ mod tests {
 
         // 不等长替换型折叠公式：`\pi` (3 字节) -> `π` (2 字节)，保持整体不切分
         let pi_line = r"x $\pi$ y";
-        let pi_proj = ProjectedLine::project_live(pi_line, 0, 0, false, &sel, false, 0, true, true);
-        let pi_split = split_styled_runs(&pi_proj.runs, &[4..5]);
+        let pi_proj = ProjectedLine::project_with_options(pi_line, 0, &sel, live_opts);
+        let pi_split = split_styled_runs(&pi_proj.runs, std::slice::from_ref(&(4..5)));
         let pi_math_runs: Vec<&StyledRun> = pi_split.iter().filter(|r| r.style.math).collect();
         assert_eq!(pi_math_runs.len(), 1);
         assert_eq!(pi_math_runs[0].buffer_range, 3..6);
@@ -2200,40 +2215,29 @@ mod tests {
     fn inline_br_html_img_sub_sup_and_conflicts_parse_and_project_cleanly() {
         // 1. <br> 投影为真实 '\n'，光标移入展开对应 <br> 原文，另一处保持换行
         let line = "第一行<br>第二行<BR />第三行";
-        let collapsed = ProjectedLine::project_with_mode(
-            line,
-            0,
-            0,
-            false,
-            &Selection::collapsed(0),
-            false,
-            0,
-            true,
-        );
+        let reveal_opts = LineProjectionOpts {
+            reveal_prefix_on_cursor: true,
+            reveal_inline_on_cursor: true,
+            ..Default::default()
+        };
+        let collapsed =
+            ProjectedLine::project_with_options(line, 0, &Selection::collapsed(0), reveal_opts);
         assert_eq!(collapsed.display_text, "第一行\n第二行\n第三行");
         let br_pos = line.find("<br>").unwrap() + 1;
-        let expanded = ProjectedLine::project_with_mode(
+        let expanded = ProjectedLine::project_with_options(
             line,
             0,
-            0,
-            false,
             &Selection::collapsed(br_pos),
-            false,
-            0,
-            true,
+            reveal_opts,
         );
         assert_eq!(expanded.display_text, "第一行<br>第二行\n第三行");
         // 嵌套加粗内 <br> 替换成 '\n' 且继承加粗样式，无重叠区间
         let bold_br = "**粗体<br>续行**";
-        let bold_proj = ProjectedLine::project_with_mode(
+        let bold_proj = ProjectedLine::project_with_options(
             bold_br,
             0,
-            0,
-            false,
             &Selection::collapsed(bold_br.len() + 5),
-            false,
-            0,
-            true,
+            reveal_opts,
         );
         assert_eq!(bold_proj.display_text, "粗体\n续行");
         assert!(bold_proj.runs.iter().all(|r| r.style.bold));
@@ -2257,15 +2261,11 @@ mod tests {
         // 无 src 的 <img> 不能被吞为 HtmlHidden
         assert!(!spans.iter().any(|s| s.kind == InlineSpanKind::HtmlHidden));
 
-        let proj_img = ProjectedLine::project_with_mode(
+        let proj_img = ProjectedLine::project_with_options(
             html_img_line,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert!(proj_img.display_text.contains("[图标]"));
         assert!(proj_img.display_text.contains("[图片]"));
@@ -2280,15 +2280,11 @@ mod tests {
 
         // Markdown 行内图片：有 alt 保留 alt 并置 inline_image，无 alt 替换为 [图片]
         let md_img_line = "看 ![封面](cover.png) 和 ![](empty.png)";
-        let proj_md_img = ProjectedLine::project_with_mode(
+        let proj_md_img = ProjectedLine::project_with_options(
             md_img_line,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(proj_md_img.display_text, "看 封面 和 [图片]");
         assert!(proj_md_img.runs.iter().any(|r| {
@@ -2321,16 +2317,8 @@ mod tests {
         assert_eq!(try_to_unicode_superscript(""), None);
 
         let sub_sup = "H~2~O 与 x^2^ 与 <sub>n</sub> 与 <sup>注</sup>";
-        let proj = ProjectedLine::project_with_mode(
-            sub_sup,
-            0,
-            0,
-            false,
-            &Selection::collapsed(0),
-            false,
-            0,
-            true,
-        );
+        let proj =
+            ProjectedLine::project_with_options(sub_sup, 0, &Selection::collapsed(0), reveal_opts);
         assert!(proj.display_text.contains("H₂O"));
         assert!(proj.display_text.contains("x²"));
         assert!(proj.display_text.contains("ₙ"));
@@ -2355,15 +2343,11 @@ mod tests {
         }
         // 光标移入 H~2~O 展开原文
         let sub_pos = sub_sup.find('2').unwrap();
-        let proj_sub_active = ProjectedLine::project_with_mode(
+        let proj_sub_active = ProjectedLine::project_with_options(
             sub_sup,
             0,
-            0,
-            false,
             &Selection::collapsed(sub_pos),
-            false,
-            0,
-            true,
+            reveal_opts,
         );
         assert!(proj_sub_active.display_text.contains("H~2~O"));
 
@@ -2455,15 +2439,11 @@ mod tests {
         // 1. `"![](a.g)"` (8 字节) -> `"[图片]"` (8 字节) 等长替换
         // 2. `"$a_1中\\pi$"` 中内容 `"a_1中\\pi"` (9 字节) -> `"a₁中π"` (9 字节) 等长替换
         for line in ["前 ![](a.g) 后", "值 $a_1中\\pi$ 尾"] {
-            let proj = ProjectedLine::project_with_mode(
+            let proj = ProjectedLine::project_with_options(
                 line,
                 0,
-                0,
-                false,
                 &Selection::collapsed(0),
-                false,
-                0,
-                false,
+                LineProjectionOpts::default(),
             );
             assert!(
                 proj.segments.iter().any(|s| s.is_replaced),
@@ -2521,15 +2501,11 @@ mod tests {
             s1.iter()
                 .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png"))
         );
-        let p1 = ProjectedLine::project_with_mode(
+        let p1 = ProjectedLine::project_with_options(
             b1,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(p1.display_text, "alt");
         assert_eq!(p1.runs[0].style.link_url.as_deref(), Some("https://x.test"));
@@ -2542,15 +2518,11 @@ mod tests {
             s2.iter()
                 .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("img.png"))
         );
-        let p2 = ProjectedLine::project_with_mode(
+        let p2 = ProjectedLine::project_with_options(
             b2,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(p2.display_text, "[图片]");
         assert_eq!(p2.runs[0].style.link_url.as_deref(), Some("https://x.test"));
@@ -2563,15 +2535,11 @@ mod tests {
             s3.iter()
                 .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png"))
         );
-        let p3 = ProjectedLine::project_with_mode(
+        let p3 = ProjectedLine::project_with_options(
             b3,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(p3.display_text, "icon");
         assert!(p3.runs[0].style.bold && p3.runs[0].style.inline_image);
@@ -2584,15 +2552,11 @@ mod tests {
             s4.iter()
                 .any(|s| s.kind == InlineSpanKind::Image && s.url.as_deref() == Some("a.png"))
         );
-        let p4 = ProjectedLine::project_with_mode(
+        let p4 = ProjectedLine::project_with_options(
             h4,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(p4.display_text, "[图标]");
         assert_eq!(p4.runs[0].style.link_url.as_deref(), Some("https://x.test"));
@@ -2607,29 +2571,21 @@ mod tests {
             .collect();
         assert_eq!(imgs5.len(), 2);
         assert_eq!(imgs5[0].url.as_deref(), Some("https://example.com/"));
-        let p5 = ProjectedLine::project_with_mode(
+        let p5 = ProjectedLine::project_with_options(
             h5,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert!(p5.display_text.contains("[foo/]"));
 
         // 6. `<sub>a<br>b</sub>` 内含子 `<br>` 不误整体替换，保留真实换行并继承 subscript
         let sub_br = "<sub>a<br>b</sub>";
-        let p_sub_br = ProjectedLine::project_with_mode(
+        let p_sub_br = ProjectedLine::project_with_options(
             sub_br,
             0,
-            0,
-            false,
             &Selection::collapsed(0),
-            false,
-            0,
-            false,
+            LineProjectionOpts::default(),
         );
         assert_eq!(p_sub_br.display_text, "a\nb");
         assert!(p_sub_br.runs.iter().all(|r| r.style.subscript));
@@ -3385,5 +3341,45 @@ title: demo
         );
         assert!(no_nl_doc.undo());
         assert_eq!(no_nl_doc.buffer.text(), no_nl_src);
+    }
+
+    #[test]
+    fn text_buffer_from_text_and_from_trait_preserve_content() {
+        let a = TextBuffer::from_text("第一行\n第二行");
+        let b = TextBuffer::from("第一行\n第二行");
+        assert_eq!(a.text(), "第一行\n第二行");
+        assert_eq!(b.text(), a.text());
+    }
+
+    #[test]
+    fn projected_line_with_options_matches_live_and_source_modes() {
+        let opts_live = LineProjectionOpts {
+            prefix_marker_len: 2,
+            hide_prefix_when_inactive: true,
+            source_mode: false,
+            inline_parse_start_rel: 2,
+            reveal_prefix_on_cursor: false,
+            reveal_inline_on_cursor: true,
+        };
+        // `"# **标题**"` 共 12 字节，使用 100 表示光标不在本行内以验证折叠投影
+        let live = ProjectedLine::project_with_options(
+            "# **标题**",
+            0,
+            &Selection::collapsed(100),
+            opts_live,
+        );
+        assert_eq!(live.display_text, "标题");
+
+        let opts_source = LineProjectionOpts {
+            source_mode: true,
+            ..opts_live
+        };
+        let src = ProjectedLine::project_with_options(
+            "# **标题**",
+            0,
+            &Selection::collapsed(100),
+            opts_source,
+        );
+        assert_eq!(src.display_text, "# **标题**");
     }
 }

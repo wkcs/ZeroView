@@ -1536,7 +1536,7 @@ let x = 1;
     fn paragraph_summary_preserves_numbered_text_emoticon_negative_and_long_utf8() {
         // 1. 直接验证 BlockKind::Paragraph 不误剥离 `"2026. 年度总结"` 与 `">_<"`
         for sample in ["2026. 年度总结", ">_<", "-100", "[ ] 非任务段落"] {
-            let buf = TextBuffer::from_str(sample);
+            let buf = TextBuffer::from_text(sample);
             let block = MarkdownBlock {
                 id: 0,
                 line_range: 0..1,

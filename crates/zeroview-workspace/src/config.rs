@@ -85,10 +85,10 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_file_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
-                return cfg;
-            }
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(cfg) = toml::from_str::<Self>(&raw)
+        {
+            return cfg;
         }
         Self::default()
     }
