@@ -158,12 +158,12 @@ fn find_rc_exe(sdk_arch: &str) -> Option<PathBuf> {
     }
 
     // Sibling of GPUI_FXC_PATH if provided (Windows Kits bin/<ver>/<arch>/fxc.exe -> rc.exe)
-    if let Ok(fxc) = env::var("GPUI_FXC_PATH") {
-        if let Some(dir) = Path::new(&fxc).parent() {
-            let candidate = dir.join("rc.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if let Ok(fxc) = env::var("GPUI_FXC_PATH")
+        && let Some(dir) = Path::new(&fxc).parent()
+    {
+        let candidate = dir.join("rc.exe");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
 

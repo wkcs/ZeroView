@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(diagram.image.frame_count(), 1);
         let bytes = diagram.image.as_bytes(0).expect("frame data");
         assert!(
-            bytes.chunks_exact(4).any(|pixel| pixel[3] > 0),
+            bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0),
             "all transparent"
         );
     }

@@ -17,9 +17,12 @@ struct SyntaxCacheKey {
     line_count: usize,
 }
 
+/// 单代码块按行切分的语法高亮色段集合。
+pub type HighlightedLines = Arc<Vec<Vec<(Range<usize>, Hsla)>>>;
+
 struct SyntaxCacheEntry {
     lines: Vec<String>,
-    highlights: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
+    highlights: HighlightedLines,
 }
 
 /// 超过该行数或字节数的代码块首次未命中缓存时转交后台计算池，避免滚动或首帧掉帧。
@@ -78,11 +81,7 @@ impl SyntaxEngine {
         }
     }
 
-    fn lookup_cached(
-        &self,
-        key: &SyntaxCacheKey,
-        lines: &[&str],
-    ) -> Option<Arc<Vec<Vec<(Range<usize>, Hsla)>>>> {
+    fn lookup_cached(&self, key: &SyntaxCacheKey, lines: &[&str]) -> Option<HighlightedLines> {
         let guard = self.cache.lock().ok()?;
         let entry = guard.get(key)?;
         if entry.lines.len() == lines.len()
@@ -99,7 +98,7 @@ impl SyntaxEngine {
         lang: Option<&str>,
         lines: &[&str],
         syntect_theme_name: &str,
-    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
+    ) -> HighlightedLines {
         let syntax = lang
             .and_then(|l| zeroview_export::find_syntax_for_lang(self.syntax_set, l))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
@@ -147,12 +146,7 @@ impl SyntaxEngine {
         Arc::new(out)
     }
 
-    fn store_cached(
-        &self,
-        key: SyntaxCacheKey,
-        owned_lines: Vec<String>,
-        arc: Arc<Vec<Vec<(Range<usize>, Hsla)>>>,
-    ) {
+    fn store_cached(&self, key: SyntaxCacheKey, owned_lines: Vec<String>, arc: HighlightedLines) {
         if let Ok(mut guard) = self.cache.lock() {
             let existed = guard.contains_key(&key);
             if !existed {
@@ -186,13 +180,13 @@ impl SyntaxEngine {
     /// 渲染路径专用快速查询：
     /// - 命中缓存直接返回；
     /// - 短小代码块直接同步完成（零首帧闪烁）；
-    /// - 较大的代码块返回 `Err(HighlightJob)`，由渲染末尾统一批量派发给后台计算池。
+    /// - 较大的代码块返回 `Err(Box<HighlightJob>)`，由渲染末尾统一批量派发给后台计算池。
     pub fn lookup_or_highlight_fast(
         &self,
         lang: Option<&str>,
         lines: &[&str],
         syntect_theme_name: &str,
-    ) -> Result<Arc<Vec<Vec<(Range<usize>, Hsla)>>>, HighlightJob> {
+    ) -> Result<HighlightedLines, Box<HighlightJob>> {
         let key = Self::build_key(lang, lines, syntect_theme_name);
         if let Some(hit) = self.lookup_cached(&key, lines) {
             return Ok(hit);
@@ -203,12 +197,12 @@ impl SyntaxEngine {
             self.store_cached(key, owned, Arc::clone(&arc));
             return Ok(arc);
         }
-        Err(HighlightJob {
+        Err(Box::new(HighlightJob {
             key,
             lang: lang.map(str::to_string),
             theme: syntect_theme_name.to_string(),
             lines: lines.iter().map(|s| (*s).to_string()).collect(),
-        })
+        }))
     }
 
     /// 尝试登记异步高亮任务；若相同内容已在缓存或已在后台计算中，则返回 `false`。
@@ -242,7 +236,7 @@ impl SyntaxEngine {
         lang: Option<&str>,
         lines: &[&str],
         syntect_theme_name: &str,
-    ) -> Arc<Vec<Vec<(Range<usize>, Hsla)>>> {
+    ) -> HighlightedLines {
         let key = Self::build_key(lang, lines, syntect_theme_name);
         if let Some(hit) = self.lookup_cached(&key, lines) {
             return hit;
@@ -305,7 +299,7 @@ mod tests {
         let job = match engine.lookup_or_highlight_fast(Some("rust"), &large_refs, "InspiredGitHub")
         {
             Ok(_) => panic!("未缓存的大代码块首次查询应返回异步任务"),
-            Err(job) => job,
+            Err(job) => *job,
         };
         assert!(engine.try_begin_job(&job));
         assert!(!engine.try_begin_job(&job), "同内容重复登记应被单飞去重");

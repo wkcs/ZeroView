@@ -390,6 +390,9 @@ pub fn render_inline_markup_text(
         .into_any_element()
 }
 
+/// HTML `<details>` 折叠状态切换回调。
+type DetailsToggleHandler = std::rc::Rc<dyn Fn(u64, &mut App) + 'static>;
+
 pub struct HtmlRenderer<'a> {
     theme: &'a Theme,
     body_font: Font,
@@ -405,7 +408,7 @@ pub struct HtmlRenderer<'a> {
     seq: usize,
     detail_seq: usize,
     toggled_details: &'a HashSet<u64>,
-    on_toggle_details: std::rc::Rc<dyn Fn(u64, &mut App) + 'static>,
+    on_toggle_details: DetailsToggleHandler,
     /// 触发宿主视图重绘（供远程图片失败卡片「重试」按钮使用）。
     on_notify: std::rc::Rc<dyn Fn(&mut App) + 'static>,
     /// 仅在按住跳转修饰键时由编辑器注入，未注入时链接不可点击。
@@ -473,9 +476,9 @@ impl<'a> HtmlRenderer<'a> {
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let entity_notify = entity.clone();
-        let toggle_rc: std::rc::Rc<dyn Fn(u64, &mut App)> = std::rc::Rc::new(move |key, app| {
+        let toggle_rc: DetailsToggleHandler = std::rc::Rc::new(move |key, app| {
             if let Some(e) = entity.upgrade() {
-                let _ = e.update(app, |view, cx| {
+                e.update(app, |view, cx| {
                     on_toggle(view, key);
                     cx.notify();
                 });
@@ -845,7 +848,7 @@ impl<'a> HtmlRenderer<'a> {
         ) {
             Ok(hl) => Some(hl),
             Err(job) => {
-                self.pending_highlights.push(job);
+                self.pending_highlights.push(*job);
                 None
             }
         };
@@ -1284,43 +1287,42 @@ impl<'a> HtmlRenderer<'a> {
                         children: li_children,
                         ..
                     } = child
+                        && ctag == "li"
                     {
-                        if ctag == "li" {
-                            let body = self.render_children(li_children, align);
-                            let marker = if ordered {
-                                format!("{num}.")
-                            } else {
-                                "•".to_string()
-                            };
-                            num += 1;
-                            rows.push(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .pl_2()
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w(px(18.0))
-                                            .text_size(px(self.base_sz))
-                                            .text_color(self.theme.colors.text_secondary.gpui())
-                                            .child(marker),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .children(body),
-                                    )
-                                    .into_any_element(),
-                            );
-                        }
+                        let body = self.render_children(li_children, align);
+                        let marker = if ordered {
+                            format!("{num}.")
+                        } else {
+                            "•".to_string()
+                        };
+                        num += 1;
+                        rows.push(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl_2()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w(px(18.0))
+                                        .text_size(px(self.base_sz))
+                                        .text_color(self.theme.colors.text_secondary.gpui())
+                                        .child(marker),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(body),
+                                )
+                                .into_any_element(),
+                        );
                     }
                 }
                 Some(
@@ -1343,18 +1345,16 @@ impl<'a> HtmlRenderer<'a> {
                 let mut summary_nodes: Option<Vec<HtmlNode>> = None;
                 let mut body_nodes: Vec<HtmlNode> = Vec::new();
                 for child in children {
-                    if summary_nodes.is_none() {
-                        if let HtmlNode::Element {
+                    if summary_nodes.is_none()
+                        && let HtmlNode::Element {
                             tag: ctag,
                             children: sc,
                             ..
                         } = child
-                        {
-                            if ctag == "summary" {
-                                summary_nodes = Some(sc.clone());
-                                continue;
-                            }
-                        }
+                        && ctag == "summary"
+                    {
+                        summary_nodes = Some(sc.clone());
+                        continue;
                     }
                     body_nodes.push(child.clone());
                 }
@@ -1767,18 +1767,17 @@ impl<'a> HtmlRenderer<'a> {
                             children: cc,
                             ..
                         } = c
+                            && (ctag == "th" || ctag == "td")
                         {
-                            if ctag == "th" || ctag == "td" {
-                                cells.push(CellData {
-                                    is_header: in_thead || ctag == "th",
-                                    align: c.align(),
-                                    width: c
-                                        .attr("width")
-                                        .and_then(parse_dim_hint)
-                                        .or_else(|| style_dim_hint(c, "width")),
-                                    nodes: cc.as_slice(),
-                                });
-                            }
+                            cells.push(CellData {
+                                is_header: in_thead || ctag == "th",
+                                align: c.align(),
+                                width: c
+                                    .attr("width")
+                                    .and_then(parse_dim_hint)
+                                    .or_else(|| style_dim_hint(c, "width")),
+                                nodes: cc.as_slice(),
+                            });
                         }
                     }
                     if !cells.is_empty() {
@@ -1860,13 +1859,13 @@ impl<'a> HtmlRenderer<'a> {
             }
         }
         for row in &rows {
-            for col_ix in 0..max_cols {
+            for (col_ix, col_w) in col_widths.iter_mut().enumerate() {
                 if let Some(cell) = row.get(col_ix) {
                     let w = html_nodes_char_len(cell.nodes) + if cell.is_header { 2 } else { 0 };
                     let est =
                         (w.clamp(4, 52) as f32 * (self.base_sz * 0.64) + 34.0).clamp(84.0, 340.0);
-                    if est > col_widths[col_ix] {
-                        col_widths[col_ix] = est;
+                    if est > *col_w {
+                        *col_w = est;
                     }
                 }
             }
@@ -3341,14 +3340,14 @@ fn percent_decode_simple(raw: &str) -> String {
     let src = raw.as_bytes();
     let mut i = 0usize;
     while i < src.len() {
-        if src[i] == b'%' && i + 2 < src.len() {
-            if let Ok(hex) = std::str::from_utf8(&src[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    bytes.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if src[i] == b'%'
+            && i + 2 < src.len()
+            && let Ok(hex) = std::str::from_utf8(&src[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
         }
         bytes.push(src[i]);
         i += 1;

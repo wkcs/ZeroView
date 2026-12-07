@@ -17,6 +17,11 @@ use zeroview_core::{
 };
 use zeroview_workspace::{SidebarTab, WorkspaceSearchOutcome, can_move_entry};
 
+/// 侧栏底部快捷操作按钮点击回调类型。
+type SidebarFooterClickHandler = Box<
+    dyn Fn(&mut ZeroViewApp, &gpui::ClickEvent, &mut Window, &mut Context<ZeroViewApp>) + 'static,
+>;
+
 /// 侧边栏大纲树在未过滤状态下的可视行索引条目。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VisibleOutlineRow {
@@ -1269,14 +1274,7 @@ impl ZeroViewApp {
                             let footer_icon_btn = |id: &'static str,
                                                    tooltip_text: String,
                                                    icon: UiIcon,
-                                                   on_click: Box<
-                                dyn Fn(
-                                        &mut Self,
-                                        &gpui::ClickEvent,
-                                        &mut Window,
-                                        &mut Context<Self>,
-                                    ) + 'static,
-                            >| {
+                                                   on_click: SidebarFooterClickHandler| {
                                 div()
                                     .id(id)
                                     .group(id)

@@ -39,8 +39,11 @@ jobs:
         shell: pwsh
         run: .\scripts\version.ps1 check
 
-      - name: Run unit tests (headless crates)
-        run: cargo test -p zeroview-core -p zeroview-theme -p zeroview-workspace -p zeroview-export
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-      - name: Check full workspace including GPUI desktop app
-        run: cargo check --workspace
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace unit tests
+        run: cargo test --workspace

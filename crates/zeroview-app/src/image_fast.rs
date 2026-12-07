@@ -305,7 +305,7 @@ fn scale_frame(frame: &mut Frame, max_edge: u32) {
 
 /// GPUI 纹理是 BGRA 顺序，逐像素交换 R/B。
 fn to_bgra(buffer: &mut image::RgbaImage) {
-    for px_bytes in buffer.chunks_exact_mut(4) {
+    for px_bytes in buffer.as_chunks_mut::<4>().0 {
         px_bytes.swap(0, 2);
     }
 }

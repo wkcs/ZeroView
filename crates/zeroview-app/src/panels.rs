@@ -30,6 +30,34 @@ use zeroview_workspace::AppConfig;
 #[cfg(not(target_os = "macos"))]
 use zeroview_workspace::SidebarTab;
 
+/// 顶栏与上下文菜单项外观规格。
+struct MenuEntrySpec {
+    id: &'static str,
+    icon: Option<UiIcon>,
+    label: &'static str,
+    shortcut: &'static str,
+    checked: bool,
+    danger: bool,
+}
+
+impl MenuEntrySpec {
+    fn new(
+        id: &'static str,
+        icon: Option<UiIcon>,
+        label: &'static str,
+        shortcut: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            icon,
+            label,
+            shortcut,
+            checked: false,
+            danger: false,
+        }
+    }
+}
+
 impl ZeroViewApp {
     pub fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
@@ -1722,9 +1750,13 @@ impl ZeroViewApp {
         action: A,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        self.menu_entry(id, icon, label, shortcut, false, cx, move |this, w, cx| {
-            this.dispatch_editor_action(action.clone(), w, cx);
-        })
+        self.render_menu_entry(
+            MenuEntrySpec::new(id, icon, label, shortcut),
+            cx,
+            move |this, w, cx| {
+                this.dispatch_editor_action(action.clone(), w, cx);
+            },
+        )
     }
 
     /// 按启用态与勾选态渲染派发至活动编辑器的菜单项；禁用时以灰态展示且不可点击。
@@ -1741,12 +1773,11 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         if enabled {
-            self.menu_entry(
-                id,
-                icon,
-                label,
-                shortcut,
-                checked,
+            self.render_menu_entry(
+                MenuEntrySpec {
+                    checked,
+                    ..MenuEntrySpec::new(id, icon, label, shortcut)
+                },
                 cx,
                 move |this, w, cx| {
                     this.dispatch_editor_action(action.clone(), w, cx);
@@ -1809,31 +1840,20 @@ impl ZeroViewApp {
             )
     }
 
-    fn menu_entry(
+    fn render_menu_entry(
         &self,
-        id: &'static str,
-        icon: Option<UiIcon>,
-        label: &'static str,
-        shortcut: &'static str,
-        checked: bool,
+        spec: MenuEntrySpec,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
-        self.menu_entry_styled(id, icon, label, shortcut, checked, false, cx, handler)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn menu_entry_styled(
-        &self,
-        id: &'static str,
-        icon: Option<UiIcon>,
-        label: &'static str,
-        shortcut: &'static str,
-        checked: bool,
-        danger: bool,
-        cx: &Context<Self>,
-        handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+        let MenuEntrySpec {
+            id,
+            icon,
+            label,
+            shortcut,
+            checked,
+            danger,
+        } = spec;
         let c = &self.theme.colors;
         let text_col = if danger {
             c.danger.gpui()
@@ -1932,57 +1952,62 @@ impl ZeroViewApp {
                     .cloned()
                     .collect::<Vec<_>>();
                 self.popup_menu_box("tm-file-box", 248.0)
-                    .child(self.menu_entry(
-                        "tm-new-tab",
-                        Some(UiIcon::FilePlus),
-                        "新建标签页",
-                        shortcut_label(ShortcutHint::NewTab),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-new-tab",
+                            Some(UiIcon::FilePlus),
+                            "新建标签页",
+                            shortcut_label(ShortcutHint::NewTab),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.new_empty_tab(w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-new-win",
-                        Some(UiIcon::FilePlus),
-                        "新建窗口",
-                        shortcut_label(ShortcutHint::NewWindow),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-new-win",
+                            Some(UiIcon::FilePlus),
+                            "新建窗口",
+                            shortcut_label(ShortcutHint::NewWindow),
+                        ),
                         cx,
                         |_, _, cx| {
                             cx.defer(|cx| crate::open_main_window(Vec::new(), cx));
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-open-file",
-                        Some(UiIcon::FileOpen),
-                        "打开文件...",
-                        shortcut_label(ShortcutHint::OpenFile),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-open-file",
+                            Some(UiIcon::FileOpen),
+                            "打开文件...",
+                            shortcut_label(ShortcutHint::OpenFile),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.prompt_open_file(w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-open-dir",
-                        Some(UiIcon::FolderOpen),
-                        "打开文件夹...",
-                        shortcut_label(ShortcutHint::OpenFolder),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-open-dir",
+                            Some(UiIcon::FolderOpen),
+                            "打开文件夹...",
+                            shortcut_label(ShortcutHint::OpenFolder),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.prompt_open_folder(w, cx);
                         },
                     ))
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tm-ws-doc",
-                        Some(UiIcon::FilePlus),
-                        "在文件夹内新建文档...",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-ws-doc",
+                            Some(UiIcon::FilePlus),
+                            "在文件夹内新建文档...",
+                            "",
+                        ),
                         cx,
                         |this, w, cx| {
                             if let Some(dir) = this.workspace_create_target_dir(cx) {
@@ -1993,12 +2018,13 @@ impl ZeroViewApp {
                             }
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-ws-dir",
-                        Some(UiIcon::FolderPlus),
-                        "新建文件夹...",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-ws-dir",
+                            Some(UiIcon::FolderPlus),
+                            "新建文件夹...",
+                            "",
+                        ),
                         cx,
                         |this, w, cx| {
                             if let Some(dir) = this.workspace_create_target_dir(cx) {
@@ -2010,12 +2036,13 @@ impl ZeroViewApp {
                         },
                     ))
                     .when(has_active_file, |d| {
-                        d.child(self.menu_entry(
-                            "tm-rename-cur",
-                            Some(UiIcon::Edit),
-                            "重命名当前文档...",
-                            shortcut_label(ShortcutHint::RenameDocument),
-                            false,
+                        d.child(self.render_menu_entry(
+                            MenuEntrySpec::new(
+                                "tm-rename-cur",
+                                Some(UiIcon::Edit),
+                                "重命名当前文档...",
+                                shortcut_label(ShortcutHint::RenameDocument),
+                            ),
                             cx,
                             |this, w, cx| {
                                 if let Some(path) = this
@@ -2026,13 +2053,16 @@ impl ZeroViewApp {
                                 }
                             },
                         ))
-                        .child(self.menu_entry_styled(
-                            "tm-delete-cur",
-                            Some(UiIcon::Trash),
-                            "移至回收站...",
-                            "",
-                            false,
-                            true,
+                        .child(self.render_menu_entry(
+                            MenuEntrySpec {
+                                danger: true,
+                                ..MenuEntrySpec::new(
+                                    "tm-delete-cur",
+                                    Some(UiIcon::Trash),
+                                    "移至回收站...",
+                                    "",
+                                )
+                            },
                             cx,
                             |this, _, cx| {
                                 if let Some(path) = this
@@ -2045,45 +2075,49 @@ impl ZeroViewApp {
                         ))
                     })
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tm-save",
-                        Some(UiIcon::Save),
-                        "保存",
-                        shortcut_label(ShortcutHint::Save),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-save",
+                            Some(UiIcon::Save),
+                            "保存",
+                            shortcut_label(ShortcutHint::Save),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.save_active(w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-saveas",
-                        Some(UiIcon::Save),
-                        "另存为...",
-                        shortcut_label(ShortcutHint::SaveAs),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-saveas",
+                            Some(UiIcon::Save),
+                            "另存为...",
+                            shortcut_label(ShortcutHint::SaveAs),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.prompt_save_as(w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-reload",
-                        Some(UiIcon::Refresh),
-                        "从磁盘重新加载",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-reload",
+                            Some(UiIcon::Refresh),
+                            "从磁盘重新加载",
+                            "",
+                        ),
                         cx,
                         |this, w, cx| {
                             this.on_reload_from_disk(&ReloadFromDisk, w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-close-tab",
-                        Some(UiIcon::Close),
-                        "关闭当前标签页",
-                        shortcut_label(ShortcutHint::CloseTab),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-close-tab",
+                            Some(UiIcon::Close),
+                            "关闭当前标签页",
+                            shortcut_label(ShortcutHint::CloseTab),
+                        ),
                         cx,
                         |this, w, cx| {
                             this.close_tab(this.active_tab, w, cx);
@@ -2125,57 +2159,52 @@ impl ZeroViewApp {
                         sub
                     })
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tm-exp-html",
-                        Some(UiIcon::Export),
-                        "导出 HTML...",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new("tm-exp-html", Some(UiIcon::Export), "导出 HTML...", ""),
                         cx,
                         |this, w, cx| {
                             this.export_html_action(&ExportHtml, w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-exp-pdf",
-                        Some(UiIcon::Export),
-                        "导出 PDF...",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new("tm-exp-pdf", Some(UiIcon::Export), "导出 PDF...", ""),
                         cx,
                         |this, w, cx| {
                             this.export_pdf_action(&ExportPdf, w, cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-exp-docx",
-                        Some(UiIcon::Export),
-                        "导出 Word (.docx)...",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-exp-docx",
+                            Some(UiIcon::Export),
+                            "导出 Word (.docx)...",
+                            "",
+                        ),
                         cx,
                         |this, w, cx| {
                             this.export_pandoc_format(PandocFormat::Docx, w, cx);
                         },
                     ))
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tm-prefs",
-                        Some(UiIcon::Settings),
-                        "偏好设置...",
-                        shortcut_label(ShortcutHint::Preferences),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-prefs",
+                            Some(UiIcon::Settings),
+                            "偏好设置...",
+                            shortcut_label(ShortcutHint::Preferences),
+                        ),
                         cx,
                         |this, _, cx| {
                             this.open_preferences(cx);
                         },
                     ))
-                    .child(self.menu_entry(
-                        "tm-quit",
-                        Some(UiIcon::Close),
-                        "退出 ZeroView",
-                        shortcut_label(ShortcutHint::Quit),
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tm-quit",
+                            Some(UiIcon::Close),
+                            "退出 ZeroView",
+                            shortcut_label(ShortcutHint::Quit),
+                        ),
                         cx,
                         |this, _, cx| {
                             this.request_quit(cx);
@@ -2258,23 +2287,25 @@ impl ZeroViewApp {
                     cx,
                 ))
                 .child(self.menu_sep())
-                .child(self.menu_entry(
-                    "tm-find",
-                    Some(UiIcon::Search),
-                    "查找...",
-                    shortcut_label(ShortcutHint::Find),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-find",
+                        Some(UiIcon::Search),
+                        "查找...",
+                        shortcut_label(ShortcutHint::Find),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.open_find(false, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-find-next",
-                    None,
-                    "查找下一个",
-                    shortcut_label(ShortcutHint::FindNext),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-find-next",
+                        None,
+                        "查找下一个",
+                        shortcut_label(ShortcutHint::FindNext),
+                    ),
                     cx,
                     |this, _, cx| {
                         if this.show_find_bar || !this.find_matches.is_empty() {
@@ -2282,12 +2313,13 @@ impl ZeroViewApp {
                         }
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-find-prev",
-                    None,
-                    "查找上一个",
-                    shortcut_label(ShortcutHint::FindPrev),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-find-prev",
+                        None,
+                        "查找上一个",
+                        shortcut_label(ShortcutHint::FindPrev),
+                    ),
                     cx,
                     |this, _, cx| {
                         if this.show_find_bar || !this.find_matches.is_empty() {
@@ -2295,35 +2327,38 @@ impl ZeroViewApp {
                         }
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-replace",
-                    Some(UiIcon::Search),
-                    "替换...",
-                    shortcut_label(ShortcutHint::Replace),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-replace",
+                        Some(UiIcon::Search),
+                        "替换...",
+                        shortcut_label(ShortcutHint::Replace),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.open_find(true, w, cx);
                     },
                 ))
                 .child(self.menu_sep())
-                .child(self.menu_entry(
-                    "tm-global-search",
-                    Some(UiIcon::Search),
-                    "全局搜索...",
-                    shortcut_label(ShortcutHint::GlobalSearch),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-global-search",
+                        Some(UiIcon::Search),
+                        "全局搜索...",
+                        shortcut_label(ShortcutHint::GlobalSearch),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.on_global_search(&GlobalSearch, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-qo",
-                    Some(UiIcon::FileOpen),
-                    "快速打开...",
-                    shortcut_label(ShortcutHint::QuickOpen),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-qo",
+                        Some(UiIcon::FileOpen),
+                        "快速打开...",
+                        shortcut_label(ShortcutHint::QuickOpen),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.open_quick_open(w, cx);
@@ -2499,58 +2534,61 @@ impl ZeroViewApp {
                 )),
             TopMenuKind::View => self
                 .popup_menu_box("tm-view-box", 232.0)
-                .child(self.menu_entry(
-                    "tm-sb",
-                    Some(if self.sidebar_open {
-                        UiIcon::SidebarClose
-                    } else {
-                        UiIcon::SidebarOpen
-                    }),
-                    "侧栏 (文件/大纲/搜索)",
-                    shortcut_label(ShortcutHint::ToggleSidebar),
-                    self.sidebar_open,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.sidebar_open,
+                        ..MenuEntrySpec::new(
+                            "tm-sb",
+                            Some(if self.sidebar_open {
+                                UiIcon::SidebarClose
+                            } else {
+                                UiIcon::SidebarOpen
+                            }),
+                            "侧栏 (文件/大纲/搜索)",
+                            shortcut_label(ShortcutHint::ToggleSidebar),
+                        )
+                    },
                     cx,
                     |this, w, cx| this.toggle_sidebar(&ToggleSidebar, w, cx),
                 ))
-                .child(self.menu_entry(
-                    "tm-files",
-                    Some(UiIcon::Folder),
-                    "文件目录面板",
-                    "",
-                    self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.sidebar_open && self.config.sidebar_tab == SidebarTab::Files,
+                        ..MenuEntrySpec::new("tm-files", Some(UiIcon::Folder), "文件目录面板", "")
+                    },
                     cx,
                     |this, w, cx| {
                         this.on_show_files(&ShowFilesTab, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-outline",
-                    Some(UiIcon::Outline),
-                    "文档大纲面板",
-                    "",
-                    self.sidebar_open && self.config.sidebar_tab == SidebarTab::Outline,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.sidebar_open
+                            && self.config.sidebar_tab == SidebarTab::Outline,
+                        ..MenuEntrySpec::new(
+                            "tm-outline",
+                            Some(UiIcon::Outline),
+                            "文档大纲面板",
+                            "",
+                        )
+                    },
                     cx,
                     |this, w, cx| {
                         this.on_show_outline(&ShowOutlineTab, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-search",
-                    Some(UiIcon::Search),
-                    "全局搜索",
-                    "",
-                    self.sidebar_open && self.config.sidebar_tab == SidebarTab::Search,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.sidebar_open && self.config.sidebar_tab == SidebarTab::Search,
+                        ..MenuEntrySpec::new("tm-search", Some(UiIcon::Search), "全局搜索", "")
+                    },
                     cx,
                     |this, w, cx| {
                         this.on_show_search(&ShowSearchTab, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-refresh",
-                    Some(UiIcon::Refresh),
-                    "刷新目录树",
-                    "",
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new("tm-refresh", Some(UiIcon::Refresh), "刷新目录树", ""),
                     cx,
                     |this, _, cx| {
                         this.refresh_workspace_from_fs(cx);
@@ -2559,62 +2597,77 @@ impl ZeroViewApp {
                     },
                 ))
                 .child(self.menu_sep())
-                .child(self.menu_entry(
-                    "tm-src",
-                    Some(UiIcon::SourceCode),
-                    "源代码模式",
-                    shortcut_label(ShortcutHint::ToggleSourceMode),
-                    is_source,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: is_source,
+                        ..MenuEntrySpec::new(
+                            "tm-src",
+                            Some(UiIcon::SourceCode),
+                            "源代码模式",
+                            shortcut_label(ShortcutHint::ToggleSourceMode),
+                        )
+                    },
                     cx,
                     |this, w, cx| this.toggle_source_mode(&ToggleSourceMode, w, cx),
                 ))
-                .child(self.menu_entry(
-                    "tm-focus",
-                    Some(UiIcon::Focus),
-                    "专注模式",
-                    shortcut_label(ShortcutHint::ToggleFocusMode),
-                    self.config.focus_mode,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.config.focus_mode,
+                        ..MenuEntrySpec::new(
+                            "tm-focus",
+                            Some(UiIcon::Focus),
+                            "专注模式",
+                            shortcut_label(ShortcutHint::ToggleFocusMode),
+                        )
+                    },
                     cx,
                     |this, w, cx| this.toggle_focus_mode(&ToggleFocusMode, w, cx),
                 ))
-                .child(self.menu_entry(
-                    "tm-tw",
-                    Some(UiIcon::Typewriter),
-                    "打字机模式",
-                    shortcut_label(ShortcutHint::ToggleTypewriterMode),
-                    self.config.typewriter_mode,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        checked: self.config.typewriter_mode,
+                        ..MenuEntrySpec::new(
+                            "tm-tw",
+                            Some(UiIcon::Typewriter),
+                            "打字机模式",
+                            shortcut_label(ShortcutHint::ToggleTypewriterMode),
+                        )
+                    },
                     cx,
                     |this, w, cx| this.toggle_typewriter_mode(&ToggleTypewriterMode, w, cx),
                 ))
                 .child(self.menu_sep())
-                .child(self.menu_entry(
-                    "tm-zoomin",
-                    Some(UiIcon::Plus),
-                    "放大视图",
-                    shortcut_label(ShortcutHint::ZoomIn),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-zoomin",
+                        Some(UiIcon::Plus),
+                        "放大视图",
+                        shortcut_label(ShortcutHint::ZoomIn),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.on_zoom_in(&ZoomIn, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-zoomout",
-                    Some(UiIcon::Minus),
-                    "缩小视图",
-                    shortcut_label(ShortcutHint::ZoomOut),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-zoomout",
+                        Some(UiIcon::Minus),
+                        "缩小视图",
+                        shortcut_label(ShortcutHint::ZoomOut),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.on_zoom_out(&ZoomOut, w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-zoomreset",
-                    None,
-                    "实际大小",
-                    shortcut_label(ShortcutHint::ZoomReset),
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-zoomreset",
+                        None,
+                        "实际大小",
+                        shortcut_label(ShortcutHint::ZoomReset),
+                    ),
                     cx,
                     |this, w, cx| {
                         this.on_zoom_reset(&ZoomReset, w, cx);
@@ -2696,23 +2749,25 @@ impl ZeroViewApp {
             }
             TopMenuKind::Help => self
                 .popup_menu_box("tm-help-box", 232.0)
-                .child(self.menu_entry(
-                    "tm-readme",
-                    Some(UiIcon::FileText),
-                    "打开内置说明文档 (README)",
-                    "",
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-readme",
+                        Some(UiIcon::FileText),
+                        "打开内置说明文档 (README)",
+                        "",
+                    ),
                     cx,
                     |this, w, cx| {
                         this.open_builtin_readme(w, cx);
                     },
                 ))
-                .child(self.menu_entry(
-                    "tm-about",
-                    Some(UiIcon::Info),
-                    "快捷键与关于 ZeroView...",
-                    "",
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-about",
+                        Some(UiIcon::Info),
+                        "快捷键与关于 ZeroView...",
+                        "",
+                    ),
                     cx,
                     |this, _, cx| {
                         this.show_about = true;
@@ -2746,12 +2801,8 @@ impl ZeroViewApp {
             let open_url = url.clone();
             let copy_url = url;
             menu = menu
-                .child(self.menu_entry(
-                    "ed-ctx-open-link",
-                    Some(UiIcon::PopOut),
-                    "打开链接",
-                    "",
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new("ed-ctx-open-link", Some(UiIcon::PopOut), "打开链接", ""),
                     cx,
                     move |this, w, cx| {
                         if let Some(ed) = this.active_editor() {
@@ -2761,12 +2812,8 @@ impl ZeroViewApp {
                         cx.notify();
                     },
                 ))
-                .child(self.menu_entry(
-                    "ed-ctx-copy-link",
-                    Some(UiIcon::Copy),
-                    "复制链接地址",
-                    "",
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new("ed-ctx-copy-link", Some(UiIcon::Copy), "复制链接地址", ""),
                     cx,
                     move |this, w, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_url.clone()));
@@ -2783,12 +2830,13 @@ impl ZeroViewApp {
         {
             menu = menu
                 .child(if sections.can_insert_table_row_above {
-                    self.menu_entry(
-                        "ed-ctx-tbl-row-above",
-                        Some(UiIcon::ArrowUp),
-                        "在上方插入行",
-                        "",
-                        false,
+                    self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "ed-ctx-tbl-row-above",
+                            Some(UiIcon::ArrowUp),
+                            "在上方插入行",
+                            "",
+                        ),
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -2809,12 +2857,13 @@ impl ZeroViewApp {
                     .into_any_element()
                 })
                 .child(if sections.can_insert_table_row_below {
-                    self.menu_entry(
-                        "ed-ctx-tbl-row-below",
-                        Some(UiIcon::ArrowDown),
-                        "在下方插入行",
-                        "",
-                        false,
+                    self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "ed-ctx-tbl-row-below",
+                            Some(UiIcon::ArrowDown),
+                            "在下方插入行",
+                            "",
+                        ),
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -2835,12 +2884,13 @@ impl ZeroViewApp {
                     .into_any_element()
                 })
                 .child(if sections.can_insert_table_col {
-                    self.menu_entry(
-                        "ed-ctx-tbl-col-left",
-                        Some(UiIcon::Plus),
-                        "在左侧插入列",
-                        "",
-                        false,
+                    self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "ed-ctx-tbl-col-left",
+                            Some(UiIcon::Plus),
+                            "在左侧插入列",
+                            "",
+                        ),
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -2861,12 +2911,13 @@ impl ZeroViewApp {
                     .into_any_element()
                 })
                 .child(if sections.can_insert_table_col {
-                    self.menu_entry(
-                        "ed-ctx-tbl-col-right",
-                        Some(UiIcon::Plus),
-                        "在右侧插入列",
-                        "",
-                        false,
+                    self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "ed-ctx-tbl-col-right",
+                            Some(UiIcon::Plus),
+                            "在右侧插入列",
+                            "",
+                        ),
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -2887,13 +2938,16 @@ impl ZeroViewApp {
                     .into_any_element()
                 })
                 .child(if sections.can_delete_table_row {
-                    self.menu_entry_styled(
-                        "ed-ctx-tbl-del-row",
-                        Some(UiIcon::Trash),
-                        "删除当前行",
-                        "",
-                        false,
-                        true,
+                    self.render_menu_entry(
+                        MenuEntrySpec {
+                            danger: true,
+                            ..MenuEntrySpec::new(
+                                "ed-ctx-tbl-del-row",
+                                Some(UiIcon::Trash),
+                                "删除当前行",
+                                "",
+                            )
+                        },
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -2914,13 +2968,16 @@ impl ZeroViewApp {
                     .into_any_element()
                 })
                 .child(if sections.can_delete_table_col {
-                    self.menu_entry_styled(
-                        "ed-ctx-tbl-del-col",
-                        Some(UiIcon::Trash),
-                        "删除当前列",
-                        "",
-                        false,
-                        true,
+                    self.render_menu_entry(
+                        MenuEntrySpec {
+                            danger: true,
+                            ..MenuEntrySpec::new(
+                                "ed-ctx-tbl-del-col",
+                                Some(UiIcon::Trash),
+                                "删除当前列",
+                                "",
+                            )
+                        },
                         cx,
                         move |this, w, cx| {
                             if let Some(ed) = this.active_editor() {
@@ -3557,58 +3614,54 @@ impl ZeroViewApp {
                             .child(div().flex_1().min_w_0().truncate().child(file_name)),
                     )
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tab-ctx-copy",
-                        Some(UiIcon::Copy),
-                        "复制完整路径",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new("tab-ctx-copy", Some(UiIcon::Copy), "复制完整路径", ""),
                         cx,
                         move |this, _, cx| this.copy_path_to_clipboard(&p_copy, cx),
                     ))
-                    .child(self.menu_entry(
-                        "tab-ctx-reveal",
-                        Some(UiIcon::FolderOpen),
-                        "打开所在文件夹",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tab-ctx-reveal",
+                            Some(UiIcon::FolderOpen),
+                            "打开所在文件夹",
+                            "",
+                        ),
                         cx,
                         move |this, _, cx| this.reveal_in_file_manager(&p_reveal, cx),
                     ))
                     .child(self.menu_sep())
-                    .child(self.menu_entry(
-                        "tab-ctx-close",
-                        Some(UiIcon::Close),
-                        "关闭标签页",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new("tab-ctx-close", Some(UiIcon::Close), "关闭标签页", ""),
                         cx,
                         move |this, window, cx| this.close_tab(tab_index, window, cx),
                     ))
-                    .child(self.menu_entry(
-                        "tab-ctx-close-others",
-                        Some(UiIcon::Close),
-                        "关闭其他标签页",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tab-ctx-close-others",
+                            Some(UiIcon::Close),
+                            "关闭其他标签页",
+                            "",
+                        ),
                         cx,
                         move |this, window, cx| this.close_other_tabs(tab_index, window, cx),
                     ))
-                    .child(self.menu_entry(
-                        "tab-ctx-close-saved",
-                        Some(UiIcon::Check),
-                        "关闭已保存的标签页",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tab-ctx-close-saved",
+                            Some(UiIcon::Check),
+                            "关闭已保存的标签页",
+                            "",
+                        ),
                         cx,
                         |this, window, cx| this.close_saved_tabs(window, cx),
                     ))
-                    .child(self.menu_entry(
-                        "tab-ctx-close-all",
-                        Some(UiIcon::Trash),
-                        "关闭所有标签页",
-                        "",
-                        false,
+                    .child(self.render_menu_entry(
+                        MenuEntrySpec::new(
+                            "tab-ctx-close-all",
+                            Some(UiIcon::Trash),
+                            "关闭所有标签页",
+                            "",
+                        ),
                         cx,
                         |this, window, cx| this.close_all_tabs(window, cx),
                     )),
@@ -3642,70 +3695,61 @@ impl ZeroViewApp {
 
         let mut menu = self.popup_menu_box("sb-ctx-menu", 204.0);
         if !is_dir {
-            menu = menu.child(self.menu_entry(
-                "ctx-open",
-                Some(UiIcon::FileOpen),
-                "打开文档",
-                "",
-                false,
+            menu = menu.child(self.render_menu_entry(
+                MenuEntrySpec::new("ctx-open", Some(UiIcon::FileOpen), "打开文档", ""),
                 cx,
                 move |this, w, cx| this.open_path(t_open.clone(), w, cx),
             ));
         }
         menu = menu
-            .child(self.menu_entry(
-                "ctx-copy-path",
-                Some(UiIcon::Copy),
-                "复制完整路径",
-                "",
-                false,
+            .child(self.render_menu_entry(
+                MenuEntrySpec::new("ctx-copy-path", Some(UiIcon::Copy), "复制完整路径", ""),
                 cx,
                 move |this, _, cx| this.copy_path_to_clipboard(&t_copy, cx),
             ))
-            .child(self.menu_entry(
-                "ctx-reveal",
-                Some(UiIcon::FolderOpen),
-                if is_dir {
-                    "在文件管理器中打开"
-                } else {
-                    "打开所在文件夹"
-                },
-                "",
-                false,
+            .child(self.render_menu_entry(
+                MenuEntrySpec::new(
+                    "ctx-reveal",
+                    Some(UiIcon::FolderOpen),
+                    if is_dir {
+                        "在文件管理器中打开"
+                    } else {
+                        "打开所在文件夹"
+                    },
+                    "",
+                ),
                 cx,
                 move |this, _, cx| this.reveal_in_file_manager(&t_reveal, cx),
             ))
             .child(self.menu_sep())
-            .child(self.menu_entry(
-                "ctx-new-doc",
-                Some(UiIcon::FilePlus),
-                if is_dir {
-                    "在此新建文档..."
-                } else {
-                    "同级新建文档..."
-                },
-                "",
-                false,
+            .child(self.render_menu_entry(
+                MenuEntrySpec::new(
+                    "ctx-new-doc",
+                    Some(UiIcon::FilePlus),
+                    if is_dir {
+                        "在此新建文档..."
+                    } else {
+                        "同级新建文档..."
+                    },
+                    "",
+                ),
                 cx,
                 move |this, w, cx| this.start_create_doc_in_dir(t_new_doc.clone(), w, cx),
             ))
-            .child(self.menu_entry(
-                "ctx-new-dir",
-                Some(UiIcon::FolderPlus),
-                "新建子文件夹...",
-                "",
-                false,
+            .child(self.render_menu_entry(
+                MenuEntrySpec::new(
+                    "ctx-new-dir",
+                    Some(UiIcon::FolderPlus),
+                    "新建子文件夹...",
+                    "",
+                ),
                 cx,
                 move |this, w, cx| this.start_create_folder_in_dir(t_new_dir.clone(), w, cx),
             ));
 
         if is_root {
-            menu = menu.child(self.menu_sep()).child(self.menu_entry(
-                "ctx-refresh",
-                Some(UiIcon::Refresh),
-                "刷新目录",
-                "",
-                false,
+            menu = menu.child(self.menu_sep()).child(self.render_menu_entry(
+                MenuEntrySpec::new("ctx-refresh", Some(UiIcon::Refresh), "刷新目录", ""),
                 cx,
                 |this, _, cx| {
                     this.refresh_workspace_from_fs(cx);
@@ -3716,34 +3760,38 @@ impl ZeroViewApp {
         } else {
             menu = menu
                 .child(self.menu_sep())
-                .child(self.menu_entry(
-                    "ctx-rename",
-                    Some(UiIcon::Edit),
-                    if is_dir {
-                        "重命名文件夹..."
-                    } else {
-                        "重命名文档..."
-                    },
-                    if is_dir {
-                        ""
-                    } else {
-                        shortcut_label(ShortcutHint::RenameDocument)
-                    },
-                    false,
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "ctx-rename",
+                        Some(UiIcon::Edit),
+                        if is_dir {
+                            "重命名文件夹..."
+                        } else {
+                            "重命名文档..."
+                        },
+                        if is_dir {
+                            ""
+                        } else {
+                            shortcut_label(ShortcutHint::RenameDocument)
+                        },
+                    ),
                     cx,
                     move |this, w, cx| this.start_rename_entry(t_ren.clone(), is_dir, w, cx),
                 ))
-                .child(self.menu_entry_styled(
-                    "ctx-delete",
-                    Some(UiIcon::Trash),
-                    if is_dir {
-                        "删除文件夹..."
-                    } else {
-                        "删除文档..."
+                .child(self.render_menu_entry(
+                    MenuEntrySpec {
+                        danger: true,
+                        ..MenuEntrySpec::new(
+                            "ctx-delete",
+                            Some(UiIcon::Trash),
+                            if is_dir {
+                                "删除文件夹..."
+                            } else {
+                                "删除文档..."
+                            },
+                            "",
+                        )
                     },
-                    "",
-                    false,
-                    true,
                     cx,
                     move |this, _, cx| this.request_delete_entry(t_del.clone(), is_dir, cx),
                 ));

@@ -1218,11 +1218,11 @@ impl ZeroViewApp {
     }
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
-        if let Some(t) = &self.toast {
-            if t.created_at.elapsed() >= t.duration {
-                self.toast = None;
-                cx.notify();
-            }
+        if let Some(t) = &self.toast
+            && t.created_at.elapsed() >= t.duration
+        {
+            self.toast = None;
+            cx.notify();
         }
 
         // 1. 仅同步当前正在查看的激活文档，未激活标签页不轮询，避免对 Samba 产生 N 倍请求。
@@ -1876,7 +1876,7 @@ impl ZeroViewApp {
     fn finish_quit_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_other_dirty_windows(window, cx) {
             window.remove_window();
-            cx.defer(|cx| crate::dispatch_safe_quit(cx));
+            cx.defer(crate::dispatch_safe_quit);
         } else {
             cx.quit();
         }
@@ -1905,7 +1905,7 @@ impl ZeroViewApp {
             return;
         }
         // 当前窗口无未保存改动时，通过 defer 归还实体借用后再交由全局路由检查其余窗口。
-        cx.defer(|cx| crate::dispatch_safe_quit(cx));
+        cx.defer(crate::dispatch_safe_quit);
     }
 
     /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
@@ -2966,10 +2966,11 @@ impl ZeroViewApp {
 
     pub fn workspace_create_target_dir(&self, cx: &App) -> Option<PathBuf> {
         let root = self.workspace_tree.root.as_ref()?;
-        if let Some(sel_dir) = self.selected_tree_dir.as_ref() {
-            if sel_dir.starts_with(root) && self.workspace_tree.is_known_dir(sel_dir) {
-                return Some(sel_dir.clone());
-            }
+        if let Some(sel_dir) = self.selected_tree_dir.as_ref()
+            && sel_dir.starts_with(root)
+            && self.workspace_tree.is_known_dir(sel_dir)
+        {
+            return Some(sel_dir.clone());
         }
         if let Some(parent) = self.active_editor().and_then(|e| {
             e.read(cx)
@@ -2977,10 +2978,9 @@ impl ZeroViewApp {
                 .path
                 .as_ref()
                 .and_then(|p| p.parent().map(Path::to_path_buf))
-        }) {
-            if parent.starts_with(root) {
-                return Some(parent);
-            }
+        }) && parent.starts_with(root)
+        {
+            return Some(parent);
         }
         Some(root.clone())
     }
@@ -3326,10 +3326,8 @@ impl ZeroViewApp {
         for recent in &mut self.config.recent_files {
             if !is_dir && recent == from {
                 *recent = to.to_path_buf();
-            } else if is_dir {
-                if let Ok(rel) = recent.strip_prefix(from) {
-                    *recent = to.join(rel);
-                }
+            } else if is_dir && let Ok(rel) = recent.strip_prefix(from) {
+                *recent = to.join(rel);
             }
         }
         self.schedule_config_save(cx);
@@ -5290,19 +5288,18 @@ impl ZeroViewApp {
             self.notify_toast("当前文档尚未保存到磁盘，请先使用“另存为”", cx);
             return;
         };
-        if let Some(parent) = path.parent() {
-            if self
+        if let Some(parent) = path.parent()
+            && self
                 .workspace_tree
                 .root
                 .as_ref()
                 .is_some_and(|r| path.starts_with(r))
-            {
-                self.workspace_tree
-                    .expanded_dirs
-                    .insert(parent.to_path_buf());
-                self.request_workspace_refresh_async(cx);
-                self.sync_watcher_targets(cx);
-            }
+        {
+            self.workspace_tree
+                .expanded_dirs
+                .insert(parent.to_path_buf());
+            self.request_workspace_refresh_async(cx);
+            self.sync_watcher_targets(cx);
         }
         self.start_rename_entry(path, false, window, cx);
     }

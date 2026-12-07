@@ -118,7 +118,7 @@ struct MathBox {
 
 enum BoxContent {
     Empty,
-    Glyph(ShapedLine),
+    Glyph(Box<ShapedLine>),
     Group(Vec<PositionedBox>),
     Rule {
         width: Pixels,
@@ -290,7 +290,7 @@ fn shape_atom(text: &str, font: Font, font_size: f32, color: Hsla, window: &mut 
         width: shaped.width,
         ascent: shaped.ascent,
         descent: shaped.descent,
-        content: BoxContent::Glyph(shaped),
+        content: BoxContent::Glyph(Box::new(shaped)),
     }
 }
 
@@ -510,10 +510,12 @@ fn layout_node(
             rows,
             align_left,
         } => layout_matrix(
-            left,
-            right,
+            MatrixDelims {
+                left,
+                right,
+                align_left: *align_left,
+            },
             rows,
-            *align_left,
             min_fs,
             display,
             fonts,
@@ -1023,16 +1025,26 @@ fn layout_delimited(
     }
 }
 
-fn layout_matrix(
-    left: &str,
-    right: &str,
-    rows: &[Vec<MathNode>],
+/// 矩阵布局的左右定界符与对齐配置。
+struct MatrixDelims<'a> {
+    left: &'a str,
+    right: &'a str,
     align_left: bool,
+}
+
+fn layout_matrix(
+    delims: MatrixDelims<'_>,
+    rows: &[Vec<MathNode>],
     font_size: f32,
     display: bool,
     fonts: &LayoutFonts,
     window: &mut Window,
 ) -> MathBox {
+    let MatrixDelims {
+        left,
+        right,
+        align_left,
+    } = delims;
     let cell_fs = if display {
         (font_size * 0.92).max(11.0)
     } else {

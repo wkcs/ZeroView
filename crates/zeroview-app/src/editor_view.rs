@@ -1476,6 +1476,9 @@ fn link_modifier_held(modifiers: &Modifiers) -> bool {
     }
 }
 
+/// 块级 HTML 片段解析结果的编辑器本地 FIFO 缓存。
+type HtmlAstCache = RefCell<FifoMap<u64, (String, Rc<Vec<HtmlNode>>)>>;
+
 pub struct MarkdownEditor {
     pub doc: Document,
     pub focus_handle: FocusHandle,
@@ -1548,7 +1551,7 @@ pub struct MarkdownEditor {
     /// 上一帧实际渲染并完成 prepaint 的双空槽高度快照，供命中计算扣除偏移防抖。
     rendered_block_gap_anim: Rc<RefCell<BlockGapAnim>>,
     rendered_scroll_metrics: Rc<Cell<(f32, f32, f32)>>,
-    html_ast_cache: RefCell<FifoMap<u64, (String, Rc<Vec<HtmlNode>>)>>,
+    html_ast_cache: HtmlAstCache,
     live_shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
     vlayout: Rc<RefCell<VirtualScrollModel>>,
     /// 窗口覆盖不足时追加到预取区的补偿高度（顶, 底），实测后会回落。
@@ -1592,7 +1595,7 @@ impl MarkdownEditor {
         });
         let cached_body_font = resolve_body_font(&theme, &config);
         let cached_italic_body_font =
-            crate::fonts::italic_font(&cx.text_system(), &cached_body_font);
+            crate::fonts::italic_font(cx.text_system(), &cached_body_font);
         let cached_mono_font = resolve_mono_font(&theme, &config);
         let initial_outline = doc.active_outline();
         Self {
@@ -1664,10 +1667,10 @@ impl MarkdownEditor {
         let mut hasher = DefaultHasher::new();
         raw.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some((cached_raw, nodes)) = self.html_ast_cache.borrow().get(&key) {
-            if cached_raw == raw {
-                return Rc::clone(nodes);
-            }
+        if let Some((cached_raw, nodes)) = self.html_ast_cache.borrow().get(&key)
+            && cached_raw == raw
+        {
+            return Rc::clone(nodes);
         }
         let nodes = Rc::new(parse_html_nodes(raw));
         let mut cache = self.html_ast_cache.borrow_mut();
@@ -1683,7 +1686,7 @@ impl MarkdownEditor {
         }
         self.cached_body_font = resolve_body_font(&self.theme, &self.config);
         self.cached_italic_body_font =
-            crate::fonts::italic_font(&cx.text_system(), &self.cached_body_font);
+            crate::fonts::italic_font(cx.text_system(), &self.cached_body_font);
         self.cached_mono_font = resolve_mono_font(&self.theme, &self.config);
         self.table_cell_input
             .update(cx, |i, _| i.apply_theme(&theme));
@@ -1828,10 +1831,10 @@ impl MarkdownEditor {
                 if let Some(slot) = model.headers.get_mut(cell.col_ix) {
                     *slot = sanitized;
                 }
-            } else if let Some(row) = model.rows.get_mut(cell.row_ix) {
-                if let Some(slot) = row.get_mut(cell.col_ix) {
-                    *slot = sanitized;
-                }
+            } else if let Some(row) = model.rows.get_mut(cell.row_ix)
+                && let Some(slot) = row.get_mut(cell.col_ix)
+            {
+                *slot = sanitized;
             }
             if self.doc.update_table_block(cell.block_ix, &model) {
                 cx.emit(EditorEvent::DocumentChanged);
@@ -2370,25 +2373,25 @@ impl MarkdownEditor {
                     frac_in_block,
                 });
             }
-        } else if let Some(block_ix) = self.doc.active_block_index() {
-            if let (Some(block), Some(item_b)) = (
+        } else if let Some(block_ix) = self.doc.active_block_index()
+            && let (Some(block), Some(item_b)) = (
                 self.doc.blocks.get(block_ix),
                 self.bounds_for_block(block_ix),
-            ) {
-                let screen_top = f32::from(item_b.top()) + offset_y;
-                let screen_bot = f32::from(item_b.bottom()) + offset_y;
-                if screen_bot >= vp_top && screen_top <= vp_bot {
-                    let line_idx = self.doc.cursor_line();
-                    let frac_in_block = block_fraction_for_line(block, line_idx);
-                    let est_y = screen_top + frac_in_block * f32::from(item_b.size.height);
-                    if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
-                        return Some(ModeSwitchAnchor::CursorLine {
-                            line_idx,
-                            block_ix,
-                            rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
-                            frac_in_block,
-                        });
-                    }
+            )
+        {
+            let screen_top = f32::from(item_b.top()) + offset_y;
+            let screen_bot = f32::from(item_b.bottom()) + offset_y;
+            if screen_bot >= vp_top && screen_top <= vp_bot {
+                let line_idx = self.doc.cursor_line();
+                let frac_in_block = block_fraction_for_line(block, line_idx);
+                let est_y = screen_top + frac_in_block * f32::from(item_b.size.height);
+                if est_y >= vp_top - 8.0 && est_y <= vp_bot + 8.0 {
+                    return Some(ModeSwitchAnchor::CursorLine {
+                        line_idx,
+                        block_ix,
+                        rel_y: (est_y - vp_top).clamp(0.0, max_rel_y),
+                        frac_in_block,
+                    });
                 }
             }
         }
@@ -2589,7 +2592,7 @@ impl MarkdownEditor {
         {
             self.cached_italic_body_font.clone()
         } else {
-            crate::fonts::italic_font(&cx.text_system(), font)
+            crate::fonts::italic_font(cx.text_system(), font)
         }
     }
 
@@ -3904,10 +3907,10 @@ impl MarkdownEditor {
         }
         self.link_press = None;
         let click_line = self.doc.buffer.byte_to_line(offset);
-        if let Some(src) = self.active_table_source {
-            if click_line < src.start_line || click_line >= src.end_line {
-                self.active_table_source = None;
-            }
+        if let Some(src) = self.active_table_source
+            && (click_line < src.start_line || click_line >= src.end_line)
+        {
+            self.active_table_source = None;
         }
         if let Some(sb_ix) = self.active_source_block {
             let keep = self
@@ -3968,7 +3971,7 @@ impl MarkdownEditor {
         let weak = cx.entity().downgrade();
         Some(std::rc::Rc::new(move |url: &str, app: &mut App| {
             if let Some(entity) = weak.upgrade() {
-                let _ = entity.update(app, |this, cx| this.activate_link(url, cx));
+                entity.update(app, |this, cx| this.activate_link(url, cx));
             }
         }))
     }
@@ -5194,7 +5197,7 @@ impl MarkdownEditor {
                     ) {
                         Ok(hl) => Some(hl),
                         Err(job) => {
-                            pending.highlights.push(job);
+                            pending.highlights.push(*job);
                             None
                         }
                     }
@@ -7569,7 +7572,7 @@ impl MarkdownEditor {
                 .when(row_shift.abs() > 0.02, |d| d.top(px(row_shift)));
             let mut cells: Vec<gpui::AnyElement> = Vec::with_capacity(cols + 1);
             let mut floating_cell: Option<gpui::AnyElement> = None;
-            for col_ix in 0..cols {
+            for (col_ix, &col_w) in col_widths.iter().enumerate() {
                 let cell = row.get(col_ix).cloned().unwrap_or_default();
                 let align = model
                     .alignments
@@ -7681,12 +7684,7 @@ impl MarkdownEditor {
                         this.focus_table_cell(cell_id, window, cx);
                     }))
                     .child(cell_body);
-                cell_box = size_table_cell(
-                    cell_box,
-                    col_widths[col_ix],
-                    total_est,
-                    use_horizontal_scroll,
-                );
+                cell_box = size_table_cell(cell_box, col_w, total_est, use_horizontal_scroll);
                 if dragging_col {
                     floating_cell = Some(cell_box.into_any_element());
                 } else {
@@ -9623,33 +9621,30 @@ impl Render for MarkdownEditor {
             let Some(block) = self.doc.blocks.get(ix) else {
                 break;
             };
-            if let Some(src) = self.active_table_source {
-                if block.line_range.end > src.start_line && block.line_range.start < src.end_line {
-                    let child_ix = *table_card_child_ix.get_or_insert_with(|| {
-                        let c_ix = scroll_children.len();
-                        let card = self.render_table_source_card(
-                            src.start_line,
-                            src.end_line,
-                            base_sz,
-                            cx,
-                        );
-                        scroll_children.push(wrap_scroll_block(
-                            estimate_w,
-                            BlockRowDecoration {
-                                row_group: None,
-                                left_handle: None,
-                                hover_preview: false,
-                                drag_source: false,
-                                settle_glow: 0.0,
-                                colors: &self.theme.colors,
-                            },
-                            card,
-                        ));
-                        c_ix
-                    });
-                    self.last_block_to_child.borrow_mut().set(ix, child_ix);
-                    continue;
-                }
+            if let Some(src) = self.active_table_source
+                && block.line_range.end > src.start_line
+                && block.line_range.start < src.end_line
+            {
+                let child_ix = *table_card_child_ix.get_or_insert_with(|| {
+                    let c_ix = scroll_children.len();
+                    let card =
+                        self.render_table_source_card(src.start_line, src.end_line, base_sz, cx);
+                    scroll_children.push(wrap_scroll_block(
+                        estimate_w,
+                        BlockRowDecoration {
+                            row_group: None,
+                            left_handle: None,
+                            hover_preview: false,
+                            drag_source: false,
+                            settle_glow: 0.0,
+                            colors: &self.theme.colors,
+                        },
+                        card,
+                    ));
+                    c_ix
+                });
+                self.last_block_to_child.borrow_mut().set(ix, child_ix);
+                continue;
             }
             push_gap_slots_at(ix, &mut scroll_children, &mut pushed_gap_anim);
             self.last_block_to_child
@@ -10057,7 +10052,7 @@ impl Render for MarkdownEditor {
                             let weak = self_entity.clone();
                             window.on_next_frame(move |_, cx| {
                                 if let Some(ed) = weak.upgrade() {
-                                    let _ = ed.update(cx, |_, cx| cx.notify());
+                                    ed.update(cx, |_, cx| cx.notify());
                                 }
                             });
                         }
@@ -14037,9 +14032,11 @@ title: test
     fn macos_user_body_and_mono_fonts_do_not_override_native_cascade() {
         let theme = find_theme("github", None);
         for family in ["FiraCode Nerd Font", "Menlo", "Georgia", "PingFang SC"] {
-            let mut cfg = AppConfig::default();
-            cfg.body_font = Some(family.to_string());
-            cfg.code_font = Some(family.to_string());
+            let cfg = AppConfig {
+                body_font: Some(family.to_string()),
+                code_font: Some(family.to_string()),
+                ..AppConfig::default()
+            };
 
             let body_font = resolve_body_font(&theme, &cfg);
             assert_eq!(body_font.family.as_ref(), family);
