@@ -316,8 +316,11 @@ impl ZeroViewApp {
         }
     }
 
-    /// 仅当当前无激活模态/浮层、查找栏未打开且（若指定）目标文档仍为活动标签时，请求将焦点归还编辑器。
+    /// 仅当当前无行内编辑、无激活模态/浮层、查找栏未打开且（若指定）目标文档仍为活动标签时，请求将焦点归还编辑器。
     pub(super) fn request_editor_focus_if_idle(&mut self, doc_id: Option<u64>, cx: &App) {
+        if self.sidebar.inline_edit.is_some() {
+            return;
+        }
         if doc_id.is_none_or(|id| self.is_active_doc(id, cx)) {
             let _ = self
                 .overlays
@@ -650,7 +653,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         self.dismiss_doc_bound_picker_if_matches(None, cx);
@@ -857,14 +860,14 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         self.save_active(window, cx);
     }
 
     pub(super) fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         self.prompt_save_as(window, cx);
@@ -876,7 +879,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         if self.tabs.is_empty() {
@@ -967,7 +970,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         self.export_pandoc_format(PandocFormat::Docx, window, cx);

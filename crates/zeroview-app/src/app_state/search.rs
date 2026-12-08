@@ -453,12 +453,18 @@ impl ZeroViewApp {
     }
 
     pub(super) fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.modal.is_some() {
+            return;
+        }
         if self.find.visible || !self.find.matches.is_empty() {
             self.find_next(cx);
         }
     }
 
     pub(super) fn on_find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.modal.is_some() {
+            return;
+        }
         if self.find.visible || !self.find.matches.is_empty() {
             self.find_prev(cx);
         }

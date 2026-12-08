@@ -264,7 +264,7 @@ impl ZeroViewApp {
 
     /// 关闭标签页：存在未保存修改时先弹出保存确认。
     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlays.core.is_confirm_modal() || ix >= self.tabs.len() {
+        if ix >= self.tabs.len() || !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         if self.tabs[ix].read(cx).doc.dirty {
@@ -497,7 +497,7 @@ impl ZeroViewApp {
     /// 由 `on_window_should_close` 调用：返回 false 可阻止当前窗口关闭。
     pub fn should_allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.clear_all_drag_sessions(cx);
-        if self.overlays.is_close_confirm_open() {
+        if self.overlays.core.is_confirm_modal() {
             return false;
         }
         if self.dirty_tab_indices(cx).is_empty() {
@@ -803,11 +803,11 @@ impl ZeroViewApp {
         self.config.record_recent_file(path);
         self.schedule_config_save(cx);
         self.sync_native_menus(cx);
-        if focus_after {
-            self.request_focus(PendingFocusTarget::Editor);
-        }
         // 打开单个文件只打开文件本身，不再自动把所在文件夹作为工作区打开。
         self.push_tab(doc, is_remote, cx);
+        if focus_after {
+            self.request_editor_focus_if_idle(None, cx);
+        }
         if let Some(range) = pending_range {
             self.apply_or_queue_jump_on_tab(self.active_tab, range, cx);
         }
@@ -1272,7 +1272,7 @@ impl ZeroViewApp {
     // --- Export Actions ---
 
     fn run_export_dialog(&mut self, kind: ExportKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         let Some(ed) = self.active_editor() else {
@@ -1382,7 +1382,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         if !pandoc_available() {
@@ -1400,7 +1400,7 @@ impl ZeroViewApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlays.core.is_confirm_modal() {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         let Some(ed) = self.active_editor() else {
