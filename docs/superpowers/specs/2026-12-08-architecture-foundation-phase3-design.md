@@ -115,8 +115,8 @@ crates/zeroview-core/
     ├── core_integration.rs        # 单测试二进制入口：声明 mod core; 下的 5 个领域测试模块
     ├── core/
     │   ├── document_io.rs         # 文档编解码、原子保存、外部变更/删除/冲突、异步保存/探测、两阶段加载（15 项）
-    │   ├── editing_ime.rs         # IME 组合输入、UTF-16/选删、智能编辑、任务/代码块/标题原位修改、HTML 智能粘贴（18 项）
-    │   ├── instant_render.rs      # 即时渲染映射、标题/HTML/公式/图片/徽章解析与投影、styled runs 切片（17 项）
+    │   ├── editing_ime.rs         # IME 组合输入、UTF-16/选删、智能编辑、任务/代码块/标题原位修改、HTML 智能粘贴（19 项）
+    │   ├── instant_render.rs      # 即时渲染映射、标题/HTML/公式/图片/徽章解析与投影、styled runs 切片（16 项）
     │   ├── search_replace.rs      # Rope 查找替换、正则捕获组与多行边界、单条原位替换、Quick Open 模糊排序、异步统计（12 项）
     │   └── reorder_table.rs       # GFM 表格操作、大纲折叠偏移与增量同步、大纲/行/编辑器块搬移、字数统计（12 项）
     ├── incremental_reparse.rs     # 既有，不动（2 passed + 1 ignored）
