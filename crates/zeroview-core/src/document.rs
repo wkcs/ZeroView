@@ -1582,7 +1582,7 @@ impl Document {
     /// 替换指定范围并设置精确的目标选区，统一走增量重解析，避免大文档格式化操作退化为全量解析。
     /// 若本次调用确实产生了文本变更并压入新的撤销记录，同时将钳位后的目标选区回写到该记录的
     /// `after_selection`，保证 `undo() -> redo()` 后完整恢复选区与远端光标位置。
-    pub(crate) fn replace_range_with_selection(
+    pub fn replace_range_with_selection(
         &mut self,
         range: Range<usize>,
         new_text: &str,
