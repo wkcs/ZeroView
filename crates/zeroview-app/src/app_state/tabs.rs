@@ -1,11 +1,11 @@
-//! 标签页生命周期管理、文档打开/两阶段大文件加载、保存/批处理退出、磁盘重载及多格式导出。
+//! 标签页生命周期管理、文档打开/两阶段大文件加载、保存/批处理退出及磁盘重载。
 
 use super::ZeroViewApp;
 use super::search::should_refresh_find_on_doc_change;
 use super::state::{
     ActiveModal, ActivePopover, CloseConfirm, CloseScope, PendingFocusTarget, ReloadConfirm,
 };
-use crate::actions::{ExportHtml, ExportPdf, ReloadFromDisk};
+use crate::actions::ReloadFromDisk;
 use crate::editor_view::{DocumentChangeMeta, EditorEvent, MarkdownEditor};
 use crate::io_pool::{
     CancelToken, run_background_io, run_blocking_io, run_compute, run_interactive_io,
@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 use zeroview_core::{
     AsyncSavePayload, Document, StagedOpenResult, format_open_error, load_full_disk_snapshot,
     parse_disk_snapshot_bytes, read_disk_bytes_with_stamp, save_rope_to_disk,
-};
-use zeroview_export::{
-    PandocFormat, export_html_file, export_pdf_file, export_with_pandoc, pandoc_available,
 };
 use zeroview_workspace::{SidebarTab, is_remote_filesystem};
 
@@ -32,13 +29,6 @@ enum SaveAfter {
     CloseTabs(Vec<usize>),
     CloseWindow,
     Quit,
-}
-
-/// 统一文档导出目标类型。
-enum ExportKind {
-    Html,
-    Pdf,
-    Pandoc(PandocFormat),
 }
 
 impl ZeroViewApp {
@@ -76,7 +66,7 @@ impl ZeroViewApp {
             .position(|e| e.read(cx).doc.path.as_deref() == Some(path))
     }
 
-    fn doc_parent_or_workspace_dir(&self, doc: &Document) -> Option<PathBuf> {
+    pub(super) fn doc_parent_or_workspace_dir(&self, doc: &Document) -> Option<PathBuf> {
         doc.path
             .as_ref()
             .and_then(|p| p.parent())
@@ -1267,129 +1257,6 @@ impl ZeroViewApp {
             SaveAfter::CloseWindow => self.save_dirty_then_finish(false, window, cx),
             SaveAfter::Quit => self.save_dirty_then_finish(true, window, cx),
         }
-    }
-
-    // --- Export Actions ---
-
-    fn run_export_dialog(&mut self, kind: ExportKind, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allow_action_closing_non_confirm_modal(cx) {
-            return;
-        }
-        let Some(ed) = self.active_editor() else {
-            return;
-        };
-        let doc = ed.read(cx).doc.clone();
-        let dir = self.doc_parent_or_workspace_dir(&doc);
-        let stem = doc.title().trim_end_matches(".md").to_string();
-        let theme = self.export_theme();
-        let (title, filter_name, filter_exts, suggested) = match kind {
-            ExportKind::Html => (
-                "Export HTML",
-                "HTML Document",
-                vec!["html", "htm"],
-                format!("{stem}.html"),
-            ),
-            ExportKind::Pdf => (
-                "Export PDF",
-                "PDF Document",
-                vec!["pdf"],
-                format!("{stem}.pdf"),
-            ),
-            ExportKind::Pandoc(fmt) => {
-                let ext = fmt.extension();
-                (
-                    "Export via Pandoc",
-                    "Document",
-                    vec![ext],
-                    format!("{stem}.{ext}"),
-                )
-            }
-        };
-        let weak = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(title)
-                    .set_file_name(&suggested)
-                    .add_filter(filter_name, &filter_exts);
-                if let Some(d) = dir {
-                    dialog = dialog.set_directory(d);
-                }
-                let Some(file) = dialog.save_file().await else {
-                    return;
-                };
-                let dest_bg = file.path().to_path_buf();
-                let msg = run_blocking_io(move || match kind {
-                    ExportKind::Html => {
-                        let md = doc.buffer.text();
-                        match export_html_file(&dest_bg, &doc.title(), &md, &theme) {
-                            Ok(()) => format!("Exported HTML: {}", dest_bg.display()),
-                            Err(err) => format!("Export error: {err}"),
-                        }
-                    }
-                    ExportKind::Pdf => match export_pdf_file(&dest_bg, &doc, &theme) {
-                        Ok(info) => format!(
-                            "Exported PDF ({:?}, {} bytes)",
-                            info.backend, info.bytes_written
-                        ),
-                        Err(err) => format!("PDF export failed: {err}"),
-                    },
-                    ExportKind::Pandoc(fmt) => {
-                        let md = doc.buffer.text();
-                        let tmp_md = std::env::temp_dir()
-                            .join(format!("zeroview_pandoc_{}.md", std::process::id()));
-                        let res = std::fs::write(&tmp_md, md)
-                            .map_err(|e| e.to_string())
-                            .and_then(|_| export_with_pandoc(&tmp_md, &dest_bg, fmt));
-                        let _ = std::fs::remove_file(&tmp_md);
-                        match res {
-                            Ok(()) => format!("Exported {}", dest_bg.display()),
-                            Err(err) => format!("Pandoc error: {err}"),
-                        }
-                    }
-                })
-                .await;
-                let _ = cx.update(|_, cx| {
-                    if let Some(entity) = weak.upgrade() {
-                        entity.update(cx, |this, cx| this.notify_toast(msg, cx));
-                    }
-                });
-            })
-            .detach();
-    }
-
-    pub fn export_html_action(
-        &mut self,
-        _: &ExportHtml,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_export_dialog(ExportKind::Html, window, cx);
-    }
-
-    pub fn export_pdf_action(
-        &mut self,
-        _: &ExportPdf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_export_dialog(ExportKind::Pdf, window, cx);
-    }
-
-    pub fn export_pandoc_format(
-        &mut self,
-        fmt: PandocFormat,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.allow_action_closing_non_confirm_modal(cx) {
-            return;
-        }
-        if !pandoc_available() {
-            self.notify_toast("Pandoc is not installed in PATH", cx);
-            return;
-        }
-        self.run_export_dialog(ExportKind::Pandoc(fmt), window, cx);
     }
 
     // --- 磁盘强制重载 ---
