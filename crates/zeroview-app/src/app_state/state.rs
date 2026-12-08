@@ -209,6 +209,17 @@ impl ActiveModal {
     }
 }
 
+/// 全局动作面对当前模态框时的准入裁决结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalActionGuard {
+    /// 当前无激活模态，直接放行。
+    Proceed,
+    /// 当前为非确认类模态（About / Preferences / QuickOpen），需先关闭后再放行。
+    CloseNonConfirmAndProceed,
+    /// 当前为确认类模态（ReloadConfirm / CloseConfirm / DeleteConfirm），必须拦截。
+    BlockConfirmModal,
+}
+
 /// 渲染帧首统一下发的单一焦点目标（合并原 `pending_focus_editor` 与 `pending_focus_input`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingFocusTarget {
@@ -607,6 +618,22 @@ impl OverlayCore {
     pub(crate) fn is_confirm_modal(&self) -> bool {
         self.modal.as_ref().is_some_and(ActiveModal::is_confirm)
     }
+    pub(crate) fn modal_action_guard(&self) -> ModalActionGuard {
+        match &self.modal {
+            None => ModalActionGuard::Proceed,
+            Some(modal) if modal.is_confirm() => ModalActionGuard::BlockConfirmModal,
+            Some(_) => ModalActionGuard::CloseNonConfirmAndProceed,
+        }
+    }
+    /// 仅当无激活模态/浮层且查找栏未打开时请求焦点归还编辑器，避免异步完成覆盖 `WindowBody` 或抢夺查找框焦点。
+    pub(crate) fn request_editor_focus_if_idle(&mut self, find_visible: bool) -> bool {
+        if !self.has_active() && !find_visible {
+            self.request_focus(PendingFocusTarget::Editor);
+            true
+        } else {
+            false
+        }
+    }
     impl_modal_helpers!(
         flag:
         is_preferences_open => ActiveModal::Preferences { .. },
@@ -725,6 +752,92 @@ mod tests {
         let closed = c.close_modal();
         assert!(matches!(closed, Some(ActiveModal::ReloadConfirm(_))));
         assert!(!c.has_active() && c.pending_focus.is_none());
+    }
+
+    #[test]
+    fn overlay_core_is_confirm_modal_and_action_guard_cover_all_six_variants() {
+        let mut c = OverlayCore::default();
+        assert!(!c.is_confirm_modal());
+        assert_eq!(c.modal_action_guard(), ModalActionGuard::Proceed);
+
+        let confirm_variants = [
+            ActiveModal::ReloadConfirm(ReloadConfirm {
+                doc_id: 1,
+                title: "a.md".into(),
+                path: "a.md".into(),
+            }),
+            ActiveModal::CloseConfirm(CloseConfirm {
+                scope: CloseScope::Tab(0),
+                titles: vec!["a.md".into()],
+            }),
+            ActiveModal::DeleteConfirm(DeleteConfirm {
+                path: "a.md".into(),
+                name: "a.md".into(),
+                is_dir: false,
+                has_dirty_tab: false,
+                mode: DeleteConfirmMode::Trash,
+            }),
+        ];
+        for modal in confirm_variants {
+            let _ = c.open_modal(modal);
+            assert!(c.is_confirm_modal());
+            assert_eq!(c.modal_action_guard(), ModalActionGuard::BlockConfirmModal);
+        }
+
+        let non_confirm_variants = [
+            ActiveModal::About,
+            ActiveModal::Preferences { font_picker: None },
+            ActiveModal::Preferences {
+                font_picker: Some(FontPickTarget::Body),
+            },
+            ActiveModal::QuickOpen,
+        ];
+        for modal in non_confirm_variants {
+            let _ = c.open_modal(modal);
+            assert!(!c.is_confirm_modal());
+            assert_eq!(
+                c.modal_action_guard(),
+                ModalActionGuard::CloseNonConfirmAndProceed
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_core_request_editor_focus_if_idle_guards_modal_popover_and_find_bar() {
+        let mut c = OverlayCore::default();
+
+        // 确认弹窗开启时会挂起 WindowBody 焦点，异步收尾不可覆盖它。
+        let _ = c.open_modal(ActiveModal::DeleteConfirm(DeleteConfirm {
+            path: "a.md".into(),
+            name: "a.md".into(),
+            is_dir: false,
+            has_dirty_tab: true,
+            mode: DeleteConfirmMode::Trash,
+        }));
+        assert!(!c.request_editor_focus_if_idle(false));
+        assert_eq!(c.pending_focus, Some(PendingFocusTarget::WindowBody));
+
+        // 切换到 QuickOpen（keeps_focus = true，pending_focus = None）也不应抢回编辑器焦点。
+        let _ = c.open_modal(ActiveModal::QuickOpen);
+        assert!(!c.request_editor_focus_if_idle(false));
+        assert_eq!(c.pending_focus, None);
+        let _ = c.close_modal();
+        let _ = c.take_pending_focus();
+
+        // 存在弹出浮层或查找栏可见时，不可抢夺查找框或浮层焦点。
+        c.popover = Some(ActivePopover::WordCount);
+        assert!(!c.request_editor_focus_if_idle(false));
+        assert_eq!(c.pending_focus, None);
+        c.popover = None;
+
+        c.request_focus(PendingFocusTarget::Find);
+        assert!(!c.request_editor_focus_if_idle(true));
+        assert_eq!(c.pending_focus, Some(PendingFocusTarget::Find));
+        let _ = c.take_pending_focus();
+
+        // 仅当无任何浮层/模态且查找栏关闭时，才请求归还编辑器焦点。
+        assert!(c.request_editor_focus_if_idle(false));
+        assert_eq!(c.pending_focus, Some(PendingFocusTarget::Editor));
     }
 
     #[test]

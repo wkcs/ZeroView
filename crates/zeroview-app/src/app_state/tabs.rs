@@ -26,7 +26,7 @@ pub(super) const BUILTIN_README_MD: &str = include_str!("../../../../README.md")
 
 /// 另存为成功后需要继续执行的收尾动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SaveAfter {
+enum SaveAfter {
     Nothing,
     CloseTab,
     CloseTabs(Vec<usize>),
@@ -73,7 +73,7 @@ impl ZeroViewApp {
     fn tab_index_by_path(&self, path: &Path, cx: &App) -> Option<usize> {
         self.tabs
             .iter()
-            .position(|e| e.read(cx).doc.path.as_ref() == Some(&path.to_path_buf()))
+            .position(|e| e.read(cx).doc.path.as_deref() == Some(path))
     }
 
     fn doc_parent_or_workspace_dir(&self, doc: &Document) -> Option<PathBuf> {
@@ -264,7 +264,7 @@ impl ZeroViewApp {
 
     /// 关闭标签页：存在未保存修改时先弹出保存确认。
     pub fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
+        if self.overlays.core.is_confirm_modal() || ix >= self.tabs.len() {
             return;
         }
         if self.tabs[ix].read(cx).doc.dirty {
@@ -482,7 +482,7 @@ impl ZeroViewApp {
     /// 退出整个应用（菜单 / Cmd+Q / Ctrl+Q）：有未保存修改时先询问。
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         self.clear_all_drag_sessions(cx);
-        if self.overlays.is_close_confirm_open() {
+        if self.overlays.core.is_confirm_modal() {
             return;
         }
         if !self.dirty_tab_indices(cx).is_empty() {
@@ -1272,6 +1272,9 @@ impl ZeroViewApp {
     // --- Export Actions ---
 
     fn run_export_dialog(&mut self, kind: ExportKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         let Some(ed) = self.active_editor() else {
             return;
         };
@@ -1379,6 +1382,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         if !pandoc_available() {
             self.notify_toast("Pandoc is not installed in PATH", cx);
             return;
@@ -1394,6 +1400,9 @@ impl ZeroViewApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         let Some(ed) = self.active_editor() else {
             return;
         };
@@ -1424,10 +1433,7 @@ impl ZeroViewApp {
 
     /// 异步从磁盘强制全量重载指定标签页，覆盖内存内容并清理冲突标记。
     pub fn force_reload_tab(&mut self, doc_id: u64, cx: &mut Context<Self>) {
-        if matches!(
-            self.overlays.core.modal,
-            Some(ActiveModal::ReloadConfirm(_))
-        ) {
+        if self.overlays.reload_confirm().is_some() {
             self.close_modal(None, cx);
         }
         self.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
@@ -1475,12 +1481,12 @@ impl ZeroViewApp {
                             if this.find.visible && this.is_active_doc(doc_id, cx) {
                                 this.refresh_find_matches_only(cx);
                             }
-                            this.request_focus(PendingFocusTarget::Editor);
+                            this.request_editor_focus_if_idle(Some(doc_id), cx);
                             this.notify_toast(format!("已从磁盘重新加载「{title}」"), cx);
                         }
                     }
                     Err(err) => {
-                        this.request_focus(PendingFocusTarget::Editor);
+                        this.request_editor_focus_if_idle(Some(doc_id), cx);
                         this.notify_error_toast(format!("重新加载失败: {err}"), cx);
                     }
                 }

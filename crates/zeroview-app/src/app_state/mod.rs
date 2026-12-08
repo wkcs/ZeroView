@@ -6,10 +6,10 @@ mod tabs;
 mod workspace_sync;
 
 #[cfg(not(target_os = "macos"))]
-pub use state::{ActiveModal, TopMenuKind};
+pub use state::TopMenuKind;
 pub use state::{
-    ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode, FontPickTarget,
-    ReloadConfirm, SidebarInlineEdit, ToastNotice,
+    ActiveModal, ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode,
+    FontPickTarget, ReloadConfirm, SidebarInlineEdit, ToastNotice,
 };
 use state::{
     FindBarState, GlobalSearchState, OutlineDragState, OverlayState, QuickOpenState,
@@ -802,8 +802,7 @@ impl Render for ZeroViewApp {
             }))
             .child(self.render_titlebar(window, cx))
             .child(
-                // Keep focus tracking below the custom titlebar so native window control buttons
-                // don't get `prevent_default()` swallowed by GPUI's root focus handler on Windows.
+                // 将焦点跟踪挂在自绘标题栏下方，避免 Windows 上原生窗口控制按钮被 GPUI 根焦点处理器 `prevent_default()` 吞掉。
                 div()
                     .id("zeroview-body")
                     .track_focus(&self.focus_handle(cx))

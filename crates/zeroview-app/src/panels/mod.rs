@@ -12,8 +12,7 @@ pub(crate) use pickers::{
     HEADING_PICKER_ITEMS, build_code_lang_picker_items, build_highlighted_styled_text,
 };
 
-use crate::app_state::state::ActiveModal;
-use crate::app_state::{ActivePopover, ToastNotice, ZeroViewApp};
+use crate::app_state::{ActiveModal, ActivePopover, ToastNotice, ZeroViewApp};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;

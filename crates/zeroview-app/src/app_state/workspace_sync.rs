@@ -1,9 +1,7 @@
 //! 工作区目录树同步、文件监听三通道事件循环、异步自动保存与文件/文件夹 CRUD 管理。
 
 use super::ZeroViewApp;
-use super::state::{
-    ActiveModal, DeleteConfirm, DeleteConfirmMode, PendingFocusTarget, SidebarInlineEdit,
-};
+use super::state::{ActiveModal, DeleteConfirm, DeleteConfirmMode, SidebarInlineEdit};
 use crate::io_pool::{WatcherCmd, WatcherEvent, run_background_io, run_blocking_io};
 use gpui::{Context, Window};
 use std::collections::HashSet;
@@ -731,6 +729,24 @@ impl ZeroViewApp {
         }
     }
 
+    fn begin_sidebar_inline_edit(
+        &mut self,
+        text: String,
+        select_end: Option<usize>,
+        edit: SidebarInlineEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.inline_bounds.set(None);
+        self.sidebar.inline_input.update(cx, |inp, cx| {
+            inp.set_text_selected(text, select_end, cx);
+        });
+        self.sidebar.inline_edit = Some(edit);
+        let _ = self.overlays.core.take_pending_focus();
+        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
+        cx.notify();
+    }
+
     pub fn start_create_doc_in_dir(
         &mut self,
         parent_dir: PathBuf,
@@ -754,13 +770,13 @@ impl ZeroViewApp {
             .strip_suffix(".md")
             .map(|s| s.len())
             .unwrap_or(default_name.len());
-        self.sidebar.inline_bounds.set(None);
-        self.sidebar.inline_input.update(cx, |inp, cx| {
-            inp.set_text_selected(default_name, Some(stem_len), cx);
-        });
-        self.sidebar.inline_edit = Some(SidebarInlineEdit::CreateFile { parent_dir });
-        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
-        cx.notify();
+        self.begin_sidebar_inline_edit(
+            default_name,
+            Some(stem_len),
+            SidebarInlineEdit::CreateFile { parent_dir },
+            window,
+            cx,
+        );
     }
 
     pub fn start_create_folder_in_dir(
@@ -782,13 +798,13 @@ impl ZeroViewApp {
         } else {
             next_available_folder_name(&parent_dir, "新建文件夹")
         };
-        self.sidebar.inline_bounds.set(None);
-        self.sidebar.inline_input.update(cx, |inp, cx| {
-            inp.set_text_selected(default_name, None, cx);
-        });
-        self.sidebar.inline_edit = Some(SidebarInlineEdit::CreateFolder { parent_dir });
-        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
-        cx.notify();
+        self.begin_sidebar_inline_edit(
+            default_name,
+            None,
+            SidebarInlineEdit::CreateFolder { parent_dir },
+            window,
+            cx,
+        );
     }
 
     pub fn start_rename_entry(
@@ -814,13 +830,13 @@ impl ZeroViewApp {
         } else {
             None
         };
-        self.sidebar.inline_bounds.set(None);
-        self.sidebar.inline_input.update(cx, |inp, cx| {
-            inp.set_text_selected(cur_name, select_end, cx);
-        });
-        self.sidebar.inline_edit = Some(SidebarInlineEdit::Rename { target, is_dir });
-        window.focus(&self.sidebar.inline_input.read(cx).focus_handle);
-        cx.notify();
+        self.begin_sidebar_inline_edit(
+            cur_name,
+            select_end,
+            SidebarInlineEdit::Rename { target, is_dir },
+            window,
+            cx,
+        );
     }
 
     pub fn cancel_sidebar_inline_edit(
@@ -864,8 +880,9 @@ impl ZeroViewApp {
                             this.workspace.tree.expanded_dirs.insert(parent_dir);
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
-                            this.open_path_impl(path.clone(), true, cx);
-                            this.request_focus(PendingFocusTarget::Editor);
+                            let should_focus = !this.overlays.has_active() && !this.find.visible;
+                            this.open_path_impl(path.clone(), should_focus, cx);
+                            this.request_editor_focus_if_idle(None, cx);
                             let file_label =
                                 path.file_name().and_then(|n| n.to_str()).unwrap_or("文档");
                             this.notify_toast(format!("已新建文档 {file_label}"), cx);
@@ -890,7 +907,7 @@ impl ZeroViewApp {
                             this.workspace.tree.expanded_dirs.insert(dir_path.clone());
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
-                            this.request_focus(PendingFocusTarget::Editor);
+                            this.request_editor_focus_if_idle(None, cx);
                             let dir_label = dir_path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -916,7 +933,7 @@ impl ZeroViewApp {
                             this.sync_paths_after_rename(&target, &dest, is_dir, cx);
                             this.request_workspace_refresh_async(cx);
                             this.sync_watcher_targets(cx);
-                            this.request_focus(PendingFocusTarget::Editor);
+                            this.request_editor_focus_if_idle(None, cx);
                             let new_label =
                                 dest.file_name().and_then(|n| n.to_str()).unwrap_or("文件");
                             this.notify_toast(format!("已重命名为 {new_label}"), cx);
@@ -983,6 +1000,9 @@ impl ZeroViewApp {
     }
 
     pub fn request_delete_entry(&mut self, target: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         if self.workspace.tree.root.as_ref() == Some(&target) {
             self.notify_toast("不支持删除工作区根目录", cx);
             return;
@@ -1143,7 +1163,7 @@ impl ZeroViewApp {
         self.sync_native_menus(cx);
         self.request_workspace_refresh_async(cx);
         self.sync_watcher_targets(cx);
-        self.request_focus(PendingFocusTarget::Editor);
+        self.request_editor_focus_if_idle(None, cx);
         self.notify_toast(toast_msg, cx);
     }
 }

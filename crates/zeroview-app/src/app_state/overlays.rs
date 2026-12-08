@@ -4,8 +4,8 @@ use super::ZeroViewApp;
 #[cfg(not(target_os = "macos"))]
 use super::state::TopMenuKind;
 use super::state::{
-    ActiveModal, ActivePopover, EscapeAction, EscapeContext, FontPickTarget, PendingFocusTarget,
-    decide_escape_action, step_cyclic_selection,
+    ActiveModal, ActivePopover, EscapeAction, EscapeContext, FontPickTarget, ModalActionGuard,
+    PendingFocusTarget, decide_escape_action, step_cyclic_selection,
 };
 use crate::actions::{
     ClearRecentFiles, CloseTab, DeleteActiveDocument, Escape, ExportDocx, MinimizeWindow, NewFile,
@@ -17,7 +17,7 @@ use crate::actions::{
 use crate::editor_view::{CodeLangPickerRequest, HeadingLevelPickerRequest};
 use crate::io_pool::run_background_io;
 use crate::text_input::SimpleInputEvent;
-use gpui::{Action, Context, Pixels, Point, ScrollStrategy, Window};
+use gpui::{Action, App, Context, Pixels, Point, ScrollStrategy, Window};
 use std::path::PathBuf;
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -299,6 +299,31 @@ impl ZeroViewApp {
     /// 统一请求下一渲染帧首聚焦目标（单一焦点槽位，后写自动覆盖旧目标）。
     pub(crate) fn request_focus(&mut self, target: PendingFocusTarget) {
         self.overlays.core.request_focus(target);
+    }
+
+    /// 若当前存在确认模态则返回 `false` 拦截操作；若存在非确认模态则先干净关闭再放行。
+    pub(super) fn allow_action_closing_non_confirm_modal(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.overlays.core.modal_action_guard() {
+            ModalActionGuard::BlockConfirmModal => false,
+            ModalActionGuard::CloseNonConfirmAndProceed => {
+                self.close_modal(None, cx);
+                true
+            }
+            ModalActionGuard::Proceed => true,
+        }
+    }
+
+    /// 仅当当前无激活模态/浮层、查找栏未打开且（若指定）目标文档仍为活动标签时，请求将焦点归还编辑器。
+    pub(super) fn request_editor_focus_if_idle(&mut self, doc_id: Option<u64>, cx: &App) {
+        if doc_id.is_none_or(|id| self.is_active_doc(id, cx)) {
+            let _ = self
+                .overlays
+                .core
+                .request_editor_focus_if_idle(self.find.visible);
+        }
     }
 
     /// 消费下一渲染帧的挂起聚焦目标，并将窗口焦点路由至对应控件。
@@ -625,6 +650,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.dismiss_doc_bound_picker_if_matches(None, cx);
         if let Some(ed) = self.active_editor() {
             let label = ed.update(cx, |e, cx| {
@@ -680,10 +708,16 @@ impl ZeroViewApp {
     }
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.new_empty_tab(window, cx);
     }
 
     pub(super) fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.new_empty_tab(window, cx);
     }
 
@@ -693,7 +727,11 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         if let Some(dir) = self.workspace_create_target_dir(cx) {
+            let _ = self.overlays.core.take_pending_focus();
             self.start_create_doc_in_dir(dir, window, cx);
         } else {
             self.prompt_open_folder(window, cx);
@@ -707,7 +745,11 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         if let Some(dir) = self.workspace_create_target_dir(cx) {
+            let _ = self.overlays.core.take_pending_focus();
             self.start_create_folder_in_dir(dir, window, cx);
         } else {
             self.prompt_open_folder(window, cx);
@@ -721,7 +763,7 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar.inline_edit.is_some() {
+        if self.sidebar.inline_edit.is_some() || !self.allow_action_closing_non_confirm_modal(cx) {
             return;
         }
         let Some(path) = self
@@ -746,6 +788,7 @@ impl ZeroViewApp {
             self.request_workspace_refresh_async(cx);
             self.sync_watcher_targets(cx);
         }
+        let _ = self.overlays.core.take_pending_focus();
         self.start_rename_entry(path, false, window, cx);
     }
 
@@ -755,6 +798,9 @@ impl ZeroViewApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         let Some(path) = self
             .active_editor()
             .and_then(|e| e.read(cx).doc.path.clone())
@@ -787,6 +833,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.prompt_open_file(window, cx);
     }
 
@@ -796,6 +845,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.prompt_open_folder(window, cx);
     }
 
@@ -805,10 +857,16 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.save_active(window, cx);
     }
 
     pub(super) fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.prompt_save_as(window, cx);
     }
 
@@ -818,6 +876,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         if self.tabs.is_empty() {
             window.remove_window();
             return;
@@ -845,6 +906,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.dismiss_active_popover(cx);
         self.open_path(action.path.clone(), window, cx);
     }
@@ -872,6 +936,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
         self.dismiss_active_popover(cx);
         self.open_builtin_readme(window, cx);
     }
@@ -900,6 +967,9 @@ impl ZeroViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
         self.export_pandoc_format(PandocFormat::Docx, window, cx);
     }
 
@@ -1083,7 +1153,7 @@ pub(super) fn should_apply_code_lang_picker_choice(
 }
 
 /// 标题级别选择器落盘前的一致性守卫：仅当活动文档身份、修订号匹配且非只读加载态时放行。
-pub(crate) fn should_apply_heading_level_picker_choice(
+pub(super) fn should_apply_heading_level_picker_choice(
     req_doc_id: u64,
     req_edit_revision: u64,
     active_doc_id: u64,

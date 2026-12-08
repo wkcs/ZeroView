@@ -82,6 +82,7 @@ pub enum ActiveModal {
 /// 渲染帧首统一下发的单一焦点目标（合并原 `pending_focus_editor` 与 `pending_focus_input`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingFocusTarget {
+    WindowBody,
     Editor,
     Find,
     Replace,
