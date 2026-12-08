@@ -31,6 +31,31 @@ pub enum TopMenuKind {
     Help,
 }
 
+#[cfg(not(target_os = "macos"))]
+impl TopMenuKind {
+    pub const ALL: &'static [Self] = &[
+        Self::File,
+        Self::Edit,
+        Self::Paragraph,
+        Self::Format,
+        Self::View,
+        Self::Theme,
+        Self::Help,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::File => "文件",
+            Self::Edit => "编辑",
+            Self::Paragraph => "段落",
+            Self::Format => "格式",
+            Self::View => "视图",
+            Self::Theme => "主题",
+            Self::Help => "帮助",
+        }
+    }
+}
+
 /// 偏好设置中正在展开的字体选择器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontPickTarget {
@@ -252,6 +277,29 @@ pub(crate) fn decide_escape_action(ctx: EscapeContext) -> EscapeAction {
         EscapeAction::FocusEditorFromSidebarInput
     } else {
         EscapeAction::ClearEditorActiveModes
+    }
+}
+
+/// 列表键盘上下循环移动辅助：返回 `Some((下一索引, 是否发生边界回绕))`。
+pub(crate) fn step_cyclic_selection(
+    current: usize,
+    len: usize,
+    forward: bool,
+) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    let cur = current.min(len - 1);
+    if forward {
+        if cur + 1 >= len {
+            Some((0, true))
+        } else {
+            Some((cur + 1, false))
+        }
+    } else if cur == 0 {
+        Some((len - 1, true))
+    } else {
+        Some((cur - 1, false))
     }
 }
 

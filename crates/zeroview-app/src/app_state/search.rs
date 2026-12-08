@@ -4,10 +4,11 @@
 //! 负责统一承接工作区扫描、命中快照与异步计算调度。
 
 use super::ZeroViewApp;
-use super::state::ActiveModal;
+use super::state::{ActiveModal, step_cyclic_selection};
 use crate::actions::{Find, FindNext, FindPrev, GlobalSearch, QuickOpen, Replace};
 use crate::editor_view::{DocumentChangeMeta, MarkdownEditor};
 use crate::io_pool::{CancelToken, run_background_io, run_compute};
+use crate::text_input::SimpleInputEvent;
 use gpui::{Context, Entity, ScrollStrategy, Timer, Window};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -724,6 +725,68 @@ impl ZeroViewApp {
             });
         })
         .detach();
+    }
+
+    pub(super) fn handle_quick_open_input_event(
+        &mut self,
+        event: &SimpleInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.overlays.is_quick_open() {
+            return;
+        }
+        match event {
+            SimpleInputEvent::Changed(_) => {
+                self.quick_open.selected = 0;
+                self.refresh_quick_open_candidates(cx);
+                self.quick_open
+                    .scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
+            }
+            SimpleInputEvent::MoveUp => {
+                if let Some((next, wrapped)) = step_cyclic_selection(
+                    self.quick_open.selected,
+                    self.quick_open.candidates.len(),
+                    false,
+                ) {
+                    self.quick_open.selected = next;
+                    let strategy = if wrapped {
+                        ScrollStrategy::Bottom
+                    } else {
+                        ScrollStrategy::Top
+                    };
+                    self.quick_open.scroll.scroll_to_item(next, strategy);
+                }
+            }
+            SimpleInputEvent::MoveDown => {
+                if let Some((next, wrapped)) = step_cyclic_selection(
+                    self.quick_open.selected,
+                    self.quick_open.candidates.len(),
+                    true,
+                ) {
+                    self.quick_open.selected = next;
+                    let strategy = if wrapped {
+                        ScrollStrategy::Top
+                    } else {
+                        ScrollStrategy::Bottom
+                    };
+                    self.quick_open.scroll.scroll_to_item(next, strategy);
+                }
+            }
+            SimpleInputEvent::Submitted(_) => {
+                if let Some(cand) = self
+                    .quick_open
+                    .candidates
+                    .get(self.quick_open.selected)
+                    .cloned()
+                {
+                    self.close_modal(None, cx);
+                    self.open_path_impl(cand.path, true, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     pub(super) fn on_quick_open(
