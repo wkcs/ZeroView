@@ -2060,3 +2060,72 @@ fn commit_preedit_and_sync_marked_reports_change_only_when_revision_advances() {
     assert_eq!(marked, None);
     assert_eq!(doc.buffer.text(), "hello world");
 }
+
+#[test]
+fn large_base64_and_ref_images_pass_hints_extraction_and_bounded_height_estimation() {
+    use super::blocks::media::extract_inline_images_from_line_with_refs;
+    use super::table::safe_table_cell_display_width;
+    use super::viewport::{HeightEstimateCtx, estimate_block_height};
+    use super::{buffer_line_has_inline_image_hint, line_has_inline_image_hint};
+    use zeroview_core::{Document, INLINE_PARSE_MAX_BYTES};
+
+    // 1. 超过 8KB 的 Base64 行内图片不再被剪枝，能正确提取 URL 与估算合理块高（不爆表）
+    let big_b64 = "A".repeat(INLINE_PARSE_MAX_BYTES + 20_000);
+    let md_para = format!("说明 ![大图](data:image/png;base64,{big_b64}) 结束\n");
+    assert!(line_has_inline_image_hint(&md_para));
+    let doc_para = Document::new(1, &md_para, None);
+    assert!(buffer_line_has_inline_image_hint(&doc_para.buffer, 0));
+
+    let extracted = extract_inline_images_from_line_with_refs(&md_para, 0, None);
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].alt, "大图");
+    assert!(extracted[0].url.starts_with("data:image/png;base64,"));
+
+    let ctx = HeightEstimateCtx {
+        content_w: 760.0,
+        base_sz: 16.0,
+        line_height_mult: 1.6,
+        line_h: 25.6,
+        source_mode: false,
+        show_line_numbers_in_code: false,
+    };
+    let h_para = estimate_block_height(&doc_para.blocks[0], Some(&doc_para.buffer), ctx);
+    assert!(
+        h_para > 100.0 && h_para < 600.0,
+        "折叠后的超长 Base64 段落预估高度应保持合理范围，实际: {h_para}"
+    );
+
+    // 2. HTML Base64 块与引用定义块的高度估算不会随 Base64 长度线性爆炸
+    let html_b64 = format!("<img src=\"data:image/png;base64,{big_b64}\" alt=\"x\" />\n");
+    let doc_html = Document::new(2, &html_b64, None);
+    let h_html = estimate_block_height(&doc_html.blocks[0], Some(&doc_html.buffer), ctx);
+    assert!(
+        h_html < 600.0,
+        "HTML Base64 图片块预估高度不应随载荷爆炸，实际: {h_html}"
+    );
+
+    let ref_doc = Document::new(
+        3,
+        &format!("前面 ![徽标][logo] 后面\n\n[logo]: data:image/png;base64,{big_b64}\n"),
+        None,
+    );
+    let ref_imgs = extract_inline_images_from_line_with_refs(
+        "前面 ![徽标][logo] 后面",
+        0,
+        Some(&ref_doc.link_defs),
+    );
+    assert_eq!(ref_imgs.len(), 1);
+    assert_eq!(ref_imgs[0].alt, "徽标");
+    assert!(ref_imgs[0].url.starts_with("data:image/png;base64,"));
+
+    let link_def_block = ref_doc
+        .blocks
+        .iter()
+        .find(|b| matches!(b.kind, zeroview_core::BlockKind::LinkDef { .. }))
+        .expect("应解析出 LinkDef 块");
+    let h_def = estimate_block_height(link_def_block, Some(&ref_doc.buffer), ctx);
+    assert!((h_def - 40.0).abs() < 1e-4);
+
+    // 3. 表格 Base64 单元格宽度估算走常数快路径
+    assert_eq!(safe_table_cell_display_width(&md_para), 24);
+}

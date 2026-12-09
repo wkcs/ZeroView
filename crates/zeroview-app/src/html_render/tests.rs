@@ -454,3 +454,58 @@ fn inline_markup_runs_sync_degraded_subsup_and_inline_image_chip() {
         "高亮包裹行内图片芯片时高亮底色应优先于图片芯片底色"
     );
 }
+
+#[test]
+fn base64_picture_srcset_and_css_background_image_helpers() {
+    use super::media_table::{
+        extract_css_background_image_url, extract_picture_source_url, parse_srcset_first_url,
+    };
+    use zeroview_core::{HtmlNode, parse_html_nodes};
+
+    // 1. srcset 含 Base64 逗号时不应被逗号截断
+    let b64_srcset = "data:image/png;base64,iVBORw0KGgo= 1x, data:image/png;base64,AAAA 2x";
+    assert_eq!(
+        parse_srcset_first_url(b64_srcset).as_deref(),
+        Some("data:image/png;base64,iVBORw0KGgo=")
+    );
+    assert_eq!(
+        parse_srcset_first_url("hero.png 1x, hero@2x.png 2x").as_deref(),
+        Some("hero.png")
+    );
+
+    // 2. <picture> 根据深/浅色主题自动匹配 <source media="(prefers-color-scheme: ...)">
+    let pic_html = r#"<picture>
+      <source media="(prefers-color-scheme: dark)" srcset="data:image/png;base64,DARKDATA 1x">
+      <source media="(prefers-color-scheme: light)" srcset="data:image/png;base64,LIGHTDATA 1x">
+      <img src="fallback.png" alt="theme-logo">
+    </picture>"#;
+    let nodes = parse_html_nodes(pic_html);
+    let HtmlNode::Element { children, .. } = &nodes[0] else {
+        panic!("expected picture element");
+    };
+    assert_eq!(
+        extract_picture_source_url(children, true).as_deref(),
+        Some("data:image/png;base64,DARKDATA")
+    );
+    assert_eq!(
+        extract_picture_source_url(children, false).as_deref(),
+        Some("data:image/png;base64,LIGHTDATA")
+    );
+
+    // 3. CSS background-image: url(data:image/...;base64,...) 正确保留内嵌分号与引号
+    assert_eq!(
+        extract_css_background_image_url(
+            "width: 120px; background-image: url('data:image/png;base64,iVBORw0KGgo='); height: 80px"
+        )
+        .as_deref(),
+        Some("data:image/png;base64,iVBORw0KGgo=")
+    );
+    assert_eq!(
+        extract_css_background_image_url(
+            "background: #fff url(data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) no-repeat"
+        )
+        .as_deref(),
+        Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")
+    );
+    assert_eq!(extract_css_background_image_url("color: red; width: 40px"), None);
+}

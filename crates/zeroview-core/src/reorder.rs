@@ -701,6 +701,7 @@ fn block_drag_kind(kind: &BlockKind) -> Option<EditorDragKind> {
         BlockKind::Table { .. } => Some(EditorDragKind::Table),
         BlockKind::ThematicBreak => Some(EditorDragKind::ThematicBreak),
         BlockKind::ImageBlock { .. } => Some(EditorDragKind::ImageBlock),
+        BlockKind::LinkDef { .. } => Some(EditorDragKind::Paragraph),
         BlockKind::HtmlBlock { .. } => Some(EditorDragKind::HtmlBlock),
     }
 }

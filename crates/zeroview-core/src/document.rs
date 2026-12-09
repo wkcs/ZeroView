@@ -1,5 +1,7 @@
 use crate::buffer::{CoalesceKind, Selection, TextBuffer};
-use crate::markdown::{BlockKind, MarkdownBlock, parse_blocks, parse_blocks_range};
+use crate::markdown::{
+    BlockKind, MarkdownBlock, normalize_ref_label, parse_blocks, parse_blocks_range,
+};
 use crate::outline::{
     OutlineItem, active_outline_index, extract_outline, remap_collapsed_offsets,
     shift_collapsed_offsets, update_outline_incremental,
@@ -16,7 +18,7 @@ use crate::search::{
 use crate::stats::{DocumentStats, compute_stats_buffer};
 use crate::table_edit::TableModel;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
@@ -139,6 +141,14 @@ fn shift_block_offsets(block: &mut MarkdownBlock, delta: isize) {
             *alt_range = shift_range(alt_range, delta);
             *url_range = shift_range(url_range, delta);
         }
+        BlockKind::LinkDef {
+            label_range,
+            url_range,
+            ..
+        } => {
+            *label_range = shift_range(label_range, delta);
+            *url_range = shift_range(url_range, delta);
+        }
         BlockKind::BlankLine
         | BlockKind::Table { .. }
         | BlockKind::ThematicBreak
@@ -187,11 +197,23 @@ pub struct FileFormat {
     pub line_ending: LineEnding,
 }
 
+/// 从解析后的块列表中提取文档级引用式链接/图片定义表（同标签按 CommonMark 规范首定义生效）。
+pub fn extract_link_defs(blocks: &[MarkdownBlock]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for block in blocks {
+        if let BlockKind::LinkDef { label, url, .. } = &block.kind {
+            map.entry(label.clone()).or_insert_with(|| url.clone());
+        }
+    }
+    map
+}
+
 /// 后台线程预解析完成的磁盘内容快照，回主线程只需 O(1) 字段交换即可完成无卡顿重载。
 #[derive(Debug, Clone)]
 pub struct ParsedDiskSnapshot {
     pub buffer: TextBuffer,
     pub blocks: Vec<MarkdownBlock>,
+    pub link_defs: HashMap<String, String>,
     pub outline: Vec<OutlineItem>,
     pub stats: DocumentStats,
     pub saved_len: usize,
@@ -218,6 +240,7 @@ pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
     let (normalized, file_format) = decode_markdown_bytes_with_format(bytes);
     let buffer = TextBuffer::from_text(&normalized);
     let blocks = parse_blocks(&buffer);
+    let link_defs = extract_link_defs(&blocks);
     let outline = extract_outline(&blocks);
     let stats = compute_stats_buffer(&buffer);
     let saved_len = buffer.len_bytes();
@@ -229,6 +252,7 @@ pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
     ParsedDiskSnapshot {
         buffer,
         blocks,
+        link_defs,
         outline,
         stats,
         saved_len,
@@ -628,6 +652,8 @@ pub struct Document {
     pub conflict_banner_dismissed: bool,
     pub view_mode: ViewMode,
     pub blocks: Vec<MarkdownBlock>,
+    /// 文档级引用式链接/图片定义映射（归一化小写标签 -> 目标 URL / `data:` URI）。
+    pub link_defs: HashMap<String, String>,
     pub outline: Vec<OutlineItem>,
     /// 大纲中当前处于折叠状态的标题起始字节偏移集合（随增量/全量解析自动维护）。
     pub outline_collapsed: HashSet<usize>,
@@ -640,6 +666,7 @@ impl Document {
     pub fn new(id: u64, content: &str, path: Option<PathBuf>) -> Self {
         let buffer = TextBuffer::from_text(content);
         let blocks = parse_blocks(&buffer);
+        let link_defs = extract_link_defs(&blocks);
         let outline = extract_outline(&blocks);
         let stats = compute_stats_buffer(&buffer);
         let saved_len = buffer.len_bytes();
@@ -671,12 +698,22 @@ impl Document {
             conflict_banner_dismissed: false,
             view_mode: ViewMode::LivePreview,
             blocks,
+            link_defs,
             outline,
             outline_collapsed: HashSet::new(),
             stats,
             stats_stale: false,
             stats_at: Some(Instant::now()),
         }
+    }
+
+    /// 按归一化标签查询文档中的引用式链接/图片目标地址。
+    pub fn resolve_ref_url(&self, label: &str) -> Option<&str> {
+        if self.link_defs.is_empty() {
+            return None;
+        }
+        let key = normalize_ref_label(label);
+        self.link_defs.get(&key).map(String::as_str)
     }
 
     pub fn with_virtual_title(mut self, title: impl Into<String>) -> Self {
@@ -895,6 +932,7 @@ impl Document {
         self.selection = Selection::collapsed(clamped);
         self.selection_reversed = false;
         self.blocks = snapshot.blocks;
+        self.link_defs = snapshot.link_defs;
         self.outline = snapshot.outline;
         self.outline_collapsed.clear();
         self.stats = snapshot.stats;
@@ -1012,6 +1050,7 @@ impl Document {
     pub fn reparse(&mut self) {
         let old_outline = std::mem::take(&mut self.outline);
         self.blocks = parse_blocks(&self.buffer);
+        self.link_defs = extract_link_defs(&self.blocks);
         self.outline = extract_outline(&self.blocks);
         remap_collapsed_offsets(&mut self.outline_collapsed, &old_outline, &self.outline);
         self.last_block_edit = None;
@@ -1117,6 +1156,13 @@ impl Document {
             });
         }
 
+        let link_defs_touched = self.blocks[region.first_block..=region.last_block]
+            .iter()
+            .any(|b| matches!(b.kind, BlockKind::LinkDef { .. }))
+            || fresh
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::LinkDef { .. }));
+
         let tail_start = region.first_block + fresh_len;
         if fresh_len == old_span {
             // 高频快路径：块数量未变时原地覆写，零 Vec 分配、零内存大块搬移
@@ -1146,6 +1192,10 @@ impl Document {
                     shift_block_offsets(block, byte_delta);
                 }
             }
+        }
+
+        if link_defs_touched {
+            self.link_defs = extract_link_defs(&self.blocks);
         }
 
         self.last_block_edit = Some(BlockEditDelta {

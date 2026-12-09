@@ -1,10 +1,11 @@
 use crate::buffer::Selection;
 use crate::html::parse_tag_attrs;
 use crate::markdown::{
-    InlineSpan, InlineSpanKind, parse_inline_spans, strip_html_self_closing_slash,
+    InlineSpan, InlineSpanKind, parse_inline_spans_with_refs, strip_html_self_closing_slash,
 };
 use crate::math::format_inline_math_unicode;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -151,15 +152,31 @@ pub fn try_to_unicode_subscript(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// 从行内 HTML `<img ...>` 标签源码中提取非空 `alt` 属性值（供投影芯片与大纲剥离复用）。
+/// 从行内 HTML `<img ...>` / `<svg ...>` / `<object ...>` / `<embed ...>` 标签源码中提取可读标签文案。
 pub(crate) fn extract_html_img_alt(tag_raw: &str) -> Option<String> {
-    let inner = tag_raw.strip_prefix('<')?.strip_suffix('>')?;
-    let after_name = inner.get(3..)?;
+    let trimmed = tag_raw.trim();
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
+        let open_end = crate::html::find_tag_close(trimmed)?;
+        let after_name = trimmed.get(4..open_end)?;
+        let attr_slice = strip_html_self_closing_slash(after_name);
+        let attrs = parse_tag_attrs(attr_slice);
+        return attrs
+            .into_iter()
+            .find(|(k, _)| k == "aria-label" || k == "title")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let inner = trimmed.strip_prefix('<')?.strip_suffix('>')?;
+    let name_len = inner
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    let after_name = inner.get(name_len..)?;
     let attr_slice = strip_html_self_closing_slash(after_name);
     let attrs = parse_tag_attrs(attr_slice);
     attrs
         .into_iter()
-        .find(|(k, _)| k == "alt")
+        .find(|(k, _)| k == "alt" || k == "title" || k == "aria-label")
         .map(|(_, v)| v.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -257,6 +274,21 @@ impl ProjectedLine {
         selection: &Selection,
         opts: LineProjectionOpts,
     ) -> Self {
+        Self::project_with_refs(line_text, line_start_byte, selection, opts, None)
+    }
+
+    /// 按显式 [`LineProjectionOpts`] 与可选文档级引用定义表 `link_defs` 投影单行源码。
+    ///
+    /// 对包含超长 Base64 `data:` 图片或 `<svg>` 的单行（超过 `DISPLAY_LINE_MAX_BYTES`）：
+    /// 非源码模式下只要折叠超大内嵌媒体后的展示文本回到 `DISPLAY_LINE_MAX_BYTES` 以内，
+    /// 就保留清爽的行内投影与图片芯片；光标进入展开或源码模式超限时仍自动回落安全窗口裁剪。
+    pub fn project_with_refs(
+        line_text: &str,
+        line_start_byte: usize,
+        selection: &Selection,
+        opts: LineProjectionOpts,
+        link_defs: Option<&HashMap<String, String>>,
+    ) -> Self {
         let LineProjectionOpts {
             prefix_marker_len,
             hide_prefix_when_inactive,
@@ -269,9 +301,9 @@ impl ProjectedLine {
         let buffer_range = line_start_byte..line_end_byte;
         let sel_range = selection.range();
 
-        // 超长单行保护（>16KB）：仅截取光标周围（或行首）安全 UTF-8 字符窗口送去排版整形，
-        // 避免超长单行压缩 JSON/Base64 引发文本整形卡死或超大纹理内存爆炸。
-        if line_text.len() > DISPLAY_LINE_MAX_BYTES {
+        let is_overlong = line_text.len() > DISPLAY_LINE_MAX_BYTES;
+        // 源码模式下超长单行直接走安全窗口裁剪；实时预览下先探测是否含可折叠的内嵌 Base64/SVG 图片。
+        if is_overlong && source_mode {
             return Self::project_long_line_window(line_text, line_start_byte, selection);
         }
 
@@ -283,10 +315,18 @@ impl ProjectedLine {
 
         let parse_rel = inline_parse_start_rel.min(line_text.len());
         let spans = if parse_rel <= line_text.len() {
-            parse_inline_spans(&line_text[parse_rel..], line_start_byte + parse_rel)
+            parse_inline_spans_with_refs(
+                &line_text[parse_rel..],
+                line_start_byte + parse_rel,
+                link_defs,
+            )
         } else {
             Vec::new()
         };
+
+        if is_overlong && spans.is_empty() {
+            return Self::project_long_line_window(line_text, line_start_byte, selection);
+        }
 
         let mut hidden_ranges: Vec<Range<usize>> = Vec::new();
         let mut marker_ranges: Vec<Range<usize>> = Vec::new();
@@ -352,8 +392,11 @@ impl ProjectedLine {
                         let label = if rs < re && re <= line_text.len() {
                             let raw_tag = &line_text[rs..re];
                             if raw_tag.starts_with('<') {
+                                let is_svg_tag = raw_tag.len() >= 4
+                                    && raw_tag[..4].eq_ignore_ascii_case("<svg");
                                 match extract_html_img_alt(raw_tag) {
                                     Some(alt) => format!("[{alt}]"),
+                                    None if is_svg_tag => "[SVG]".to_string(),
                                     None => "[图片]".to_string(),
                                 }
                             } else {
@@ -520,11 +563,31 @@ impl ProjectedLine {
             visible_buf_intervals.push(cursor..line_end_byte);
         }
 
-        let mut display_text = String::with_capacity(line_text.len());
+        let mut display_text =
+            String::with_capacity(line_text.len().min(DISPLAY_LINE_MAX_BYTES + 256));
         let mut segments =
             Vec::with_capacity(visible_buf_intervals.len() + clean_replacements.len());
         let mut runs = Vec::new();
         let mut rep_idx = 0usize;
+
+        // 超长行若在投影展开后可见字符仍超过 DISPLAY_LINE_MAX_BYTES（例如光标移入超大 Base64 内部展开了源码），
+        // 立刻退回安全窗口裁剪，确保绝不向排版引擎送入超长单行。
+        if is_overlong {
+            let estimated_visible: usize = visible_buf_intervals
+                .iter()
+                .map(|iv| iv.end.saturating_sub(iv.start))
+                .sum::<usize>()
+                .saturating_sub(
+                    clean_replacements
+                        .iter()
+                        .map(|r| r.range.end.saturating_sub(r.range.start))
+                        .sum::<usize>(),
+                )
+                .saturating_add(clean_replacements.iter().map(|r| r.display.len()).sum::<usize>());
+            if estimated_visible > DISPLAY_LINE_MAX_BYTES {
+                return Self::project_long_line_window(line_text, line_start_byte, selection);
+            }
+        }
 
         for interval in visible_buf_intervals {
             while rep_idx < clean_replacements.len()
@@ -599,6 +662,10 @@ impl ProjectedLine {
                     &mut runs,
                 );
             }
+        }
+
+        if display_text.len() > DISPLAY_LINE_MAX_BYTES {
+            return Self::project_long_line_window(line_text, line_start_byte, selection);
         }
 
         Self {

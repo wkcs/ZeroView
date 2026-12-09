@@ -1,7 +1,9 @@
 //! HTML 富行内混排状态机（文本、`<img>` 与 `<sub>`/`<sup>`）及行内样式辅助。
 
 use super::HtmlRenderer;
-use super::media_table::normalize_html_whitespace;
+use super::media_table::{
+    extract_css_background_image_url, normalize_html_whitespace, parse_img_style_hints,
+};
 use crate::math_render::math_serif_font;
 use crate::theme_ext::RgbaExt;
 use gpui::{
@@ -288,19 +290,37 @@ impl<'a> HtmlRenderer<'a> {
                             self.prev_ends_ws = true;
                             return;
                         }
-                        if tag == "img" {
+                        if matches!(tag.as_str(), "img" | "svg" | "object" | "embed") {
                             self.flush_text();
                             let content_w = self.renderer.content_w;
-                            if let Some(mut img_el) = self.renderer.render_img_element(
-                                node,
-                                content_w,
-                                self.inline_img_mode,
-                            ) {
-                                if let Some(href) = st.url.as_ref().filter(|u| !u.is_empty())
+                            let link_href = st.url.as_ref().filter(|u| !u.is_empty()).cloned();
+                            let has_active_link =
+                                link_href.is_some() && self.renderer.on_link.is_some();
+                            let rendered = match tag.as_str() {
+                                "img" => self.renderer.render_img_element(
+                                    node,
+                                    content_w,
+                                    self.inline_img_mode,
+                                    has_active_link,
+                                ),
+                                "svg" => self.renderer.render_inline_svg_element(
+                                    node,
+                                    content_w,
+                                    self.inline_img_mode,
+                                    has_active_link,
+                                ),
+                                _ => self.renderer.render_embedded_media_node(
+                                    node,
+                                    content_w,
+                                    self.inline_img_mode,
+                                    has_active_link,
+                                ),
+                            };
+                            if let Some(mut img_el) = rendered {
+                                if let Some(href_owned) = link_href
                                     && let Some(on_link) = self.renderer.on_link.clone()
                                 {
                                     let el_id = self.renderer.next_id();
-                                    let href_owned = href.clone();
                                     img_el = div()
                                         .id(("html-inline-img-link", el_id))
                                         .when(self.inline_img_mode, |d| d.mx(px(2.0)))
@@ -317,6 +337,35 @@ impl<'a> HtmlRenderer<'a> {
                                         .into_any_element();
                                 } else if self.inline_img_mode {
                                     // 行内图片自带轻量水平边距，避免整行 gap_x 拉裂同行 `H<sub>2</sub>O` 字符间距。
+                                    img_el = div().mx(px(2.0)).child(img_el).into_any_element();
+                                }
+                                self.cur_row.push(RichInlineItem::Image(img_el));
+                                self.prev_ends_ws = false;
+                            }
+                            return;
+                        }
+                        if tag == "span"
+                            && children.is_empty()
+                            && let Some(style) = node.attr("style")
+                            && let Some(bg_url) = extract_css_background_image_url(style)
+                            && let HtmlNode::Element { attrs, .. } = node
+                        {
+                            self.flush_text();
+                            let content_w = self.renderer.content_w;
+                            let hints = parse_img_style_hints(attrs);
+                            let title = node
+                                .attr("aria-label")
+                                .or_else(|| node.attr("title"))
+                                .unwrap_or("");
+                            if let Some(mut img_el) = self.renderer.render_image_from_src(
+                                &bg_url,
+                                title,
+                                &hints,
+                                content_w,
+                                self.inline_img_mode,
+                                false,
+                            ) {
+                                if self.inline_img_mode {
                                     img_el = div().mx(px(2.0)).child(img_el).into_any_element();
                                 }
                                 self.cur_row.push(RichInlineItem::Image(img_el));
@@ -633,12 +682,21 @@ pub(super) fn trim_rich_row_whitespace(row_items: &mut Vec<RichInlineItem>) {
     }
 }
 
-/// 递归检测行内节点树是否包含 `<img>`、`<sub>` 或 `<sup>`，仅命中时升级为富行内混排容器。
+/// 递归检测行内节点树是否包含 `<img>`/`<svg>`/`<object>`/`<embed>`/带背景图的空 `<span>`、`<sub>` 或 `<sup>`，仅命中时升级为富行内混排容器。
 pub(super) fn nodes_need_rich_inline_flow(nodes: &[&HtmlNode]) -> bool {
     fn has_rich_node(node: &HtmlNode) -> bool {
         match node {
             HtmlNode::Element { tag, children, .. } => {
-                matches!(tag.as_str(), "img" | "sub" | "sup") || children.iter().any(has_rich_node)
+                matches!(
+                    tag.as_str(),
+                    "img" | "svg" | "object" | "embed" | "sub" | "sup"
+                ) || (tag == "span"
+                    && children.is_empty()
+                    && node
+                        .attr("style")
+                        .and_then(extract_css_background_image_url)
+                        .is_some())
+                    || children.iter().any(has_rich_node)
             }
             HtmlNode::Text(_) | HtmlNode::Comment => false,
         }
@@ -646,15 +704,17 @@ pub(super) fn nodes_need_rich_inline_flow(nodes: &[&HtmlNode]) -> bool {
     nodes.iter().any(|n| has_rich_node(n))
 }
 
-/// 识别「单一独立图片」节点组（仅含 1 个 `<img>`，或仅含 1 个 `<a>` 内嵌 1 个 `<img>`，其余为空白/注释），
-/// 返回其自身声明的对齐方式（穿透单层 `<a>` 优先读取内部 `<img>` 的 `align`，未设时回退 `<a>` 的 `align`）。
+/// 识别「单一独立图片/SVG/媒体」节点组（仅含 1 个媒体节点，或仅含 1 个 `<a>` 内嵌 1 个媒体节点，其余为空白/注释），
+/// 返回其自身声明的对齐方式（穿透单层 `<a>` 优先读取内部节点的 `align`，未设时回退 `<a>` 的 `align`）。
 pub(super) fn inspect_standalone_img(nodes: &[&HtmlNode]) -> Option<HtmlAlign> {
     let mut found: Option<HtmlAlign> = None;
     for node in nodes {
         match node {
             HtmlNode::Comment => {}
             HtmlNode::Text(t) if t.trim().is_empty() => {}
-            HtmlNode::Element { tag, .. } if tag == "img" => {
+            HtmlNode::Element { tag, .. }
+                if matches!(tag.as_str(), "img" | "svg" | "object" | "embed") =>
+            {
                 if found.is_some() {
                     return None;
                 }
@@ -670,7 +730,9 @@ pub(super) fn inspect_standalone_img(nodes: &[&HtmlNode]) -> Option<HtmlAlign> {
                     match c {
                         HtmlNode::Comment => {}
                         HtmlNode::Text(t) if t.trim().is_empty() => {}
-                        HtmlNode::Element { tag: ctag, .. } if ctag == "img" => {
+                        HtmlNode::Element { tag: ctag, .. }
+                            if matches!(ctag.as_str(), "img" | "svg" | "object" | "embed") =>
+                        {
                             if inner_img_align.is_some() {
                                 return None;
                             }
@@ -937,6 +999,8 @@ pub(super) fn is_rendered_as_block(tag: &str) -> bool {
             | "table"
             | "picture"
             | "source"
+            | "video"
+            | "audio"
             | "hr"
             | "dl"
     )

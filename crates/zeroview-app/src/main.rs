@@ -8,6 +8,7 @@ mod fonts;
 mod html_render;
 mod icons;
 mod image_fast;
+mod image_window;
 mod io_pool;
 mod math_render;
 mod mermaid;

@@ -276,13 +276,15 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
             }
             BlockKind::ImageBlock { alt, url, .. } => {
                 ensure_space(16.0, &mut pages, &mut y);
-                let label = format!("[Image: {} ({})]", alt, url);
+                let display_url = summarize_pdf_image_url(url);
+                let label = format!("[Image: {} ({})]", alt, display_url);
                 pages
                     .last_mut()
                     .unwrap()
                     .push_str(&pdf_text_line("F1", 10.0, MARGIN_X, y, &label));
                 y -= 16.0;
             }
+            BlockKind::LinkDef { .. } => {}
             BlockKind::Frontmatter { .. } => {}
             BlockKind::HtmlBlock { raw } => {
                 let nodes = zeroview_core::parse_html_nodes(raw);
@@ -302,6 +304,20 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
     }
 
     assemble_pdf_bytes(&pages, PAGE_W, PAGE_H)
+}
+
+fn summarize_pdf_image_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let rest = &trimmed[5..];
+        let header = rest.split(',').next().unwrap_or("");
+        let mime = header.split(';').next().unwrap_or("").trim();
+        if mime.is_empty() {
+            return "data:embedded".to_string();
+        }
+        return format!("data:{mime}");
+    }
+    trimmed.to_string()
 }
 
 fn pdf_text_line(font: &str, size: f32, x: f32, y: f32, text: &str) -> String {

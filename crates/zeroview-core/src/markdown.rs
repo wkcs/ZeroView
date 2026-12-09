@@ -1,11 +1,12 @@
 use crate::buffer::{TextBuffer, trimmed_line_byte_len};
 use crate::html::{
-    detect_html_block_end_from_line, find_closing_tag_ci, find_tag_close, parse_tag_attrs,
-    peek_html_tag_name,
+    detect_html_block_end_from_line, find_closing_tag_ci, find_svg_close_end, find_tag_close,
+    parse_tag_attrs, peek_html_tag_name,
 };
 use crate::table_edit::{TableAlign, TableModel};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,15 @@ pub enum BlockKind {
         alt: String,
         url: String,
         alt_range: Range<usize>,
+        url_range: Range<usize>,
+    },
+    /// Markdown 引用式链接/图片定义（如 `[logo]: data:image/png;base64,...`）。
+    LinkDef {
+        label: String,
+        display_label: String,
+        url: String,
+        title: Option<String>,
+        label_range: Range<usize>,
         url_range: Range<usize>,
     },
     HtmlBlock {
@@ -582,6 +592,64 @@ pub fn parse_blocks_range(
             continue;
         }
 
+        // Reference Link / Image Definition (`[label]: url "title"`, 含 `[img]: data:image/...;base64,...`)
+        if first_byte == b'[' {
+            match try_parse_link_ref_def(line_text, line_range.start) {
+                LinkDefParse::Complete(def) => {
+                    blocks.push(MarkdownBlock {
+                        id: next_id,
+                        line_range: line_idx..(line_idx + 1),
+                        range: line_range,
+                        kind: BlockKind::LinkDef {
+                            label: def.label,
+                            display_label: def.display_label,
+                            url: def.url,
+                            title: def.title,
+                            label_range: def.label_range,
+                            url_range: def.url_range,
+                        },
+                    });
+                    next_id += 1;
+                    line_idx += 1;
+                    continue;
+                }
+                LinkDefParse::NeedNextLine {
+                    label,
+                    display_label,
+                    label_range,
+                } => {
+                    if line_idx + 1 < limit {
+                        let (next_range, _, next_text_cow) = cursor.read_line(line_idx + 1);
+                        let next_text = next_text_cow.as_ref();
+                        if !next_text.trim().is_empty()
+                            && let Some((url, title, url_range)) =
+                                parse_link_def_dest_with_range(next_text, next_range.start)
+                        {
+                            blocks.push(MarkdownBlock {
+                                id: next_id,
+                                line_range: line_idx..(line_idx + 2),
+                                range: line_range.start..next_range.end,
+                                kind: BlockKind::LinkDef {
+                                    label,
+                                    display_label,
+                                    url,
+                                    title,
+                                    label_range,
+                                    url_range,
+                                },
+                            });
+                            next_id += 1;
+                            line_idx += 2;
+                            continue;
+                        }
+                    } else if limit < total_lines {
+                        hit_limit = true;
+                    }
+                }
+                LinkDefParse::None => {}
+            }
+        }
+
         // Default: Paragraph line
         blocks.push(MarkdownBlock {
             id: next_id,
@@ -807,6 +875,155 @@ struct StandaloneImage {
     url: String,
     alt_range: Range<usize>,
     url_range: Range<usize>,
+}
+
+struct ParsedLinkDef {
+    label: String,
+    display_label: String,
+    url: String,
+    title: Option<String>,
+    label_range: Range<usize>,
+    url_range: Range<usize>,
+}
+
+enum LinkDefParse {
+    Complete(ParsedLinkDef),
+    NeedNextLine {
+        label: String,
+        display_label: String,
+        label_range: Range<usize>,
+    },
+    None,
+}
+
+/// 按 CommonMark 规则归一化引用标签：去首尾空白、折叠连续空白为单个空格并转小写。
+pub fn normalize_ref_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// 解析目标行中的链接/图片目的地，并返回目的地在缓冲中的近似字节区间。
+fn parse_link_def_dest_with_range(
+    raw: &str,
+    base_offset: usize,
+) -> Option<(String, Option<String>, Range<usize>)> {
+    let trimmed_start = raw.trim_start();
+    let lead = raw.len() - trimmed_start.len();
+    let trimmed = trimmed_start.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (url, title) = parse_markdown_link_dest(trimmed)?;
+    let url_start = base_offset + lead;
+    let url_end = url_start + trimmed.len();
+    Some((url, title, url_start..url_end))
+}
+
+/// 解析单行或待续行的 Markdown 引用式链接/图片定义（如 `[img1]: data:image/png;base64,...`）。
+///
+/// 严格排除脚注定义 `[^1]: ...` 及缩进超过 3 空格的代码行。
+fn try_parse_link_ref_def(line: &str, base_offset: usize) -> LinkDefParse {
+    let trimmed_start = line.trim_start_matches(' ');
+    let leading = line.len() - trimmed_start.len();
+    if leading > 3 || !trimmed_start.starts_with('[') {
+        return LinkDefParse::None;
+    }
+    let Some(close_bracket) = scan_matching_bracket(trimmed_start, 0) else {
+        return LinkDefParse::None;
+    };
+    if trimmed_start.as_bytes().get(close_bracket + 1) != Some(&b':') {
+        return LinkDefParse::None;
+    }
+    let raw_label = &trimmed_start[1..close_bracket];
+    // 排除脚注定义 `[^note]: ...` 及空标签
+    if raw_label.trim().is_empty() || raw_label.starts_with('^') {
+        return LinkDefParse::None;
+    }
+    // CommonMark 标签内不允许未转义 `[` 或 `]`
+    if raw_label.contains('[') {
+        return LinkDefParse::None;
+    }
+    let normalized = normalize_ref_label(raw_label);
+    if normalized.is_empty() {
+        return LinkDefParse::None;
+    }
+    let display_label = raw_label.trim().to_string();
+    let label_range = (base_offset + leading + 1)..(base_offset + leading + close_bracket);
+    let after_colon_rel = leading + close_bracket + 2;
+    let after_colon = &line[after_colon_rel..];
+
+    if after_colon.trim().is_empty() {
+        return LinkDefParse::NeedNextLine {
+            label: normalized,
+            display_label,
+            label_range,
+        };
+    }
+
+    let Some((url, title, url_range)) =
+        parse_link_def_dest_with_range(after_colon, base_offset + after_colon_rel)
+    else {
+        return LinkDefParse::None;
+    };
+
+    LinkDefParse::Complete(ParsedLinkDef {
+        label: normalized,
+        display_label,
+        url,
+        title,
+        label_range,
+        url_range,
+    })
+}
+
+/// 识别独占整行的引用式图片语法（`![alt][ref]`、`![alt][]`、`![ref]`），
+/// 返回 `(alt, normalized_ref_label)`，供渲染层结合文档级 `link_defs` 动态提升为独立图片块。
+pub fn parse_standalone_ref_image(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("![") {
+        return None;
+    }
+    let close_alt = scan_matching_bracket(trimmed, 1)?;
+    let alt = trimmed[2..close_alt].to_string();
+    let rest = &trimmed[close_alt + 1..];
+    if rest.is_empty() {
+        // Shortcut reference: `![label]`
+        let label = normalize_ref_label(&alt);
+        return (!label.is_empty()).then_some((alt, label));
+    }
+    if rest.starts_with('[') {
+        let close_ref = scan_matching_bracket(rest, 0)?;
+        if close_ref + 1 != rest.len() {
+            return None;
+        }
+        let raw_ref = &rest[1..close_ref];
+        let label = if raw_ref.trim().is_empty() {
+            // Collapsed reference: `![alt][]`
+            normalize_ref_label(&alt)
+        } else {
+            // Full reference: `![alt][ref]`
+            normalize_ref_label(raw_ref)
+        };
+        return (!label.is_empty()).then_some((alt, label));
+    }
+    None
 }
 
 /// 统计 `bytes` 中下标 `pos` 之前紧邻的连续反斜杠 `\` 数量。
@@ -1190,12 +1407,166 @@ fn parse_standalone_image(line: &str, base_offset: usize) -> Option<StandaloneIm
 /// Parses inline Markdown/Typora spans (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
 /// `==highlight==`, `$math$`, `[text](url)`, `![alt](url)`) inside a single line or slice.
 pub fn parse_inline_spans(text: &str, base_offset: usize) -> Vec<InlineSpan> {
-    parse_inline_spans_nested(text, base_offset, 0)
+    parse_inline_spans_with_refs(text, base_offset, None)
+}
+
+/// 带文档级引用定义表 `link_defs` 的行内语法解析入口：
+/// 除全部常规行内语法外，还支持引用式图片/链接（`![alt][id]`、`![id][]`、`![id]`、`[text][id]`）
+/// 以及超过 `INLINE_PARSE_MAX_BYTES` 的内嵌 `data:` Base64 图片 / `<svg>` 超长行（严格线性 O(N) 扫描）。
+pub fn parse_inline_spans_with_refs(
+    text: &str,
+    base_offset: usize,
+    link_defs: Option<&HashMap<String, String>>,
+) -> Vec<InlineSpan> {
+    parse_inline_spans_nested(text, base_offset, 0, link_defs)
 }
 
 /// 单行行内 Markdown/HTML 语法解析字节上限（8KB）。
-/// 超长单行（如压缩 JSON / Base64）跳过行内嵌套扫描，防止病理性输入引发回溯卡顿。
+/// 普通超长单行（如压缩 JSON）跳过行内嵌套扫描，防止病理性输入引发回溯卡顿；
+/// 含 `data:` Base64 图片或 `<svg>` 的超长行改走严格线性 O(N) 快速路径。
 pub const INLINE_PARSE_MAX_BYTES: usize = 8 * 1024;
+
+/// 含内嵌 `data:` / `<svg>` 元素的超长单行解析上限（24 MiB，覆盖 15 MiB 原始图片的 Base64 编码）。
+pub const EMBEDDED_MEDIA_LINE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+/// 快速检测超长单行是否包含内嵌媒体标记（`data:` 或 `<svg`，ASCII 大小写不敏感）。
+#[inline]
+fn line_contains_embedded_media_marker(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if (b == b'd' || b == b'D')
+            && i + 5 <= bytes.len()
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"data:")
+        {
+            return true;
+        }
+        if b == b'<'
+            && i + 4 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"<svg")
+            && bytes
+                .get(i + 4)
+                .is_none_or(|&n| n.is_ascii_whitespace() || n == b'>' || n == b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 严格单趟 O(N) 扫描包含超长 `data:` Base64 图片或 `<svg>` 的单行：
+/// 直接抽取图片/徽章/内嵌 SVG 跨度，并对间隔中的短正文片段复用常规行内语法解析，零回溯风险。
+fn parse_large_line_with_embedded_media(
+    text: &str,
+    base_offset: usize,
+    link_defs: Option<&HashMap<String, String>>,
+) -> Vec<InlineSpan> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+
+    let flush_gap = |spans: &mut Vec<InlineSpan>, start: usize, end: usize| {
+        if start < end && end - start <= INLINE_PARSE_MAX_BYTES {
+            spans.extend(parse_inline_spans_nested(
+                &text[start..end],
+                base_offset + start,
+                0,
+                link_defs,
+            ));
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + utf8_char_len(bytes[i + 1]);
+            continue;
+        }
+        // 行内反引号代码跨度：仅当闭合反引号在合理距离内时跳过，避免代码中的示例语法被误识别
+        if b == b'`' {
+            let tick_count = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            let content_start = i + tick_count;
+            let search_end = (content_start + INLINE_PARSE_MAX_BYTES).min(bytes.len());
+            let mut safe_end = search_end;
+            while safe_end > content_start && !text.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            if let Some(close_rel) =
+                find_closing_ticks(&text[content_start..safe_end], tick_count)
+            {
+                i = content_start + close_rel + tick_count;
+                continue;
+            }
+            i += tick_count;
+            continue;
+        }
+        // 独立或行内 Markdown 图片 `![alt](url)`（支持超长 Base64 data: URI）与引用图片
+        if b == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, true)
+                .or_else(|| try_parse_ref_link_or_image(text, i, base_offset, true, link_defs))
+        {
+            flush_gap(&mut spans, plain_start, i);
+            spans.push(span);
+            i = next_i;
+            plain_start = next_i;
+            continue;
+        }
+        // 嵌套图片链接 `[![alt](data:...)](href)`
+        if b == b'['
+            && bytes.get(i + 1) == Some(&b'!')
+            && bytes.get(i + 2) == Some(&b'[')
+            && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false)
+                .or_else(|| try_parse_ref_link_or_image(text, i, base_offset, false, link_defs))
+        {
+            let content_start = span.content_range.start - base_offset;
+            let content_end = span.content_range.end - base_offset;
+            flush_gap(&mut spans, plain_start, i);
+            spans.push(span);
+            if content_start < content_end {
+                let inner = &text[content_start..content_end];
+                let nested = if inner.len() <= INLINE_PARSE_MAX_BYTES {
+                    parse_inline_spans_nested(inner, base_offset + content_start, 1, link_defs)
+                } else {
+                    parse_large_line_with_embedded_media(
+                        inner,
+                        base_offset + content_start,
+                        link_defs,
+                    )
+                };
+                spans.extend(
+                    nested
+                        .into_iter()
+                        .filter(|s| s.kind != InlineSpanKind::Link),
+                );
+            }
+            i = next_i;
+            plain_start = next_i;
+            continue;
+        }
+        // 行内 HTML `<img ...>`、`<svg ...>...</svg>`、`<object ...>`、`<embed ...>`
+        if b == b'<'
+            && let Some((tag, false)) = peek_html_tag_name(&text[i..])
+            && matches!(tag.as_str(), "img" | "svg" | "object" | "embed")
+            && let Some((html_spans, next_i)) =
+                try_parse_inline_html(text, i, base_offset, 0, link_defs)
+        {
+            flush_gap(&mut spans, plain_start, i);
+            spans.extend(html_spans);
+            i = next_i;
+            plain_start = next_i;
+            continue;
+        }
+
+        i += utf8_char_len(b);
+    }
+
+    flush_gap(&mut spans, plain_start, text.len());
+    spans
+}
 
 /// 快速预检整段文本是否包含任何行内 Markdown/HTML 语法起始字节。
 #[inline]
@@ -1224,9 +1595,26 @@ fn utf8_char_len(first: u8) -> usize {
 
 /// 容器样式（粗体/斜体/删除线…）内部仍可能有链接、行内代码等：递归解析内部内容，
 /// 投影时按区间嵌套叠加样式。否则 `**[链接](url)**` 会把 Markdown 原文当字面量渲染。
-fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Vec<InlineSpan> {
+fn parse_inline_spans_nested(
+    text: &str,
+    base_offset: usize,
+    depth: usize,
+    link_defs: Option<&HashMap<String, String>>,
+) -> Vec<InlineSpan> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > INLINE_PARSE_MAX_BYTES || !has_inline_syntax_byte(bytes) {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    if bytes.len() > INLINE_PARSE_MAX_BYTES {
+        if depth == 0
+            && bytes.len() <= EMBEDDED_MEDIA_LINE_MAX_BYTES
+            && line_contains_embedded_media_marker(bytes)
+        {
+            return parse_large_line_with_embedded_media(text, base_offset, link_defs);
+        }
+        return Vec::new();
+    }
+    if !has_inline_syntax_byte(bytes) {
         return Vec::new();
     }
     let mut spans = Vec::new();
@@ -1271,19 +1659,21 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
             continue;
         }
 
-        // Image `![alt](url)`
+        // Image `![alt](url)` 或引用式图片 `![alt][ref]` / `![ref][]` / `![ref]`
         if b == b'!'
             && bytes.get(i + 1) == Some(&b'[')
             && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, true)
+                .or_else(|| try_parse_ref_link_or_image(text, i, base_offset, true, link_defs))
         {
             spans.push(span);
             i = next_i;
             continue;
         }
 
-        // Link `[text](url)`：标准保留外层标记并递归解析内部图片与样式（遵守 CommonMark 禁止 link-in-link）
+        // Link `[text](url)` 或引用式链接 `[text][ref]` / `[ref][]` / `[ref]`（遵守 CommonMark 禁止 link-in-link）
         if b == b'['
             && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false)
+                .or_else(|| try_parse_ref_link_or_image(text, i, base_offset, false, link_defs))
         {
             let content_start = span.content_range.start - base_offset;
             let content_end = span.content_range.end - base_offset;
@@ -1293,6 +1683,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                     &text[content_start..content_end],
                     base_offset + content_start,
                     depth + 1,
+                    link_defs,
                 );
                 spans.extend(
                     nested
@@ -1304,9 +1695,10 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
             continue;
         }
 
-        // 行内 HTML（`<b>`、`<i>`、`<u>`、`<s>`、`<del>`、`<code>`、`<kbd>`、`<mark>`、`<a>`、`<br>`、`<img ...>`、`<sub>`/`<sup>`、`<!-- -->`）
+        // 行内 HTML（`<b>`、`<i>`、`<u>`、`<s>`、`<del>`、`<code>`、`<kbd>`、`<mark>`、`<a>`、`<br>`、`<img ...>`、`<svg ...>`、`<object>`、`<embed>`、`<sub>`/`<sup>`、`<!-- -->`）
         if b == b'<'
-            && let Some((html_spans, next_i)) = try_parse_inline_html(text, i, base_offset, depth)
+            && let Some((html_spans, next_i)) =
+                try_parse_inline_html(text, i, base_offset, depth, link_defs)
         {
             spans.extend(html_spans);
             i = next_i;
@@ -1359,6 +1751,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                     content_start,
                     content_end,
                     depth,
+                    link_defs,
                 );
                 i = span_end;
                 continue;
@@ -1388,6 +1781,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                     content_start,
                     content_end,
                     depth,
+                    link_defs,
                 );
                 i = span_end;
                 continue;
@@ -1416,6 +1810,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                 content_start,
                 content_end,
                 depth,
+                link_defs,
             );
             i = span_end;
             continue;
@@ -1443,6 +1838,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                 content_start,
                 content_end,
                 depth,
+                link_defs,
             );
             i = span_end;
             continue;
@@ -1468,6 +1864,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                     content_start,
                     content_end,
                     depth,
+                    link_defs,
                 );
                 i = span_end;
                 continue;
@@ -1497,6 +1894,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                     content_start,
                     content_end,
                     depth,
+                    link_defs,
                 );
                 i = span_end;
                 continue;
@@ -1531,6 +1929,7 @@ fn parse_inline_spans_nested(text: &str, base_offset: usize, depth: usize) -> Ve
                         content_start,
                         content_end,
                         depth,
+                        link_defs,
                     );
                     i = span_end;
                     continue;
@@ -1552,6 +1951,7 @@ fn push_nested_spans(
     content_start: usize,
     content_end: usize,
     depth: usize,
+    link_defs: Option<&HashMap<String, String>>,
 ) {
     if depth >= 3 || content_start >= content_end {
         return;
@@ -1560,6 +1960,7 @@ fn push_nested_spans(
         &text[content_start..content_end],
         base_offset + content_start,
         depth + 1,
+        link_defs,
     ));
 }
 
@@ -1762,11 +2163,70 @@ fn try_parse_link_or_image(
     Some((span, full_end))
 }
 
+fn try_parse_ref_link_or_image(
+    text: &str,
+    start: usize,
+    base_offset: usize,
+    is_image: bool,
+    link_defs: Option<&HashMap<String, String>>,
+) -> Option<(InlineSpan, usize)> {
+    let defs = link_defs?;
+    if defs.is_empty() {
+        return None;
+    }
+    let prefix_len = if is_image { 2 } else { 1 };
+    let open_bracket = start + prefix_len - 1;
+    let content_start = start + prefix_len;
+    let close_bracket = scan_matching_bracket(text, open_bracket)?;
+    let content = &text[content_start..close_bracket];
+    // 排除脚注引用 `[^1]`
+    if !is_image && content.starts_with('^') {
+        return None;
+    }
+
+    let after = &text[close_bracket + 1..];
+    let (label_key, full_end) = if after.starts_with('[') {
+        let close_ref = scan_matching_bracket(after, 0)?;
+        let raw_ref = &after[1..close_ref];
+        let key = if raw_ref.trim().is_empty() {
+            normalize_ref_label(content)
+        } else {
+            normalize_ref_label(raw_ref)
+        };
+        (key, close_bracket + 1 + close_ref + 1)
+    } else {
+        // Shortcut reference: `![label]` 或 `[label]`，且后不紧跟 `(`
+        if after.starts_with('(') {
+            return None;
+        }
+        (normalize_ref_label(content), close_bracket + 1)
+    };
+
+    if label_key.is_empty() {
+        return None;
+    }
+    let resolved_url = defs.get(&label_key)?.clone();
+    let span = InlineSpan {
+        kind: if is_image {
+            InlineSpanKind::Image
+        } else {
+            InlineSpanKind::Link
+        },
+        full_range: (base_offset + start)..(base_offset + full_end),
+        open_marker: (base_offset + start)..(base_offset + content_start),
+        content_range: (base_offset + content_start)..(base_offset + close_bracket),
+        close_marker: (base_offset + close_bracket)..(base_offset + full_end),
+        url: Some(resolved_url),
+    };
+    Some((span, full_end))
+}
+
 fn try_parse_inline_html(
     text: &str,
     start: usize,
     base_offset: usize,
     depth: usize,
+    link_defs: Option<&HashMap<String, String>>,
 ) -> Option<(Vec<InlineSpan>, usize)> {
     let slice = &text[start..];
     if let Some(after_open) = slice.strip_prefix("<!--") {
@@ -1832,6 +2292,62 @@ fn try_parse_inline_html(
         return Some((vec![span], open_end));
     }
 
+    // 行内内嵌 `<svg ...>...</svg>`（完整保留大小写敏感 XML 交由 SVG 栅格化引擎渲染）
+    if tag == "svg" {
+        let svg_end = if self_closing {
+            open_end
+        } else {
+            find_svg_close_end(text, open_end)?
+        };
+        let raw_svg = text[start..svg_end].to_string();
+        let span = InlineSpan {
+            kind: InlineSpanKind::Image,
+            full_range: (base_offset + start)..(base_offset + svg_end),
+            open_marker: (base_offset + start)..(base_offset + svg_end),
+            content_range: (base_offset + svg_end)..(base_offset + svg_end),
+            close_marker: (base_offset + svg_end)..(base_offset + svg_end),
+            url: Some(raw_svg),
+        };
+        return Some((vec![span], svg_end));
+    }
+
+    // 行内 `<embed src="data:image/...">` 与 `<object data="data:image/...">...</object>`
+    if tag == "embed" || tag == "object" {
+        let after_name = tag.len().min(tag_inner.len());
+        let attr_slice = strip_html_self_closing_slash(&tag_inner[after_name..]);
+        let attrs = parse_tag_attrs(attr_slice);
+        let url_attr_name = if tag == "embed" { "src" } else { "data" };
+        let src = attrs
+            .iter()
+            .find(|(k, _)| k == url_attr_name)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let is_image_type = attrs
+            .iter()
+            .find(|(k, _)| k == "type")
+            .is_some_and(|(_, v)| v.trim().to_ascii_lowercase().starts_with("image/"));
+        let is_data_image = src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:");
+        if !is_image_type && !is_data_image {
+            return None;
+        }
+        let end = if tag == "embed" || self_closing {
+            open_end
+        } else if let Some((_, close_rel_end)) = find_closing_tag_ci(&text[open_end..], "object") {
+            open_end + close_rel_end
+        } else {
+            open_end
+        };
+        let span = InlineSpan {
+            kind: InlineSpanKind::Image,
+            full_range: (base_offset + start)..(base_offset + end),
+            open_marker: (base_offset + start)..(base_offset + end),
+            content_range: (base_offset + end)..(base_offset + end),
+            close_marker: (base_offset + end)..(base_offset + end),
+            url: Some(src),
+        };
+        return Some((vec![span], end));
+    }
+
     // 其余自闭合或空元素（`<hr/>`, `<wbr>` 等）仍按隐藏标签处理
     if self_closing || matches!(tag.as_str(), "hr" | "wbr") {
         let span = InlineSpan {
@@ -1881,11 +2397,119 @@ fn try_parse_inline_html(
     }];
     if span_kind != InlineSpanKind::InlineCode {
         let mut nested = Vec::new();
-        push_nested_spans(&mut nested, text, base_offset, open_end, close_start, depth);
+        push_nested_spans(
+            &mut nested,
+            text,
+            base_offset,
+            open_end,
+            close_start,
+            depth,
+            link_defs,
+        );
         if span_kind == InlineSpanKind::Link {
             nested.retain(|s| s.kind != InlineSpanKind::Link);
         }
         out.extend(nested);
     }
     Some((out, close_end))
+}
+
+#[cfg(test)]
+mod base64_and_ref_tests {
+    use super::*;
+    use crate::Selection;
+    use crate::document::Document;
+    use crate::instant_render::{DISPLAY_LINE_MAX_BYTES, LineProjectionOpts, ProjectedLine};
+
+    #[test]
+    fn link_def_parses_single_and_multiline_and_skips_footnotes() {
+        let md = concat!(
+            "![封面][cover]\n\n",
+            "[cover]: data:image/png;base64,iVBORw0KGgo= \"Logo\"\n",
+            "[multi]:\n  <data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=>\n",
+            "[^fn1]: 这是脚注，不应识别为引用链接定义\n",
+        );
+        let doc = Document::new(1, md, None);
+        assert_eq!(
+            doc.resolve_ref_url("COVER"),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(
+            doc.resolve_ref_url("multi"),
+            Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")
+        );
+        assert_eq!(doc.resolve_ref_url("^fn1"), None);
+        assert_eq!(
+            parse_standalone_ref_image("![封面][cover]"),
+            Some(("封面".to_string(), "cover".to_string()))
+        );
+        assert_eq!(
+            parse_standalone_ref_image("![cover][]"),
+            Some(("cover".to_string(), "cover".to_string()))
+        );
+        assert_eq!(
+            parse_standalone_ref_image("![cover]"),
+            Some(("cover".to_string(), "cover".to_string()))
+        );
+    }
+
+    #[test]
+    fn large_base64_inline_image_and_svg_parse_and_collapse_cleanly() {
+        let payload = "A".repeat(DISPLAY_LINE_MAX_BYTES + 4096);
+        let line = format!("前缀 ![超大Base64](data:image/png;base64,{payload}) 后缀");
+        assert!(line.len() > DISPLAY_LINE_MAX_BYTES);
+
+        let spans = parse_inline_spans_with_refs(&line, 0, None);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, InlineSpanKind::Image);
+        assert!(
+            spans[0]
+                .url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+
+        // 光标远离该行时，实时预览应将其折叠为短文本芯片，而非导出原始 Base64 窗口
+        let proj = ProjectedLine::project_with_refs(
+            &line,
+            0,
+            &Selection::collapsed(usize::MAX / 2),
+            LineProjectionOpts {
+                hide_prefix_when_inactive: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            proj.display_text.contains("前缀")
+                && proj.display_text.contains("超大Base64")
+                && proj.display_text.contains("后缀")
+                && !proj.display_text.contains("AAAAAAAA"),
+            "折叠投影不应暴露原始 Base64，实际: {}",
+            proj.display_text
+        );
+        assert!(proj.display_text.len() < 128);
+
+        // 行内 <svg> 与 <object>/<embed>
+        let inline_svg_line = r#"图标 <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg> 文本"#;
+        let svg_spans = parse_inline_spans_with_refs(inline_svg_line, 0, None);
+        assert_eq!(svg_spans.len(), 1);
+        assert_eq!(svg_spans[0].kind, InlineSpanKind::Image);
+        assert!(
+            svg_spans[0]
+                .url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("<svg") && u.ends_with("</svg>"))
+        );
+    }
+
+    #[test]
+    fn incremental_edit_updates_document_link_defs() {
+        let mut doc = Document::new(1, "![图][a]\n\n[a]: data:image/png;base64,AAAA\n", None);
+        assert_eq!(doc.resolve_ref_url("a"), Some("data:image/png;base64,AAAA"));
+        let end = doc.buffer.len_bytes();
+        doc.selection = Selection::collapsed(end);
+        doc.insert_text("[b]: data:image/jpeg;base64,BBBB\n");
+        assert_eq!(doc.resolve_ref_url("b"), Some("data:image/jpeg;base64,BBBB"));
+    }
 }

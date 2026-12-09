@@ -9,17 +9,19 @@ mod rich_inline;
 pub(crate) use badges::{
     ShieldsBadgeFallback, parse_shields_badge_fallback, render_shields_badge_pill,
 };
-pub use inline_markup::render_inline_markup_text;
+pub use inline_markup::render_inline_markup_text_with_refs;
 pub(crate) use inline_markup::split_table_cell_br_lines;
 pub(crate) use media_table::{
     DimHint, ImgStyleHints, compute_html_img_display_size, parse_img_style_hints,
 };
 use rich_inline::is_rendered_as_block;
 
-use crate::image_fast::{ImageProbeKey, RemoteImageRequest, spawn_image_probes};
+use crate::image_fast::{
+    ImageProbeKey, PreviewImageSource, RemoteImageRequest, spawn_image_probes,
+};
 use crate::mermaid::{MermaidRenderJob, spawn_mermaid_renders};
 use crate::syntax::{HighlightJob, spawn_highlight_jobs};
-use gpui::{AnyElement, App, Context, Font, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Font, RenderImage, div, prelude::*, px};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +30,11 @@ use zeroview_theme::Theme;
 
 /// 链接点击回调：由编辑器注入，统一处理锚点/相对路径/外链跳转。
 pub type LinkClickHandler = std::rc::Rc<dyn Fn(&str, &mut App)>;
+
+/// 图片弹出独立预览窗口回调：由编辑器注入，统一为 HTML 块中图片与内联 SVG 提供缩放/拖动独立窗口。
+pub type ImagePopOutHandler = std::rc::Rc<
+    dyn Fn(PreviewImageSource, String, Option<Arc<RenderImage>>, Option<(f32, f32)>, &mut App),
+>;
 
 /// HTML `<details>` 折叠状态切换回调。
 type DetailsToggleHandler = std::rc::Rc<dyn Fn(u64, &mut App) + 'static>;
@@ -54,6 +61,8 @@ pub struct HtmlRenderer<'a> {
     on_notify: NotifyHandler,
     /// 仅在按住跳转修饰键时由编辑器注入，未注入时链接不可点击。
     on_link: Option<LinkClickHandler>,
+    /// 图片独立预览窗口回调（供 `<img>`、`<svg>`、`<picture>`、`<object>`、`<embed>` 与背景图复用）。
+    on_image_popout: Option<ImagePopOutHandler>,
     pending_probes: Vec<ImageProbeKey>,
     /// 收集到的远程/`data:` 图片加载请求，由调用方汇总在帧尾单批派发。
     pending_remote_images: &'a mut Vec<RemoteImageRequest>,
@@ -78,6 +87,7 @@ impl<'a> HtmlRenderer<'a> {
         cx: &Context<V>,
         on_toggle: impl Fn(&mut V, u64) + 'static,
         on_link: Option<LinkClickHandler>,
+        on_image_popout: Option<ImagePopOutHandler>,
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let entity_notify = entity.clone();
@@ -113,6 +123,7 @@ impl<'a> HtmlRenderer<'a> {
             on_toggle_details: toggle_rc,
             on_notify: notify_rc,
             on_link,
+            on_image_popout,
             pending_probes: Vec::new(),
             pending_remote_images,
             pending_highlights: Vec::new(),

@@ -3,25 +3,33 @@
 use super::super::live_line::LiveLineSpec;
 use super::super::state::RenderPendingJobs;
 use super::super::{
-    MarkdownEditor, buffer_line_has_inline_image_hint_with_prefix,
+    EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint_with_prefix,
     clamp_offset_out_of_hidden_prefix, line_has_inline_image_hint,
 };
 use super::BlockRenderCtx;
 use crate::html_render::{
-    DimHint, HtmlRenderer, ImgStyleHints, ShieldsBadgeFallback, compute_html_img_display_size,
-    parse_img_style_hints, parse_shields_badge_fallback, render_shields_badge_pill,
+    DimHint, HtmlRenderer, ImagePopOutHandler, ImgStyleHints, ShieldsBadgeFallback,
+    compute_html_img_display_size, parse_img_style_hints, parse_shields_badge_fallback,
+    render_shields_badge_pill,
 };
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
-    LocalImageState, RemoteOrDataImageState, fast_local_img, resolve_cached_local_image,
-    resolve_cached_remote_or_data_image, retry_remote_image,
+    LocalImageState, PreviewImageSource, RemoteOrDataImageState, fast_local_img,
+    format_approx_bytes, is_raw_svg_markup, resolve_cached_inline_svg, resolve_cached_local_image,
+    resolve_cached_remote_or_data_image, retry_remote_image, summarize_data_uri,
 };
+use crate::image_window::{ImagePreviewColors, ImagePreviewRequest, open as open_image_window};
 use crate::math_render::MathElement;
 use crate::theme_ext::RgbaExt;
-use gpui::{Context, ElementId, IntoElement, MouseButton, Window, div, prelude::*, px};
+use gpui::{
+    Context, ElementId, IntoElement, MouseButton, RenderImage, SharedString, Window, div,
+    prelude::*, px,
+};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use zeroview_core::{HtmlNode, InlineSpanKind, parse_html_nodes, parse_inline_spans};
+use std::sync::Arc;
+use zeroview_core::{HtmlNode, InlineSpanKind, parse_html_nodes, parse_inline_spans_with_refs};
 use zeroview_export::{ImageSourceKind, classify_image_source};
 
 /// 正文行内图片预览带单图最大显示高度（px），超出时同步等比缩宽防止变形。
@@ -37,8 +45,128 @@ pub(in crate::editor_view) struct InlineImageSpec {
 }
 
 impl MarkdownEditor {
+    /// 打开独立图片预览窗口（支持滚轮缩放、拖拽平移与矢量 SVG 高清重栅格化）。
+    pub(in crate::editor_view) fn open_image_preview_window(
+        &self,
+        source: PreviewImageSource,
+        title: String,
+        initial_image: Option<Arc<RenderImage>>,
+        initial_size: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let req = ImagePreviewRequest {
+            source,
+            title,
+            initial_image,
+            initial_size,
+            colors: ImagePreviewColors::from_theme(&self.theme),
+        };
+        if open_image_window(req, cx).is_err() {
+            cx.emit(EditorEvent::Notify("无法打开图片预览窗口".into()));
+        }
+    }
+
+    /// 供 HTML 块渲染器复用的图片弹出独立窗口回调。
+    pub(in crate::editor_view) fn image_popout_handler(
+        &self,
+        cx: &Context<Self>,
+    ) -> ImagePopOutHandler {
+        let entity = cx.entity().downgrade();
+        std::rc::Rc::new(move |source, title, initial_image, initial_size, app| {
+            if let Some(ed) = entity.upgrade() {
+                ed.update(app, |this, cx| {
+                    this.open_image_preview_window(source, title, initial_image, initial_size, cx);
+                });
+            }
+        })
+    }
+
+    /// 为独立图片块或行内缩略图构造右上角纯图标悬浮操作条（弹出独立窗口 + 可选跳转源码）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_hover_toolbar(
+        &self,
+        id_prefix: &'static str,
+        id_ix: usize,
+        group_name: SharedString,
+        source: PreviewImageSource,
+        title: String,
+        initial_image: Option<Arc<RenderImage>>,
+        initial_size: Option<(f32, f32)>,
+        jump_offset: Option<usize>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let pill_bg = self.theme.colors.popup_bg.with_alpha(232).gpui();
+        let pill_border = self.theme.colors.border.gpui();
+        let pill_fg = self.theme.colors.text_primary.gpui();
+        let pill_hover = self.theme.colors.accent_soft.gpui();
+
+        let pop_id = ElementId::Name(format!("{id_prefix}-pop-{id_ix}").into());
+        let src_id = ElementId::Name(format!("{id_prefix}-src-{id_ix}").into());
+
+        div()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(3.0))
+            .rounded(px(6.0))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .opacity(0.0)
+            .group_hover(group_name, |s| s.opacity(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id(pop_id)
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pill_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_image_preview_window(
+                            source.clone(),
+                            title.clone(),
+                            initial_image.clone(),
+                            initial_size,
+                            cx,
+                        );
+                    }))
+                    .child(ui_icon(UiIcon::PopOut, 13.0, pill_fg)),
+            )
+            .when_some(jump_offset, |d, offset| {
+                d.child(
+                    div()
+                        .id(src_id)
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pill_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_image_source_at(offset, window, cx);
+                        }))
+                        .child(ui_icon(UiIcon::SourceCode, 13.0, pill_fg)),
+                )
+            })
+            .into_any_element()
+    }
+
     /// 从单行正文（可选跳过隐藏块前缀 `prefix_len`）提取行内图片列表；
-    /// 超过 `INLINE_PARSE_MAX_BYTES` 或无图片特征时零堆分配快速返回。
+    /// 自动解析文档级引用式图片定义、大体积 Base64 图片及内联 `<svg>`/`<object>`/`<embed>`。
     pub(super) fn extract_line_inline_images(
         &self,
         line_idx: usize,
@@ -50,16 +178,17 @@ impl MarkdownEditor {
         let line_start = self.doc.buffer.line_byte_range(line_idx).start;
         let line_text = self.doc.buffer.line_text(line_idx);
         let rel = prefix_len.min(line_text.len());
+        let link_defs = (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs);
         if line_text.is_char_boundary(rel) {
-            extract_inline_images_from_line(&line_text[rel..], line_start + rel)
+            extract_inline_images_from_line_with_refs(&line_text[rel..], line_start + rel, link_defs)
         } else {
-            extract_inline_images_from_line(&line_text, line_start)
+            extract_inline_images_from_line_with_refs(&line_text, line_start, link_defs)
         }
     }
 
     /// 渲染可编辑正文块（段落/列表项/引用）下方的行内图片并排预览带。
-    /// 支持本地图、远程 `http(s)://` 与 `data:` 图以及 `shields.io` 胶囊过渡/降级；
-    /// 点击任意预览图将光标跳转至该图片源码起点并聚焦编辑器展开源码。
+    /// 支持本地图、远程 `http(s)://`、`data:` Base64 图、内联 `<svg>` 及 `shields.io` 胶囊；
+    /// 点击已就绪预览图打开独立缩放/拖动窗口，`Ctrl/Cmd + 点击` 或点击悬浮「源码」按钮聚焦回图片源码。
     pub(super) fn render_inline_image_strip(
         &self,
         block_ix: usize,
@@ -99,192 +228,333 @@ impl MarkdownEditor {
                     .into_any_element()
             };
 
-            let inner: gpui::AnyElement = match classify_image_source(&spec.url) {
-                ImageSourceKind::Local => {
-                    match resolve_cached_local_image(
-                        self.doc.path.as_deref(),
-                        &spec.url,
-                        &mut pending.probes,
-                    ) {
-                        LocalImageState::Ready { path, size } => {
-                            if let Some((iw, ih)) = size.filter(|(w, h)| *w > 0 && *h > 0) {
+            struct ReadyInlinePreview {
+                source: PreviewImageSource,
+                title: String,
+                initial_image: Option<Arc<RenderImage>>,
+                initial_size: Option<(f32, f32)>,
+                display_size: (f32, f32),
+            }
+            let mut ready_preview: Option<ReadyInlinePreview> = None;
+
+            let inner: gpui::AnyElement = if is_raw_svg_markup(&spec.url) {
+                match resolve_cached_inline_svg(&spec.url, &mut pending.remote_images) {
+                    RemoteOrDataImageState::Ready(render_img, sz) => {
+                        let (w, h) = compute_inline_strip_img_size(
+                            (sz.width, sz.height),
+                            &spec.style_hints,
+                            safe_max_w,
+                        );
+                        let title = if spec.alt.is_empty() {
+                            "SVG 矢量图".to_string()
+                        } else {
+                            spec.alt.clone()
+                        };
+                        ready_preview = Some(ReadyInlinePreview {
+                            source: PreviewImageSource::InlineSvg(Arc::from(spec.url.as_str())),
+                            title,
+                            initial_image: Some(render_img.clone()),
+                            initial_size: Some((sz.width, sz.height)),
+                            display_size: (w, h),
+                        });
+                        gpui::img(render_img)
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(4.0))
+                            .into_any_element()
+                    }
+                    RemoteOrDataImageState::Loading => make_chip("正在渲染 SVG…".to_string()),
+                    RemoteOrDataImageState::Failed(reason) => {
+                        make_chip(format!("SVG 渲染失败：{reason}"))
+                    }
+                }
+            } else {
+                match classify_image_source(&spec.url) {
+                    ImageSourceKind::Local => {
+                        match resolve_cached_local_image(
+                            self.doc.path.as_deref(),
+                            &spec.url,
+                            &mut pending.probes,
+                        ) {
+                            LocalImageState::Ready { path, size } => {
+                                let title = if !spec.alt.is_empty() {
+                                    spec.alt.clone()
+                                } else {
+                                    path.file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&spec.url)
+                                        .to_string()
+                                };
+                                let init_sz = size
+                                    .filter(|(w, h)| *w > 0 && *h > 0)
+                                    .map(|(w, h)| (w as f32, h as f32));
+                                if let Some((iw, ih)) = size.filter(|(w, h)| *w > 0 && *h > 0) {
+                                    let (w, h) = compute_inline_strip_img_size(
+                                        (iw as f32, ih as f32),
+                                        &spec.style_hints,
+                                        safe_max_w,
+                                    );
+                                    ready_preview = Some(ReadyInlinePreview {
+                                        source: PreviewImageSource::LocalPath(path.clone()),
+                                        title,
+                                        initial_image: None,
+                                        initial_size: init_sz,
+                                        display_size: (w, h),
+                                    });
+                                    fast_local_img(path)
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .rounded(px(4.0))
+                                        .into_any_element()
+                                } else {
+                                    // 无栅格头尺寸（例如本地 SVG）时按样式提示与高度上限安全约束
+                                    let zoom = spec
+                                        .style_hints
+                                        .zoom
+                                        .filter(|z| z.is_finite() && *z > 0.0)
+                                        .map(|z| z.clamp(0.05, 4.0))
+                                        .unwrap_or(1.0);
+                                    let resolve_dim = |d: DimHint| match d {
+                                        DimHint::Px(v) => v,
+                                        DimHint::Percent(p) => safe_max_w * p / 100.0,
+                                    };
+                                    let eff_max_w = spec
+                                        .style_hints
+                                        .max_width
+                                        .map(|d| resolve_dim(d).min(safe_max_w))
+                                        .unwrap_or(safe_max_w)
+                                        .max(1.0);
+                                    let mut img_el = fast_local_img(path.clone()).rounded(px(4.0));
+                                    let est_sz =
+                                        match (spec.style_hints.width, spec.style_hints.height) {
+                                            (Some(wd), Some(hd)) => {
+                                                let mut w = resolve_dim(wd) * zoom;
+                                                let mut h = resolve_dim(hd) * zoom;
+                                                if w > eff_max_w {
+                                                    let s = eff_max_w / w;
+                                                    w = eff_max_w;
+                                                    h *= s;
+                                                }
+                                                if h > MAX_INLINE_STRIP_IMG_HEIGHT {
+                                                    let s = MAX_INLINE_STRIP_IMG_HEIGHT / h;
+                                                    h = MAX_INLINE_STRIP_IMG_HEIGHT;
+                                                    w *= s;
+                                                }
+                                                img_el = img_el
+                                                    .w(px(w.max(1.0)))
+                                                    .h(px(h.max(1.0)));
+                                                (w, h)
+                                            }
+                                            (Some(wd), None) => {
+                                                let w =
+                                                    (resolve_dim(wd) * zoom).clamp(1.0, eff_max_w);
+                                                img_el = img_el
+                                                    .w(px(w))
+                                                    .max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
+                                                (w, w * 0.65)
+                                            }
+                                            (None, Some(hd)) => {
+                                                let h = (resolve_dim(hd) * zoom)
+                                                    .clamp(1.0, MAX_INLINE_STRIP_IMG_HEIGHT);
+                                                img_el = img_el.h(px(h)).max_w(px(eff_max_w));
+                                                (h * 1.4, h)
+                                            }
+                                            (None, None) => {
+                                                img_el = img_el
+                                                    .max_w(px(eff_max_w))
+                                                    .max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
+                                                (eff_max_w.min(180.0), 120.0)
+                                            }
+                                        };
+                                    ready_preview = Some(ReadyInlinePreview {
+                                        source: PreviewImageSource::LocalPath(path),
+                                        title,
+                                        initial_image: None,
+                                        initial_size: None,
+                                        display_size: est_sz,
+                                    });
+                                    img_el.into_any_element()
+                                }
+                            }
+                            LocalImageState::Loading => make_chip("加载中…".to_string()),
+                            LocalImageState::Missing => {
+                                let label = if spec.alt.is_empty() {
+                                    "图片缺失".to_string()
+                                } else {
+                                    format!("图片缺失：{}", spec.alt)
+                                };
+                                make_chip(label)
+                            }
+                        }
+                    }
+                    source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
+                        let remote_http_url = match &source_kind {
+                            ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
+                            _ => None,
+                        };
+                        match resolve_cached_remote_or_data_image(
+                            &spec.url,
+                            &mut pending.remote_images,
+                        ) {
+                            RemoteOrDataImageState::Ready(render_img, sz) => {
                                 let (w, h) = compute_inline_strip_img_size(
-                                    (iw as f32, ih as f32),
+                                    (sz.width, sz.height),
                                     &spec.style_hints,
                                     safe_max_w,
                                 );
-                                fast_local_img(path)
+                                let preview_src = match &source_kind {
+                                    ImageSourceKind::RemoteHttp(u) => {
+                                        PreviewImageSource::RemoteHttp(Arc::from(u.as_str()))
+                                    }
+                                    ImageSourceKind::DataUri(_) => {
+                                        PreviewImageSource::DataUri(Arc::from(spec.url.as_str()))
+                                    }
+                                    ImageSourceKind::Local => unreachable!(),
+                                };
+                                let title = if !spec.alt.is_empty() {
+                                    spec.alt.clone()
+                                } else if let Some(u) = remote_http_url {
+                                    u.to_string()
+                                } else {
+                                    summarize_data_uri(&spec.url)
+                                        .map(|s| format!("Base64 {}", s.format_label))
+                                        .unwrap_or_else(|| "Base64 图片".to_string())
+                                };
+                                ready_preview = Some(ReadyInlinePreview {
+                                    source: preview_src,
+                                    title,
+                                    initial_image: Some(render_img.clone()),
+                                    initial_size: Some((sz.width, sz.height)),
+                                    display_size: (w, h),
+                                });
+                                gpui::img(render_img)
                                     .w(px(w))
                                     .h(px(h))
                                     .rounded(px(4.0))
                                     .into_any_element()
-                            } else {
-                                // 无栅格头尺寸（例如本地 SVG）时按样式提示与高度上限安全约束
-                                let zoom = spec
-                                    .style_hints
-                                    .zoom
-                                    .filter(|z| z.is_finite() && *z > 0.0)
-                                    .map(|z| z.clamp(0.05, 4.0))
-                                    .unwrap_or(1.0);
-                                let resolve_dim = |d: DimHint| match d {
-                                    DimHint::Px(v) => v,
-                                    DimHint::Percent(p) => safe_max_w * p / 100.0,
-                                };
-                                let eff_max_w = spec
-                                    .style_hints
-                                    .max_width
-                                    .map(|d| resolve_dim(d).min(safe_max_w))
-                                    .unwrap_or(safe_max_w)
-                                    .max(1.0);
-                                let mut img_el = fast_local_img(path).rounded(px(4.0));
-                                match (spec.style_hints.width, spec.style_hints.height) {
-                                    (Some(wd), Some(hd)) => {
-                                        let mut w = resolve_dim(wd) * zoom;
-                                        let mut h = resolve_dim(hd) * zoom;
-                                        if w > eff_max_w {
-                                            let s = eff_max_w / w;
-                                            w = eff_max_w;
-                                            h *= s;
-                                        }
-                                        if h > MAX_INLINE_STRIP_IMG_HEIGHT {
-                                            let s = MAX_INLINE_STRIP_IMG_HEIGHT / h;
-                                            h = MAX_INLINE_STRIP_IMG_HEIGHT;
-                                            w *= s;
-                                        }
-                                        img_el = img_el.w(px(w.max(1.0))).h(px(h.max(1.0)));
-                                    }
-                                    (Some(wd), None) => {
-                                        let w = (resolve_dim(wd) * zoom).clamp(1.0, eff_max_w);
-                                        img_el =
-                                            img_el.w(px(w)).max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
-                                    }
-                                    (None, Some(hd)) => {
-                                        let h = (resolve_dim(hd) * zoom)
-                                            .clamp(1.0, MAX_INLINE_STRIP_IMG_HEIGHT);
-                                        img_el = img_el.h(px(h)).max_w(px(eff_max_w));
-                                    }
-                                    (None, None) => {
-                                        img_el = img_el
-                                            .max_w(px(eff_max_w))
-                                            .max_h(px(MAX_INLINE_STRIP_IMG_HEIGHT));
-                                    }
-                                }
-                                img_el.into_any_element()
                             }
-                        }
-                        LocalImageState::Loading => make_chip("加载中…".to_string()),
-                        LocalImageState::Missing => {
-                            let label = if spec.alt.is_empty() {
-                                "图片缺失".to_string()
-                            } else {
-                                format!("图片缺失：{}", spec.alt)
-                            };
-                            make_chip(label)
-                        }
-                    }
-                }
-                source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
-                    let remote_http_url = match &source_kind {
-                        ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
-                        _ => None,
-                    };
-                    match resolve_cached_remote_or_data_image(&spec.url, &mut pending.remote_images)
-                    {
-                        RemoteOrDataImageState::Ready(render_img, sz) => {
-                            let (w, h) = compute_inline_strip_img_size(
-                                (sz.width, sz.height),
-                                &spec.style_hints,
-                                safe_max_w,
-                            );
-                            gpui::img(render_img)
-                                .w(px(w))
-                                .h(px(h))
-                                .rounded(px(4.0))
-                                .into_any_element()
-                        }
-                        RemoteOrDataImageState::Loading => {
-                            if let Some(badge) = remote_http_url
-                                .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
-                            {
-                                render_shields_badge_pill(&badge, &self.theme, base_sz)
-                            } else {
-                                make_chip("加载中…".to_string())
-                            }
-                        }
-                        RemoteOrDataImageState::Failed(reason) => {
-                            if let Some(badge) = remote_http_url
-                                .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
-                            {
-                                render_shields_badge_pill(&badge, &self.theme, base_sz)
-                            } else {
-                                let retry_url = spec.url.clone();
-                                let retry_id = ElementId::Name(
-                                    format!("inline-img-retry-{block_ix}-{img_ix}").into(),
-                                );
-                                let label = if spec.alt.is_empty() {
-                                    format!("加载失败：{reason}")
+                            RemoteOrDataImageState::Loading => {
+                                if let Some(badge) = remote_http_url
+                                    .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
+                                {
+                                    render_shields_badge_pill(&badge, &self.theme, base_sz)
                                 } else {
-                                    format!("{} 加载失败：{reason}", spec.alt)
-                                };
-                                div()
-                                    .max_w_full()
-                                    .min_w_0()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(self.theme.colors.code_bg.gpui())
-                                    .border_1()
-                                    .border_color(self.theme.colors.border_subtle.gpui())
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(self.theme.colors.text_muted.gpui())
-                                    .child(div().min_w_0().max_w_full().child(label))
-                                    .child(
-                                        div()
-                                            .id(retry_id)
-                                            .flex_shrink_0()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
-                                            .border_1()
-                                            .border_color(self.theme.colors.border.gpui())
-                                            .bg(self.theme.colors.editor_bg.gpui())
-                                            .text_color(self.theme.colors.text_secondary.gpui())
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |_this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                retry_remote_image(&retry_url);
-                                                cx.notify();
-                                            }))
-                                            .child("重试"),
-                                    )
-                                    .into_any_element()
+                                    make_chip("加载中…".to_string())
+                                }
+                            }
+                            RemoteOrDataImageState::Failed(reason) => {
+                                if let Some(badge) = remote_http_url
+                                    .and_then(|u| parse_shields_badge_fallback(u, &spec.alt))
+                                {
+                                    render_shields_badge_pill(&badge, &self.theme, base_sz)
+                                } else {
+                                    let retry_url = spec.url.clone();
+                                    let retry_id = ElementId::Name(
+                                        format!("inline-img-retry-{block_ix}-{img_ix}").into(),
+                                    );
+                                    let label = if spec.alt.is_empty() {
+                                        format!("加载失败：{reason}")
+                                    } else {
+                                        format!("{} 加载失败：{reason}", spec.alt)
+                                    };
+                                    div()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.colors.code_bg.gpui())
+                                        .border_1()
+                                        .border_color(self.theme.colors.border_subtle.gpui())
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(self.theme.colors.text_muted.gpui())
+                                        .child(div().min_w_0().max_w_full().child(label))
+                                        .child(
+                                            div()
+                                                .id(retry_id)
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .border_1()
+                                                .border_color(self.theme.colors.border.gpui())
+                                                .bg(self.theme.colors.editor_bg.gpui())
+                                                .text_color(self.theme.colors.text_secondary.gpui())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(self.theme.colors.accent_soft.gpui())
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    retry_remote_image(&retry_url);
+                                                    cx.notify();
+                                                }))
+                                                .child("重试"),
+                                        )
+                                        .into_any_element()
+                                }
                             }
                         }
                     }
                 }
             };
 
-            strip = strip.child(
-                div()
-                    .id(item_id)
-                    .max_w_full()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_image_source_at(jump_offset, window, cx);
-                    }))
-                    .child(inner),
-            );
+            if let Some(preview) = ready_preview {
+                let group_name: SharedString =
+                    format!("inline-img-grp-{block_ix}-{img_ix}").into();
+                let show_toolbar =
+                    preview.display_size.0 >= 28.0 && preview.display_size.1 >= 24.0;
+                let toolbar_jump = (preview.display_size.0 >= 62.0).then_some(jump_offset);
+                let toolbar = show_toolbar.then(|| {
+                    self.render_image_hover_toolbar(
+                        "inline-strip",
+                        (block_ix << 8) ^ img_ix,
+                        group_name.clone(),
+                        preview.source,
+                        preview.title,
+                        preview.initial_image,
+                        preview.initial_size,
+                        toolbar_jump,
+                        cx,
+                    )
+                });
+                strip = strip.child(
+                    div()
+                        .id(item_id)
+                        .group(group_name)
+                        .relative()
+                        .max_w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_image_source_at(jump_offset, window, cx);
+                        }))
+                        .child(inner)
+                        .when_some(toolbar, |d, tb| d.child(tb)),
+                );
+            } else {
+                strip = strip.child(
+                    div()
+                        .id(item_id)
+                        .max_w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_image_source_at(jump_offset, window, cx);
+                        }))
+                        .child(inner),
+                );
+            }
         }
 
         strip.into_any_element()
@@ -514,6 +784,7 @@ impl MarkdownEditor {
                 }
             },
             self.link_click_handler(cx),
+            Some(self.image_popout_handler(cx)),
         );
         let start_byte = ctx.block.range.start;
         div()
@@ -555,7 +826,353 @@ impl MarkdownEditor {
             .into_any_element()
     }
 
-    /// 渲染独立图片块（支持本地路径与远程/`data:` 图片、编辑预览、`shields.io` 降级与失败重试）。
+    /// 渲染 Markdown 引用式链接/图片定义块（`[id]: data:image/...` 或 `[id]: https://...`）。
+    /// 非编辑态折叠为紧凑资源摘要条（图片资源附微缩略图与一键独立窗口预览按钮），避免 Base64 占满屏幕。
+    pub(super) fn render_link_def_block(
+        &self,
+        ctx: &BlockRenderCtx<'_>,
+        display_label: &str,
+        url: &str,
+        title: Option<&str>,
+        pending: &mut RenderPendingJobs,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let block_ix = ctx.block_ix;
+        let is_editing = ctx.is_active || self.active_source_block == Some(block_ix);
+
+        if is_editing {
+            let mut box_el = div()
+                .w_full()
+                .min_w_0()
+                .my_1p5()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(self.theme.colors.code_bg.gpui())
+                .border_1()
+                .border_color(self.theme.colors.border.gpui())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(self.theme.colors.text_muted.gpui())
+                        .child(format!("引用定义 [{display_label}]"))
+                        .child(
+                            div()
+                                .id(("link-def-done", block_ix))
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(self.theme.colors.border_subtle.gpui()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_source_block = None;
+                                    cx.notify();
+                                }))
+                                .child("收起"),
+                        ),
+                );
+            for li in ctx.block.line_range.clone() {
+                box_el = box_el.child(self.make_live_line(
+                    LiveLineSpec::raw(
+                        li,
+                        ctx.mono_font.clone(),
+                        ctx.base_sz * 0.86,
+                        self.theme.colors.link.gpui(),
+                    ),
+                    cx,
+                ));
+            }
+            // 若该引用定义为图片，编辑态下方顺带展示缩略预览并通过悬浮图标弹出独立窗口
+            if let Some((thumb_el, pop_src, pop_title, pop_img, pop_sz)) =
+                self.resolve_link_def_image_preview(display_label, url, 220.0, 140.0, pending)
+            {
+                let group_name: SharedString = format!("link-def-edit-img-{block_ix}").into();
+                box_el = box_el.child(
+                    div().flex().flex_row().mt_1().child(
+                        div()
+                            .id(("link-def-edit-preview", block_ix))
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .child(thumb_el)
+                            .child(self.render_image_hover_toolbar(
+                                "link-def-edit",
+                                block_ix,
+                                group_name,
+                                pop_src,
+                                pop_title,
+                                pop_img,
+                                pop_sz,
+                                None,
+                                cx,
+                            )),
+                    ),
+                );
+            }
+            return box_el.into_any_element();
+        }
+
+        let start_byte = ctx.block.range.start;
+        let data_summary = summarize_data_uri(url);
+        let preview_info = if data_summary.as_ref().is_none_or(|s| s.is_image) {
+            self.resolve_link_def_image_preview(display_label, url, 32.0, 22.0, pending)
+        } else {
+            None
+        };
+
+        let summary_text = if let Some(ref sum) = data_summary {
+            let enc = if sum.is_base64 { "Base64 " } else { "" };
+            let mut s = format!(
+                "{enc}{} · {}",
+                sum.format_label,
+                format_approx_bytes(sum.approx_bytes)
+            );
+            if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+                s.push_str(&format!(" · {}", t.trim()));
+            }
+            s
+        } else {
+            let mut short = String::new();
+            for (idx, ch) in url.trim().chars().enumerate() {
+                if idx >= 64 {
+                    short.push('…');
+                    break;
+                }
+                short.push(ch);
+            }
+            if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+                format!("{short} — {}", t.trim())
+            } else {
+                short
+            }
+        };
+
+        let (thumb_el, pop_btn) = match preview_info {
+            Some((thumb, pop_src, pop_title, pop_img, pop_sz)) => {
+                let fg = self.theme.colors.text_secondary.gpui();
+                let hover_bg = self.theme.colors.accent_soft.gpui();
+                let btn = div()
+                    .id(("link-def-popout", block_ix))
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(self.theme.colors.border.gpui())
+                    .bg(self.theme.colors.editor_bg.gpui())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_image_preview_window(
+                            pop_src.clone(),
+                            pop_title.clone(),
+                            pop_img.clone(),
+                            pop_sz,
+                            cx,
+                        );
+                    }))
+                    .child(ui_icon(UiIcon::PopOut, 12.5, fg))
+                    .into_any_element();
+                (Some(thumb), Some(btn))
+            }
+            None => (None, None),
+        };
+
+        div()
+            .id(("link-def", block_ix))
+            .w_full()
+            .min_w_0()
+            .my_1()
+            .px_2p5()
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(self.theme.colors.code_bg.gpui())
+            .border_1()
+            .border_color(self.theme.colors.border_subtle.gpui())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|s| s.border_color(self.theme.colors.border.gpui()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle);
+                this.active_source_block = Some(block_ix);
+                this.doc.set_cursor(start_byte, false);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(self.theme.colors.code_inline_bg.gpui())
+                    .font(ctx.mono_font.clone())
+                    .text_xs()
+                    .text_color(self.theme.colors.link.gpui())
+                    .child(format!("[{display_label}]")),
+            )
+            .when_some(thumb_el, |d, thumb| d.child(thumb))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(self.theme.colors.text_muted.gpui())
+                    .child(summary_text),
+            )
+            .when_some(pop_btn, |d, btn| d.child(btn))
+            .into_any_element()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_link_def_image_preview(
+        &self,
+        display_label: &str,
+        url: &str,
+        max_w: f32,
+        max_h: f32,
+        pending: &mut RenderPendingJobs,
+    ) -> Option<(
+        gpui::AnyElement,
+        PreviewImageSource,
+        String,
+        Option<Arc<RenderImage>>,
+        Option<(f32, f32)>,
+    )> {
+        let trimmed = url.trim();
+        let title = display_label.to_string();
+        if is_raw_svg_markup(trimmed) {
+            if let RemoteOrDataImageState::Ready(img, sz) =
+                resolve_cached_inline_svg(trimmed, &mut pending.remote_images)
+            {
+                let (w, h) = fitted_image_box_f32((sz.width, sz.height), max_w, max_h)
+                    .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
+                return Some((
+                    gpui::img(img.clone())
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(3.0))
+                        .into_any_element(),
+                    PreviewImageSource::InlineSvg(Arc::from(trimmed)),
+                    title,
+                    Some(img),
+                    Some((sz.width, sz.height)),
+                ));
+            }
+            return None;
+        }
+        match classify_image_source(trimmed) {
+            ImageSourceKind::DataUri(_) => {
+                if !summarize_data_uri(trimmed).is_some_and(|s| s.is_image) {
+                    return None;
+                }
+                if let RemoteOrDataImageState::Ready(img, sz) =
+                    resolve_cached_remote_or_data_image(trimmed, &mut pending.remote_images)
+                {
+                    let (w, h) = fitted_image_box_f32((sz.width, sz.height), max_w, max_h)
+                        .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
+                    return Some((
+                        gpui::img(img.clone())
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(3.0))
+                            .into_any_element(),
+                        PreviewImageSource::DataUri(Arc::from(trimmed)),
+                        title,
+                        Some(img),
+                        Some((sz.width, sz.height)),
+                    ));
+                }
+                None
+            }
+            ImageSourceKind::Local => {
+                let lower = trimmed.to_ascii_lowercase();
+                let looks_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext));
+                if !looks_img {
+                    return None;
+                }
+                if let LocalImageState::Ready { path, size } = resolve_cached_local_image(
+                    self.doc.path.as_deref(),
+                    trimmed,
+                    &mut pending.probes,
+                ) {
+                    let (iw, ih) = fitted_image_box(size, max_w, max_h);
+                    let mut el = fast_local_img(path.clone()).rounded(px(3.0));
+                    if let (Some(w), Some(h)) = (iw, ih) {
+                        el = el.w(px(w)).h(px(h));
+                    } else {
+                        el = el.max_w(px(max_w)).max_h(px(max_h));
+                    }
+                    let init_sz = size
+                        .filter(|(w, h)| *w > 0 && *h > 0)
+                        .map(|(w, h)| (w as f32, h as f32));
+                    return Some((
+                        el.into_any_element(),
+                        PreviewImageSource::LocalPath(path),
+                        title,
+                        None,
+                        init_sz,
+                    ));
+                }
+                None
+            }
+            ImageSourceKind::RemoteHttp(ref http_url) => {
+                let path_part = http_url
+                    .split('#')
+                    .next()
+                    .unwrap_or(http_url)
+                    .split('?')
+                    .next()
+                    .unwrap_or(http_url)
+                    .to_ascii_lowercase();
+                let looks_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]
+                    .iter()
+                    .any(|ext| path_part.ends_with(ext));
+                if !looks_img {
+                    return None;
+                }
+                if let RemoteOrDataImageState::Ready(img, sz) =
+                    resolve_cached_remote_or_data_image(trimmed, &mut pending.remote_images)
+                {
+                    let (w, h) = fitted_image_box_f32((sz.width, sz.height), max_w, max_h)
+                        .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
+                    return Some((
+                        gpui::img(img.clone())
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(3.0))
+                            .into_any_element(),
+                        PreviewImageSource::RemoteHttp(Arc::from(http_url.as_str())),
+                        title,
+                        Some(img),
+                        Some((sz.width, sz.height)),
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    /// 渲染独立图片块（支持本地路径、远程 `http(s)://`、`data:` Base64、内联 `<svg>` 及独立窗口缩放预览）。
     pub(super) fn render_image_block(
         &self,
         ctx: &BlockRenderCtx<'_>,
@@ -564,6 +1181,9 @@ impl MarkdownEditor {
         pending: &mut RenderPendingJobs,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
+        if is_raw_svg_markup(url) {
+            return self.render_remote_image_block(ctx, alt, url, None, pending, cx);
+        }
         match classify_image_source(url) {
             ImageSourceKind::Local => self.render_local_image_block(ctx, alt, url, pending, cx),
             ImageSourceKind::RemoteHttp(remote_url) => self.render_remote_image_block(
@@ -580,7 +1200,7 @@ impl MarkdownEditor {
         }
     }
 
-    /// 渲染本地图片块（处理就绪、加载中、缺失与光标激活编辑态）。
+    /// 渲染本地图片块（处理就绪、加载中、缺失、编辑预览与独立窗口弹出）。
     fn render_local_image_block(
         &self,
         ctx: &BlockRenderCtx<'_>,
@@ -613,19 +1233,51 @@ impl MarkdownEditor {
             } = local_state
             {
                 let (img_w, img_h) = fitted_image_box(size, base_sz * 26.0, 220.0);
-                let mut img_el = fast_local_img(local_path).rounded_md();
+                let mut img_el = fast_local_img(local_path.clone()).rounded_md();
                 if let Some(w) = img_w {
                     img_el = img_el.w(px(w));
                 }
                 if let Some(h) = img_h {
                     img_el = img_el.h(px(h));
                 }
+                let title = if !alt.trim().is_empty() {
+                    alt.trim().to_string()
+                } else {
+                    local_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(url)
+                        .to_string()
+                };
+                let init_sz = size
+                    .filter(|(w, h)| *w > 0 && *h > 0)
+                    .map(|(w, h)| (w as f32, h as f32));
+                let pop_src = PreviewImageSource::LocalPath(local_path);
+                let group_name: SharedString = format!("img-local-edit-{block_ix}").into();
                 col = col.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(self.theme.colors.code_bg.gpui())
-                        .child(img_el),
+                    div().flex().flex_row().child(
+                        div()
+                            .id(("img-local-edit-preview", block_ix))
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .p_2()
+                            .rounded_md()
+                            .bg(self.theme.colors.code_bg.gpui())
+                            .child(img_el)
+                            .child(self.render_image_hover_toolbar(
+                                "img-local-edit",
+                                block_ix,
+                                group_name,
+                                pop_src,
+                                title,
+                                None,
+                                init_sz,
+                                None,
+                                cx,
+                            )),
+                    ),
                 );
             }
             return col.into_any_element();
@@ -638,6 +1290,19 @@ impl MarkdownEditor {
                 size,
             } => {
                 let caption = alt.to_string();
+                let title = if !alt.trim().is_empty() {
+                    alt.trim().to_string()
+                } else {
+                    local_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(url)
+                        .to_string()
+                };
+                let init_sz = size
+                    .filter(|(w, h)| *w > 0 && *h > 0)
+                    .map(|(w, h)| (w as f32, h as f32));
+                let pop_src = PreviewImageSource::LocalPath(local_path.clone());
                 // 图片按真实可用宽度适配，窗口收窄时不会溢出。
                 let max_w = ctx.max_content_w - 4.0;
                 let (img_w, img_h) = fitted_image_box(size, max_w, 460.0);
@@ -648,6 +1313,7 @@ impl MarkdownEditor {
                 if let Some(h) = img_h {
                     img_el = img_el.h(px(h));
                 }
+                let group_name: SharedString = format!("img-local-grp-{block_ix}").into();
                 div()
                     .id(("img-block", block_ix))
                     .w_full()
@@ -657,17 +1323,42 @@ impl MarkdownEditor {
                     .flex_col()
                     .items_center()
                     .gap_1()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_image_source_at(jump_offset, window, cx);
-                    }))
-                    .child(img_el)
+                    .child(
+                        div()
+                            .id(("img-block-frame", block_ix))
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_image_source_at(jump_offset, window, cx);
+                            }))
+                            .child(img_el)
+                            .child(self.render_image_hover_toolbar(
+                                "img-local",
+                                block_ix,
+                                group_name,
+                                pop_src,
+                                title,
+                                None,
+                                init_sz,
+                                Some(jump_offset),
+                                cx,
+                            )),
+                    )
                     .when(!caption.is_empty(), |d| {
                         d.child(
                             div()
+                                .id(("img-block-caption", block_ix))
                                 .text_xs()
                                 .text_color(self.theme.colors.text_muted.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                }))
                                 .child(caption),
                         )
                     })
@@ -706,7 +1397,7 @@ impl MarkdownEditor {
         }
     }
 
-    /// 渲染远程 `http(s)://` 或 `data:` 图片块。
+    /// 渲染远程 `http(s)://`、`data:` Base64 或内联 `<svg>` 图片块（支持独立窗口弹出与矢量高清缩放）。
     fn render_remote_image_block(
         &self,
         ctx: &BlockRenderCtx<'_>,
@@ -720,7 +1411,30 @@ impl MarkdownEditor {
         let block_ix = ctx.block_ix;
         let line_idx = ctx.block.line_range.start;
         let base_sz = ctx.base_sz;
-        let remote_state = resolve_cached_remote_or_data_image(url, &mut pending.remote_images);
+        let is_inline_svg = is_raw_svg_markup(url);
+        let remote_state = if is_inline_svg {
+            resolve_cached_inline_svg(url, &mut pending.remote_images)
+        } else {
+            resolve_cached_remote_or_data_image(url, &mut pending.remote_images)
+        };
+        let preview_source = if is_inline_svg {
+            PreviewImageSource::InlineSvg(Arc::from(url))
+        } else if let Some(http_url) = remote_http_url {
+            PreviewImageSource::RemoteHttp(Arc::from(http_url))
+        } else {
+            PreviewImageSource::DataUri(Arc::from(url))
+        };
+        let preview_title = if !alt.trim().is_empty() {
+            alt.trim().to_string()
+        } else if is_inline_svg {
+            "SVG 矢量图".to_string()
+        } else if let Some(http_url) = remote_http_url {
+            http_url.to_string()
+        } else {
+            summarize_data_uri(url)
+                .map(|s| format!("Base64 {}", s.format_label))
+                .unwrap_or_else(|| "Base64 图片".to_string())
+        };
 
         if is_editing {
             let mut col = div().w_full().min_w_0().my_1().flex().flex_col().gap_1();
@@ -735,7 +1449,7 @@ impl MarkdownEditor {
             ));
             if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
                 let preview_max_w = (base_sz * 26.0).max(80.0);
-                let mut img_el = gpui::img(render_img).rounded_md();
+                let mut img_el = gpui::img(render_img.clone()).rounded_md();
                 if let Some((w, h)) =
                     fitted_image_box_f32((sz.width, sz.height), preview_max_w, 220.0)
                 {
@@ -743,12 +1457,32 @@ impl MarkdownEditor {
                 } else {
                     img_el = img_el.max_w(px(preview_max_w)).max_h(px(220.0));
                 }
+                let init_sz = Some((sz.width, sz.height));
+                let group_name: SharedString = format!("img-remote-edit-{block_ix}").into();
                 col = col.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(self.theme.colors.code_bg.gpui())
-                        .child(img_el),
+                    div().flex().flex_row().child(
+                        div()
+                            .id(("img-remote-edit-preview", block_ix))
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .p_2()
+                            .rounded_md()
+                            .bg(self.theme.colors.code_bg.gpui())
+                            .child(img_el)
+                            .child(self.render_image_hover_toolbar(
+                                "img-remote-edit",
+                                block_ix,
+                                group_name,
+                                preview_source,
+                                preview_title,
+                                Some(render_img),
+                                init_sz,
+                                None,
+                                cx,
+                            )),
+                    ),
                 );
             }
             return col.into_any_element();
@@ -759,12 +1493,14 @@ impl MarkdownEditor {
             RemoteOrDataImageState::Ready(render_img, sz) => {
                 let caption = alt.to_string();
                 let max_w = (ctx.max_content_w - 4.0).max(80.0);
-                let mut img_el = gpui::img(render_img).rounded(px(6.0));
+                let mut img_el = gpui::img(render_img.clone()).rounded(px(6.0));
                 if let Some((w, h)) = fitted_image_box_f32((sz.width, sz.height), max_w, 460.0) {
                     img_el = img_el.w(px(w)).h(px(h));
                 } else {
                     img_el = img_el.max_w(px(max_w)).max_h(px(460.0));
                 }
+                let init_sz = Some((sz.width, sz.height));
+                let group_name: SharedString = format!("img-remote-grp-{block_ix}").into();
                 div()
                     .id(("img-block-remote", block_ix))
                     .w_full()
@@ -774,17 +1510,42 @@ impl MarkdownEditor {
                     .flex_col()
                     .items_center()
                     .gap_1()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus_image_source_at(jump_offset, window, cx);
-                    }))
-                    .child(img_el)
+                    .child(
+                        div()
+                            .id(("img-block-remote-frame", block_ix))
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_image_source_at(jump_offset, window, cx);
+                            }))
+                            .child(img_el)
+                            .child(self.render_image_hover_toolbar(
+                                "img-remote",
+                                block_ix,
+                                group_name,
+                                preview_source,
+                                preview_title,
+                                Some(render_img),
+                                init_sz,
+                                Some(jump_offset),
+                                cx,
+                            )),
+                    )
                     .when(!caption.is_empty(), |d| {
                         d.child(
                             div()
+                                .id(("img-block-remote-caption", block_ix))
                                 .text_xs()
                                 .text_color(self.theme.colors.text_muted.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                }))
                                 .child(caption),
                         )
                     })
@@ -1049,16 +1810,26 @@ fn fitted_image_box(
     }
 }
 
-/// 从单行文本提取全部行内图片（覆盖 Markdown `![alt](url)`、徽章链接 `[![alt](img)](link)`、
-/// HTML 自闭合 `<img ... />` 与 HTML5 无斜杠 `<img ...>`），并解析 HTML 尺寸/缩放提示。
+/// 从单行文本提取全部行内图片（覆盖 Markdown `![alt](url)`、引用式图片 `![alt][id]`、
+/// 徽章链接 `[![alt](img)](link)`、HTML `<img ...>`、内联 `<svg>`、`<object>` 与 `<embed>`），并解析尺寸/缩放提示。
+#[cfg(test)]
 pub(in crate::editor_view) fn extract_inline_images_from_line(
     line_text: &str,
     line_start: usize,
 ) -> Vec<InlineImageSpec> {
+    extract_inline_images_from_line_with_refs(line_text, line_start, None)
+}
+
+/// 带文档级引用定义表 `link_defs` 的单行行内图片提取器。
+pub(in crate::editor_view) fn extract_inline_images_from_line_with_refs(
+    line_text: &str,
+    line_start: usize,
+    link_defs: Option<&HashMap<String, String>>,
+) -> Vec<InlineImageSpec> {
     if !line_has_inline_image_hint(line_text) {
         return Vec::new();
     }
-    let spans = parse_inline_spans(line_text, line_start);
+    let spans = parse_inline_spans_with_refs(line_text, line_start, link_defs);
     let mut specs = Vec::new();
     for span in spans {
         if span.kind != InlineSpanKind::Image {
@@ -1084,14 +1855,31 @@ pub(in crate::editor_view) fn extract_inline_images_from_line(
         };
         let (alt, style_hints) = if raw_slice.starts_with('<') {
             let nodes = parse_html_nodes(raw_slice);
-            if let Some(HtmlNode::Element { attrs, .. }) = nodes.iter().find(
-                |n| matches!(n, HtmlNode::Element { tag, .. } if tag.eq_ignore_ascii_case("img")),
-            ) {
+            if let Some(HtmlNode::Element { tag, attrs, .. }) = nodes.iter().find(|n| {
+                matches!(
+                    n,
+                    HtmlNode::Element { tag, .. }
+                        if tag.eq_ignore_ascii_case("img")
+                            || tag.eq_ignore_ascii_case("svg")
+                            || tag.eq_ignore_ascii_case("object")
+                            || tag.eq_ignore_ascii_case("embed")
+                )
+            }) {
                 let alt = attrs
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("alt"))
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case("alt")
+                            || k.eq_ignore_ascii_case("aria-label")
+                            || k.eq_ignore_ascii_case("title")
+                    })
                     .map(|(_, v)| v.trim().to_string())
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        if tag.eq_ignore_ascii_case("svg") {
+                            "SVG".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
                 let hints = parse_img_style_hints(attrs);
                 (alt, hints)
             } else {

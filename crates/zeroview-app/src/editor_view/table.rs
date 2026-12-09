@@ -1,18 +1,32 @@
 //! GFM 表格数据结构、布局探针、单元格编辑/导航、行列增删、拖拽排序与双视图渲染。
 
+use super::blocks::media::{
+    InlineImageSpec, compute_inline_strip_img_size, extract_inline_images_from_line_with_refs,
+};
 use super::live_line::LiveLineSpec;
-use super::{DocumentChangeMeta, EditorEvent, MarkdownEditor, compute_inner_row_window};
-use crate::html_render::{render_inline_markup_text, split_table_cell_br_lines};
+use super::state::RenderPendingJobs;
+use super::{
+    DocumentChangeMeta, EditorEvent, MarkdownEditor, compute_inner_row_window,
+    line_has_inline_image_hint,
+};
+use crate::html_render::{render_inline_markup_text_with_refs, split_table_cell_br_lines};
 use crate::icons::{UiIcon, ui_icon};
+use crate::image_fast::{
+    LocalImageState, PreviewImageSource, RemoteOrDataImageState, fast_local_img, is_raw_svg_markup,
+    resolve_cached_inline_svg, resolve_cached_local_image, resolve_cached_remote_or_data_image,
+    summarize_data_uri,
+};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, Bounds, BoxShadow, Context, CursorStyle, Element, ElementId, FontWeight, GlobalElementId,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    Pixels, Point, SharedString, Style, Window, div, hsla, point, prelude::*, px, relative,
+    App, Bounds, BoxShadow, Context, CursorStyle, Element, ElementId, Font, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, SharedString, Style, Window, div,
+    hsla, point, prelude::*, px, relative,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockKind, Document, HtmlAlign, InlineSpanKind, MarkdownBlock, TableAlign, TableModel,
@@ -1143,6 +1157,7 @@ impl MarkdownEditor {
         block_ix: usize,
         model: &TableModel,
         base_sz: f32,
+        pending: &mut RenderPendingJobs,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let border = self.theme.colors.border.gpui();
@@ -1183,32 +1198,32 @@ impl MarkdownEditor {
             (0, total_rows)
         };
 
-        // 列宽估算：小表扫全表，超巨型表只抽样前 64 行 + 当前视口行，将 O(全表) 压到 O(1)。
+        // 列宽估算：小表扫全表，超巨型表只抽样前 64 行 + 当前视口行；对内嵌大体积 Base64/SVG 单元格避免整串扫描。
         let mut col_widths = Vec::with_capacity(cols);
         for col_ix in 0..cols {
             let hdr_chars = model
                 .headers
                 .get(col_ix)
-                .map(|s| s.width() + 2)
+                .map(|s| safe_table_cell_display_width(s) + 2)
                 .unwrap_or(4);
             let mut max_w_chars = hdr_chars;
             if virtualize_rows {
                 for row in model.rows.iter().take(TABLE_WIDTH_SAMPLE_ROWS) {
                     if let Some(c) = row.get(col_ix) {
-                        max_w_chars = max_w_chars.max(c.width());
+                        max_w_chars = max_w_chars.max(safe_table_cell_display_width(c));
                     }
                 }
                 for row in &model.rows
                     [row_vis_start.max(TABLE_WIDTH_SAMPLE_ROWS).min(total_rows)..row_vis_end]
                 {
                     if let Some(c) = row.get(col_ix) {
-                        max_w_chars = max_w_chars.max(c.width());
+                        max_w_chars = max_w_chars.max(safe_table_cell_display_width(c));
                     }
                 }
             } else {
                 for row in &model.rows {
                     if let Some(c) = row.get(col_ix) {
-                        max_w_chars = max_w_chars.max(c.width());
+                        max_w_chars = max_w_chars.max(safe_table_cell_display_width(c));
                     }
                 }
             }
@@ -1330,18 +1345,20 @@ impl MarkdownEditor {
                     .child(self.table.cell_input.clone())
                     .into_any_element()
             } else {
-                render_inline_markup_text(
+                let hdr_italic = self.italic_for_font(&hdr_font, cx);
+                self.render_table_cell_rich_content(
                     ("tbl-hdr", (block_ix << 10) ^ col_ix),
                     h,
-                    hdr_font.clone(),
-                    self.italic_for_font(&hdr_font, cx),
+                    hdr_font,
+                    hdr_italic,
                     mono_font.clone(),
                     base_sz * 0.92,
-                    1.45,
                     text_primary,
-                    &self.theme,
                     html_align,
+                    (col_widths[col_ix] - 24.0).max(60.0),
                     on_link.clone(),
+                    pending,
+                    cx,
                 )
             };
 
@@ -1506,18 +1523,19 @@ impl MarkdownEditor {
                         .child(self.table.cell_input.clone())
                         .into_any_element()
                 } else {
-                    render_inline_markup_text(
+                    self.render_table_cell_rich_content(
                         ("tbl-cell", unique_ix),
                         &cell,
                         body_font.clone(),
                         italic_body_font.clone(),
                         mono_font.clone(),
                         base_sz * 0.92,
-                        1.45,
                         text_primary,
-                        &self.theme,
                         html_align,
+                        (col_w - 24.0).max(60.0),
                         on_link.clone(),
+                        pending,
+                        cx,
                     )
                 };
 
@@ -1742,4 +1760,392 @@ impl MarkdownEditor {
         }
         container.into_any_element()
     }
+
+    /// 渲染 GFM 表格单元格内容：支持文本、引用链接/图片、本地/远程/Base64 图片与内联 `<svg>`，
+    /// 并允许直接点击单元格内的渲染图像弹出独立缩放/拖动预览窗口（不影响单元格文本点击编辑）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_cell_rich_content(
+        &self,
+        id_base: (&'static str, usize),
+        raw: &str,
+        font: Font,
+        italic_font: Font,
+        mono_font: Font,
+        font_size: f32,
+        text_color: Hsla,
+        align: HtmlAlign,
+        cell_max_w: f32,
+        on_link: Option<crate::html_render::LinkClickHandler>,
+        pending: &mut RenderPendingJobs,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let link_defs = (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs);
+        let mut cell_images: Vec<InlineImageSpec> = Vec::new();
+        let mut has_non_image_text = false;
+        let segments = split_table_cell_br_lines(raw);
+        for seg in &segments {
+            if line_has_inline_image_hint(seg) {
+                let found = extract_inline_images_from_line_with_refs(seg, 0, link_defs);
+                if !found.is_empty() {
+                    if !segment_is_only_images(seg, &found) {
+                        has_non_image_text = true;
+                    }
+                    cell_images.extend(found);
+                    continue;
+                }
+            }
+            if !seg.trim().is_empty() {
+                has_non_image_text = true;
+            }
+        }
+
+        if cell_images.is_empty() {
+            return render_inline_markup_text_with_refs(
+                id_base,
+                raw,
+                font,
+                italic_font,
+                mono_font,
+                font_size,
+                1.45,
+                text_color,
+                &self.theme,
+                align,
+                on_link,
+                link_defs,
+            );
+        }
+
+        let mut img_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .when(align == HtmlAlign::Center, |d| d.justify_center())
+            .when(align == HtmlAlign::Right, |d| d.justify_end());
+
+        let max_img_h = 160.0f32;
+        let max_img_w = cell_max_w.max(60.0);
+        let pop_bg = self.theme.colors.popup_bg.with_alpha(230).gpui();
+        let pop_border = self.theme.colors.border.gpui();
+        let pop_fg = self.theme.colors.text_primary.gpui();
+        let pop_hover = self.theme.colors.accent_soft.gpui();
+
+        for (img_ix, spec) in cell_images.iter().enumerate() {
+            let thumb_id = ElementId::Name(
+                format!("{}-img-{}-{}", id_base.0, id_base.1, img_ix).into(),
+            );
+            let group_name: SharedString =
+                format!("{}-img-grp-{}-{}", id_base.0, id_base.1, img_ix).into();
+
+            enum CellImgReady {
+                Ready {
+                    el: gpui::AnyElement,
+                    source: PreviewImageSource,
+                    title: String,
+                    initial_image: Option<Arc<RenderImage>>,
+                    initial_size: Option<(f32, f32)>,
+                    display_size: (f32, f32),
+                },
+                Chip(String),
+            }
+
+            let state = if is_raw_svg_markup(&spec.url) {
+                match resolve_cached_inline_svg(&spec.url, &mut pending.remote_images) {
+                    RemoteOrDataImageState::Ready(img, sz) => {
+                        let (mut w, mut h) = compute_inline_strip_img_size(
+                            (sz.width, sz.height),
+                            &spec.style_hints,
+                            max_img_w,
+                        );
+                        if h > max_img_h {
+                            let s = max_img_h / h;
+                            h = max_img_h;
+                            w = (w * s).max(1.0);
+                        }
+                        CellImgReady::Ready {
+                            el: gpui::img(img.clone())
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(4.0))
+                                .into_any_element(),
+                            source: PreviewImageSource::InlineSvg(Arc::from(spec.url.as_str())),
+                            title: if spec.alt.is_empty() {
+                                "SVG 矢量图".to_string()
+                            } else {
+                                spec.alt.clone()
+                            },
+                            initial_image: Some(img),
+                            initial_size: Some((sz.width, sz.height)),
+                            display_size: (w, h),
+                        }
+                    }
+                    RemoteOrDataImageState::Loading => CellImgReady::Chip("加载中…".to_string()),
+                    RemoteOrDataImageState::Failed(_) => CellImgReady::Chip("SVG 失败".to_string()),
+                }
+            } else {
+                match zeroview_export::classify_image_source(&spec.url) {
+                    zeroview_export::ImageSourceKind::Local => {
+                        match resolve_cached_local_image(
+                            self.doc.path.as_deref(),
+                            &spec.url,
+                            &mut pending.probes,
+                        ) {
+                            LocalImageState::Ready { path, size } => {
+                                let title = if !spec.alt.is_empty() {
+                                    spec.alt.clone()
+                                } else {
+                                    path.file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&spec.url)
+                                        .to_string()
+                                };
+                                let init_sz = size
+                                    .filter(|(w, h)| *w > 0 && *h > 0)
+                                    .map(|(w, h)| (w as f32, h as f32));
+                                let (el, disp) = if let Some((iw, ih)) = init_sz {
+                                    let (mut w, mut h) = compute_inline_strip_img_size(
+                                        (iw, ih),
+                                        &spec.style_hints,
+                                        max_img_w,
+                                    );
+                                    if h > max_img_h {
+                                        let s = max_img_h / h;
+                                        h = max_img_h;
+                                        w = (w * s).max(1.0);
+                                    }
+                                    (
+                                        fast_local_img(path.clone())
+                                            .w(px(w))
+                                            .h(px(h))
+                                            .rounded(px(4.0))
+                                            .into_any_element(),
+                                        (w, h),
+                                    )
+                                } else {
+                                    (
+                                        fast_local_img(path.clone())
+                                            .max_w(px(max_img_w))
+                                            .max_h(px(max_img_h))
+                                            .rounded(px(4.0))
+                                            .into_any_element(),
+                                        (max_img_w.min(120.0), 80.0),
+                                    )
+                                };
+                                CellImgReady::Ready {
+                                    el,
+                                    source: PreviewImageSource::LocalPath(path),
+                                    title,
+                                    initial_image: None,
+                                    initial_size: init_sz,
+                                    display_size: disp,
+                                }
+                            }
+                            LocalImageState::Loading => CellImgReady::Chip("加载中…".to_string()),
+                            LocalImageState::Missing => CellImgReady::Chip(
+                                if spec.alt.is_empty() {
+                                    "图片缺失".to_string()
+                                } else {
+                                    format!("图片缺失：{}", spec.alt)
+                                },
+                            ),
+                        }
+                    }
+                    kind @ (zeroview_export::ImageSourceKind::RemoteHttp(_)
+                    | zeroview_export::ImageSourceKind::DataUri(_)) => {
+                        match resolve_cached_remote_or_data_image(
+                            &spec.url,
+                            &mut pending.remote_images,
+                        ) {
+                            RemoteOrDataImageState::Ready(img, sz) => {
+                                let (mut w, mut h) = compute_inline_strip_img_size(
+                                    (sz.width, sz.height),
+                                    &spec.style_hints,
+                                    max_img_w,
+                                );
+                                if h > max_img_h {
+                                    let s = max_img_h / h;
+                                    h = max_img_h;
+                                    w = (w * s).max(1.0);
+                                }
+                                let source = match &kind {
+                                    zeroview_export::ImageSourceKind::RemoteHttp(u) => {
+                                        PreviewImageSource::RemoteHttp(Arc::from(u.as_str()))
+                                    }
+                                    zeroview_export::ImageSourceKind::DataUri(_) => {
+                                        PreviewImageSource::DataUri(Arc::from(spec.url.as_str()))
+                                    }
+                                    zeroview_export::ImageSourceKind::Local => unreachable!(),
+                                };
+                                let title = if !spec.alt.is_empty() {
+                                    spec.alt.clone()
+                                } else {
+                                    summarize_data_uri(&spec.url)
+                                        .map(|s| format!("Base64 {}", s.format_label))
+                                        .unwrap_or_else(|| "图片".to_string())
+                                };
+                                CellImgReady::Ready {
+                                    el: gpui::img(img.clone())
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .rounded(px(4.0))
+                                        .into_any_element(),
+                                    source,
+                                    title,
+                                    initial_image: Some(img),
+                                    initial_size: Some((sz.width, sz.height)),
+                                    display_size: (w, h),
+                                }
+                            }
+                            RemoteOrDataImageState::Loading => {
+                                CellImgReady::Chip("加载中…".to_string())
+                            }
+                            RemoteOrDataImageState::Failed(_) => {
+                                CellImgReady::Chip("加载失败".to_string())
+                            }
+                        }
+                    }
+                }
+            };
+
+            match state {
+                CellImgReady::Ready {
+                    el,
+                    source,
+                    title,
+                    initial_image,
+                    initial_size,
+                    display_size,
+                } => {
+                    let show_pop = display_size.0 >= 28.0 && display_size.1 >= 24.0;
+                    let pop_btn_id = ElementId::Name(
+                        format!("{}-img-pop-{}-{}", id_base.0, id_base.1, img_ix).into(),
+                    );
+                    img_row = img_row.child(
+                        div()
+                            .id(thumb_id)
+                            .group(group_name.clone())
+                            .relative()
+                            .flex()
+                            .flex_shrink_0()
+                            .child(el)
+                            .when(show_pop, |d| {
+                                d.child(
+                                    div()
+                                        .id(pop_btn_id)
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(4.0))
+                                        .w(px(22.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .bg(pop_bg)
+                                        .border_1()
+                                        .border_color(pop_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .opacity(0.0)
+                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                        .hover(move |s| s.bg(pop_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.table.suppress_cell_click = true;
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.table.suppress_cell_click = true;
+                                            this.open_image_preview_window(
+                                                source.clone(),
+                                                title.clone(),
+                                                initial_image.clone(),
+                                                initial_size,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(ui_icon(UiIcon::PopOut, 12.0, pop_fg)),
+                                )
+                            }),
+                    );
+                }
+                CellImgReady::Chip(label) => {
+                    img_row = img_row.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(self.theme.colors.code_bg.gpui())
+                            .border_1()
+                            .border_color(self.theme.colors.border_subtle.gpui())
+                            .text_xs()
+                            .text_color(self.theme.colors.text_muted.gpui())
+                            .child(label),
+                    );
+                }
+            }
+        }
+
+        if !has_non_image_text {
+            return img_row.into_any_element();
+        }
+
+        let text_el = render_inline_markup_text_with_refs(
+            id_base,
+            raw,
+            font,
+            italic_font,
+            mono_font,
+            font_size,
+            1.45,
+            text_color,
+            &self.theme,
+            align,
+            on_link,
+            link_defs,
+        );
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(text_el)
+            .child(img_row)
+            .into_any_element()
+    }
+}
+
+/// 估算表格单元格视觉宽度，防止包含大体积 Base64/`<svg>` 图片的单元格触发整串 Unicode 宽度扫描并撑爆列宽。
+pub(in crate::editor_view) fn safe_table_cell_display_width(cell: &str) -> usize {
+    if cell.len() > 256 && line_has_inline_image_hint(cell) {
+        return 24;
+    }
+    if cell.len() > 2048 {
+        return 52;
+    }
+    cell.width()
+}
+
+fn segment_is_only_images(seg: &str, specs: &[InlineImageSpec]) -> bool {
+    let mut cursor = 0usize;
+    for spec in specs {
+        let s = spec.full_range.start.min(seg.len());
+        let e = spec.full_range.end.min(seg.len());
+        if s > cursor
+            && seg.is_char_boundary(cursor)
+            && seg.is_char_boundary(s)
+            && !seg[cursor..s].trim().is_empty()
+        {
+            return false;
+        }
+        cursor = cursor.max(e);
+    }
+    !(cursor < seg.len() && seg.is_char_boundary(cursor) && !seg[cursor..].trim().is_empty())
 }

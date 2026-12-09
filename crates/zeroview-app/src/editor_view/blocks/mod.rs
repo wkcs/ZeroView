@@ -18,7 +18,9 @@ use gpui::{
     Context, Font, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Window, div, point,
     prelude::*, px,
 };
-use zeroview_core::{BlockKind, MarkdownBlock, TableAlign, TableModel, ViewMode};
+use zeroview_core::{
+    BlockKind, MarkdownBlock, TableAlign, TableModel, ViewMode, parse_standalone_ref_image,
+};
 
 /// 单个 Markdown 块渲染帧的不可变共享上下文。
 pub(in crate::editor_view) struct BlockRenderCtx<'a> {
@@ -132,12 +134,18 @@ impl MarkdownEditor {
             BlockKind::MathBlock { content_range, .. } => {
                 self.render_math_block(&ctx, content_range, cx)
             }
-            BlockKind::Table { model, .. } => self.render_table_block(&ctx, model, cx),
+            BlockKind::Table { model, .. } => self.render_table_block(&ctx, model, pending, cx),
             BlockKind::HtmlBlock { raw } => self.render_html_block(&ctx, raw, pending, cx),
             BlockKind::ThematicBreak => self.render_thematic_break_block(&ctx, cx),
             BlockKind::ImageBlock { alt, url, .. } => {
                 self.render_image_block(&ctx, alt, url, pending, cx)
             }
+            BlockKind::LinkDef {
+                display_label,
+                url,
+                title,
+                ..
+            } => self.render_link_def_block(&ctx, display_label, url, title.as_deref(), pending, cx),
         };
 
         let _ = window;
@@ -441,6 +449,7 @@ impl MarkdownEditor {
     }
 
     /// 渲染普通正文段落块及下方可选的行内图片并排预览带。
+    /// 若独占整行为引用式图片（`![alt][ref]` / `![ref][]` / `![ref]`）且非编辑态，直接提升为独立图片块渲染。
     fn render_paragraph_block(
         &self,
         ctx: &BlockRenderCtx<'_>,
@@ -448,6 +457,18 @@ impl MarkdownEditor {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let line_idx = ctx.block.line_range.start;
+        if !ctx.is_active
+            && self.active_source_block != Some(ctx.block_ix)
+            && !self.doc.link_defs.is_empty()
+            && ctx.block.line_range.len() == 1
+        {
+            let line_text = self.doc.buffer.line_text(line_idx);
+            if let Some((alt, ref_label)) = parse_standalone_ref_image(&line_text)
+                && let Some(resolved_url) = self.doc.resolve_ref_url(&ref_label)
+            {
+                return self.render_image_block(ctx, &alt, resolved_url, pending, cx);
+            }
+        }
         let placeholder = if ctx.is_empty_doc && line_idx == 0 {
             Some(SharedString::from("开始书写 Markdown..."))
         } else {
@@ -649,6 +670,7 @@ impl MarkdownEditor {
         &self,
         ctx: &BlockRenderCtx<'_>,
         model: &TableModel,
+        pending: &mut RenderPendingJobs,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let block_ix = ctx.block_ix;
@@ -842,7 +864,7 @@ impl MarkdownEditor {
                         ),
                 )
             })
-            .child(self.render_visual_table(block_ix, model, ctx.base_sz, cx))
+            .child(self.render_visual_table(block_ix, model, ctx.base_sz, pending, cx))
             .into_any_element()
     }
 

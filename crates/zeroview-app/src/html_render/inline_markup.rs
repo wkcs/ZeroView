@@ -8,6 +8,7 @@ use gpui::{
     SharedString, StrikethroughStyle, StyledText, TextAlign, TextRun, UnderlineStyle, div,
     prelude::*, px,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use zeroview_core::{HtmlAlign, LineProjectionOpts, ProjectedLine, Selection};
@@ -234,8 +235,9 @@ fn render_single_inline_markup_line(
     theme: &Theme,
     align: HtmlAlign,
     on_link: Option<LinkClickHandler>,
+    link_defs: Option<&HashMap<String, String>>,
 ) -> AnyElement {
-    let projected = ProjectedLine::project_with_options(
+    let projected = ProjectedLine::project_with_refs(
         raw,
         0,
         &Selection::collapsed(0),
@@ -243,6 +245,7 @@ fn render_single_inline_markup_line(
             hide_prefix_when_inactive: true,
             ..Default::default()
         },
+        link_defs,
     );
     if projected.display_text.is_empty() {
         return div()
@@ -321,6 +324,38 @@ pub fn render_inline_markup_text(
     align: HtmlAlign,
     on_link: Option<LinkClickHandler>,
 ) -> AnyElement {
+    render_inline_markup_text_with_refs(
+        id_base,
+        raw,
+        font,
+        italic_font,
+        mono_font,
+        font_size,
+        line_height_mult,
+        text_color,
+        theme,
+        align,
+        on_link,
+        None,
+    )
+}
+
+/// 渲染支持 Markdown 引用式链接/图片定义表的单行或多行 `<br>` 行内片段。
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_markup_text_with_refs(
+    id_base: (&'static str, usize),
+    raw: &str,
+    font: Font,
+    italic_font: Font,
+    mono_font: Font,
+    font_size: f32,
+    line_height_mult: f32,
+    text_color: Hsla,
+    theme: &Theme,
+    align: HtmlAlign,
+    on_link: Option<LinkClickHandler>,
+    link_defs: Option<&HashMap<String, String>>,
+) -> AnyElement {
     let lines = split_table_cell_br_lines(raw);
     if lines.len() <= 1 {
         return render_single_inline_markup_line(
@@ -335,6 +370,7 @@ pub fn render_inline_markup_text(
             theme,
             align,
             on_link,
+            link_defs,
         );
     }
 
@@ -361,6 +397,7 @@ pub fn render_inline_markup_text(
                 theme,
                 align,
                 on_link.clone(),
+                link_defs,
             )
         })
         .collect();

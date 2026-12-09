@@ -16,8 +16,8 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use zeroview_core::{
-    BlockEditDelta, BlockKind, INLINE_PARSE_MAX_BYTES, MarkdownBlock, ProjectedLine, TextBuffer,
-    ViewMode, VirtualHeightIndex,
+    BlockEditDelta, BlockKind, EMBEDDED_MEDIA_LINE_MAX_BYTES, INLINE_PARSE_MAX_BYTES,
+    MarkdownBlock, ProjectedLine, TextBuffer, ViewMode, VirtualHeightIndex,
 };
 
 #[derive(Clone)]
@@ -295,6 +295,7 @@ pub(in crate::editor_view) fn block_sig(block: &MarkdownBlock) -> BlockSig {
         BlockKind::ThematicBreak => 9,
         BlockKind::ImageBlock { .. } => 10,
         BlockKind::HtmlBlock { .. } => 11,
+        BlockKind::LinkDef { .. } => 12,
     };
     (
         kind,
@@ -345,9 +346,9 @@ pub(in crate::editor_view) fn estimate_block_height(
         let avg_cols = (bytes as f32 / count) * 0.72;
         (avg_cols / cpr).ceil().max(1.0) * count
     };
-    let inline_img_extra = |prefix_len: usize| -> f32 {
+    let has_inline_img = |prefix_len: usize| -> bool {
         let body_len = block.range.len().saturating_sub(prefix_len);
-        if (4..=INLINE_PARSE_MAX_BYTES).contains(&body_len)
+        (4..=EMBEDDED_MEDIA_LINE_MAX_BYTES).contains(&body_len)
             && buffer.is_some_and(|buf| {
                 if prefix_len == 0 {
                     buffer_line_has_inline_image_hint(buf, block.line_range.start)
@@ -359,10 +360,13 @@ pub(in crate::editor_view) fn estimate_block_height(
                     )
                 }
             })
-        {
-            120.0
+    };
+    let text_bytes_for_rows = |prefix_len: usize, inline_img: bool| -> usize {
+        if inline_img && block.range.len() > INLINE_PARSE_MAX_BYTES {
+            // 超长内嵌 Base64/SVG 图片在实时预览下会折叠为紧凑芯片，避免按 200KB 原文误估上万像素高度。
+            prefix_len.saturating_add(160).min(block.range.len())
         } else {
-            0.0
+            block.range.len()
         }
     };
     match &block.kind {
@@ -380,17 +384,26 @@ pub(in crate::editor_view) fn estimate_block_height(
             lh * scale + if *level <= 2 { 26.0 } else { 20.0 }
         }
         BlockKind::Paragraph { .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh + 6.0 + inline_img_extra(0)
+            let inline_img = has_inline_img(0);
+            let eff_bytes = text_bytes_for_rows(0, inline_img);
+            rows(eff_bytes, line_count, body_cpr) * lh
+                + 6.0
+                + if inline_img { 120.0 } else { 0.0 }
         }
         BlockKind::Blockquote { marker_range, .. } => {
-            rows(block.range.len(), line_count, body_cpr) * lh
+            let prefix_len = marker_range.len();
+            let inline_img = has_inline_img(prefix_len);
+            let eff_bytes = text_bytes_for_rows(prefix_len, inline_img);
+            rows(eff_bytes, line_count, body_cpr) * lh
                 + 14.0
-                + inline_img_extra(marker_range.len())
+                + if inline_img { 120.0 } else { 0.0 }
         }
         BlockKind::ListItem { content_range, .. } => {
             let prefix_len = content_range.start.saturating_sub(block.range.start);
-            (rows(block.range.len(), line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
-                + inline_img_extra(prefix_len)
+            let inline_img = has_inline_img(prefix_len);
+            let eff_bytes = text_bytes_for_rows(prefix_len, inline_img);
+            (rows(eff_bytes, line_count, body_cpr) * lh + 4.0).max(lh + 4.0)
+                + if inline_img { 120.0 } else { 0.0 }
         }
         BlockKind::CodeBlock { closed, .. } => {
             let inner = if *closed {
@@ -410,6 +423,7 @@ pub(in crate::editor_view) fn estimate_block_height(
         BlockKind::Table { model, .. } => (model.rows.len() + 1) as f32 * 34.0 + 20.0,
         BlockKind::ThematicBreak => 26.0,
         BlockKind::ImageBlock { .. } => 220.0,
+        BlockKind::LinkDef { .. } => 40.0,
         BlockKind::HtmlBlock { raw } => {
             // `<details>` 默认折叠渲染，高度只取决于摘要行，与内部正文长度无关。
             // 若按行数估算，内嵌大段 JSON 的折叠块会被严重高估，导致虚拟窗口与真实布局
@@ -418,6 +432,11 @@ pub(in crate::editor_view) fn estimate_block_height(
             if details > 0 {
                 let cards = details as f32;
                 return cards * (lh.max(20.0) + 34.0);
+            }
+            // 内嵌 Base64/SVG 的 HTML 媒体块不能按原始字节数估算文本换行高度，否则 200KB Base64 会高估数万像素。
+            if raw.len() > 2048 && html_raw_has_embedded_media(raw) {
+                let media_count = count_html_media_tags(raw).clamp(1, 6);
+                return media_count as f32 * 220.0 + 24.0;
             }
             rows(raw.len(), line_count, body_cpr) * lh + 16.0
         }
@@ -429,6 +448,49 @@ pub(in crate::editor_view) fn estimate_block_height(
             }
         }
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn html_raw_has_embedded_media(raw: &str) -> bool {
+    contains_ascii_ci(raw, b"data:") || contains_ascii_ci(raw, b"<svg")
+}
+
+fn count_html_media_tags(raw: &str) -> usize {
+    let bytes = raw.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &bytes[i + 1..];
+            let matched = ["img", "svg", "object", "embed", "video", "audio"]
+                .iter()
+                .any(|tag| {
+                    let tb = tag.as_bytes();
+                    rest.len() > tb.len()
+                        && rest[..tb.len()]
+                            .iter()
+                            .zip(tb.iter())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        && (rest[tb.len()].is_ascii_whitespace()
+                            || matches!(rest[tb.len()], b'>' | b'/'))
+                });
+            if matched {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

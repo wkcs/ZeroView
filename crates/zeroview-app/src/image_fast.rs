@@ -51,12 +51,22 @@ const REMOTE_IMG_POOL_WORKERS: usize = 4;
 const MAX_DECODE_RASTER_EDGE_PX: u32 = 16_384;
 /// 单张远程或 `data:` 光栅图解码允许的最大临时内存分配（128 MiB）。
 const MAX_DECODE_RASTER_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// 独立预览窗口静态光栅图解码长边上限（保留高清缩放细节同时防显存溢出）。
+pub const MAX_PREVIEW_RASTER_EDGE_PX: u32 = 4096;
+/// 独立预览窗口 SVG 动态重栅格化单边与总像素上限。
+const MAX_PREVIEW_SVG_EDGE_PX: f32 = 8192.0;
+const MAX_PREVIEW_SVG_PIXELS: f32 = 24_000_000.0;
 /// 磁盘缓存中孤儿 `.tmp-` 临时文件超过该时长（10 分钟）后在裁剪阶段自动清理。
 const ORPHAN_TMP_FILE_MAX_AGE_SECS: u64 = 10 * 60;
 
-/// 宽松兼容标准填充与省略 `=` 填充的 Base64 解码引擎。
+/// 宽松兼容标准填充与省略 `=` 填充的标准 Base64 解码引擎。
 const LENIENT_BASE64_ENGINE: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+/// 宽松兼容 URL-Safe 字符集（`-` / `_`）与省略 `=` 填充的 Base64 解码引擎。
+const LENIENT_URL_SAFE_BASE64_ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
@@ -286,12 +296,17 @@ impl Asset for FastLocalImageAsset {
     }
 }
 
-/// 单帧图片：按静态预算缩放并转成 GPUI 的原生 BGRA 像素布局。
-fn static_frame(rgba: image::RgbaImage) -> Frame {
+/// 单帧图片：按指定长边预算缩放并转成 GPUI 的原生 BGRA 像素布局。
+fn static_frame_bounded(rgba: image::RgbaImage, max_edge: u32) -> Frame {
     let mut frame = Frame::new(rgba);
-    scale_frame(&mut frame, MAX_DISPLAY_EDGE_PX);
+    scale_frame(&mut frame, max_edge);
     to_bgra(frame.buffer_mut());
     frame
+}
+
+/// 单帧图片：按静态展示预算缩放并转成 GPUI 的原生 BGRA 像素布局。
+fn static_frame(rgba: image::RgbaImage) -> Frame {
+    static_frame_bounded(rgba, MAX_DISPLAY_EDGE_PX)
 }
 
 fn scale_frame(frame: &mut Frame, max_edge: u32) {
@@ -412,6 +427,111 @@ pub struct RemoteImageRequest {
 enum RemoteImageSource {
     Http(Arc<str>),
     DataUri(Arc<str>),
+    InlineSvg(Arc<str>),
+}
+
+/// 独立图片预览窗口支持的图片来源（本地文件、远程外链、内联 `data:` URI 与内联 `<svg>` 源码）。
+#[derive(Clone, Debug)]
+pub enum PreviewImageSource {
+    LocalPath(PathBuf),
+    DataUri(Arc<str>),
+    InlineSvg(Arc<str>),
+    RemoteHttp(Arc<str>),
+}
+
+/// 独立预览窗口解码完成后的高清/矢量图像快照与元信息。
+#[derive(Clone)]
+pub struct LoadedPreviewImage {
+    pub image: Arc<RenderImage>,
+    pub natural_size: gpui::Size<f32>,
+    pub is_vector: bool,
+    pub format_label: String,
+}
+
+/// `data:` URI 的轻量元信息摘要（用于引用定义折叠条、非图片内嵌资源占位卡与状态展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataUriSummary {
+    pub mime: String,
+    pub format_label: String,
+    pub is_base64: bool,
+    pub is_image: bool,
+    pub approx_bytes: usize,
+}
+
+/// 判断字符串是否为原始内联 `<svg ...>` 标记源码。
+pub fn is_raw_svg_markup(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    starts_with_svg_tag(trimmed)
+}
+
+/// 格式化人类可读的近似字节大小（如 `512 B`、`42.5 KB`、`1.3 MB`）。
+pub fn format_approx_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// 快速解析 `data:` URI 元信息与近似原始体积（零 Base64 解码拷贝，供 UI 摘要展示使用）。
+pub fn summarize_data_uri(uri: &str) -> Option<DataUriSummary> {
+    let mut cleaned = uri.trim();
+    if let Some(inner) = cleaned.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        cleaned = inner.trim();
+    }
+    if !starts_with_ignore_ascii_case(cleaned, "data:") {
+        return None;
+    }
+    let rest = &cleaned["data:".len()..];
+    let (meta, payload) = rest.split_once(',')?;
+    let mut segments = meta.split(';');
+    let raw_mime = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = if raw_mime.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        raw_mime
+    };
+    let is_base64 = segments.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let approx_bytes = if is_base64 {
+        let non_ws = payload
+            .as_bytes()
+            .iter()
+            .filter(|b| !b.is_ascii_whitespace())
+            .count();
+        (non_ws / 4) * 3
+    } else {
+        payload.len()
+    };
+    let is_image = mime.starts_with("image/")
+        || (is_base64
+            && matches!(
+                mime.as_str(),
+                "application/octet-stream" | "binary/octet-stream"
+            ));
+    let format_label = match mime.as_str() {
+        "image/png" => "PNG".to_string(),
+        "image/jpeg" | "image/jpg" => "JPEG".to_string(),
+        "image/gif" => "GIF".to_string(),
+        "image/webp" => "WebP".to_string(),
+        "image/svg+xml" | "image/svg" => "SVG".to_string(),
+        "image/bmp" => "BMP".to_string(),
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ICO".to_string(),
+        "image/tiff" => "TIFF".to_string(),
+        "image/avif" => "AVIF".to_string(),
+        other => other
+            .strip_prefix("image/")
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| other.to_string()),
+    };
+    Some(DataUriSummary {
+        mime,
+        format_label,
+        is_base64,
+        is_image,
+        approx_bytes,
+    })
 }
 
 #[derive(Clone)]
@@ -537,6 +657,11 @@ fn remote_mem_cache() -> &'static Mutex<RemoteMemoryLru> {
 }
 
 fn classify_remote_request(raw_url: &str) -> Option<(String, RemoteImageSource)> {
+    if is_raw_svg_markup(raw_url) {
+        let trimmed = raw_url.trim();
+        let key = format!("s:{}", stable_hash_128_hex(trimmed));
+        return Some((key, RemoteImageSource::InlineSvg(Arc::from(trimmed))));
+    }
     match classify_image_source(raw_url) {
         ImageSourceKind::RemoteHttp(url) => {
             let key = format!("h:{}", stable_hash_128_hex(&url));
@@ -548,6 +673,15 @@ fn classify_remote_request(raw_url: &str) -> Option<(String, RemoteImageSource)>
         }
         ImageSourceKind::Local => None,
     }
+}
+
+/// 渲染热路径专用（零网络/磁盘阻塞）：查询内联 `<svg>...</svg>` 栅格化缓存；
+/// 未命中时登记单飞后台任务并立即返回 `Loading`。
+pub fn resolve_cached_inline_svg(
+    svg_xml: &str,
+    pending: &mut Vec<RemoteImageRequest>,
+) -> RemoteOrDataImageState {
+    resolve_cached_remote_or_data_image(svg_xml, pending)
 }
 
 /// 渲染热路径专用（零网络/磁盘阻塞）：查询远程或 `data:` 图片内存 LRU 缓存。
@@ -714,6 +848,12 @@ fn load_remote_or_data_entry(
     source: &RemoteImageSource,
 ) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
     match source {
+        RemoteImageSource::InlineSvg(svg) => {
+            if svg.len() > MAX_REMOTE_IMAGE_BYTES {
+                return Err("SVG 体积超过 15MB 限制".to_string());
+            }
+            decode_svg_bytes_bounded(svg.as_bytes())
+        }
         RemoteImageSource::DataUri(uri) => {
             let (bytes, mime) = decode_data_uri_image(uri)?;
             decode_image_bytes_bounded_with_pixels(&bytes, mime.as_deref())
@@ -1000,10 +1140,13 @@ fn format_ureq_error(err: ureq::Error) -> String {
     }
 }
 
-/// 解析内联 `data:image/...` URI 为原始字节与规范化 MIME 类型。
+/// 解析内联 `data:image/...`（或通用二进制 Base64 图像）URI 为原始字节与规范化 MIME 类型。
 ///
-/// - 仅允许 `image/` 开头的 MIME 类型；
-/// - 支持 `;base64`（忽略空白并兼容省略 `=` 填充）与非 Base64 百分号编码（如 `data:image/svg+xml,...`）；
+/// - 允许所有 `image/*` 明确子类型；
+/// - 当含 `;base64` 且 MIME 省略或为 `application/octet-stream`/`binary/octet-stream`/`text/xml`/`application/xml` 时，
+///   解码后嗅探真实图片魔数或 `<svg>`，拒绝任何非图片伪造载荷；
+/// - 支持标准与 URL-Safe Base64（忽略空白、兼容百分号转义 `%2B`/`%2F`/`%3D` 与省略 `=` 填充）
+///   以及非 Base64 百分号编码（如 `data:image/svg+xml,...`）；
 /// - 强制限制解码体积 ≤ `15 MiB`。
 pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String>), String> {
     let mut cleaned = uri.trim();
@@ -1020,18 +1163,6 @@ pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String
 
     let mut segments = meta.split(';');
     let raw_mime = segments.next().unwrap_or("").trim().to_ascii_lowercase();
-    let Some(subtype) = raw_mime.strip_prefix("image/") else {
-        let display_mime = if raw_mime.is_empty() {
-            "text/plain"
-        } else {
-            raw_mime.as_str()
-        };
-        return Err(format!("不支持的 data URI 图片类型：{display_mime}"));
-    };
-    if subtype.is_empty() {
-        return Err(format!("不支持的 data URI 图片类型：{raw_mime}"));
-    }
-
     let mut is_base64 = false;
     for param in segments {
         if param.trim().eq_ignore_ascii_case("base64") {
@@ -1039,26 +1170,35 @@ pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String
         }
     }
 
+    let mut needs_magic_sniff = false;
+    let resolved_mime = if let Some(subtype) = raw_mime.strip_prefix("image/") {
+        if subtype.is_empty() {
+            return Err(format!("不支持的 data URI 图片类型：{raw_mime}"));
+        }
+        Some(raw_mime.clone())
+    } else if is_base64
+        && (raw_mime.is_empty()
+            || matches!(
+                raw_mime.as_str(),
+                "application/octet-stream"
+                    | "binary/octet-stream"
+                    | "application/xml"
+                    | "text/xml"
+            ))
+    {
+        needs_magic_sniff = true;
+        None
+    } else {
+        let display_mime = if raw_mime.is_empty() {
+            "text/plain"
+        } else {
+            raw_mime.as_str()
+        };
+        return Err(format!("不支持的 data URI 图片类型：{display_mime}"));
+    };
+
     let bytes = if is_base64 {
-        // 15 MiB 原始字节对应最多 ceil(15 MiB / 3) * 4 字符；边过滤空白边做早停上限校验。
-        let max_b64_chars = (MAX_REMOTE_IMAGE_BYTES / 3) * 4 + 4;
-        let mut compact = Vec::with_capacity(payload.len().min(max_b64_chars));
-        for &b in payload.as_bytes() {
-            if b.is_ascii_whitespace() {
-                continue;
-            }
-            if compact.len() >= max_b64_chars {
-                return Err("图片体积超过 15MB 限制".to_string());
-            }
-            compact.push(b);
-        }
-        let decoded = LENIENT_BASE64_ENGINE
-            .decode(&compact)
-            .map_err(|e| format!("Base64 图片解码失败：{e}"))?;
-        if decoded.len() > MAX_REMOTE_IMAGE_BYTES {
-            return Err("图片体积超过 15MB 限制".to_string());
-        }
-        decoded
+        decode_base64_payload_bounded(payload, MAX_REMOTE_IMAGE_BYTES)?
     } else {
         percent_decode_bytes_bounded(payload, MAX_REMOTE_IMAGE_BYTES)?
     };
@@ -1066,7 +1206,85 @@ pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String
     if bytes.is_empty() {
         return Err("data URI 图片内容为空".to_string());
     }
-    Ok((bytes, Some(raw_mime)))
+
+    if needs_magic_sniff {
+        if let Ok(fmt) = image::guess_format(&bytes) {
+            return Ok((bytes, Some(fmt.to_mime_type().to_string())));
+        }
+        if has_known_raster_magic(&bytes) {
+            return Ok((bytes, None));
+        }
+        if is_svg_image(&bytes, None) {
+            return Ok((bytes, Some("image/svg+xml".to_string())));
+        }
+        let display_mime = if raw_mime.is_empty() {
+            "text/plain"
+        } else {
+            raw_mime.as_str()
+        };
+        return Err(format!("不支持的 data URI 图片类型：{display_mime}"));
+    }
+
+    Ok((bytes, resolved_mime))
+}
+
+/// 有界解码 Base64 载荷：忽略空白，兼容 `%XX` 百分号转义（如 `%2B`/`%2F`/`%3D`/`%0A`）、
+/// 省略 `=` 填充以及 URL-Safe 字符集（`-`/`_`）。
+fn decode_base64_payload_bounded(payload: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let max_b64_chars = (max_bytes / 3) * 4 + 4;
+    let raw = payload.as_bytes();
+    let mut compact = Vec::with_capacity(raw.len().min(max_b64_chars));
+    let mut has_url_safe_chars = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let cur = raw[i];
+            i += 1;
+            cur
+        };
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if compact.len() >= max_b64_chars {
+            return Err("图片体积超过 15MB 限制".to_string());
+        }
+        if b == b'-' || b == b'_' {
+            has_url_safe_chars = true;
+        }
+        compact.push(b);
+    }
+
+    let decoded = if has_url_safe_chars {
+        LENIENT_URL_SAFE_BASE64_ENGINE
+            .decode(&compact)
+            .or_else(|_| {
+                // 混合 `+`/`/` 与 `-`/`_` 时统一归一化到标准 Base64 字符集再解码一次
+                let mut normalized = compact.clone();
+                for ch in &mut normalized {
+                    if *ch == b'-' {
+                        *ch = b'+';
+                    } else if *ch == b'_' {
+                        *ch = b'/';
+                    }
+                }
+                LENIENT_BASE64_ENGINE.decode(&normalized)
+            })
+            .map_err(|e| format!("Base64 图片解码失败：{e}"))?
+    } else {
+        LENIENT_BASE64_ENGINE
+            .decode(&compact)
+            .map_err(|e| format!("Base64 图片解码失败：{e}"))?
+    };
+    if decoded.len() > max_bytes {
+        return Err("图片体积超过 15MB 限制".to_string());
+    }
+    Ok(decoded)
 }
 
 /// 字节级百分号解码（用于非 Base64 `data:image/svg+xml,...` 等载荷），解码期间硬限制输出体积。
@@ -1316,6 +1534,21 @@ fn svg_font_stack() -> String {
 fn decode_svg_bytes_bounded(
     bytes: &[u8],
 ) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
+    decode_svg_bytes_at_density(
+        bytes,
+        2.0,
+        MAX_DISPLAY_EDGE_PX as f32,
+        (MAX_DISPLAY_EDGE_PX as f32) * (MAX_DISPLAY_EDGE_PX as f32),
+    )
+}
+
+/// 按指定栅格化密度与像素上限离线安全渲染 SVG（供编辑器内嵌图与独立预览窗口放大清晰化共用）。
+pub(crate) fn decode_svg_bytes_at_density(
+    bytes: &[u8],
+    density: f32,
+    max_edge: f32,
+    max_pixels: f32,
+) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
     let options = usvg::Options {
         resources_dir: None,
         font_family: svg_font_stack(),
@@ -1348,13 +1581,21 @@ fn decode_svg_bytes_bounded(
         return Err("SVG 尺寸无效".to_string());
     }
 
-    let max_edge = MAX_DISPLAY_EDGE_PX as f32;
-    let max_dim = logic_w.max(logic_h);
-    let scale = if max_dim * 2.0 > max_edge {
-        max_edge / max_dim
+    let safe_density = if density.is_finite() && density > 0.0 {
+        density.clamp(0.25, 16.0)
     } else {
         2.0
     };
+    let mut scale = safe_density;
+    let max_dim = logic_w.max(logic_h);
+    if max_dim * scale > max_edge {
+        scale = max_edge / max_dim;
+    }
+    let area = (logic_w * scale) * (logic_h * scale);
+    if area > max_pixels && area.is_finite() {
+        scale *= (max_pixels / area).sqrt();
+    }
+
     let px_w = (logic_w * scale).round().clamp(1.0, max_edge) as u32;
     let px_h = (logic_h * scale).round().clamp(1.0, max_edge) as u32;
     let sx = px_w as f32 / logic_w;
@@ -1377,6 +1618,169 @@ fn decode_svg_bytes_bounded(
     let render_img = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
     let total_pixels = u64::from(px_w) * u64::from(px_h);
     Ok((render_img, gpui::size(logic_w, logic_h), total_pixels))
+}
+
+fn format_label_for_raster(fmt: Option<ImageFormat>) -> String {
+    match fmt {
+        Some(ImageFormat::Png) => "PNG",
+        Some(ImageFormat::Jpeg) => "JPEG",
+        Some(ImageFormat::Gif) => "GIF",
+        Some(ImageFormat::WebP) => "WebP",
+        Some(ImageFormat::Bmp) => "BMP",
+        Some(ImageFormat::Ico) => "ICO",
+        Some(ImageFormat::Tiff) => "TIFF",
+        Some(ImageFormat::Avif) => "AVIF",
+        _ => "图片",
+    }
+    .to_string()
+}
+
+/// 解码原始字节流为独立预览窗口使用的高清图像（SVG 按 `density` 矢量栅格化，静态光栅按 `MAX_PREVIEW_RASTER_EDGE_PX` 解码）。
+pub(crate) fn decode_preview_bytes_at_density(
+    bytes: &[u8],
+    mime_or_url_hint: Option<&str>,
+    density: f32,
+) -> Result<LoadedPreviewImage, String> {
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if is_svg_image(bytes, mime_or_url_hint) {
+        let (image, natural_size, _) = decode_svg_bytes_at_density(
+            bytes,
+            density,
+            MAX_PREVIEW_SVG_EDGE_PX,
+            MAX_PREVIEW_SVG_PIXELS,
+        )?;
+        return Ok(LoadedPreviewImage {
+            image,
+            natural_size,
+            is_vector: true,
+            format_label: "SVG".to_string(),
+        });
+    }
+
+    let limits = bounded_raster_limits();
+    let format = image::guess_format(bytes).ok();
+    let format_label = format_label_for_raster(format);
+
+    let (frames, orig_w, orig_h) = match format {
+        Some(ImageFormat::Gif) => {
+            let (w, h) = read_raster_dimensions_checked(bytes, Some(ImageFormat::Gif))?;
+            let frames = decode_gif_frames_with_limits(bytes, Some(limits))
+                .map_err(|e| format!("GIF 解码失败：{e}"))?;
+            (frames, w, h)
+        }
+        Some(ImageFormat::WebP) => {
+            let (w, h) = read_raster_dimensions_checked(bytes, Some(ImageFormat::WebP))?;
+            let mut decoder =
+                WebPDecoder::new(Cursor::new(bytes)).map_err(|e| format!("WebP 解码失败：{e}"))?;
+            let frames = if !decoder.has_animation() {
+                let rgba = DynamicImage::from_decoder(decoder)
+                    .map_err(|e| format!("WebP 解码失败：{e}"))?
+                    .into_rgba8();
+                vec![static_frame_bounded(rgba, MAX_PREVIEW_RASTER_EDGE_PX)]
+            } else {
+                let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+                let mut collector = AnimationCollector::default();
+                for frame in decoder.into_frames() {
+                    if !collector.push(frame.map_err(|e| format!("WebP 解码失败：{e}"))?) {
+                        break;
+                    }
+                }
+                collector
+                    .finish("webp")
+                    .map_err(|e| format!("WebP 解码失败：{e}"))?
+            };
+            (frames, w, h)
+        }
+        Some(fmt) => {
+            let mut reader = ImageReader::with_format(Cursor::new(bytes), fmt);
+            reader.limits(limits);
+            let rgba = reader
+                .decode()
+                .map_err(|e| format!("图片解码失败：{e}"))?
+                .into_rgba8();
+            let (w, h) = rgba.dimensions();
+            (
+                vec![static_frame_bounded(rgba, MAX_PREVIEW_RASTER_EDGE_PX)],
+                w,
+                h,
+            )
+        }
+        None => {
+            let mut reader = ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|e| format!("识别图片格式失败：{e}"))?;
+            reader.limits(limits);
+            let rgba = reader
+                .decode()
+                .map_err(|e| format!("图片解码失败：{e}"))?
+                .into_rgba8();
+            let (w, h) = rgba.dimensions();
+            (
+                vec![static_frame_bounded(rgba, MAX_PREVIEW_RASTER_EDGE_PX)],
+                w,
+                h,
+            )
+        }
+    };
+
+    if frames.is_empty() || orig_w == 0 || orig_h == 0 {
+        return Err("图片不含有效图像帧".to_string());
+    }
+    let image = Arc::new(RenderImage::new(SmallVec::from_iter(frames)));
+    Ok(LoadedPreviewImage {
+        image,
+        natural_size: gpui::size(orig_w as f32, orig_h as f32),
+        is_vector: false,
+        format_label,
+    })
+}
+
+/// 在后台线程池为独立图片预览窗口加载源图像（支持本地文件、Base64/`data:`、内联 `<svg>` 与远程图片）。
+pub fn load_preview_image_blocking(
+    source: &PreviewImageSource,
+    density: f32,
+) -> Result<LoadedPreviewImage, String> {
+    match source {
+        PreviewImageSource::LocalPath(path) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取本地图片：{e}"))?;
+            let hint = path.to_string_lossy();
+            decode_preview_bytes_at_density(&bytes, Some(hint.as_ref()), density)
+        }
+        PreviewImageSource::DataUri(uri) => {
+            let (bytes, mime) = decode_data_uri_image(uri)?;
+            decode_preview_bytes_at_density(&bytes, mime.as_deref(), density)
+        }
+        PreviewImageSource::InlineSvg(svg) => {
+            if svg.len() > MAX_REMOTE_IMAGE_BYTES {
+                return Err("SVG 体积超过 15MB 限制".to_string());
+            }
+            decode_preview_bytes_at_density(svg.as_bytes(), Some("image/svg+xml"), density)
+        }
+        PreviewImageSource::RemoteHttp(url) => {
+            if let Some(cached_bytes) = read_disk_cache_hit(url)
+                && let Ok(loaded) =
+                    decode_preview_bytes_at_density(&cached_bytes, Some(url.as_ref()), density)
+            {
+                return Ok(loaded);
+            }
+            let (bytes, content_type) = fetch_remote_image_bytes(url)?;
+            let hint = if content_type
+                .as_deref()
+                .is_some_and(|ct| contains_ascii_case_insensitive(ct, "svg"))
+            {
+                content_type.as_deref()
+            } else if url_path_ends_with_svg(url) {
+                Some(url.as_ref())
+            } else {
+                content_type.as_deref().or(Some(url.as_ref()))
+            };
+            let loaded = decode_preview_bytes_at_density(&bytes, hint, density)?;
+            write_disk_cache_atomic(url, &bytes);
+            Ok(loaded)
+        }
+    }
 }
 
 /// 将 `tiny_skia::Pixmap` 输出的预乘 RGBA 像素转换为 GPUI `RenderImage` 所需的非预乘 BGRA，
@@ -2197,5 +2601,82 @@ mod tests {
 
         stop.store(true, AtomicOrdering::Relaxed);
         let _ = server.join();
+    }
+
+    #[test]
+    fn base64_variants_magic_sniffing_summary_and_preview_decoder() {
+        // 1. 生成真实 4x4 PNG 构造 URL-Safe Base64、百分号编码 Base64 与无 MIME 魔数嗅探用例
+        let mut png_bytes = Vec::new();
+        let img_buf = image::RgbaImage::from_pixel(4, 4, Rgba([12, 180, 240, 255]));
+        DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let std_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let url_safe_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&png_bytes);
+        let pct_b64 = std_b64
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+
+        // URL-Safe Base64
+        let (dec_url_safe, mime_us) =
+            decode_data_uri_image(&format!("data:image/png;base64,{url_safe_b64}"))
+                .expect("URL-Safe Base64 应解码成功");
+        assert_eq!(dec_url_safe, png_bytes);
+        assert_eq!(mime_us.as_deref(), Some("image/png"));
+
+        // 百分号编码 Base64
+        let (dec_pct, _) = decode_data_uri_image(&format!("data:image/png;base64,{pct_b64}"))
+            .expect("百分号编码 Base64 应解码成功");
+        assert_eq!(dec_pct, png_bytes);
+
+        // 省略/通用 MIME 的 PNG 魔数嗅探放行，且仍拒绝非图片文本载荷
+        let (dec_generic, sniffed_mime) = decode_data_uri_image(&format!(
+            "data:application/octet-stream;base64,{std_b64}"
+        ))
+        .expect("通用二进制 MIME 携带合法 PNG 魔数应自动嗅探通过");
+        assert_eq!(dec_generic, png_bytes);
+        assert_eq!(sniffed_mime.as_deref(), Some("image/png"));
+
+        let (dec_empty_mime, empty_sniffed) =
+            decode_data_uri_image(&format!("data:;base64,{std_b64}"))
+                .expect("省略 MIME 携带合法 PNG 魔数应自动嗅探通过");
+        assert_eq!(dec_empty_mime, png_bytes);
+        assert_eq!(empty_sniffed.as_deref(), Some("image/png"));
+
+        assert!(
+            decode_data_uri_image("data:application/octet-stream;base64,SGVsbG8gd29ybGQ=").is_err(),
+            "通用 MIME 携带普通文本不应被误判为图片"
+        );
+
+        // 2. summarize_data_uri 轻量摘要
+        let sum = summarize_data_uri(&format!("data:image/png;base64,{std_b64}"))
+            .expect("应成功提取 data URI 摘要");
+        assert_eq!(sum.format_label, "PNG");
+        assert!(sum.is_base64 && sum.is_image);
+        assert!(sum.approx_bytes > 0);
+        assert!(!format_approx_bytes(sum.approx_bytes).is_empty());
+
+        // 3. 独立预览窗口高清解码器（光栅与矢量 SVG 分辨率缩放）
+        let loaded_png = decode_preview_bytes_at_density(&png_bytes, Some("image/png"), 2.0)
+            .expect("预览解码器应成功解码 PNG");
+        assert!(!loaded_png.is_vector);
+        assert_eq!(loaded_png.format_label, "PNG");
+        assert_eq!(loaded_png.natural_size, gpui::size(4.0, 4.0));
+
+        let svg_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10" width="20" height="10"><rect width="20" height="10" fill="#ff0000"/></svg>"##;
+        let svg_1x = decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 1.0)
+            .expect("SVG 1x 栅格化应成功");
+        let svg_4x = decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 4.0)
+            .expect("SVG 4x 栅格化应成功");
+        assert!(svg_1x.is_vector && svg_4x.is_vector);
+        assert_eq!(svg_1x.natural_size, gpui::size(20.0, 10.0));
+        assert_eq!(svg_4x.natural_size, gpui::size(20.0, 10.0));
+        assert!(
+            svg_4x.image.as_bytes(0).unwrap().len() > svg_1x.image.as_bytes(0).unwrap().len(),
+            "高倍率 SVG 重栅格化应产出更高像素密度纹理"
+        );
+        assert!(is_raw_svg_markup(svg_xml));
     }
 }

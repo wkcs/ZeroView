@@ -7,6 +7,10 @@ use super::badges::{
     parse_shields_badge, render_shields_badge_pill,
 };
 use super::inline_markup::render_inline_markup_text;
+use super::media_table::{
+    ImgStyleHints, extract_css_background_image_url, extract_picture_source_url,
+    parse_img_style_hints,
+};
 use super::rich_inline::is_rendered_as_block;
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
@@ -694,7 +698,28 @@ impl<'a> HtmlRenderer<'a> {
             }
             "div" | "center" | "section" | "article" | "header" | "footer" | "main" | "figure"
             | "figcaption" | "address" | "dl" | "dt" | "dd" => {
-                let els = self.render_children(children, align);
+                let mut els = self.render_children(children, align);
+                if els.is_empty()
+                    && let Some(style) = node.attr("style")
+                    && let Some(bg_url) = extract_css_background_image_url(style)
+                    && let HtmlNode::Element { attrs, .. } = node
+                {
+                    let hints = parse_img_style_hints(attrs);
+                    let title = node
+                        .attr("aria-label")
+                        .or_else(|| node.attr("title"))
+                        .unwrap_or("");
+                    if let Some(bg_el) = self.render_image_from_src(
+                        &bg_url,
+                        title,
+                        &hints,
+                        self.content_w,
+                        false,
+                        false,
+                    ) {
+                        els.push(bg_el);
+                    }
+                }
                 if els.is_empty() {
                     return None;
                 }
@@ -924,12 +949,34 @@ impl<'a> HtmlRenderer<'a> {
                 )
             }
             "picture" => {
-                let filtered: Vec<HtmlNode> = children
+                let img_child = children
                     .iter()
-                    .filter(|c| !matches!(c, HtmlNode::Element { tag, .. } if tag == "source"))
-                    .cloned()
-                    .collect();
-                let els = self.render_children(&filtered, align);
+                    .find(|c| matches!(c, HtmlNode::Element { tag, .. } if tag == "img"));
+                let (alt, hints) = match img_child {
+                    Some(HtmlNode::Element { attrs, .. }) => (
+                        img_child
+                            .and_then(|n| n.attr("alt"))
+                            .unwrap_or("")
+                            .to_string(),
+                        parse_img_style_hints(attrs),
+                    ),
+                    _ => (String::new(), ImgStyleHints::default()),
+                };
+                let chosen = extract_picture_source_url(children, self.theme.is_dark);
+                let el = chosen.and_then(|src| {
+                    self.render_image_from_src(&src, &alt, &hints, self.content_w, false, false)
+                });
+                let els: Vec<AnyElement> = match el {
+                    Some(img_el) => vec![img_el],
+                    None => {
+                        let filtered: Vec<HtmlNode> = children
+                            .iter()
+                            .filter(|c| !matches!(c, HtmlNode::Element { tag, .. } if tag == "source"))
+                            .cloned()
+                            .collect();
+                        self.render_children(&filtered, align)
+                    }
+                };
                 if els.is_empty() {
                     None
                 } else {
@@ -946,6 +993,21 @@ impl<'a> HtmlRenderer<'a> {
                             .into_any_element(),
                     )
                 }
+            }
+            "video" | "audio" => {
+                let media_el =
+                    self.render_embedded_media_node(node, self.content_w, false, false)?;
+                Some(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .when(align == HtmlAlign::Center, |d| d.items_center())
+                        .when(align == HtmlAlign::Right, |d| d.items_end())
+                        .child(media_el)
+                        .into_any_element(),
+                )
             }
             "source" => None,
             "table" => self.render_html_table(node, align),

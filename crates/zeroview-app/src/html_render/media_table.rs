@@ -3,25 +3,105 @@
 use super::{
     HtmlRenderer, is_rendered_as_block, parse_shields_badge_fallback, render_shields_badge_pill,
 };
+use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
-    LocalImageState, RemoteOrDataImageState, fast_local_img, resolve_cached_local_image,
-    resolve_cached_remote_or_data_image, retry_remote_image,
+    LocalImageState, PreviewImageSource, RemoteOrDataImageState, fast_local_img,
+    format_approx_bytes, resolve_cached_inline_svg, resolve_cached_local_image,
+    resolve_cached_remote_or_data_image, retry_remote_image, summarize_data_uri,
 };
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, div, prelude::*, px,
+    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, RenderImage,
+    SharedString, div, prelude::*, px,
 };
 use std::path::Path;
+use std::sync::Arc;
 use zeroview_core::{HtmlAlign, HtmlNode};
 use zeroview_export::{ImageSourceKind, classify_image_source};
 
 impl<'a> HtmlRenderer<'a> {
+    /// 为已渲染的 HTML 图像附加独立预览窗口弹出图标：
+    /// 仅点击右上角悬浮弹出图标时才打开独立缩放/拖动窗口，直接点击图片本身不触发独立预览。
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_popout_image(
+        &mut self,
+        img_el: AnyElement,
+        source: PreviewImageSource,
+        title: String,
+        initial_image: Option<Arc<RenderImage>>,
+        initial_size: Option<(f32, f32)>,
+        display_w: f32,
+        display_h: f32,
+        in_link: bool,
+    ) -> AnyElement {
+        let Some(on_popout) = self.on_image_popout.clone() else {
+            return img_el;
+        };
+        let show_overlay_btn = if in_link {
+            display_w >= 48.0 && display_h >= 36.0
+        } else {
+            display_w >= 28.0 && display_h >= 24.0
+        };
+        if !show_overlay_btn {
+            return img_el;
+        }
+        let wrap_id = self.next_id();
+        let btn_id = self.next_id();
+        let group_name: SharedString = format!("html-img-pop-{wrap_id}").into();
+        let pop_bg = self.theme.colors.popup_bg.with_alpha(232).gpui();
+        let pop_border = self.theme.colors.border.gpui();
+        let pop_fg = self.theme.colors.text_primary.gpui();
+        let pop_hover = self.theme.colors.accent_soft.gpui();
+
+        div()
+            .id(("html-img-wrap", wrap_id))
+            .group(group_name.clone())
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .child(img_el)
+            .child(
+                div()
+                    .id(("html-img-popout-btn", btn_id))
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .rounded(px(5.0))
+                    .bg(pop_bg)
+                    .border_1()
+                    .border_color(pop_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(pop_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        on_popout(
+                            source.clone(),
+                            title.clone(),
+                            initial_image.clone(),
+                            initial_size,
+                            cx,
+                        );
+                    })
+                    .child(ui_icon(UiIcon::PopOut, 13.0, pop_fg)),
+            )
+            .into_any_element()
+    }
+
     /// 渲染单个 HTML `<img>` 节点（供独立块级图片与行内混排复用），统一支持本地、远程 `http(s)://` 与 `data:` 图片。
     pub(super) fn render_img_element(
         &mut self,
         node: &HtmlNode,
         max_w: f32,
         inline: bool,
+        in_link: bool,
     ) -> Option<AnyElement> {
         let HtmlNode::Element { attrs, .. } = node else {
             return None;
@@ -30,8 +110,26 @@ impl<'a> HtmlRenderer<'a> {
         if src.is_empty() {
             return None;
         }
-        let alt = node.attr("alt").unwrap_or("").trim().to_string();
+        let alt = node.attr("alt").unwrap_or("").trim();
         let hints = parse_img_style_hints(attrs);
+        self.render_image_from_src(src, alt, &hints, max_w, inline, in_link)
+    }
+
+    /// 统一按 URL/路径/`data:` 来源渲染图像元素并接入独立预览窗口（供 `<img>`、`<picture>`、`<object>`、`<embed>`、`<video poster>` 与背景图共用）。
+    pub(super) fn render_image_from_src(
+        &mut self,
+        src: &str,
+        alt: &str,
+        hints: &ImgStyleHints,
+        max_w: f32,
+        inline: bool,
+        in_link: bool,
+    ) -> Option<AnyElement> {
+        let src = src.trim();
+        if src.is_empty() {
+            return None;
+        }
+        let alt_owned = alt.trim().to_string();
         let safe_max_w = max_w.max(80.0);
         let radius = if inline { 3.0 } else { 6.0 };
 
@@ -39,14 +137,36 @@ impl<'a> HtmlRenderer<'a> {
             ImageSourceKind::Local => {
                 match resolve_cached_local_image(self.doc_path, src, &mut self.pending_probes) {
                     LocalImageState::Ready { path, size } => {
-                        self.render_local_image(&path, size, &hints, safe_max_w, radius)
+                        let (img_el, (dw, dh)) =
+                            self.render_local_image(&path, size, hints, safe_max_w, radius);
+                        let title = if !alt_owned.is_empty() {
+                            alt_owned.clone()
+                        } else {
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(src)
+                                .to_string()
+                        };
+                        let init_sz = size
+                            .filter(|(w, h)| *w > 0 && *h > 0)
+                            .map(|(w, h)| (w as f32, h as f32));
+                        self.wrap_popout_image(
+                            img_el,
+                            PreviewImageSource::LocalPath(path),
+                            title,
+                            None,
+                            init_sz,
+                            dw,
+                            dh,
+                            in_link,
+                        )
                     }
-                    LocalImageState::Loading => self.render_img_loading_card(&alt),
+                    LocalImageState::Loading => self.render_img_loading_card(&alt_owned),
                     LocalImageState::Missing => {
-                        let label = if alt.is_empty() {
+                        let label = if alt_owned.is_empty() {
                             format!("[图片: {src}]")
                         } else {
-                            format!("[图片: {alt} ({src})]")
+                            format!("[图片: {alt_owned} ({src})]")
                         };
                         div()
                             .max_w_full()
@@ -69,28 +189,43 @@ impl<'a> HtmlRenderer<'a> {
                     RemoteOrDataImageState::Ready(render_img, sz) => {
                         let (w, h) = compute_html_img_display_size(
                             (sz.width, sz.height),
-                            &hints,
+                            hints,
                             safe_max_w,
                         );
                         let (w, h) = clamp_html_img_render_size(w, h);
-                        gpui::img(render_img)
+                        let img_el = gpui::img(render_img.clone())
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(radius))
-                            .into_any_element()
+                            .into_any_element();
+                        let title = if !alt_owned.is_empty() {
+                            alt_owned.clone()
+                        } else {
+                            url.clone()
+                        };
+                        self.wrap_popout_image(
+                            img_el,
+                            PreviewImageSource::RemoteHttp(Arc::from(url.as_str())),
+                            title,
+                            Some(render_img),
+                            Some((sz.width, sz.height)),
+                            w,
+                            h,
+                            in_link,
+                        )
                     }
                     RemoteOrDataImageState::Loading => {
-                        if let Some(badge) = parse_shields_badge_fallback(url, &alt) {
+                        if let Some(badge) = parse_shields_badge_fallback(url, &alt_owned) {
                             render_shields_badge_pill(&badge, self.theme, self.base_sz)
                         } else {
-                            self.render_img_loading_card(&alt)
+                            self.render_img_loading_card(&alt_owned)
                         }
                     }
                     RemoteOrDataImageState::Failed(err) => {
-                        if let Some(badge) = parse_shields_badge_fallback(url, &alt) {
+                        if let Some(badge) = parse_shields_badge_fallback(url, &alt_owned) {
                             render_shields_badge_pill(&badge, self.theme, self.base_sz)
                         } else {
-                            self.render_remote_img_error_card(src, &alt, &err)
+                            self.render_remote_img_error_card(src, &alt_owned, &err)
                         }
                     }
                 }
@@ -100,25 +235,249 @@ impl<'a> HtmlRenderer<'a> {
                     RemoteOrDataImageState::Ready(render_img, sz) => {
                         let (w, h) = compute_html_img_display_size(
                             (sz.width, sz.height),
-                            &hints,
+                            hints,
                             safe_max_w,
                         );
                         let (w, h) = clamp_html_img_render_size(w, h);
-                        gpui::img(render_img)
+                        let img_el = gpui::img(render_img.clone())
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(radius))
-                            .into_any_element()
+                            .into_any_element();
+                        let title = if !alt_owned.is_empty() {
+                            alt_owned.clone()
+                        } else {
+                            summarize_data_uri(src)
+                                .map(|s| format!("Base64 {}", s.format_label))
+                                .unwrap_or_else(|| "Base64 图片".to_string())
+                        };
+                        self.wrap_popout_image(
+                            img_el,
+                            PreviewImageSource::DataUri(Arc::from(src)),
+                            title,
+                            Some(render_img),
+                            Some((sz.width, sz.height)),
+                            w,
+                            h,
+                            in_link,
+                        )
                     }
-                    RemoteOrDataImageState::Loading => self.render_img_loading_card(&alt),
+                    RemoteOrDataImageState::Loading => self.render_img_loading_card(&alt_owned),
                     RemoteOrDataImageState::Failed(err) => {
-                        self.render_remote_img_error_card(src, &alt, &err)
+                        self.render_remote_img_error_card(src, &alt_owned, &err)
                     }
                 }
             }
         };
 
         Some(element)
+    }
+
+    /// 渲染 HTML 内联 `<svg>...</svg>` 元素（通过 `usvg`/`resvg` 离线安全栅格化并支持独立窗口高清缩放）。
+    pub(super) fn render_inline_svg_element(
+        &mut self,
+        node: &HtmlNode,
+        max_w: f32,
+        inline: bool,
+        in_link: bool,
+    ) -> Option<AnyElement> {
+        let HtmlNode::Element { attrs, .. } = node else {
+            return None;
+        };
+        let raw_svg = node.raw_svg()?;
+        let hints = parse_img_style_hints(attrs);
+        let safe_max_w = max_w.max(80.0);
+        let radius = if inline { 3.0 } else { 6.0 };
+        let title = node
+            .attr("aria-label")
+            .or_else(|| node.attr("title"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SVG 矢量图")
+            .to_string();
+
+        let element = match resolve_cached_inline_svg(raw_svg, self.pending_remote_images) {
+            RemoteOrDataImageState::Ready(render_img, sz) => {
+                let (w, h) =
+                    compute_html_img_display_size((sz.width, sz.height), &hints, safe_max_w);
+                let (w, h) = clamp_html_img_render_size(w, h);
+                let img_el = gpui::img(render_img.clone())
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(radius))
+                    .into_any_element();
+                self.wrap_popout_image(
+                    img_el,
+                    PreviewImageSource::InlineSvg(Arc::from(raw_svg)),
+                    title,
+                    Some(render_img),
+                    Some((sz.width, sz.height)),
+                    w,
+                    h,
+                    in_link,
+                )
+            }
+            RemoteOrDataImageState::Loading => self.render_img_loading_card(&title),
+            RemoteOrDataImageState::Failed(err) => div()
+                .max_w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1()
+                .rounded(px(4.0))
+                .bg(self.theme.colors.code_bg.gpui())
+                .border_1()
+                .border_color(self.theme.colors.border_subtle.gpui())
+                .text_xs()
+                .text_color(self.theme.colors.text_muted.gpui())
+                .child(format!("SVG 渲染失败：{err}"))
+                .into_any_element(),
+        };
+        Some(element)
+    }
+
+    /// 渲染 `<object>` / `<embed>` / `<video>` / `<audio>` 内嵌媒体节点：
+    /// 图像或视频封面直接渲染并支持独立预览窗口，非图片 Base64 资源（PDF/音视频）展示紧凑信息卡。
+    pub(super) fn render_embedded_media_node(
+        &mut self,
+        node: &HtmlNode,
+        max_w: f32,
+        inline: bool,
+        in_link: bool,
+    ) -> Option<AnyElement> {
+        let HtmlNode::Element {
+            tag,
+            attrs,
+            children,
+        } = node
+        else {
+            return None;
+        };
+        let hints = parse_img_style_hints(attrs);
+        let mime_attr = node.attr("type").map(|t| t.trim().to_ascii_lowercase());
+
+        match tag.as_str() {
+            "object" | "embed" => {
+                let src = node
+                    .attr("data")
+                    .or_else(|| node.attr("src"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let title = node
+                    .attr("title")
+                    .or_else(|| node.attr("aria-label"))
+                    .unwrap_or("")
+                    .trim();
+                let is_img = mime_attr
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("image/"))
+                    || summarize_data_uri(src).is_some_and(|s| s.is_image)
+                    || path_has_image_extension(src);
+                if is_img {
+                    return self.render_image_from_src(src, title, &hints, max_w, inline, in_link);
+                }
+                Some(self.render_embedded_resource_card(tag, src, mime_attr.as_deref(), title))
+            }
+            "video" => {
+                if let Some(poster) = node
+                    .attr("poster")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let poster_el = self.render_image_from_src(
+                        poster,
+                        "视频封面",
+                        &hints,
+                        max_w,
+                        inline,
+                        in_link,
+                    )?;
+                    return Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .child(poster_el)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.theme.colors.text_muted.gpui())
+                                    .child("内嵌视频封面"),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let src = node
+                    .attr("src")
+                    .or_else(|| {
+                        children.iter().find_map(|c| match c {
+                            HtmlNode::Element { tag, .. } if tag == "source" => c.attr("src"),
+                            _ => None,
+                        })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(self.render_embedded_resource_card("video", src, mime_attr.as_deref(), ""))
+            }
+            "audio" => {
+                let src = node
+                    .attr("src")
+                    .or_else(|| {
+                        children.iter().find_map(|c| match c {
+                            HtmlNode::Element { tag, .. } if tag == "source" => c.attr("src"),
+                            _ => None,
+                        })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(self.render_embedded_resource_card("audio", src, mime_attr.as_deref(), ""))
+            }
+            _ => None,
+        }
+    }
+
+    fn render_embedded_resource_card(
+        &self,
+        tag: &str,
+        src: &str,
+        mime_hint: Option<&str>,
+        title: &str,
+    ) -> AnyElement {
+        let kind_label = match tag {
+            "audio" => "内嵌音频",
+            "video" => "内嵌视频",
+            _ => "内嵌资源",
+        };
+        let detail = if let Some(summary) = summarize_data_uri(src) {
+            let enc = if summary.is_base64 { "Base64 " } else { "" };
+            format!(
+                "{enc}{} · {}",
+                summary.mime,
+                format_approx_bytes(summary.approx_bytes)
+            )
+        } else if let Some(m) = mime_hint.filter(|s| !s.is_empty()) {
+            format!("{m} · {}", truncate_display_url(src, 48))
+        } else {
+            truncate_display_url(src, 56)
+        };
+        let headline = if title.is_empty() {
+            format!("{kind_label}：{detail}")
+        } else {
+            format!("{kind_label}（{title}）：{detail}")
+        };
+        div()
+            .max_w_full()
+            .min_w_0()
+            .px_3()
+            .py_1p5()
+            .rounded(px(6.0))
+            .bg(self.theme.colors.code_bg.gpui())
+            .border_1()
+            .border_color(self.theme.colors.border_subtle.gpui())
+            .text_xs()
+            .text_color(self.theme.colors.text_secondary.gpui())
+            .child(headline)
+            .into_any_element()
     }
 
     fn render_img_loading_card(&self, alt: &str) -> AnyElement {
@@ -192,7 +551,7 @@ impl<'a> HtmlRenderer<'a> {
             .into_any_element()
     }
 
-    /// 按原始宽高比与 `ImgStyleHints` 算出显式宽高再渲染本地图片。
+    /// 按原始宽高比与 `ImgStyleHints` 算出显式宽高再渲染本地图片，并返回近似展示尺寸供弹出按钮判定。
     /// 只给 max_w 时 GPUI 会按自然尺寸占位高度，横向缩放后便留下大片空白。
     fn render_local_image(
         &self,
@@ -201,16 +560,17 @@ impl<'a> HtmlRenderer<'a> {
         hints: &ImgStyleHints,
         max_w: f32,
         radius: f32,
-    ) -> AnyElement {
+    ) -> (AnyElement, (f32, f32)) {
         let safe_max_w = max_w.max(80.0);
         if let Some((iw, ih)) = intrinsic.filter(|(w, h)| *w > 0 && *h > 0) {
             let (w, h) = compute_html_img_display_size((iw as f32, ih as f32), hints, safe_max_w);
             let (w, h) = clamp_html_img_render_size(w, h);
-            return fast_local_img(path.to_path_buf())
+            let el = fast_local_img(path.to_path_buf())
                 .w(px(w))
                 .h(px(h))
                 .rounded(px(radius))
                 .into_any_element();
+            return (el, (w, h));
         }
 
         // 无法读取头尺寸（例如本地 SVG）时按声明属性合理约束单边或双边，避免强行拉变形。
@@ -226,7 +586,7 @@ impl<'a> HtmlRenderer<'a> {
             .max(1.0);
 
         let mut img_el = fast_local_img(path.to_path_buf()).rounded(px(radius));
-        match (hints.width, hints.height) {
+        let est_dim = match (hints.width, hints.height) {
             (Some(wd), Some(hd)) => {
                 let mut w = resolve_dim_hint(wd, safe_max_w) * zoom;
                 let mut h = resolve_dim_hint(hd, safe_max_w) * zoom;
@@ -237,21 +597,26 @@ impl<'a> HtmlRenderer<'a> {
                 }
                 let (w, h) = clamp_html_img_render_size(w, h);
                 img_el = img_el.w(px(w)).h(px(h));
+                (w, h)
             }
             (Some(wd), None) => {
                 let w = (resolve_dim_hint(wd, safe_max_w) * zoom).clamp(1.0, eff_max_w);
                 img_el = img_el.w(px(w));
+                (w, w * 0.65)
             }
             (None, Some(hd)) => {
                 let h = (resolve_dim_hint(hd, safe_max_w) * zoom)
                     .clamp(1.0, MAX_HTML_IMG_RENDER_HEIGHT);
                 img_el = img_el.h(px(h)).max_w(px(eff_max_w));
+                (h * 1.4, h)
             }
             (None, None) => {
-                img_el = img_el.max_w(px((safe_max_w * zoom).clamp(1.0, eff_max_w)));
+                let w = (safe_max_w * zoom).clamp(1.0, eff_max_w);
+                img_el = img_el.max_w(px(w));
+                (w, 120.0)
             }
-        }
-        img_el.into_any_element()
+        };
+        (img_el.into_any_element(), est_dim)
     }
 
     pub(super) fn render_html_table(
@@ -788,4 +1153,171 @@ pub(super) fn normalize_html_whitespace(raw: &str, trim_leading: bool) -> String
         }
     }
     out
+}
+
+fn path_has_image_extension(raw: &str) -> bool {
+    let path_part = raw
+        .split('#')
+        .next()
+        .unwrap_or(raw)
+        .split('?')
+        .next()
+        .unwrap_or(raw);
+    let lower = path_part.to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif", ".tiff",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn truncate_display_url(url: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in url.trim().chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 从 `srcset` 属性中提取第一项候选 URL，正确兼容内含逗号的 `data:image/...;base64,...` URI。
+pub(crate) fn parse_srcset_first_url(srcset: &str) -> Option<String> {
+    let trimmed = srcset.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        // data: URI 本身包含 `,` 分隔头与 Base64 载荷，不能按逗号拆分，取至首个空白为止。
+        let end = trimmed
+            .find(char::is_whitespace)
+            .unwrap_or(trimmed.len());
+        let url = trimmed[..end].trim_end_matches(',');
+        if url.is_empty() {
+            None
+        } else {
+            Some(url.to_string())
+        }
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(trimmed.len());
+        let url = trimmed[..end].trim();
+        if url.is_empty() {
+            None
+        } else {
+            Some(url.to_string())
+        }
+    }
+}
+
+/// 按当前深/浅色主题从 `<picture>` 子节点挑选最合适的图片 URL（支持 `prefers-color-scheme: dark|light` 与 Base64 `srcset`）。
+pub(crate) fn extract_picture_source_url(children: &[HtmlNode], is_dark: bool) -> Option<String> {
+    let mut fallback_source: Option<String> = None;
+    for child in children {
+        let HtmlNode::Element { tag, .. } = child else {
+            continue;
+        };
+        if tag != "source" {
+            continue;
+        }
+        let Some(srcset) = child.attr("srcset") else {
+            continue;
+        };
+        let Some(url) = parse_srcset_first_url(srcset) else {
+            continue;
+        };
+        if let Some(media) = child.attr("media") {
+            let m = media.to_ascii_lowercase();
+            let wants_dark = m.contains("prefers-color-scheme") && m.contains("dark");
+            let wants_light = m.contains("prefers-color-scheme") && m.contains("light");
+            if (is_dark && wants_dark) || (!is_dark && wants_light) {
+                return Some(url);
+            }
+            if wants_dark || wants_light {
+                // 明确声明了相反主题，不作为无条件回退
+                continue;
+            }
+        }
+        if fallback_source.is_none() {
+            fallback_source = Some(url);
+        }
+    }
+    // 优先使用 `<picture>` 内部 `<img>` 的 `src`，缺失时回退无主题限制的 `<source>`
+    for child in children {
+        if let HtmlNode::Element { tag, .. } = child
+            && tag == "img"
+            && let Some(src) = child.attr("src").map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Some(src.to_string());
+        }
+    }
+    fallback_source
+}
+
+/// 从内联 CSS `style` 属性中提取 `background-image: url(...)` 或 `background: ... url(...)` 的目标地址，
+/// 完整保留 `data:image/...;base64,...` 中的分号与逗号。
+pub(crate) fn extract_css_background_image_url(style: &str) -> Option<String> {
+    let bytes = style.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i..].len() >= 4
+            && bytes[i].eq_ignore_ascii_case(&b'u')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'l')
+            && bytes[i + 3] == b'('
+        {
+            // 仅接受位于 background / background-image 声明之后的 url(...)
+            let prefix = style[..i].to_ascii_lowercase();
+            let last_prop = prefix.rsplit(';').next().unwrap_or(&prefix);
+            if !last_prop.contains("background") {
+                i += 4;
+                continue;
+            }
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            let quote = if matches!(bytes[j], b'"' | b'\'') {
+                let q = bytes[j];
+                j += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let start = j;
+            if let Some(q) = quote {
+                while j < bytes.len() && bytes[j] != q {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let url = style[start..j].trim();
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            } else {
+                while j < bytes.len() && bytes[j] != b')' {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let url = style[start..j].trim();
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
 }

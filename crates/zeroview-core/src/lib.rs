@@ -18,7 +18,7 @@ pub use document::{
     AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, FileEncoding,
     FileFormat, LineEnding, ParsedDiskSnapshot, ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES,
     STAGED_OPEN_THRESHOLD_BYTES, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode,
-    decode_markdown_bytes_with_format, format_open_error, is_cloud_provider_error,
+    decode_markdown_bytes_with_format, extract_link_defs, format_open_error, is_cloud_provider_error,
     load_full_disk_snapshot, parse_disk_snapshot_bytes, probe_external_file_change,
     read_disk_bytes_with_stamp, save_rope_to_disk,
 };
@@ -32,8 +32,9 @@ pub use instant_render::{
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
-    BlockKind, INLINE_PARSE_MAX_BYTES, InlineSpan, InlineSpanKind, MarkdownBlock, parse_blocks,
-    parse_inline_spans, parse_markdown_link_dest,
+    BlockKind, EMBEDDED_MEDIA_LINE_MAX_BYTES, INLINE_PARSE_MAX_BYTES, InlineSpan, InlineSpanKind,
+    MarkdownBlock, normalize_ref_label, parse_blocks, parse_inline_spans,
+    parse_inline_spans_with_refs, parse_markdown_link_dest, parse_standalone_ref_image,
 };
 pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
 pub use outline::{

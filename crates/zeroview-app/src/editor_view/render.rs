@@ -17,10 +17,40 @@ use gpui::{
     ScrollWheelEvent, SharedString, Timer, Window, div, prelude::*, px,
 };
 use std::time::Duration;
-use zeroview_core::{BlockKind, INLINE_PARSE_MAX_BYTES, TextBuffer, ViewMode};
+use zeroview_core::{
+    BlockKind, EMBEDDED_MEDIA_LINE_MAX_BYTES, INLINE_PARSE_MAX_BYTES, TextBuffer, ViewMode,
+};
 
-/// 在字节切片内探测是否含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
-/// `at_line_end` 控制末尾恰好为 4 字节 `<img` 时是否视为命中（避免跨 chunk 拆分 `<img` + `x` 误判）。
+fn match_html_tag_prefix(bytes: &[u8], i: usize, tag: &[u8], at_line_end: bool) -> bool {
+    let end = i + 1 + tag.len();
+    if end > bytes.len() {
+        return false;
+    }
+    for (k, &expected) in tag.iter().enumerate() {
+        if !bytes[i + 1 + k].eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    match bytes.get(end) {
+        Some(b) if b.is_ascii_whitespace() || matches!(b, b'/' | b'>') => true,
+        None if at_line_end => true,
+        _ => false,
+    }
+}
+
+fn bytes_contain_ascii_ci(bytes: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    bytes.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+/// 在字节切片内探测是否含 Markdown 图片 `![` 或 HTML `<img`/`<svg`/`<object`/`<embed` 标签（大小写不敏感）。
+/// `at_line_end` 控制末尾恰好为完整标签名时是否视为命中（避免跨 chunk 拆分 `<img` + `x` 误判）。
 fn bytes_have_inline_image_hint(bytes: &[u8], at_line_end: bool) -> bool {
     if bytes.len() < 2 {
         return false;
@@ -30,31 +60,44 @@ fn bytes_have_inline_image_hint(bytes: &[u8], at_line_end: bool) -> bool {
             return true;
         }
         if bytes[i] == b'<'
-            && i + 4 <= bytes.len()
-            && bytes[i + 1].eq_ignore_ascii_case(&b'i')
-            && bytes[i + 2].eq_ignore_ascii_case(&b'm')
-            && bytes[i + 3].eq_ignore_ascii_case(&b'g')
+            && (match_html_tag_prefix(bytes, i, b"img", at_line_end)
+                || match_html_tag_prefix(bytes, i, b"svg", at_line_end)
+                || match_html_tag_prefix(bytes, i, b"object", at_line_end)
+                || match_html_tag_prefix(bytes, i, b"embed", at_line_end))
         {
-            match bytes.get(i + 4) {
-                Some(b) if b.is_ascii_whitespace() || matches!(b, b'/' | b'>') => return true,
-                None if at_line_end => return true,
-                _ => {}
-            }
+            return true;
         }
     }
     false
 }
 
-/// 快速探测单行文本是否包含 Markdown 图片 `![` 或 HTML `<img` 标签（大小写不敏感）。
+/// 超出 `INLINE_PARSE_MAX_BYTES` 的长行仅在包含 `data:` 或内联 `<svg` 时放行，
+/// 与 `zeroview_core::parse_inline_spans_with_refs` 的超长行快速路径保持 1:1 对齐。
+fn bytes_have_embedded_media_marker(bytes: &[u8], at_line_end: bool) -> bool {
+    if bytes_contain_ascii_ci(bytes, b"data:") {
+        return true;
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == b'<' && match_html_tag_prefix(bytes, i, b"svg", at_line_end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 快速探测单行文本是否包含 Markdown 图片 `![` 或 HTML `<img`/`<svg`/`<object`/`<embed` 标签（大小写不敏感）。
 pub(in crate::editor_view) fn line_has_inline_image_hint(line: &str) -> bool {
     let bytes = line.as_bytes();
-    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&bytes.len()) {
+    if !(4..=EMBEDDED_MEDIA_LINE_MAX_BYTES).contains(&bytes.len()) {
+        return false;
+    }
+    if bytes.len() > INLINE_PARSE_MAX_BYTES && !bytes_have_embedded_media_marker(bytes, true) {
         return false;
     }
     bytes_have_inline_image_hint(bytes, true)
 }
 
-/// 使用 4 字节栈上尾窗对分片字节流执行零堆分配扫描，精确处理跨 chunk 边界的 `![` 与 `<img` 标签。
+/// 使用 8 字节栈上尾窗对分片字节流执行零堆分配扫描，精确处理跨 chunk 边界的 `![`、`<img`、`<svg`、`<object`、`<embed` 与 `data:`。
 pub(in crate::editor_view) fn chunks_have_inline_image_hint<'a, I>(
     chunks: I,
     line_len: usize,
@@ -64,12 +107,16 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let body_len = line_len.saturating_sub(prefix_len);
-    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&body_len) {
+    if !(4..=EMBEDDED_MEDIA_LINE_MAX_BYTES).contains(&body_len) {
         return false;
     }
+    let require_embedded_marker = body_len > INLINE_PARSE_MAX_BYTES;
+    let mut has_tag_hint = false;
+    let mut has_embedded_marker = !require_embedded_marker;
+
     let mut consumed = 0usize;
     let mut skip = prefix_len;
-    let mut tail = [0u8; 4];
+    let mut tail = [0u8; 8];
     let mut tail_len = 0usize;
 
     for raw in chunks {
@@ -92,23 +139,38 @@ where
             continue;
         }
         if tail_len > 0 {
-            let take_head = c.len().min(4);
-            let mut bridge = [0u8; 8];
+            let take_head = c.len().min(8);
+            let mut bridge = [0u8; 16];
             bridge[..tail_len].copy_from_slice(&tail[..tail_len]);
             bridge[tail_len..tail_len + take_head].copy_from_slice(&c[..take_head]);
+            let bridge_slice = &bridge[..tail_len + take_head];
             let bridge_at_end = is_last && take_head == c.len();
-            if bytes_have_inline_image_hint(&bridge[..tail_len + take_head], bridge_at_end) {
+            if !has_tag_hint && bytes_have_inline_image_hint(bridge_slice, bridge_at_end) {
+                has_tag_hint = true;
+            }
+            if !has_embedded_marker
+                && bytes_have_embedded_media_marker(bridge_slice, bridge_at_end)
+            {
+                has_embedded_marker = true;
+            }
+            if has_tag_hint && has_embedded_marker {
                 return true;
             }
         }
-        if bytes_have_inline_image_hint(c, is_last) {
+        if !has_tag_hint && bytes_have_inline_image_hint(c, is_last) {
+            has_tag_hint = true;
+        }
+        if !has_embedded_marker && bytes_have_embedded_media_marker(c, is_last) {
+            has_embedded_marker = true;
+        }
+        if has_tag_hint && has_embedded_marker {
             return true;
         }
-        if c.len() >= 4 {
-            tail.copy_from_slice(&c[c.len() - 4..]);
-            tail_len = 4;
+        if c.len() >= 8 {
+            tail.copy_from_slice(&c[c.len() - 8..]);
+            tail_len = 8;
         } else {
-            let keep = tail_len.min(4 - c.len());
+            let keep = tail_len.min(8 - c.len());
             if keep > 0 {
                 tail.copy_within(tail_len - keep..tail_len, 0);
             }
@@ -120,7 +182,7 @@ where
 }
 
 /// 零堆分配检测缓冲指定行（可选跳过块前缀 `prefix_len`）是否含行内图片特征：
-/// 与 `zeroview_core::parse_inline_spans` 对齐，行正文超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝返回 `false`。
+/// 与 `zeroview_core::parse_inline_spans_with_refs` 对齐：普通超长行 O(1) 剪枝，含 `data:` 或 `<svg` 的内嵌媒体行放行至 `EMBEDDED_MEDIA_LINE_MAX_BYTES`。
 pub(in crate::editor_view) fn buffer_line_has_inline_image_hint_with_prefix(
     buffer: &TextBuffer,
     line_idx: usize,
@@ -131,7 +193,7 @@ pub(in crate::editor_view) fn buffer_line_has_inline_image_hint_with_prefix(
     }
     let line_len = buffer.line_len_bytes(line_idx);
     let body_len = line_len.saturating_sub(prefix_len);
-    if !(4..=INLINE_PARSE_MAX_BYTES).contains(&body_len) {
+    if !(4..=EMBEDDED_MEDIA_LINE_MAX_BYTES).contains(&body_len) {
         return false;
     }
     let slice = buffer.rope().line(line_idx);
@@ -143,13 +205,17 @@ pub(in crate::editor_view) fn buffer_line_has_inline_image_hint_with_prefix(
         } else {
             &s[..end]
         };
-        bytes_have_inline_image_hint(scan.as_bytes(), true)
+        let bytes = scan.as_bytes();
+        if bytes.len() > INLINE_PARSE_MAX_BYTES && !bytes_have_embedded_media_marker(bytes, true) {
+            return false;
+        }
+        bytes_have_inline_image_hint(bytes, true)
     } else {
         chunks_have_inline_image_hint(slice.chunks().map(str::as_bytes), line_len, prefix_len)
     }
 }
 
-/// 零拷贝检测缓冲指定行是否含行内图片特征，超过 `INLINE_PARSE_MAX_BYTES` 时 O(1) 剪枝。
+/// 零拷贝检测缓冲指定行是否含行内图片特征。
 pub(in crate::editor_view) fn buffer_line_has_inline_image_hint(
     buffer: &TextBuffer,
     line_idx: usize,

@@ -1307,7 +1307,7 @@ impl MarkdownEditor {
         let line_range = self.doc.buffer.line_byte_range(spec.line_index);
         let line_text = self.doc.buffer.line_text(spec.line_index);
         let source_mode = spec.force_source || self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project_with_options(
+        let projected = ProjectedLine::project_with_refs(
             &line_text,
             line_range.start,
             &self.doc.selection,
@@ -1319,6 +1319,7 @@ impl MarkdownEditor {
                 reveal_prefix_on_cursor: spec.reveal_prefix_on_cursor,
                 reveal_inline_on_cursor: spec.reveal_inline_on_cursor,
             },
+            (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == spec.line_index;

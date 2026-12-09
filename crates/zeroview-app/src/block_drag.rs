@@ -521,12 +521,17 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
         BlockKind::ImageBlock { alt, url, .. } => {
             let label = if !alt.trim().is_empty() {
                 alt.trim()
+            } else if url.trim().len() >= 5 && url.trim()[..5].eq_ignore_ascii_case("data:") {
+                "Base64 图片"
             } else if !url.trim().is_empty() {
                 url.trim()
             } else {
                 "图片"
             };
             truncate_summary_chars(label, BLOCK_DRAG_SUMMARY_MAX_CHARS)
+        }
+        BlockKind::LinkDef { display_label, .. } => {
+            truncate_summary_chars(&format!("[{display_label}]"), BLOCK_DRAG_SUMMARY_MAX_CHARS)
         }
         BlockKind::HtmlBlock { raw } => {
             let first = raw
@@ -588,6 +593,7 @@ pub(crate) fn block_handle_layout(
         BlockKind::Paragraph { .. }
         | BlockKind::Blockquote { .. }
         | BlockKind::ListItem { .. }
+        | BlockKind::LinkDef { .. }
         | BlockKind::ThematicBreak
         | BlockKind::Frontmatter { .. }
         | BlockKind::BlankLine => BlockHandleLayout {
