@@ -327,7 +327,7 @@ impl Render for MarkdownEditor {
             }
         }
 
-        let active_block = self.doc.active_block_index();
+        let active_block = self.effective_active_block();
         let base_sz = self.base_font_size();
         let max_w = self.config.content_max_width.clamp(560.0, 1400.0);
         let (top_pad_px, bottom_pad_px) = self.typewriter_padding();
@@ -380,7 +380,7 @@ impl Render for MarkdownEditor {
             is_loading_full: self.doc.is_loading_full,
             has_table_drag: self.table.drag.is_some(),
             has_scrollbar_drag: self.viewport.scrollbar_drag.is_some(),
-            is_selecting: self.is_selecting,
+            is_selecting: self.is_selecting(),
             has_active_table_source: self.table.active_source.is_some(),
             mermaid_pan_active: self.mermaid.pan.is_some(),
             active_source_block: self.active_source_block,
@@ -663,6 +663,7 @@ impl Render for MarkdownEditor {
                         this.set_pending_typewriter_center(false);
                         this.schedule_scroll_spy_check(window, cx);
                         this.handle_block_drag_on_scroll_wheel(event.position, window, cx);
+                        this.handle_selection_drag_on_scroll_wheel(event.position, window, cx);
                     }))
                     // 水平 `48px` 内边距下沉至 `wrap_scroll_block` 外层全宽行，保证整行悬停分组命中盒覆盖左侧 `Hx` 槽区。
                     .flex()

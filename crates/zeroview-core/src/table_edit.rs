@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,4 +237,76 @@ pub fn split_table_row(line: &str) -> Option<Vec<String>> {
     }
     cells.push(current.trim().to_string());
     if cells.is_empty() { None } else { Some(cells) }
+}
+
+/// 将单行 GFM 表格源码切分为每个单元格内容（去除首尾空白后）在缓冲中的精确字节区间，
+/// 切分规则与 [`split_table_row`] 保持 1:1 对齐（支持可选首尾 `|` 及转义 `\|`）。
+pub fn split_table_row_ranges(line: &str, line_start_byte: usize) -> Option<Vec<Range<usize>>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let lead_ws = line.len() - line.trim_start().len();
+    let trail_end = line.trim_end().len();
+    let mut inner_start = lead_ws;
+    let mut inner_end = trail_end;
+    if line[inner_start..inner_end].starts_with('|') {
+        inner_start += 1;
+    }
+    if inner_end > inner_start && line[inner_start..inner_end].ends_with('|') {
+        inner_end -= 1;
+    }
+    let inner = &line[inner_start..inner_end];
+
+    let mut ranges = Vec::new();
+    let mut seg_start = 0usize;
+    let mut escaped = false;
+    for (rel_i, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '|' {
+            ranges.push(trimmed_slice_range(
+                inner,
+                seg_start,
+                rel_i,
+                line_start_byte + inner_start,
+            ));
+            seg_start = rel_i + 1;
+        }
+    }
+    ranges.push(trimmed_slice_range(
+        inner,
+        seg_start,
+        inner.len(),
+        line_start_byte + inner_start,
+    ));
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges)
+    }
+}
+
+fn trimmed_slice_range(
+    inner: &str,
+    seg_start: usize,
+    seg_end: usize,
+    base_byte: usize,
+) -> Range<usize> {
+    let slice = &inner[seg_start..seg_end];
+    let lead = slice.len() - slice.trim_start().len();
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        let mid = base_byte + seg_start + (seg_end - seg_start).min(lead);
+        mid..mid
+    } else {
+        let s = base_byte + seg_start + lead;
+        s..(s + trimmed.len())
+    }
 }

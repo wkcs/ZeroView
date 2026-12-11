@@ -5,22 +5,26 @@ use super::blocks::media::{
     expand_image_save_folder, has_url_scheme, heading_slug, loose_slug, percent_decode,
 };
 use super::live_line::{
-    locate_wrapped_segment, wrapped_lines_index_for_position, wrapped_lines_index_for_visual_row,
-    wrapped_lines_position_for_index, wrapped_lines_visual_row_count, wrapped_segment_metrics,
+    locate_wrapped_segment, wrapped_lines_index_for_position_aligned,
+    wrapped_lines_index_for_visual_row, wrapped_lines_position_for_index,
+    wrapped_lines_visual_row_count, wrapped_segment_metrics,
 };
 use super::state::{
     CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, HeadingLevelPickerRequest,
+    SelectionDragGranularity,
 };
 use super::table::{ActiveTableCell, first_link_in_markdown_cell};
 use super::viewport::LineLayoutRecord;
 use crate::actions::*;
 use crate::html_render::LinkClickHandler;
 use gpui::{
-    App, Context, ExternalPaths, Modifiers, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Window, px,
+    App, ClickEvent, Context, ExternalPaths, Modifiers, ModifiersChangedEvent, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, point, px,
 };
 use std::path::{Path, PathBuf};
-use zeroview_core::{BlockKind, Document, ProjectedLine, ViewMode, visible_line_content_start};
+use zeroview_core::{
+    BlockKind, Document, ProjectedLine, Selection, ViewMode, visible_line_content_start,
+};
 use zeroview_export::{format_image_ref, import_image_file, is_image_path, resolve_image_path};
 
 /// 将字节偏移钳位至合法 UTF-8 字符边界，并在 `LivePreview` 下避让标题/列表/引用的隐藏前缀区间
@@ -86,6 +90,124 @@ pub(in crate::editor_view) fn classify_block_for_context_menu(
         BlockKind::ListItem { .. } => (None, false, true, false),
         BlockKind::Paragraph { .. } | BlockKind::BlankLine => (None, false, false, true),
         _ => (None, false, false, false),
+    }
+}
+
+/// 鼠标按下与松开间距平方超过该阈值（4px）即视为拖选而非单击。
+pub(in crate::editor_view) const SELECTION_DRAG_THRESHOLD_SQ: f32 = 16.0;
+
+/// 判断一次 `ClickEvent` 在按下与松开之间是否发生了超出点击阈值的位移。
+pub(in crate::editor_view) fn click_moved_past_threshold(ev: &ClickEvent) -> bool {
+    match ev {
+        ClickEvent::Mouse(m) => {
+            let dx = f32::from(m.up.position.x - m.down.position.x);
+            let dy = f32::from(m.up.position.y - m.down.position.y);
+            dx * dx + dy * dy > SELECTION_DRAG_THRESHOLD_SQ
+        }
+        ClickEvent::Keyboard(_) => false,
+    }
+}
+
+/// 判断指定块类型在成为 `active_block` 时是否会发生显著块级变形（弹出工具栏或切源码框）。
+pub(in crate::editor_view) fn block_morphs_on_active(kind: &BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Table { .. }
+            | BlockKind::MathBlock { .. }
+            | BlockKind::ImageBlock { .. }
+            | BlockKind::ThematicBreak
+            | BlockKind::LinkDef { .. }
+            | BlockKind::Frontmatter { .. }
+            | BlockKind::HtmlBlock { .. }
+    )
+}
+
+/// 计算本帧应传给块渲染层的有效激活块：
+/// - 拖选进行中冻结为起拖前的 `frozen_active_block`，避免指针路过表格/图片/数学块时整屏变形跳动；
+/// - 折叠光标态直接返回当前光标所在块，保持原有所见即所得点哪改哪体验；
+/// - 非空选区态仅当选区完全落于单个块内且（该块不会变形，或起拖前本就处于编辑态）才保持激活。
+pub(in crate::editor_view) fn resolve_effective_active_block(
+    doc: &Document,
+    is_selecting: bool,
+    frozen_active_block: Option<usize>,
+    retained_active_block: Option<usize>,
+) -> Option<usize> {
+    if is_selecting {
+        return frozen_active_block;
+    }
+    if doc.selection.is_collapsed() {
+        return doc.active_block_index();
+    }
+    let ix = doc.active_block_index()?;
+    let block = doc.blocks.get(ix)?;
+    let sel = doc.selection.range();
+    if sel.start >= block.range.start
+        && sel.end <= block.range.end
+        && (!block_morphs_on_active(&block.kind) || retained_active_block == Some(ix))
+    {
+        Some(ix)
+    } else {
+        None
+    }
+}
+
+/// 根据当前指针纵坐标与视口上下边界 `[vp_top, vp_bottom]` 计算拖选边缘自动滚动步长（`scroll_handle.offset.y` 增量）：
+/// - 靠近/越过顶部边缘返回正值（向上翻看更早内容）；
+/// - 靠近/越过底部边缘返回负值（向下翻看后续内容）；
+/// - 位于视口内部安全区或视口无效时返回 `0.0`。
+pub(in crate::editor_view) fn compute_selection_autoscroll_delta(
+    pointer_y: f32,
+    vp_top: f32,
+    vp_bottom: f32,
+) -> f32 {
+    let vp_h = vp_bottom - vp_top;
+    if vp_h <= 1.0 {
+        return 0.0;
+    }
+    const EDGE_ZONE: f32 = 36.0;
+    const MAX_OUTSIDE: f32 = 160.0;
+    const MIN_STEP: f32 = 4.0;
+    const MAX_STEP: f32 = 36.0;
+
+    let zone = EDGE_ZONE.min(vp_h * 0.25);
+    if pointer_y < vp_top + zone {
+        let depth = (vp_top + zone - pointer_y).clamp(0.0, zone + MAX_OUTSIDE);
+        let t = (depth / (zone + MAX_OUTSIDE)).clamp(0.0, 1.0);
+        MIN_STEP + (MAX_STEP - MIN_STEP) * t * t
+    } else if pointer_y > vp_bottom - zone {
+        let depth = (pointer_y - (vp_bottom - zone)).clamp(0.0, zone + MAX_OUTSIDE);
+        let t = (depth / (zone + MAX_OUTSIDE)).clamp(0.0, 1.0);
+        -(MIN_STEP + (MAX_STEP - MIN_STEP) * t * t)
+    } else {
+        0.0
+    }
+}
+
+/// 根据拖选粒度（字符 / 双击选词 / 三击选行）与当前命中字节偏移计算 `(anchor, head)`。
+pub(in crate::editor_view) fn compute_drag_selection_endpoints(
+    doc: &Document,
+    granularity: &SelectionDragGranularity,
+    hit_offset: usize,
+) -> (usize, usize) {
+    let hit = doc.buffer.clamp_byte_to_char_boundary(hit_offset);
+    match granularity {
+        SelectionDragGranularity::Char => (doc.selection.anchor, hit),
+        SelectionDragGranularity::Word { anchor_range } => {
+            let target = doc.buffer.word_range_at(hit);
+            if hit < anchor_range.start {
+                (anchor_range.end, target.start.min(anchor_range.start))
+            } else {
+                (anchor_range.start, target.end.max(anchor_range.end))
+            }
+        }
+        SelectionDragGranularity::Line { anchor_range } => {
+            let target = doc.buffer.line_select_range(hit);
+            if hit < anchor_range.start {
+                (anchor_range.end, target.start.min(anchor_range.start))
+            } else {
+                (anchor_range.start, target.end.max(anchor_range.end))
+            }
+        }
     }
 }
 
@@ -191,9 +313,28 @@ impl MarkdownEditor {
         true
     }
 
+    /// 计算当前帧有效的激活块索引（拖选期间冻结块级变形）。
+    pub(in crate::editor_view) fn effective_active_block(&self) -> Option<usize> {
+        resolve_effective_active_block(
+            &self.doc,
+            self.selection_drag.active,
+            self.selection_drag.frozen_active_block,
+            self.selection_drag.retained_active_block,
+        )
+    }
+
+    /// 判断块/单元格级 `on_click` 是否应被忽略（本次左键已演变为拖选或选区非空）。
+    pub(in crate::editor_view) fn should_ignore_block_click(&self, ev: &ClickEvent) -> bool {
+        self.selection_drag.moved_past_threshold
+            || !self.doc.selection.is_collapsed()
+            || click_moved_past_threshold(ev)
+    }
+
     pub(in crate::editor_view) fn hit_test(&self, pos: Point<Pixels>) -> usize {
         let records = self.cache.line_records.borrow();
-        hit_test_in_records(&self.doc, &records, pos)
+        let vp = self.viewport.scroll_handle.bounds();
+        let viewport_y = (f32::from(vp.size.height) > 1.0).then_some((vp.top(), vp.bottom()));
+        hit_test_in_records_with_viewport(&self.doc, &records, pos, viewport_y)
     }
 
     /// 严格判断窗口坐标 `pos` 是否直接命中某行布局内真实链接字形范围：
@@ -201,57 +342,21 @@ impl MarkdownEditor {
     fn link_at_point_strict(&self, pos: Point<Pixels>) -> Option<String> {
         let records = self.cache.line_records.borrow();
         for rec in records.iter() {
-            if !rec.bounds.contains(&pos) {
+            if rec.atomic_block || !rec.bounds.contains(&pos) {
                 continue;
             }
             let local = pos - rec.bounds.origin;
-            let disp =
-                wrapped_lines_index_for_position(&rec.wrapped_lines, local, rec.line_height, true)?;
+            let disp = wrapped_lines_index_for_position_aligned(
+                &rec.wrapped_lines,
+                local,
+                rec.line_height,
+                rec.text_align,
+                rec.bounds.size.width,
+                true,
+            )?;
             return strict_link_at_display_offset(&rec.projected, disp);
         }
         None
-    }
-
-    fn link_at_point(&self, pos: Point<Pixels>) -> Option<String> {
-        let hit = {
-            let records = self.cache.line_records.borrow();
-            let mut hit = None;
-            for rec in records.iter() {
-                if !rec.bounds.contains(&pos) {
-                    continue;
-                }
-                let local = pos - rec.bounds.origin;
-                let Some(disp) = wrapped_lines_index_for_position(
-                    &rec.wrapped_lines,
-                    local,
-                    rec.line_height,
-                    false,
-                ) else {
-                    continue;
-                };
-                hit = rec
-                    .projected
-                    .link_at_display_offset(disp)
-                    .map(|url| url.to_string());
-                break;
-            }
-            hit
-        };
-        if hit.is_some() {
-            return hit;
-        }
-        // 兜底：用缓冲区偏移再确认一次（行内 shaping 命中可能正好落在链接边界外）
-        self.link_at_buffer(self.hit_test(pos))
-    }
-
-    fn link_at_buffer(&self, offset: usize) -> Option<String> {
-        let line_idx = self.doc.buffer.byte_to_line(offset);
-        let records = self.cache.line_records.borrow();
-        let rec = records.iter().find(|r| r.line_index == line_idx)?;
-        let disp = rec.projected.buffer_to_display(offset);
-        rec.projected
-            .link_at_display_offset(disp)
-            .map(|url| url.to_string())
     }
 
     fn caret_screen_x(&self, buffer_offset: usize) -> Pixels {
@@ -1115,7 +1220,7 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         self.commit_active_composition(true, cx);
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.table.drag = None;
         self.links.clear_press();
         self.preferred_x = None;
@@ -1139,7 +1244,16 @@ impl MarkdownEditor {
             {
                 self.table.active_source = None;
             }
-            self.doc.set_cursor(block.range.start, false);
+            let cur_sel = self
+                .doc
+                .buffer
+                .clamp_range_to_char_boundary(self.doc.selection.range());
+            let keep_table_selection = !cur_sel.is_empty()
+                && cur_sel.start < block.range.end
+                && cur_sel.end > block.range.start;
+            if !keep_table_selection {
+                self.doc.set_cursor(block.range.start, false);
+            }
 
             let cell_raw = if cell.is_header {
                 model.headers.get(cell.col_ix).map(String::as_str)
@@ -1154,7 +1268,7 @@ impl MarkdownEditor {
             let link_url = first_link_in_markdown_cell(cell_raw);
             let req = EditorContextMenuRequest {
                 position: pos,
-                has_selection: false,
+                has_selection: keep_table_selection,
                 in_code_block: false,
                 is_read_only,
                 is_paragraph: false,
@@ -1250,7 +1364,7 @@ impl MarkdownEditor {
         let had_mermaid_active = self.mermaid.active.take().is_some();
         let had_mermaid_pan = self.mermaid.pan.take().is_some();
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.table.drag = None;
         self.links.clear_press();
         // 核对目标块仍是代码块并读取最新语言，避免陈旧索引或非代码块误弹。
@@ -1295,7 +1409,7 @@ impl MarkdownEditor {
         let had_mermaid_active = self.mermaid.active.take().is_some();
         let had_mermaid_pan = self.mermaid.pan.take().is_some();
         let had_mermaid = had_mermaid_active || had_mermaid_pan;
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.table.drag = None;
         self.links.clear_press();
 
@@ -1345,16 +1459,18 @@ impl MarkdownEditor {
         self.mermaid.active = None;
         window.focus(&self.focus_handle);
         self.preferred_x = None;
+        let prev_active_block = self.effective_active_block();
         let offset = self.hit_test(event.position);
-        self.links.pending_click = if link_modifier_held(&event.modifiers) {
+        self.links.pending_click = if event.modifiers.shift || link_modifier_held(&event.modifiers) {
             None
         } else {
-            self.link_at_point(event.position)
+            self.link_at_point_strict(event.position)
         };
         if self.links.pending_click.is_some() {
             // 点链接不挪光标（避免把所在块切成编辑态）；拖动时才转为选区。
             self.links.press = Some((event.position, offset));
-            self.is_selecting = false;
+            self.selection_drag.finish();
+            self.selection_drag.frozen_active_block = prev_active_block;
             cx.notify();
             return;
         }
@@ -1375,29 +1491,41 @@ impl MarkdownEditor {
                 self.active_source_block = None;
             }
         }
-        // 双击选词（含合并 `_` 标识符），三击选中当前逻辑行/段；均关闭拖选避免微动缩回选区。
+        // 双击选词（含合并 `_` 标识符）并允许继续按词拖选；三击选中当前逻辑行/段并允许继续按行拖选。
         if event.click_count == 2 {
             let r = self.doc.buffer.word_range_at(offset);
-            self.doc.selection = zeroview_core::Selection::new(r.start, r.end);
+            self.doc.selection = Selection::new(r.start, r.end);
             self.doc.selection_reversed = false;
-            self.is_selecting = false;
+            self.selection_drag.begin(
+                SelectionDragGranularity::Word { anchor_range: r },
+                event.position,
+                prev_active_block,
+            );
             cx.notify();
             return;
         }
         if event.click_count >= 3 {
             let r = self.doc.buffer.line_select_range(offset);
-            self.doc.selection = zeroview_core::Selection::new(r.start, r.end);
+            self.doc.selection = Selection::new(r.start, r.end);
             self.doc.selection_reversed = false;
-            self.is_selecting = false;
+            self.selection_drag.begin(
+                SelectionDragGranularity::Line { anchor_range: r },
+                event.position,
+                prev_active_block,
+            );
             cx.notify();
             return;
         }
-        self.is_selecting = true;
+        self.selection_drag.begin(
+            SelectionDragGranularity::Char,
+            event.position,
+            prev_active_block,
+        );
         self.doc.set_cursor(offset, event.modifiers.shift);
         cx.notify();
     }
 
-    /// 悬停在链接上时光标自动切换为手型；按住编辑修饰键时恢复文本光标。
+    /// 悬停在链接上时光标自动切换为手型；按住编辑修饰键或正在拖选时恢复文本光标。
     /// 修饰键状态同时用于表格/HTML 内链接的可点击区域开关。
     fn refresh_link_cursor(
         &mut self,
@@ -1406,8 +1534,9 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         let modifier_down = link_modifier_held(modifiers);
-        let active =
-            !modifier_down && position.is_some_and(|pos| self.link_at_point(pos).is_some());
+        let active = !modifier_down
+            && !self.selection_drag.active
+            && position.is_some_and(|pos| self.link_at_point_strict(pos).is_some());
         if modifier_down != self.links.modifier_down || active != self.links.cursor_active {
             self.links.modifier_down = modifier_down;
             self.links.cursor_active = active;
@@ -1462,17 +1591,10 @@ impl MarkdownEditor {
         if self.table.drag.is_some() {
             self.schedule_table_frames(window, cx);
         }
-        // 点住链接后开始拖动：放弃跳转，改为从链接处拉选。
-        if let Some((start, offset)) = self.links.press {
-            let dx = f32::from(event.position.x - start.x);
-            let dy = f32::from(event.position.y - start.y);
-            if dx * dx + dy * dy > 16.0 {
-                self.links.clear_press();
-                self.is_selecting = true;
-                self.doc.set_cursor(offset, false);
-                self.doc.set_cursor(self.hit_test(event.position), true);
-                cx.notify();
-            }
+        // 点住链接后开始拖动，或已在文本拖选态中：统一交由 `handle_selection_drag_move` 处理并阻断顶层重复转发。
+        if self.handle_selection_drag_move(event.position, window, cx) {
+            cx.stop_propagation();
+            return;
         }
         // 表格/HTML 里的链接由 InteractiveText 在重绘时判定悬停，
         // 移动鼠标时主动重绘，手型光标才能跟上指针。
@@ -1486,15 +1608,6 @@ impl MarkdownEditor {
             if self.block_drag.hovered_unit_head.take().is_some() {
                 cx.notify();
             }
-            return;
-        }
-        if self.is_selecting {
-            if self.block_drag.hovered_unit_head.take().is_some() {
-                cx.notify();
-            }
-            let offset = self.hit_test(event.position);
-            self.doc.set_cursor(offset, true);
-            cx.notify();
             return;
         }
         // 非拖动/框选态下轻量更新当前悬停语义块首行，确保多行段落/引用手柄不闪烁。
@@ -1514,6 +1627,197 @@ impl MarkdownEditor {
         }
     }
 
+    /// 计算当前拖选指针相对编辑区滚动视口的边缘自动滚动步长。
+    fn current_selection_autoscroll_delta(&self) -> f32 {
+        if !self.selection_drag.active {
+            return 0.0;
+        }
+        let Some(pointer) = self.selection_drag.pointer else {
+            return 0.0;
+        };
+        let vp = self.viewport.scroll_handle.bounds();
+        compute_selection_autoscroll_delta(
+            f32::from(pointer.y),
+            f32::from(vp.top()),
+            f32::from(vp.bottom()),
+        )
+    }
+
+    /// 按当前拖选粒度与指针位置更新文档选区，仅当选区实际变化时返回 `true`。
+    fn apply_selection_drag_at(&mut self, pointer: Point<Pixels>) -> bool {
+        let hit = self.hit_test(pointer);
+        let (anchor, head) =
+            compute_drag_selection_endpoints(&self.doc, &self.selection_drag.granularity, hit);
+        let next_sel = Selection::new(anchor, head);
+        let next_rev = head < anchor;
+        if self.doc.selection != next_sel || self.doc.selection_reversed != next_rev {
+            self.doc.selection = next_sel;
+            self.doc.selection_reversed = next_rev;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 单飞排期下一帧：驱动拖选边缘平滑自动滚屏，以及自动滚屏/滚轮滚动后的选区终点补测。
+    fn schedule_selection_drag_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_drag.frame_pending {
+            return;
+        }
+        self.selection_drag.frame_pending = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.selection_drag.frame_pending = false;
+            if !this.selection_drag.active {
+                this.selection_drag.wheel_sync_pending = false;
+                this.selection_drag.did_autoscroll = false;
+                return;
+            }
+
+            let mut need_notify = false;
+            let mut keep_running = false;
+
+            let delta = this.current_selection_autoscroll_delta();
+            if delta.abs() >= 0.01 {
+                this.set_pending_typewriter_center(false);
+                let cur = this.viewport.scroll_handle.offset();
+                let gpui_max = f32::from(this.viewport.scroll_handle.max_offset().height);
+                let vp_h = f32::from(this.viewport.scroll_handle.bounds().size.height);
+                let (_, bottom_pad) = this.typewriter_padding();
+                let model_max = (this.viewport.vlayout.borrow().content_height() + bottom_pad
+                    - vp_h)
+                    .max(0.0);
+                let max_y = if gpui_max > 1.0 { gpui_max } else { model_max };
+                let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
+                if (next_y - f32::from(cur.y)).abs() > 0.05 {
+                    this.viewport
+                        .scroll_handle
+                        .set_offset(point(cur.x, px(next_y)));
+                    this.selection_drag.did_autoscroll = true;
+                    need_notify = true;
+                    keep_running = true;
+                } else if this.selection_drag.did_autoscroll {
+                    // 刚触顶/触底：补算最后一帧选区后停止排帧，避免空转。
+                    this.selection_drag.did_autoscroll = false;
+                    need_notify = true;
+                }
+            } else if this.selection_drag.did_autoscroll {
+                this.selection_drag.did_autoscroll = false;
+                need_notify = true;
+            }
+
+            if this.selection_drag.wheel_sync_pending {
+                this.selection_drag.wheel_sync_pending = false;
+                need_notify = true;
+            }
+
+            if let Some(pointer) = this.selection_drag.pointer
+                && this.apply_selection_drag_at(pointer)
+            {
+                need_notify = true;
+            }
+
+            if need_notify {
+                cx.notify();
+            }
+            if keep_running {
+                this.schedule_selection_drag_frames(window, cx);
+            }
+        });
+    }
+
+    /// 响应编辑区与顶层窗口的鼠标移动：处理链接起拖转换、窗口外持续拖选与边缘自动滚屏。
+    pub fn handle_selection_drag_move(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((start, offset)) = self.links.press {
+            let dx = f32::from(pointer.x - start.x);
+            let dy = f32::from(pointer.y - start.y);
+            if dx * dx + dy * dy > SELECTION_DRAG_THRESHOLD_SQ {
+                let frozen = self.selection_drag.frozen_active_block;
+                self.links.clear_press();
+                self.links.cursor_active = false;
+                self.selection_drag
+                    .begin(SelectionDragGranularity::Char, start, frozen);
+                self.selection_drag.moved_past_threshold = true;
+                self.selection_drag.pointer = Some(pointer);
+                self.doc.set_cursor(offset, false);
+                let _ = self.apply_selection_drag_at(pointer);
+                if self.block_drag.hovered_unit_head.take().is_some() {
+                    // 拖选期间隐藏左槽悬停手柄
+                }
+                if self.current_selection_autoscroll_delta().abs() >= 0.01 {
+                    self.schedule_selection_drag_frames(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+
+        if !self.selection_drag.active {
+            return false;
+        }
+
+        self.selection_drag.pointer = Some(pointer);
+        if let Some(origin) = self.selection_drag.press_origin {
+            let dx = f32::from(pointer.x - origin.x);
+            let dy = f32::from(pointer.y - origin.y);
+            if dx * dx + dy * dy > SELECTION_DRAG_THRESHOLD_SQ {
+                self.selection_drag.moved_past_threshold = true;
+            }
+        }
+        // 双击/三击起拖时在未移动超过阈值前不缩回初始词/行选区。
+        let allow_update = matches!(
+            self.selection_drag.granularity,
+            SelectionDragGranularity::Char
+        ) || self.selection_drag.moved_past_threshold;
+
+        let mut need_notify = self.block_drag.hovered_unit_head.take().is_some();
+        if self.links.cursor_active {
+            self.links.cursor_active = false;
+            need_notify = true;
+        }
+        if allow_update && self.apply_selection_drag_at(pointer) {
+            need_notify = true;
+        }
+        if self.current_selection_autoscroll_delta().abs() >= 0.01 {
+            self.schedule_selection_drag_frames(window, cx);
+        }
+        if need_notify {
+            cx.notify();
+        }
+        true
+    }
+
+    /// 拖选过程中滚动滚轮：下一帧行布局更新后按当前指针同步推进选区终点。
+    pub(in crate::editor_view) fn handle_selection_drag_on_scroll_wheel(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selection_drag.active {
+            return;
+        }
+        self.selection_drag.pointer = Some(pointer);
+        self.selection_drag.moved_past_threshold = true;
+        self.selection_drag.wheel_sync_pending = true;
+        self.schedule_selection_drag_frames(window, cx);
+    }
+
+    /// 顶层窗口收到鼠标左键松开时收口跨区拖选与链接按下态。
+    pub fn finish_selection_drag(&mut self, cx: &mut Context<Self>) {
+        let had = self.selection_drag.active || self.links.press.is_some();
+        self.links.clear_press();
+        self.selection_drag.finish();
+        if had {
+            cx.notify();
+        }
+    }
+
     pub(in crate::editor_view) fn on_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -1524,10 +1828,10 @@ impl MarkdownEditor {
             self.finish_block_drag(event.position, window, cx);
             return;
         }
-        let was_selecting = self.is_selecting;
+        let was_selecting = self.selection_drag.active;
         let pending_link = self.links.pending_click.take();
         self.links.press = None;
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.finish_table_drag(window, cx);
         self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
@@ -1538,15 +1842,17 @@ impl MarkdownEditor {
             self.activate_link(&url, cx);
             return;
         }
-        // 打字机模式下仅在正文普通左键单击（非拖选、非链接点击、非表格单元格编辑）松手后居中，
-        // 避免鼠标按下瞬间跳动导致拖选错位。
-        if self.config.typewriter_mode
-            && was_selecting
-            && self.doc.selection.is_collapsed()
-            && !self.links.click_consumed
-            && self.table.active_cell.is_none()
-        {
-            self.set_pending_typewriter_center(true);
+        // 拖选松手后通知重绘（用于结束拖动期块级激活冻结或刷新最终选区视觉态）。
+        if was_selecting {
+            // 打字机模式下仅在正文普通左键单击（非拖选、非链接点击、非表格单元格编辑）松手后居中，
+            // 避免鼠标按下瞬间跳动导致拖选错位。
+            if self.config.typewriter_mode
+                && self.doc.selection.is_collapsed()
+                && !self.links.click_consumed
+                && self.table.active_cell.is_none()
+            {
+                self.set_pending_typewriter_center(true);
+            }
             cx.notify();
         }
     }
@@ -1560,7 +1866,7 @@ impl MarkdownEditor {
     ) {
         self.links.pending_click = None;
         self.links.press = None;
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.table.drag = None;
         self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
@@ -1659,29 +1965,99 @@ impl MarkdownEditor {
 
 /// 根据当前已渲染的行布局记录命中坐标 `pos` 对应的缓冲区字节偏移，
 /// 并统一经 `clamp_offset_out_of_hidden_prefix` 钳位以防落入打字机顶部留白或空标题/列表/引用隐藏前缀。
+#[cfg(test)]
 pub(in crate::editor_view) fn hit_test_in_records(
     doc: &Document,
     records: &[LineLayoutRecord],
     pos: Point<Pixels>,
 ) -> usize {
-    let raw = if records.is_empty() {
-        doc.cursor_byte()
-    } else if pos.y < records[0].bounds.top() {
-        records[0].buffer_range.start
-    } else if let Some(rec) = records
-        .iter()
-        .find(|rec| pos.y >= rec.bounds.top() && pos.y <= rec.bounds.bottom())
-    {
-        index_in_record(doc, rec, pos)
+    hit_test_in_records_with_viewport(doc, records, pos, None)
+}
+
+/// 视口感知的二维行记录命中算法：
+/// - 优先裁剪掉视口外预取区（overscan）不可见记录，防止边缘拖选误命中屏外行；
+/// - 顶/底越界分别精准吸附到首个可视行起点与末个可视行末尾；
+/// - 同行多列记录（如 GFM 表格单元格 / HTML 并排文本）按水平区间距离选取最优列；
+/// - 落入行间空隙时按 `[top, bottom]` 边距离（而非行中点 `cy`）选取最近行，消除高标题/折行跳行。
+pub(in crate::editor_view) fn hit_test_in_records_with_viewport(
+    doc: &Document,
+    records: &[LineLayoutRecord],
+    pos: Point<Pixels>,
+    viewport_y: Option<(Pixels, Pixels)>,
+) -> usize {
+    if records.is_empty() {
+        return clamp_offset_out_of_hidden_prefix(doc, doc.cursor_byte());
+    }
+
+    let visible: Vec<&LineLayoutRecord> = if let Some((vp_top, vp_bot)) = viewport_y {
+        let filtered: Vec<&LineLayoutRecord> = records
+            .iter()
+            .filter(|rec| rec.bounds.bottom() >= vp_top && rec.bounds.top() <= vp_bot)
+            .collect();
+        if filtered.is_empty() {
+            records.iter().collect()
+        } else {
+            filtered
+        }
     } else {
-        // Fallback to nearest vertical record
+        records.iter().collect()
+    };
+
+    let mut top_rec = visible[0];
+    let mut bot_rec = visible[0];
+    let mut min_top = visible[0].bounds.top();
+    let mut max_bottom = visible[0].bounds.bottom();
+    for &rec in &visible[1..] {
+        if rec.bounds.top() < min_top
+            || (rec.bounds.top() == min_top && rec.buffer_range.start < top_rec.buffer_range.start)
+        {
+            min_top = rec.bounds.top();
+            top_rec = rec;
+        }
+        if rec.bounds.bottom() > max_bottom
+            || (rec.bounds.bottom() == max_bottom
+                && rec.buffer_range.end > bot_rec.buffer_range.end)
+        {
+            max_bottom = rec.bounds.bottom();
+            bot_rec = rec;
+        }
+    }
+
+    let raw = if pos.y < min_top {
+        top_rec.buffer_range.start
+    } else if pos.y > max_bottom {
+        bot_rec.buffer_range.end
+    } else {
+        // 先寻找垂直区间包含 pos.y 的候选，并在多列场景下按水平边距离择优。
+        let horiz_dist = |rec: &LineLayoutRecord| -> f32 {
+            if pos.x < rec.bounds.left() {
+                f32::from(rec.bounds.left() - pos.x)
+            } else if pos.x > rec.bounds.right() {
+                f32::from(pos.x - rec.bounds.right())
+            } else {
+                0.0
+            }
+        };
+        let vert_dist = |rec: &LineLayoutRecord| -> f32 {
+            if pos.y < rec.bounds.top() {
+                f32::from(rec.bounds.top() - pos.y)
+            } else if pos.y > rec.bounds.bottom() {
+                f32::from(pos.y - rec.bounds.bottom())
+            } else {
+                0.0
+            }
+        };
+
         let mut best: Option<&LineLayoutRecord> = None;
-        let mut best_dist = f32::MAX;
-        for rec in records.iter() {
-            let cy = (rec.bounds.top() + rec.bounds.bottom()) / 2.0;
-            let dist = f32::from(pos.y - cy).abs();
-            if dist < best_dist {
-                best_dist = dist;
+        let mut best_key = (f32::MAX, f32::MAX, true);
+        for &rec in &visible {
+            let key = (vert_dist(rec), horiz_dist(rec), rec.atomic_block);
+            let better = key.0 < best_key.0 - 0.01
+                || ((key.0 - best_key.0).abs() <= 0.01
+                    && (key.1 < best_key.1 - 0.01
+                        || ((key.1 - best_key.1).abs() <= 0.01 && !key.2 && best_key.2)));
+            if better {
+                best_key = key;
                 best = Some(rec);
             }
         }
@@ -1699,10 +2075,31 @@ pub(in crate::editor_view) fn index_in_record(
     rec: &LineLayoutRecord,
     pos: Point<Pixels>,
 ) -> usize {
+    if rec.atomic_block {
+        let mid_y = (rec.bounds.top() + rec.bounds.bottom()) / 2.0;
+        let mid_x = (rec.bounds.left() + rec.bounds.right()) / 2.0;
+        let h = f32::from(rec.bounds.size.height);
+        let after = if h > 48.0 {
+            pos.y >= mid_y
+        } else {
+            pos.x >= mid_x
+        };
+        let raw = if after {
+            rec.buffer_range.end
+        } else {
+            rec.buffer_range.start
+        };
+        return clamp_offset_out_of_hidden_prefix(doc, raw);
+    }
     let local = pos - rec.bounds.origin;
-    let raw = if let Some(disp) =
-        wrapped_lines_index_for_position(&rec.wrapped_lines, local, rec.line_height, false)
-    {
+    let raw = if let Some(disp) = wrapped_lines_index_for_position_aligned(
+        &rec.wrapped_lines,
+        local,
+        rec.line_height,
+        rec.text_align,
+        rec.bounds.size.width,
+        false,
+    ) {
         rec.projected.display_to_buffer(disp)
     } else {
         rec.buffer_range.start

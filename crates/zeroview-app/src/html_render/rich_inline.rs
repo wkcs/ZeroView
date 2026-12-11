@@ -1,15 +1,14 @@
 //! HTML 富行内混排状态机（文本、`<img>` 与 `<sub>`/`<sup>`）及行内样式辅助。
 
-use super::HtmlRenderer;
+use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use super::media_table::{
     extract_css_background_image_url, normalize_html_whitespace, parse_img_style_hints,
 };
 use crate::math_render::math_serif_font;
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    AnyElement, Font, FontStyle, FontWeight, Hsla, InteractiveElement, InteractiveText,
-    IntoElement, MouseButton, SharedString, StrikethroughStyle, StyledText, TextAlign, TextRun,
-    UnderlineStyle, div, prelude::*, px,
+    AnyElement, ClickEvent, Font, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, div, prelude::*, px,
 };
 use std::ops::Range;
 use zeroview_core::{HtmlAlign, HtmlNode, LineProjectionOpts, ProjectedLine, Selection};
@@ -146,24 +145,19 @@ impl<'a> HtmlRenderer<'a> {
             return None;
         }
 
-        let shared_text: SharedString = text.into();
-        let styled = StyledText::new(shared_text).with_runs(runs);
         let el_id = self.next_id();
-        let inner: AnyElement = match self.on_link.clone() {
-            Some(on_link) if !clickable_ranges.is_empty() => {
-                InteractiveText::new(("html-inline", el_id), styled)
-                    .on_click(clickable_ranges, move |ix, _, cx| {
-                        if let Some(url) = urls.get(ix)
-                            && !url.is_empty()
-                        {
-                            on_link(url, cx);
-                        }
-                    })
-                    .on_hover(|_, _, window, _| window.refresh())
-                    .into_any_element()
-            }
-            _ => styled.into_any_element(),
-        };
+        let line_h_px = font_size * self.line_height_mult;
+        let inner = self.render_text_element(
+            ("html-inline", el_id),
+            text,
+            runs,
+            clickable_ranges,
+            urls,
+            font_size,
+            line_h_px,
+            align,
+            false,
+        );
 
         Some(
             div()
@@ -326,10 +320,10 @@ impl<'a> HtmlRenderer<'a> {
                                         .when(self.inline_img_mode, |d| d.mx(px(2.0)))
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.88))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |ev: &ClickEvent, _, cx| {
+                                            if click_moved_past_drag_threshold(ev) {
+                                                return;
+                                            }
                                             cx.stop_propagation();
                                             on_link(&href_owned, cx);
                                         })
@@ -438,25 +432,6 @@ impl<'a> HtmlRenderer<'a> {
                             continue;
                         }
                         has_any_visible = true;
-                        let shared_text: SharedString = text.into();
-                        let styled = StyledText::new(shared_text).with_runs(runs);
-                        let el_id = self.next_id();
-                        let inner: AnyElement = match self.on_link.clone() {
-                            Some(on_link) if !clickable_ranges.is_empty() => {
-                                InteractiveText::new(("html-rich-inline", el_id), styled)
-                                    .on_click(clickable_ranges, move |ix, _, cx| {
-                                        if let Some(url) = urls.get(ix)
-                                            && !url.is_empty()
-                                        {
-                                            on_link(url, cx);
-                                        }
-                                    })
-                                    .on_hover(|_, _, window, _| window.refresh())
-                                    .into_any_element()
-                            }
-                            _ => styled.into_any_element(),
-                        };
-
                         let (seg_sz, seg_lh, top_pad, bottom_pad) = match script {
                             ScriptKind::Normal => {
                                 (font_size, font_size * self.line_height_mult, 0.0f32, 0.0f32)
@@ -470,6 +445,18 @@ impl<'a> HtmlRenderer<'a> {
                                 (sz, sz * self.line_height_mult, 0.0, 4.0)
                             }
                         };
+                        let el_id = self.next_id();
+                        let inner = self.render_text_element(
+                            ("html-rich-inline", el_id),
+                            text,
+                            runs,
+                            clickable_ranges,
+                            urls,
+                            seg_sz,
+                            seg_lh,
+                            effective_align,
+                            true,
+                        );
 
                         children.push(
                             div()

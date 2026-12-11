@@ -5,6 +5,7 @@ mod blocks;
 mod inline_markup;
 mod media_table;
 mod rich_inline;
+mod selectable_text;
 
 pub(crate) use badges::{
     ShieldsBadgeFallback, parse_shields_badge_fallback, render_shields_badge_pill,
@@ -15,18 +16,36 @@ pub(crate) use media_table::{
     DimHint, ImgStyleHints, compute_html_img_display_size, parse_img_style_hints,
 };
 use rich_inline::is_rendered_as_block;
+pub use selectable_text::{HtmlSelectionContext, HtmlTextLayoutReport};
+use selectable_text::build_selectable_html_element;
 
 use crate::image_fast::{
     ImageProbeKey, PreviewImageSource, RemoteImageRequest, spawn_image_probes,
 };
 use crate::mermaid::{MermaidRenderJob, spawn_mermaid_renders};
 use crate::syntax::{HighlightJob, spawn_highlight_jobs};
-use gpui::{AnyElement, App, Context, Font, RenderImage, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Font, InteractiveText, RenderImage, SharedString,
+    StyledText, TextAlign, TextRun, div, prelude::*, px,
+};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use zeroview_core::{HtmlAlign, HtmlNode};
 use zeroview_theme::Theme;
+
+/// 判断 HTML 内部点击事件是否因拖动超过 4px 而应让位于文本拖选。
+pub(super) fn click_moved_past_drag_threshold(ev: &ClickEvent) -> bool {
+    match ev {
+        ClickEvent::Mouse(m) => {
+            let dx = f32::from(m.up.position.x - m.down.position.x);
+            let dy = f32::from(m.up.position.y - m.down.position.y);
+            dx * dx + dy * dy > 16.0
+        }
+        ClickEvent::Keyboard(_) => false,
+    }
+}
 
 /// 链接点击回调：由编辑器注入，统一处理锚点/相对路径/外链跳转。
 pub type LinkClickHandler = std::rc::Rc<dyn Fn(&str, &mut App)>;
@@ -63,6 +82,10 @@ pub struct HtmlRenderer<'a> {
     on_link: Option<LinkClickHandler>,
     /// 图片独立预览窗口回调（供 `<img>`、`<svg>`、`<picture>`、`<object>`、`<embed>` 与背景图复用）。
     on_image_popout: Option<ImagePopOutHandler>,
+    /// 宿主注入的 HTML 块选区上下文（`Some` 时渲染可选中文本并上报布局记录）。
+    selection_ctx: Option<HtmlSelectionContext>,
+    /// 在 `selection_ctx.raw_source` 中按顺序追踪文本映射游标。
+    source_cursor: usize,
     pending_probes: Vec<ImageProbeKey>,
     /// 收集到的远程/`data:` 图片加载请求，由调用方汇总在帧尾单批派发。
     pending_remote_images: &'a mut Vec<RemoteImageRequest>,
@@ -88,6 +111,7 @@ impl<'a> HtmlRenderer<'a> {
         on_toggle: impl Fn(&mut V, u64) + 'static,
         on_link: Option<LinkClickHandler>,
         on_image_popout: Option<ImagePopOutHandler>,
+        selection_ctx: Option<HtmlSelectionContext>,
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let entity_notify = entity.clone();
@@ -124,6 +148,8 @@ impl<'a> HtmlRenderer<'a> {
             on_notify: notify_rc,
             on_link,
             on_image_popout,
+            selection_ctx,
+            source_cursor: 0,
             pending_probes: Vec::new(),
             pending_remote_images,
             pending_highlights: Vec::new(),
@@ -152,6 +178,57 @@ impl<'a> HtmlRenderer<'a> {
     fn next_id(&mut self) -> usize {
         self.seq += 1;
         (self.block_ix << 12) ^ self.seq
+    }
+
+    /// 构造支持主文档连续拖选的 HTML 文本元素；若未注入选区上下文则回退 `StyledText`/`InteractiveText`。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_text_element(
+        &mut self,
+        id: (&'static str, usize),
+        text: String,
+        runs: Vec<TextRun>,
+        clickable_ranges: Vec<Range<usize>>,
+        urls: Vec<String>,
+        font_size: f32,
+        line_height_px: f32,
+        align: HtmlAlign,
+        allow_shrink_width: bool,
+    ) -> AnyElement {
+        if let Some(sel_ctx) = self.selection_ctx.clone() {
+            let text_align = match align {
+                HtmlAlign::Center => TextAlign::Center,
+                HtmlAlign::Right => TextAlign::Right,
+                HtmlAlign::Default | HtmlAlign::Left => TextAlign::Left,
+            };
+            return build_selectable_html_element(
+                text,
+                runs,
+                clickable_ranges,
+                urls,
+                font_size,
+                line_height_px,
+                text_align,
+                allow_shrink_width,
+                &sel_ctx,
+                &mut self.source_cursor,
+            );
+        }
+
+        let shared_text: SharedString = text.into();
+        let styled = StyledText::new(shared_text).with_runs(runs);
+        match self.on_link.clone() {
+            Some(on_link) if !clickable_ranges.is_empty() => InteractiveText::new(id, styled)
+                .on_click(clickable_ranges, move |ix, _, cx| {
+                    if let Some(url) = urls.get(ix)
+                        && !url.is_empty()
+                    {
+                        on_link(url, cx);
+                    }
+                })
+                .on_hover(|_, _, window, _| window.refresh())
+                .into_any_element(),
+            _ => styled.into_any_element(),
+        }
     }
 
     /// 由给定字体推导斜体字体（原字族没有斜体字面时自动换成带斜体的字族），优先复用已缓存斜体正文字体。

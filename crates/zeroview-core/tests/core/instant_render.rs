@@ -212,6 +212,8 @@ fn cursor_and_selection_reveal_inline_and_heading_markdown() {
         "item [link](https://example.com) and strong"
     );
 
+    // 拖选从链接内部起拖并扫过后面的加粗跨度：仅起拖锚点所在的链接保持展开，
+    // 被选区扫过的后续 `**strong**` 保持折叠不连锁跳动（与 Typora 行为一致）。
     let sel_both = Selection {
         anchor: list_line.find("link").unwrap(),
         head: list_line.len(),
@@ -219,8 +221,16 @@ fn cursor_and_selection_reveal_inline_and_heading_markdown() {
     let l_sel = ProjectedLine::project_with_options(list_line, 0, &sel_both, list_opts);
     assert_eq!(
         l_sel.display_text,
-        "item [link](https://example.com) and **strong**"
+        "item [link](https://example.com) and strong"
     );
+
+    // 从普通正文起拖扫过链接与加粗：两者均保持折叠，避免长 URL 撑开折行。
+    let sel_from_plain = Selection {
+        anchor: 2,
+        head: list_line.len(),
+    };
+    let l_plain_sel = ProjectedLine::project_with_options(list_line, 0, &sel_from_plain, list_opts);
+    assert_eq!(l_plain_sel.display_text, "item link and strong");
 }
 
 #[test]
@@ -794,4 +804,94 @@ fn projected_line_with_options_matches_live_and_source_modes() {
         opts_source,
     );
     assert_eq!(src.display_text, "# **标题**");
+}
+
+#[test]
+fn selection_inline_reveal_only_expands_anchor_span_and_not_swept_spans() {
+    let line = "- **70.8% Average Quality** — +30pp above **ClawWork**";
+    let opts = LineProjectionOpts {
+        prefix_marker_len: 2,
+        hide_prefix_when_inactive: true,
+        source_mode: false,
+        inline_parse_start_rel: 2,
+        reveal_prefix_on_cursor: false,
+        reveal_inline_on_cursor: true,
+    };
+
+    // 1. 从第 1 个粗体内部起拖到行尾（跨过第 2 个粗体）：仅第 1 个粗体展开，第 2 个粗体保持折叠
+    let anchor_in_first = line.find("70.8%").unwrap();
+    let sel_across = Selection::new(anchor_in_first, line.len());
+    let proj = ProjectedLine::project_with_options(line, 0, &sel_across, opts);
+    assert_eq!(
+        proj.display_text,
+        "**70.8% Average Quality** — +30pp above ClawWork"
+    );
+
+    // 2. 全选文档（从行首 0 到末尾）：行内粗体均不误展开
+    let sel_all = Selection::new(0, line.len());
+    let proj_all = ProjectedLine::project_with_options(line, 0, &sel_all, opts);
+    assert_eq!(
+        proj_all.display_text,
+        "70.8% Average Quality — +30pp above ClawWork"
+    );
+
+    // 3. 折叠光标落入第 2 个粗体内部：立即展开该粗体
+    let caret_second = Selection::collapsed(line.find("ClawWork").unwrap() + 2);
+    let proj_second = ProjectedLine::project_with_options(line, 0, &caret_second, opts);
+    assert_eq!(
+        proj_second.display_text,
+        "70.8% Average Quality — +30pp above **ClawWork**"
+    );
+}
+
+#[test]
+fn split_table_row_ranges_maps_exact_trimmed_cell_bytes_with_utf8_and_escapes() {
+    let base = 120usize;
+    let line = "| **指标** | a \\| b |   | 右对齐 |";
+    let ranges = zeroview_core::split_table_row_ranges(line, base).expect("有效表格行");
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(&line[ranges[0].start - base..ranges[0].end - base], "**指标**");
+    assert_eq!(&line[ranges[1].start - base..ranges[1].end - base], "a \\| b");
+    assert!(ranges[2].is_empty());
+    assert_eq!(&line[ranges[3].start - base..ranges[3].end - base], "右对齐");
+
+    // 无首尾管道符表格行同样准确映射
+    let bare = "Alpha | Beta";
+    let bare_ranges = zeroview_core::split_table_row_ranges(bare, 10).expect("无首尾竖线表格行");
+    assert_eq!(bare_ranges.len(), 2);
+    assert_eq!(&bare[bare_ranges[0].start - 10..bare_ranges[0].end - 10], "Alpha");
+    assert_eq!(&bare[bare_ranges[1].start - 10..bare_ranges[1].end - 10], "Beta");
+}
+
+#[test]
+fn map_html_display_to_projected_line_tracks_tags_entities_and_br_monotonically() {
+    let raw = "<div align=\"center\">\n  <!-- note -->\n  <h1>ZeroView</h1>\n  <p>Fast &amp; <b>中文</b><br/>Next</p>\n</div>";
+    let base = 50usize;
+    let mut cursor = 0usize;
+
+    let p1 = zeroview_core::map_html_display_to_projected_line(raw, base, &mut cursor, "ZeroView");
+    assert_eq!(
+        &raw[p1.buffer_range.start - base..p1.buffer_range.end - base],
+        "ZeroView"
+    );
+    assert_eq!(p1.display_to_buffer(0), p1.buffer_range.start);
+    assert_eq!(p1.display_to_buffer("ZeroView".len()), p1.buffer_range.end);
+
+    let text2 = "Fast & 中文\nNext";
+    let p2 = zeroview_core::map_html_display_to_projected_line(raw, base, &mut cursor, text2);
+    assert_eq!(
+        &raw[p2.buffer_range.start - base..p2.buffer_range.end - base],
+        "Fast &amp; <b>中文</b><br/>Next"
+    );
+    // 验证全串单调递增且所有返回偏移均落于合法 UTF-8 字符边界
+    let mut prev = 0usize;
+    for (idx, _) in text2.char_indices() {
+        let b = p2.display_to_buffer(idx);
+        assert!(b >= prev, "display_to_buffer 必须单调非递减: {b} < {prev}");
+        assert!(raw.is_char_boundary(b - base));
+        prev = b;
+    }
+    let zh_disp = text2.find("中文").unwrap();
+    let zh_buf = p2.display_to_buffer(zh_disp);
+    assert!(raw[zh_buf - base..].starts_with("中文"));
 }

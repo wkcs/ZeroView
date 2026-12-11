@@ -241,6 +241,19 @@ pub struct ProjectedLine {
 }
 
 impl ProjectedLine {
+    /// 构造供图片/数学/分割线/Frontmatter/HTML 等原子视觉块使用的空展示文本投影，
+    /// 保留完整 `buffer_range` 以便拖选跨块命中与高亮。
+    pub fn empty_atomic(buffer_range: Range<usize>) -> Self {
+        Self {
+            buffer_range,
+            display_text: String::new(),
+            runs: Vec::new(),
+            segments: Vec::new(),
+            markers_revealed: false,
+            is_long_line_clipped: false,
+        }
+    }
+
     /// Projects a single source line into its Typora Instant Rendering display string,
     /// styled runs, and lossless `Display <-> Buffer` offset segments.
     pub fn project(
@@ -353,11 +366,7 @@ impl ProjectedLine {
         for (span_idx, span) in spans.iter().enumerate() {
             let span_active = source_mode
                 || (reveal_inline_on_cursor
-                    && selection_touches_range(
-                        &sel_range,
-                        selection.is_collapsed(),
-                        &span.full_range,
-                    ));
+                    && selection_reveals_inline_span(selection, &span.full_range));
             if span_active {
                 if !source_mode {
                     any_revealed = true;
@@ -835,6 +844,218 @@ fn selection_touches_range(sel: &Range<usize>, collapsed: bool, target: &Range<u
     } else {
         sel.start < target.end && sel.end > target.start
     }
+}
+
+/// 判断选区是否应展开某个行内语法跨度（Typora 风格）：
+/// - 折叠光标落入或贴边命中该跨度时展开；
+/// - 非空拖选仅保留锚点 `anchor` 严格位于跨度内部（或整段选区完全落在该跨度内）的跨度展开，
+///   扫过后续其他粗体/链接/公式时不连锁展开。
+fn selection_reveals_inline_span(selection: &Selection, target: &Range<usize>) -> bool {
+    if selection.is_collapsed() {
+        return selection.head >= target.start && selection.head <= target.end;
+    }
+    let sel = selection.range();
+    (selection.anchor > target.start && selection.anchor < target.end)
+        || (sel.start >= target.start && sel.end <= target.end)
+}
+
+/// 将 HTML 块渲染出的一段可见文本 `display_text` 按顺序映射回 `raw_html` 中的真实缓冲字节区间，
+/// 自动跳过 `<...>` 标签与 `<!--...-->` 注释、对齐 HTML 实体（如 `&amp;`）与折叠空白，
+/// 产出满足单调性与 UTF-8 边界安全的 [`ProjectedLine`]。
+pub fn map_html_display_to_projected_line(
+    raw_html: &str,
+    html_start_byte: usize,
+    search_cursor: &mut usize,
+    display_text: &str,
+) -> ProjectedLine {
+    let raw_len = raw_html.len();
+    let mut cursor = (*search_cursor).min(raw_len);
+    while cursor < raw_len && !raw_html.is_char_boundary(cursor) {
+        cursor += 1;
+    }
+    if display_text.is_empty() {
+        let pos = html_start_byte + cursor;
+        return ProjectedLine::empty_atomic(pos..pos);
+    }
+
+    let mut segments: Vec<OffsetSegment> = Vec::new();
+    let mut first_buf_start: Option<usize> = None;
+    let mut last_buf_end = html_start_byte + cursor;
+
+    let push_seg = |segments: &mut Vec<OffsetSegment>,
+                    disp_range: Range<usize>,
+                    buf_range: Range<usize>,
+                    is_replaced: bool| {
+        if !is_replaced
+            && disp_range.len() == buf_range.len()
+            && let Some(last) = segments.last_mut()
+            && !last.is_replaced
+            && last.display_range.end == disp_range.start
+            && last.buffer_range.end == buf_range.start
+        {
+            last.display_range.end = disp_range.end;
+            last.buffer_range.end = buf_range.end;
+            return;
+        }
+        segments.push(OffsetSegment {
+            display_range: disp_range,
+            buffer_range: buf_range,
+            is_replaced,
+        });
+    };
+
+    // 跳过 HTML 注释与普通标签（不消费 `<br>` 如果 caller 正在匹配 `\n`）。
+    let skip_tags_and_comments = |mut pos: usize, stop_at_br: bool| -> usize {
+        let bytes = raw_html.as_bytes();
+        loop {
+            if pos >= raw_len || bytes[pos] != b'<' {
+                break;
+            }
+            if raw_html[pos..].starts_with("<!--") {
+                if let Some(rel) = raw_html[pos + 4..].find("-->") {
+                    pos += 4 + rel + 3;
+                    continue;
+                }
+                return raw_len;
+            }
+            if stop_at_br && is_html_br_tag_at(raw_html, pos).is_some() {
+                break;
+            }
+            if let Some(rel) = crate::html::find_tag_close(&raw_html[pos..]) {
+                pos += rel + 1;
+            } else {
+                break;
+            }
+        }
+        pos
+    };
+
+    let try_match_at = |pos: usize, ch: char| -> Option<(usize, usize, bool)> {
+        if pos >= raw_len {
+            return None;
+        }
+        if ch == '\n' {
+            if let Some(br_end) = is_html_br_tag_at(raw_html, pos) {
+                return Some((pos, br_end, true));
+            }
+            if raw_html.as_bytes()[pos] == b'\r' {
+                let end = if raw_html.as_bytes().get(pos + 1) == Some(&b'\n') {
+                    pos + 2
+                } else {
+                    pos + 1
+                };
+                return Some((pos, end, end - pos != 1));
+            }
+            if raw_html.as_bytes()[pos] == b'\n' {
+                return Some((pos, pos + 1, false));
+            }
+            return None;
+        }
+        if ch == ' ' {
+            let b = raw_html.as_bytes()[pos];
+            if b.is_ascii_whitespace() {
+                let mut end = pos + 1;
+                while end < raw_len && raw_html.as_bytes()[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                return Some((pos, end, end - pos != 1 || b != b' '));
+            }
+        }
+        if raw_html.as_bytes()[pos] == b'&'
+            && let Some(semi_rel) = raw_html[pos + 1..].find(';')
+            && semi_rel <= 12
+        {
+            let entity_end = pos + 2 + semi_rel;
+            let decoded = crate::html::decode_html_entities(&raw_html[pos..entity_end]);
+            let mut chars = decoded.chars();
+            if chars.next() == Some(ch) && chars.next().is_none() {
+                return Some((pos, entity_end, true));
+            }
+        }
+        if raw_html[pos..].starts_with(ch) {
+            return Some((pos, pos + ch.len_utf8(), false));
+        }
+        None
+    };
+
+    const MAX_LOOKAHEAD: usize = 4096;
+    let mut raw_idx = skip_tags_and_comments(cursor, false);
+    for (disp_i, ch) in display_text.char_indices() {
+        let disp_end = disp_i + ch.len_utf8();
+        raw_idx = skip_tags_and_comments(raw_idx, ch == '\n');
+
+        let matched = if let Some(m) = try_match_at(raw_idx, ch) {
+            Some(m)
+        } else {
+            // 有界前瞻：跳过行内 Markdown 语法符（如 `**`、`` ` ``、`[...](url)`）或空白对齐。
+            let limit = (raw_idx + MAX_LOOKAHEAD).min(raw_len);
+            let mut scan = raw_idx;
+            let mut found = None;
+            while scan < limit {
+                scan = skip_tags_and_comments(scan, ch == '\n');
+                if scan >= limit {
+                    break;
+                }
+                if let Some(m) = try_match_at(scan, ch) {
+                    found = Some(m);
+                    break;
+                }
+                let step = raw_html[scan..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                scan += step;
+            }
+            found
+        };
+
+        if let Some((src_s, src_e, is_replaced)) = matched {
+            let bs = html_start_byte + src_s;
+            let be = html_start_byte + src_e;
+            if first_buf_start.is_none() {
+                first_buf_start = Some(bs);
+            }
+            last_buf_end = be;
+            raw_idx = src_e;
+            push_seg(&mut segments, disp_i..disp_end, bs..be, is_replaced);
+        } else {
+            // 找不到原文对应（如合成字符）时锚定在当前缓冲位置，保证映射严格单调且不越界。
+            let anchor = last_buf_end;
+            if first_buf_start.is_none() {
+                first_buf_start = Some(anchor);
+            }
+            push_seg(&mut segments, disp_i..disp_end, anchor..anchor, true);
+        }
+    }
+
+    *search_cursor = raw_idx.min(raw_len);
+    let buf_start = first_buf_start.unwrap_or(html_start_byte + cursor);
+    let buf_end = last_buf_end.max(buf_start);
+
+    ProjectedLine {
+        buffer_range: buf_start..buf_end,
+        display_text: display_text.to_string(),
+        runs: Vec::new(),
+        segments,
+        markers_revealed: false,
+        is_long_line_clipped: false,
+    }
+}
+
+fn is_html_br_tag_at(raw: &str, pos: usize) -> Option<usize> {
+    let slice = &raw[pos..];
+    let bytes = slice.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'<' {
+        return None;
+    }
+    if !(bytes[1].eq_ignore_ascii_case(&b'b') && bytes[2].eq_ignore_ascii_case(&b'r')) {
+        return None;
+    }
+    if !matches!(bytes[3], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    crate::html::find_tag_close(slice).map(|rel| pos + rel + 1)
 }
 
 fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {

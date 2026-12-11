@@ -9,7 +9,7 @@ use super::{
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    ScrollHandle, WeakEntity, Window, WrappedLine, div, point, prelude::*, px,
+    ScrollHandle, TextAlign, WeakEntity, Window, WrappedLine, div, point, prelude::*, px,
 };
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -28,6 +28,9 @@ pub struct LineLayoutRecord {
     pub bounds: Bounds<Pixels>,
     pub line_height: Pixels,
     pub wrapped_lines: SmallVec<[WrappedLine; 1]>,
+    pub text_align: TextAlign,
+    /// `true` 表示该记录对应图片/数学/分割线/Frontmatter/HTML 等原子视觉块，按块边界整体命中。
+    pub atomic_block: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

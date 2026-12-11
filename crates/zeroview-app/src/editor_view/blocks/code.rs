@@ -123,8 +123,9 @@ impl MarkdownEditor {
 
         let doc_cursor_line = self.doc.cursor_line();
         let show_fences = self.active_source_block == Some(block_ix)
-            || doc_cursor_line == start_line
-            || (closed && end_line > inner_start && doc_cursor_line == end_line - 1);
+            || (ctx.is_active
+                && (doc_cursor_line == start_line
+                    || (closed && end_line > inner_start && doc_cursor_line == end_line - 1)));
 
         // ```mermaid 围栏：非源码状态下只从缓存读取图表，未命中时派发到后台计算池。
         let is_mermaid = lang.is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid"));

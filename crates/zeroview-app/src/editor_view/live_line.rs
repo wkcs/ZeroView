@@ -7,8 +7,9 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     App, AvailableSpace, Bounds, Context, Element, ElementId, ElementInputHandler, Entity, Font,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
-    LayoutId, PaintQuad, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign,
-    TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative, size,
+    LayoutId, PaintQuad, Pixels, Point, Position, SharedString, StrikethroughStyle, Style,
+    TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, BorderStyle, fill, point, px,
+    relative, size,
 };
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -413,34 +414,85 @@ pub(in crate::editor_view) fn wrapped_lines_position_for_index(
     Some(point(local_pos.x, px(y_offset) + local_pos.y))
 }
 
-/// 将多段 `WrappedLine` 布局下的局部像素坐标命中转换为展示文本的全局字节偏移。
-/// `strict == true` 时严格要求命中某段真实字形区间；`strict == false` 时越界钳位至首/末段。
-pub(in crate::editor_view) fn wrapped_lines_index_for_position(
+/// 计算 `WrappedLine` 第 `row_ix` 个折行在给定对齐方式与容器宽度下的水平起点偏移，
+/// 与 GPUI `paint_line` 中的 `aligned_origin_x` 严格一致。
+pub(crate) fn wrapped_line_row_x_offset(
+    wl: &WrappedLine,
+    row_ix: usize,
+    align: TextAlign,
+    align_width: Pixels,
+) -> Pixels {
+    if align == TextAlign::Left {
+        return px(0.0);
+    }
+    let layout = &wl.unwrapped_layout;
+    let row_start_x = if row_ix == 0 {
+        px(0.0)
+    } else if let Some(wb) = wl.wrap_boundaries.get(row_ix - 1) {
+        layout
+            .runs
+            .get(wb.run_ix)
+            .and_then(|r| r.glyphs.get(wb.glyph_ix))
+            .map(|g| g.position.x)
+            .unwrap_or(px(0.0))
+    } else {
+        layout.width
+    };
+    let row_end_x = if let Some(wb) = wl.wrap_boundaries.get(row_ix) {
+        layout
+            .runs
+            .get(wb.run_ix)
+            .and_then(|r| r.glyphs.get(wb.glyph_ix))
+            .map(|g| g.position.x)
+            .unwrap_or(layout.width)
+    } else {
+        layout.width
+    };
+    let line_width = (row_end_x - row_start_x).max(px(0.0));
+    match align {
+        TextAlign::Left => px(0.0),
+        TextAlign::Center => ((align_width - line_width) * 0.5).max(px(0.0)),
+        TextAlign::Right => (align_width - line_width).max(px(0.0)),
+    }
+}
+
+/// 对齐感知版多段 `WrappedLine` 像素命中：支持表格居中/右对齐列及 HTML 居中标题的精准字形定位。
+pub(crate) fn wrapped_lines_index_for_position_aligned(
     wrapped: &[WrappedLine],
     local: Point<Pixels>,
     lh: Pixels,
+    text_align: TextAlign,
+    align_width: Pixels,
     strict: bool,
 ) -> Option<usize> {
     if wrapped.is_empty() {
         return None;
     }
-    if strict && f32::from(local.x) < 0.0 {
+    if strict && text_align == TextAlign::Left && f32::from(local.x) < 0.0 {
         return None;
     }
     let segs = wrapped_segment_metrics(wrapped, lh);
     let (seg_ix, seg_start, y_offset) =
         hit_wrapped_segment_by_y(&segs, f32::from(local.y), strict)?;
     let wl = wrapped.get(seg_ix)?;
+    let lh_f = f32::from(lh).max(1.0);
     if strict {
         let seg_h = segs[seg_ix].1;
         let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.01).max(0.0));
-        let seg_local = point(local.x, px(seg_local_y));
+        let row_ix = (seg_local_y / lh_f).floor().max(0.0) as usize;
+        let adj_x = local.x - wrapped_line_row_x_offset(wl, row_ix, text_align, align_width);
+        if f32::from(adj_x) < 0.0 {
+            return None;
+        }
+        let seg_local = point(adj_x, px(seg_local_y));
         let in_seg = wl.index_for_position(seg_local, lh).ok()?;
         Some(seg_start + in_seg.min(wl.len()))
     } else {
         let seg_h = segs[seg_ix].1;
         let seg_local_y = (f32::from(local.y) - y_offset).clamp(0.0, (seg_h - 0.5).max(0.0));
-        let seg_local = point(local.x.max(px(0.0)), px(seg_local_y));
+        let row_ix = (seg_local_y / lh_f).floor().max(0.0) as usize;
+        let adj_x = local.x - wrapped_line_row_x_offset(wl, row_ix, text_align, align_width);
+        let seg_local = point(adj_x.max(px(0.0)), px(seg_local_y));
         let in_seg = match wl.closest_index_for_position(seg_local, lh) {
             Ok(i) | Err(i) => i.min(wl.len()),
         };
@@ -472,15 +524,14 @@ pub(in crate::editor_view) fn wrapped_lines_index_for_visual_row(
     Some(seg_start + in_seg)
 }
 
-/// 为多段 `WrappedLine` 构建选区高亮矩形列表：
-/// 逐段与 `sel` 求交集，支持单段内软折多行；当跨段选中包含段尾 `'\n'` 或跨逻辑行延展时画至段右缘，
-/// 空段被选中时提供合理最小宽度反馈。
-pub(in crate::editor_view) fn wrapped_lines_selection_quads(
+/// 为多段 `WrappedLine` 构建选区高亮矩形列表（支持左/中/右对齐与软折多行）。
+pub(crate) fn wrapped_lines_selection_quads_aligned(
     wrapped: &[WrappedLine],
     sel: Range<usize>,
     extends_past_eol: bool,
     bounds: Bounds<Pixels>,
     lh: Pixels,
+    text_align: TextAlign,
     bg: Hsla,
 ) -> Vec<PaintQuad> {
     let mut quads = Vec::new();
@@ -495,6 +546,7 @@ pub(in crate::editor_view) fn wrapped_lines_selection_quads(
     let mut seg_start = 0usize;
     let mut y_acc = px(0.0);
     let seg_count = wrapped.len();
+    let lh_f = f32::from(lh).max(1.0);
     for (seg_ix, wl) in wrapped.iter().enumerate() {
         let seg_len = wl.len();
         let seg_end = seg_start + seg_len;
@@ -510,16 +562,20 @@ pub(in crate::editor_view) fn wrapped_lines_selection_quads(
                 let seg_top = bounds.top() + y_acc;
                 let p1 = wl.position_for_index(loc_s, lh).unwrap_or_default();
                 let p2 = wl.position_for_index(loc_e, lh).unwrap_or(p1);
+                let row1 = (f32::from(p1.y) / lh_f).round().max(0.0) as usize;
+                let row2 = (f32::from(p2.y) / lh_f).round().max(0.0) as usize;
+                let off1 = wrapped_line_row_x_offset(wl, row1, text_align, bounds.size.width);
                 if f32::from(p1.y - p2.y).abs() < 1.0 {
                     let min_w = if seg_len == 0 { px(10.0) } else { px(4.0) };
+                    let left_x = bounds.left() + off1 + p1.x;
                     let right_x = if includes_trailing_break {
-                        bounds.right().max(bounds.left() + p1.x + min_w)
+                        bounds.right().max(left_x + min_w)
                     } else {
-                        (bounds.left() + p2.x).max(bounds.left() + p1.x + min_w)
+                        (bounds.left() + off1 + p2.x).max(left_x + min_w)
                     };
                     quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + p1.x, seg_top + p1.y),
+                            point(left_x, seg_top + p1.y),
                             point(right_x, seg_top + p1.y + lh),
                         ),
                         bg,
@@ -528,31 +584,37 @@ pub(in crate::editor_view) fn wrapped_lines_selection_quads(
                     // 段内软折多行选区
                     quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + p1.x, seg_top + p1.y),
+                            point(bounds.left() + off1 + p1.x, seg_top + p1.y),
                             point(bounds.right(), seg_top + p1.y + lh),
                         ),
                         bg,
                     ));
+                    let mut row = row1 + 1;
                     let mut y = p1.y + lh;
                     while y + px(1.0) < p2.y {
+                        let off_mid =
+                            wrapped_line_row_x_offset(wl, row, text_align, bounds.size.width);
                         quads.push(fill(
                             Bounds::from_corners(
-                                point(bounds.left(), seg_top + y),
+                                point(bounds.left() + off_mid, seg_top + y),
                                 point(bounds.right(), seg_top + y + lh),
                             ),
                             bg,
                         ));
+                        row += 1;
                         y += lh;
                     }
+                    let off2 = wrapped_line_row_x_offset(wl, row2, text_align, bounds.size.width);
+                    let last_left = bounds.left() + off2;
                     let last_right = if includes_trailing_break {
                         bounds.right()
                     } else {
-                        bounds.left() + p2.x
+                        last_left + p2.x
                     };
-                    if last_right > bounds.left() {
+                    if last_right > last_left {
                         quads.push(fill(
                             Bounds::from_corners(
-                                point(bounds.left(), seg_top + p2.y),
+                                point(last_left, seg_top + p2.y),
                                 point(last_right, seg_top + p2.y + lh),
                             ),
                             bg,
@@ -874,6 +936,7 @@ pub(in crate::editor_view) struct LiveLineElement {
     marked_range: Option<Range<usize>>,
     caret_offset: usize,
     is_caret_line: bool,
+    text_align: TextAlign,
     font_size: Pixels,
     pub(in crate::editor_view) line_height: Pixels,
     font: Font,
@@ -1198,6 +1261,8 @@ impl Element for LiveLineElement {
             bounds,
             line_height: self.line_height,
             wrapped_lines: wrapped_lines.clone(),
+            text_align: self.text_align,
+            atomic_block: false,
         });
 
         let mut selection_quads = Vec::new();
@@ -1211,12 +1276,13 @@ impl Element for LiveLineElement {
             let ds = self.projected.buffer_to_display(sel_s);
             let de = self.projected.buffer_to_display(sel_e);
             let extends_past_eol = self.selection_range.end > line_buf.end;
-            selection_quads = wrapped_lines_selection_quads(
+            selection_quads = wrapped_lines_selection_quads_aligned(
                 &wrapped_lines,
                 ds..de,
                 extends_past_eol,
                 bounds,
                 self.line_height,
+                self.text_align,
                 self.selection_bg,
             );
         }
@@ -1266,24 +1332,30 @@ impl Element for LiveLineElement {
             );
         }
 
+        let mut origin = bounds.origin;
+        for wl in &prepaint.wrapped_lines {
+            let _ = wl.paint_background(
+                origin,
+                self.line_height,
+                self.text_align,
+                Some(bounds),
+                window,
+                cx,
+            );
+            origin.y += wl.size(self.line_height).height;
+        }
+
+        // 选区半透明底色叠在行内代码/高亮背景之上、字形之下，避免选区被行内背景完全遮住。
         for quad in prepaint.selection_quads.drain(..) {
             window.paint_quad(quad);
         }
 
         let mut origin = bounds.origin;
         for wl in &prepaint.wrapped_lines {
-            let _ = wl.paint_background(
-                origin,
-                self.line_height,
-                TextAlign::Left,
-                Some(bounds),
-                window,
-                cx,
-            );
             let _ = wl.paint(
                 origin,
                 self.line_height,
-                TextAlign::Left,
+                self.text_align,
                 Some(bounds),
                 window,
                 cx,
@@ -1366,6 +1438,7 @@ impl MarkdownEditor {
             marked_range: self.marked_range.clone(),
             caret_offset,
             is_caret_line,
+            text_align: TextAlign::Left,
             font_size: px(spec.font_size),
             line_height: px(spec.font_size * self.config.line_height),
             italic_font,
@@ -1388,6 +1461,231 @@ impl MarkdownEditor {
             placeholder: spec.placeholder,
             records: self.cache.line_records.clone(),
             shape_cache: self.cache.live_shape_cache.clone(),
+        }
+    }
+
+    /// 构造表格单元格专用的 `LiveLineElement`：按单元格源码字节切片投影渲染并注册二维布局记录，
+    /// 支持跨单元格、跨块无缝拖选、精确查找高亮与居中/右对齐选区贴合。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::editor_view) fn make_live_cell_line(
+        &self,
+        line_index: usize,
+        cell_range: Range<usize>,
+        font: Font,
+        italic_font: Font,
+        font_size: f32,
+        line_height_mult: f32,
+        base_color: Hsla,
+        text_align: TextAlign,
+        cx: &Context<Self>,
+    ) -> LiveLineElement {
+        let clamped_s = self.doc.buffer.clamp_byte_to_char_boundary(cell_range.start);
+        let clamped_e = self
+            .doc
+            .buffer
+            .clamp_byte_to_char_boundary(cell_range.end.max(clamped_s));
+        let slice_range = clamped_s..clamped_e;
+        let cell_text = self.doc.buffer.slice_string(slice_range.clone());
+        let projected = ProjectedLine::project_with_refs(
+            &cell_text,
+            slice_range.start,
+            &self.doc.selection,
+            LineProjectionOpts {
+                prefix_marker_len: 0,
+                hide_prefix_when_inactive: false,
+                source_mode: false,
+                inline_parse_start_rel: 0,
+                reveal_prefix_on_cursor: false,
+                reveal_inline_on_cursor: false,
+            },
+            (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
+        );
+        let clamp_match_to_cell = |range: &Range<usize>| -> Option<Range<usize>> {
+            let s = self
+                .doc
+                .buffer
+                .clamp_byte_to_char_boundary(range.start.max(slice_range.start));
+            let e = self
+                .doc
+                .buffer
+                .clamp_byte_to_char_boundary(range.end.min(slice_range.end));
+            (s < e).then_some(s..e)
+        };
+        let find_highlights = if self.find.matches().is_empty() || slice_range.is_empty() {
+            Vec::new()
+        } else {
+            let matches = self.find.matches();
+            let start_ix = matches.partition_point(|m| m.range.end <= slice_range.start);
+            let mut hits = Vec::new();
+            for m in &matches[start_ix..] {
+                if m.range.start >= slice_range.end {
+                    break;
+                }
+                if let Some(clamped) = clamp_match_to_cell(&m.range) {
+                    hits.push(clamped);
+                }
+            }
+            hits
+        };
+        let active_find_range = self
+            .find
+            .active_idx()
+            .and_then(|i| self.find.matches().get(i))
+            .and_then(|m| clamp_match_to_cell(&m.range));
+
+        LiveLineElement {
+            editor: cx.entity(),
+            line_index,
+            projected,
+            selection_range: self.doc.selection.range(),
+            marked_range: None,
+            caret_offset: 0,
+            is_caret_line: false,
+            text_align,
+            font_size: px(font_size),
+            line_height: px(font_size * line_height_mult),
+            italic_font,
+            font,
+            mono_font: self.mono_font(),
+            base_color,
+            marker_color: self.theme.colors.syntax_marker.gpui(),
+            link_color: self.theme.colors.link.gpui(),
+            subsup_color: self.theme.colors.quote_text.gpui(),
+            inline_code_bg: self.theme.colors.code_inline_bg.gpui(),
+            highlight_bg: self.theme.colors.highlight_bg.gpui(),
+            selection_bg: self.theme.colors.selection_bg.gpui(),
+            caret_color: self.theme.colors.accent.gpui(),
+            muted_color: self.theme.colors.text_muted.gpui(),
+            find_highlight_bg: self.theme.colors.highlight_bg.gpui(),
+            active_find_highlight_bg: self.theme.colors.accent.gpui().opacity(0.36),
+            code_syntax_highlights: None,
+            find_highlights,
+            active_find_range,
+            placeholder: None,
+            records: self.cache.line_records.clone(),
+            shape_cache: self.cache.live_shape_cache.clone(),
+        }
+    }
+
+    /// 构造零布局占位的原子块选区探针（覆盖父级 `relative()` 容器）：
+    /// - prepaint 阶段把块的屏幕边界与缓冲区间注册为 `atomic_block` 命中记录，使跨图片/数学/分割线/Frontmatter/HTML 拖选无缝衔接；
+    /// - 当选区覆盖该块时，在块内容之上叠加半透明选区底色与柔和描边，提供清晰视觉选中反馈。
+    pub(in crate::editor_view) fn block_selection_probe(
+        &self,
+        line_index: usize,
+        buffer_range: Range<usize>,
+        corner_radius: f32,
+        paint_overlay_when_selected: bool,
+    ) -> BlockSelectionProbe {
+        let sel = self.doc.selection.range();
+        let selected = paint_overlay_when_selected
+            && !sel.is_empty()
+            && !buffer_range.is_empty()
+            && sel.start < buffer_range.end
+            && sel.end > buffer_range.start;
+        BlockSelectionProbe {
+            line_index,
+            buffer_range,
+            selected,
+            selection_bg: self.theme.colors.selection_bg.gpui(),
+            accent_border: self.theme.colors.accent.gpui().opacity(0.6),
+            corner_radius: px(corner_radius),
+            records: self.cache.line_records.clone(),
+        }
+    }
+}
+
+/// 原子视觉块的零布局选区探针与半透明选中覆盖层。
+pub(in crate::editor_view) struct BlockSelectionProbe {
+    line_index: usize,
+    buffer_range: Range<usize>,
+    selected: bool,
+    selection_bg: Hsla,
+    accent_border: Hsla,
+    corner_radius: Pixels,
+    records: Rc<RefCell<Vec<LineLayoutRecord>>>,
+}
+
+impl IntoElement for BlockSelectionProbe {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BlockSelectionProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Default::default()
+        };
+        style.inset.top = px(0.0).into();
+        style.inset.bottom = px(0.0).into();
+        style.inset.left = px(0.0).into();
+        style.inset.right = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+        if f32::from(bounds.size.width) > 0.5 && f32::from(bounds.size.height) > 0.5 {
+            self.records.borrow_mut().push(LineLayoutRecord {
+                line_index: self.line_index,
+                buffer_range: self.buffer_range.clone(),
+                projected: ProjectedLine::empty_atomic(self.buffer_range.clone()),
+                bounds,
+                line_height: bounds.size.height.max(px(16.0)),
+                wrapped_lines: SmallVec::new(),
+                text_align: TextAlign::Left,
+                atomic_block: true,
+            });
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        if self.selected && f32::from(bounds.size.width) > 0.5 && f32::from(bounds.size.height) > 0.5
+        {
+            window.paint_quad(gpui::quad(
+                bounds,
+                self.corner_radius,
+                self.selection_bg,
+                px(1.5),
+                self.accent_border,
+                BorderStyle::Solid,
+            ));
         }
     }
 }

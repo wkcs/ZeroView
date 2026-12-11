@@ -55,8 +55,8 @@ use table::first_link_in_markdown_cell;
 use blocks::MermaidPan;
 use live_line::FifoMap;
 use state::{
-    BlockDragState, FindHighlightState, LinkState, MermaidState, RenderCacheState, TableState,
-    ViewportState,
+    BlockDragState, FindHighlightState, LinkState, MermaidState, RenderCacheState,
+    SelectionDragState, TableState, ViewportState,
 };
 
 use crate::text_input::{SimpleInputEvent, SimpleTextInput};
@@ -119,7 +119,7 @@ pub struct MarkdownEditor {
     pub config: AppConfig,
     pub zoom_scale: f32,
     marked_range: Option<Range<usize>>,
-    is_selecting: bool,
+    selection_drag: SelectionDragState,
     preferred_x: Option<Pixels>,
     active_source_block: Option<usize>,
     /// 当前正打开顶层标题级别选择器的标题行索引（用于保持对应 `Hx` 徽标常显与主题高亮）。
@@ -164,7 +164,7 @@ impl MarkdownEditor {
             config,
             zoom_scale: 1.0,
             marked_range: None,
-            is_selecting: false,
+            selection_drag: SelectionDragState::default(),
             preferred_x: None,
             active_source_block: None,
             heading_picker_line: None,
@@ -286,7 +286,7 @@ impl MarkdownEditor {
     pub fn reset_layout_after_reload(&mut self) {
         self.active_source_block = None;
         self.marked_range = self.doc.composition_range();
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.preferred_x = None;
         self.stats_in_flight_rev = None;
         self.doc.outline_collapsed.clear();
@@ -505,12 +505,12 @@ impl MarkdownEditor {
             || self.table.active_source.take().is_some()
             || self.mermaid.active.take().is_some()
             || self.mermaid.pan.take().is_some()
-            || self.is_selecting
+            || self.selection_drag.active
             || self.links.press.take().is_some()
             || self.links.pending_click.take().is_some()
             || self.has_any_block_drag_state();
         self.clear_block_drag_state();
-        self.is_selecting = false;
+        self.selection_drag.finish();
         if was_composing {
             self.emit_document_changed(false, cx);
         } else if had_transient {
@@ -533,6 +533,10 @@ impl MarkdownEditor {
         self.emit_document_changed(false, cx);
         self.jump_to_byte(outcome.new_heading_byte_offset, cx);
         Some(outcome)
+    }
+
+    pub(in crate::editor_view) fn is_selecting(&self) -> bool {
+        self.selection_drag.active
     }
 
     pub(in crate::editor_view) fn base_font_size(&self) -> f32 {

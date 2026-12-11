@@ -28,7 +28,8 @@ pub use html_to_md::{
 };
 pub use instant_render::{
     DISPLAY_LINE_MAX_BYTES, InlineStyle, LineProjectionOpts, OffsetSegment, ProjectedLine,
-    StyledRun, split_styled_runs, try_to_unicode_subscript, try_to_unicode_superscript,
+    StyledRun, map_html_display_to_projected_line, split_styled_runs, try_to_unicode_subscript,
+    try_to_unicode_superscript,
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
@@ -60,4 +61,4 @@ pub use search::{
 };
 pub use smart_edit::{strip_markdown_to_plain_text, visible_line_content_start};
 pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
-pub use table_edit::{TableAlign, TableModel};
+pub use table_edit::{TableAlign, TableModel, split_table_row_ranges};

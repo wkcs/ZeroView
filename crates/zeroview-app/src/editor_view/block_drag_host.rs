@@ -417,7 +417,7 @@ impl MarkdownEditor {
             || self.doc.is_loading_full
             || self.table.drag.is_some()
             || self.viewport.scrollbar_drag.is_some()
-            || self.is_selecting
+            || self.is_selecting()
             || self.table.active_source.is_some()
             || self.mermaid.pan.is_some()
         {
@@ -482,7 +482,7 @@ impl MarkdownEditor {
             || self.doc.is_loading_full
             || self.table.drag.is_some()
             || self.viewport.scrollbar_drag.is_some()
-            || self.is_selecting
+            || self.is_selecting()
             || self.table.active_source.is_some()
             || self.mermaid.pan.is_some()
         {
@@ -548,7 +548,7 @@ impl MarkdownEditor {
         self.table.clear_drag();
         self.active_source_block = None;
         self.mermaid.clear_interaction();
-        self.is_selecting = false;
+        self.selection_drag.finish();
         self.links.clear_press();
         self.links.click_consumed = false;
         self.viewport.scrollbar_drag = None;
@@ -944,6 +944,10 @@ impl MarkdownEditor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    // Shift+点击放行给编辑区做选区扩展，不劫持为块拖动。
+                    if ev.modifiers.shift {
+                        return;
+                    }
                     cx.stop_propagation();
                     this.begin_block_drag(block_ix, ev.position, window, cx);
                 }),

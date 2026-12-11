@@ -75,7 +75,11 @@ impl MarkdownEditor {
             );
         }
 
-        let dim_opacity = if self.config.focus_mode && !is_active {
+        let sel_range = self.doc.selection.range();
+        let block_in_selection = !sel_range.is_empty()
+            && sel_range.start < block.range.end
+            && sel_range.end > block.range.start;
+        let dim_opacity = if self.config.focus_mode && !is_active && !block_in_selection {
             0.28
         } else {
             1.0
@@ -270,7 +274,12 @@ impl MarkdownEditor {
                                 .rounded(px(3.0))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(self.theme.colors.border_subtle.gpui()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |ev, _, cx| {
+                                    // Shift+点击放行给编辑区做选区扩展。
+                                    if !ev.modifiers.shift {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_source_block = None;
                                     cx.notify();
@@ -292,8 +301,11 @@ impl MarkdownEditor {
             box_el.into_any_element()
         } else {
             let first_byte = ctx.block.range.start;
+            let block_range = ctx.block.range.clone();
+            let line_idx = ctx.block.line_range.start;
             div()
                 .id(("frontmatter", block_ix))
+                .relative()
                 .w_full()
                 .min_w_0()
                 .my_2()
@@ -306,14 +318,17 @@ impl MarkdownEditor {
                 .text_xs()
                 .text_color(self.theme.colors.text_muted.gpui())
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    if this.should_ignore_block_click(ev) {
+                        return;
+                    }
                     window.focus(&this.focus_handle);
                     this.active_source_block = Some(block_ix);
                     this.doc.set_cursor(first_byte, false);
                     cx.notify();
                 }))
                 .child("YAML Frontmatter (点击编辑)")
+                .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                 .into_any_element()
         }
     }
@@ -417,9 +432,19 @@ impl MarkdownEditor {
                                         .text_color(badge_hover_fg)
                                         .border_color(badge_hover_fg.opacity(0.45))
                                 })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |ev, _, cx| {
+                                    // Shift+点击放行给编辑区做选区扩展。
+                                    if !ev.modifiers.shift {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .on_click(cx.listener(
                                     move |this, ev: &gpui::ClickEvent, _window, cx| {
+                                        if ev.modifiers().shift
+                                            || this.should_ignore_block_click(ev)
+                                        {
+                                            return;
+                                        }
                                         let anchor =
                                             point(ev.position().x, ev.position().y + px(8.0));
                                         this.open_heading_level_picker(line_idx, anchor, cx);
@@ -590,7 +615,10 @@ impl MarkdownEditor {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    if this.should_ignore_block_click(ev) {
+                        return;
+                    }
                     if this.doc.toggle_task_block(block_ix) {
                         this.emit_changed(cx);
                     }
@@ -683,11 +711,11 @@ impl MarkdownEditor {
             );
         }
 
-        let show_toolbar = ctx.is_active
-            || self
-                .table
-                .active_cell
-                .is_some_and(|c| c.block_ix == block_ix);
+        let show_toolbar = self
+            .table
+            .active_cell
+            .is_some_and(|c| c.block_ix == block_ix)
+            || (ctx.is_active && self.doc.selection.is_collapsed());
         let active_col = self
             .table
             .active_cell
@@ -844,7 +872,12 @@ impl MarkdownEditor {
                                 .bg(self.theme.colors.editor_bg.gpui())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |ev, _, cx| {
+                                    // Shift+点击放行给编辑区做选区扩展。
+                                    if !ev.modifiers.shift {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.table.active_cell = None;
                                     this.active_source_block = None;
@@ -894,12 +927,18 @@ impl MarkdownEditor {
                 .into_any_element()
         } else {
             let jump_offset = ctx.block.range.start;
+            let block_range = ctx.block.range.clone();
+            let line_idx = ctx.block.line_range.start;
             div()
                 .id(("hr", ctx.block_ix))
+                .relative()
                 .w_full()
                 .py_4()
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    if this.should_ignore_block_click(ev) {
+                        return;
+                    }
                     window.focus(&this.focus_handle);
                     this.doc.set_cursor(jump_offset, false);
                     cx.notify();
@@ -910,6 +949,7 @@ impl MarkdownEditor {
                         .h(px(2.0))
                         .bg(self.theme.colors.border_subtle.gpui()),
                 )
+                .child(self.block_selection_probe(line_idx, block_range, 4.0, true))
                 .into_any_element()
         }
     }

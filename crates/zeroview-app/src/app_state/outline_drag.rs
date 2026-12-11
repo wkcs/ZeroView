@@ -803,6 +803,12 @@ impl ZeroViewApp {
             if block_drag_handled {
                 return;
             }
+            let selection_handled = ed.update(cx, |e, cx| {
+                e.handle_selection_drag_move(event.position, window, cx)
+            });
+            if selection_handled {
+                return;
+            }
             ed.update(cx, |e, cx| {
                 e.clear_block_hover_if_outside(event.position, cx);
                 let _ = e.handle_scrollbar_drag_move(event.position.y, cx);
@@ -834,6 +840,7 @@ impl ZeroViewApp {
         if let Some(ed) = self.active_editor() {
             ed.update(cx, |e, cx| {
                 e.finish_block_drag(event.position, window, cx);
+                e.finish_selection_drag(cx);
                 e.end_scrollbar_drag(cx);
             });
         }

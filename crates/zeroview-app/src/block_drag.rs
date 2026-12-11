@@ -585,7 +585,7 @@ pub(crate) fn block_handle_layout(
         | BlockKind::MathBlock { .. }
         | BlockKind::HtmlBlock { .. }
         | BlockKind::ImageBlock { .. } => BlockHandleLayout {
-            left: -26.0,
+            left: -34.0,
             top: 10.0,
             width: 18.0,
             height: 20.0,
@@ -597,7 +597,7 @@ pub(crate) fn block_handle_layout(
         | BlockKind::ThematicBreak
         | BlockKind::Frontmatter { .. }
         | BlockKind::BlankLine => BlockHandleLayout {
-            left: -26.0,
+            left: -34.0,
             top: ((base_sz * line_height) - 20.0).max(0.0) * 0.5 + 2.0,
             width: 18.0,
             height: 20.0,
@@ -1478,7 +1478,7 @@ let x = 1;
         assert_eq!(
             code_lay,
             BlockHandleLayout {
-                left: -26.0,
+                left: -34.0,
                 top: 10.0,
                 width: 18.0,
                 height: 20.0,
@@ -1492,9 +1492,10 @@ let x = 1;
             .unwrap();
         let para_lay = block_handle_layout(para, base_sz, line_height);
         let expected_para_top = ((base_sz * line_height) - 20.0).max(0.0) * 0.5 + 2.0;
-        assert_eq!(para_lay.left, -26.0);
+        assert_eq!(para_lay.left, -34.0);
         assert_eq!(para_lay.width, 18.0);
         assert_eq!(para_lay.height, 20.0);
+        assert!(para_lay.left + para_lay.width <= -16.0);
         assert!((para_lay.top - expected_para_top).abs() < 1e-4);
     }
 

@@ -18,19 +18,20 @@ use crate::image_fast::{
 };
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, Bounds, BoxShadow, Context, CursorStyle, Element, ElementId, Font, FontWeight,
+    App, Bounds, BoxShadow, ClickEvent, Context, CursorStyle, Element, ElementId, Font, FontWeight,
     GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, SharedString, Style, Window, div,
-    hsla, point, prelude::*, px, relative,
+    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, SharedString, Style, TextAlign,
+    Window, div, hsla, point, prelude::*, px, relative,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
     BlockKind, Document, HtmlAlign, InlineSpanKind, MarkdownBlock, TableAlign, TableModel,
-    parse_inline_spans,
+    parse_inline_spans, split_table_row_ranges,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1296,6 +1297,20 @@ impl MarkdownEditor {
             spread_radius: px(0.0),
         }];
 
+        let table_start_line = self
+            .doc
+            .blocks
+            .get(block_ix)
+            .map(|b| b.line_range.start);
+        let header_cell_ranges: Vec<Range<usize>> = table_start_line
+            .filter(|&li| li < self.doc.buffer.len_lines())
+            .and_then(|li| {
+                let line_start = self.doc.buffer.line_byte_range(li).start;
+                let line_text = self.doc.buffer.line_text(li);
+                split_table_row_ranges(&line_text, line_start)
+            })
+            .unwrap_or_default();
+
         // 表头行
         let mut header_row = div()
             .w_full()
@@ -1325,6 +1340,8 @@ impl MarkdownEditor {
             let mut hdr_font = body_font.clone();
             hdr_font.weight = FontWeight::SEMIBOLD;
 
+            let cell_source = table_start_line
+                .zip(header_cell_ranges.get(col_ix).cloned());
             let cell_body: gpui::AnyElement = if is_editing {
                 div()
                     .w_full()
@@ -1349,6 +1366,7 @@ impl MarkdownEditor {
                 self.render_table_cell_rich_content(
                     ("tbl-hdr", (block_ix << 10) ^ col_ix),
                     h,
+                    cell_source,
                     hdr_font,
                     hdr_italic,
                     mono_font.clone(),
@@ -1395,8 +1413,8 @@ impl MarkdownEditor {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
+                    cx.listener(|this, _, _, _| {
+                        // 不再阻断左键冒泡：允许直接起拖跨格/跨块选中，短按单击仍在 on_click 进入编辑。
                         this.table.suppress_cell_click = false;
                         this.links.click_consumed = false;
                     }),
@@ -1409,8 +1427,12 @@ impl MarkdownEditor {
                         this.open_context_menu_at(event.position, Some(cell_id), cx);
                     }),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.links.click_consumed || this.table.suppress_cell_click {
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if this.links.click_consumed
+                        || this.links.pending_click.is_some()
+                        || this.table.suppress_cell_click
+                        || this.should_ignore_block_click(ev)
+                    {
                         this.links.click_consumed = false;
                         this.table.suppress_cell_click = false;
                         return;
@@ -1458,6 +1480,16 @@ impl MarkdownEditor {
         let mut floating_row: Option<gpui::AnyElement> = None;
         for row_ix in row_vis_start..row_vis_end {
             let row = &model.rows[row_ix];
+            let body_line_idx = table_start_line
+                .map(|s| s + 2 + row_ix)
+                .filter(|&li| li < self.doc.buffer.len_lines());
+            let row_cell_ranges: Vec<Range<usize>> = body_line_idx
+                .and_then(|li| {
+                    let line_start = self.doc.buffer.line_byte_range(li).start;
+                    let line_text = self.doc.buffer.line_text(li);
+                    split_table_row_ranges(&line_text, line_start)
+                })
+                .unwrap_or_default();
             let row_group: SharedString = format!("tbl-row-{block_ix}-{row_ix}").into();
             let dragging_this = dragged_row == Some(row_ix);
             let row_shift = row_offsets.get(row_ix).copied().unwrap_or(0.0);
@@ -1503,6 +1535,7 @@ impl MarkdownEditor {
                 let is_editing = self.table.active_cell == Some(cell_id);
                 let unique_ix = (block_ix << 16) ^ ((row_ix + 1) << 6) ^ col_ix;
 
+                let cell_source = body_line_idx.zip(row_cell_ranges.get(col_ix).cloned());
                 let cell_body: gpui::AnyElement = if is_editing {
                     div()
                         .w_full()
@@ -1526,6 +1559,7 @@ impl MarkdownEditor {
                     self.render_table_cell_rich_content(
                         ("tbl-cell", unique_ix),
                         &cell,
+                        cell_source,
                         body_font.clone(),
                         italic_body_font.clone(),
                         mono_font.clone(),
@@ -1570,8 +1604,8 @@ impl MarkdownEditor {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
+                        cx.listener(|this, _, _, _| {
+                            // 放行左键冒泡，允许在单元格内或跨单元格自由拖选，单击仍进入单元格编辑。
                             this.table.suppress_cell_click = false;
                             this.links.click_consumed = false;
                         }),
@@ -1584,9 +1618,13 @@ impl MarkdownEditor {
                             this.open_context_menu_at(event.position, Some(cell_id), cx);
                         }),
                     )
-                    // 单元格编辑放到 click：链接点击会先消费掉这次点击，不再进入编辑。
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.links.click_consumed || this.table.suppress_cell_click {
+                    // 单元格编辑放到 click：链接点击或拖选会先消费掉本次点击，不再误弹输入框。
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if this.links.click_consumed
+                            || this.links.pending_click.is_some()
+                            || this.table.suppress_cell_click
+                            || this.should_ignore_block_click(ev)
+                        {
                             this.links.click_consumed = false;
                             this.table.suppress_cell_click = false;
                             return;
@@ -1768,6 +1806,7 @@ impl MarkdownEditor {
         &self,
         id_base: (&'static str, usize),
         raw: &str,
+        cell_source: Option<(usize, Range<usize>)>,
         font: Font,
         italic_font: Font,
         mono_font: Font,
@@ -1779,6 +1818,11 @@ impl MarkdownEditor {
         pending: &mut RenderPendingJobs,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
+        let text_align = match align {
+            HtmlAlign::Center => TextAlign::Center,
+            HtmlAlign::Right => TextAlign::Right,
+            HtmlAlign::Default | HtmlAlign::Left => TextAlign::Left,
+        };
         let link_defs = (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs);
         let mut cell_images: Vec<InlineImageSpec> = Vec::new();
         let mut has_non_image_text = false;
@@ -1800,6 +1844,21 @@ impl MarkdownEditor {
         }
 
         if cell_images.is_empty() {
+            if let Some((line_idx, range)) = cell_source {
+                return self
+                    .make_live_cell_line(
+                        line_idx,
+                        range,
+                        font,
+                        italic_font,
+                        font_size,
+                        1.45,
+                        text_color,
+                        text_align,
+                        cx,
+                    )
+                    .into_any_element();
+            }
             return render_inline_markup_text_with_refs(
                 id_base,
                 raw,
@@ -2093,23 +2152,44 @@ impl MarkdownEditor {
         }
 
         if !has_non_image_text {
+            if let Some((line_idx, range)) = cell_source {
+                return img_row
+                    .relative()
+                    .child(self.block_selection_probe(line_idx, range, 4.0, true))
+                    .into_any_element();
+            }
             return img_row.into_any_element();
         }
 
-        let text_el = render_inline_markup_text_with_refs(
-            id_base,
-            raw,
-            font,
-            italic_font,
-            mono_font,
-            font_size,
-            1.45,
-            text_color,
-            &self.theme,
-            align,
-            on_link,
-            link_defs,
-        );
+        let text_el = if let Some((line_idx, range)) = cell_source {
+            self.make_live_cell_line(
+                line_idx,
+                range,
+                font,
+                italic_font,
+                font_size,
+                1.45,
+                text_color,
+                text_align,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            render_inline_markup_text_with_refs(
+                id_base,
+                raw,
+                font,
+                italic_font,
+                mono_font,
+                font_size,
+                1.45,
+                text_color,
+                &self.theme,
+                align,
+                on_link,
+                link_defs,
+            )
+        };
         div()
             .w_full()
             .min_w_0()

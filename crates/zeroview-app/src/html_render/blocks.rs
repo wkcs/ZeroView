@@ -1,12 +1,12 @@
 //! HTML 块级容器、内嵌 Markdown 块级语法、代码块/Mermaid 卡片与徽章行渲染。
 
-use super::HtmlRenderer;
 use super::badges::{
     BadgeLink, ShieldsBadgeFallback, is_hr_line, looks_like_markdown_block_or_badge,
     open_badge_target, parse_atx_heading, parse_badge_links_line, parse_list_line,
     parse_shields_badge, render_shields_badge_pill,
 };
-use super::inline_markup::render_inline_markup_text;
+use super::inline_markup::render_inline_markup_text_selectable;
+use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use super::media_table::{
     ImgStyleHints, extract_css_background_image_url, extract_picture_source_url,
     parse_img_style_hints,
@@ -21,8 +21,8 @@ use crate::mermaid::{MermaidCacheState, lookup_cached_mermaid};
 use crate::syntax::SyntaxEngine;
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, SharedString, StyledText,
-    TextRun, div, prelude::*, px,
+    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, TextRun, div, prelude::*,
+    px,
 };
 use std::path::Path;
 use zeroview_core::{HtmlAlign, HtmlNode};
@@ -184,18 +184,25 @@ impl<'a> HtmlRenderer<'a> {
             if let Some(quote_body) = trimmed.strip_prefix('>').map(str::trim_start) {
                 flush_buf(self, inline_buf, out);
                 let el_id = self.next_id();
-                let body = render_inline_markup_text(
+                let body_font = self.body_font.clone();
+                let italic_font = self.italic_of(&body_font);
+                let mono_font = self.mono_font.clone();
+                let on_link = self.on_link.clone();
+                let sel_ctx = self.selection_ctx.clone();
+                let body = render_inline_markup_text_selectable(
                     ("html-md-quote", el_id),
                     quote_body,
-                    self.body_font.clone(),
-                    self.italic_of(&self.body_font),
-                    self.mono_font.clone(),
+                    body_font,
+                    italic_font,
+                    mono_font,
                     self.base_sz,
                     self.line_height_mult,
                     self.theme.colors.quote_text.gpui(),
                     self.theme,
                     align,
-                    self.on_link.clone(),
+                    on_link,
+                    sel_ctx.as_ref(),
+                    &mut self.source_cursor,
                 );
                 out.push(
                     div()
@@ -216,18 +223,25 @@ impl<'a> HtmlRenderer<'a> {
             if let Some((marker, item_body)) = parse_list_line(trimmed) {
                 flush_buf(self, inline_buf, out);
                 let el_id = self.next_id();
-                let body = render_inline_markup_text(
+                let body_font = self.body_font.clone();
+                let italic_font = self.italic_of(&body_font);
+                let mono_font = self.mono_font.clone();
+                let on_link = self.on_link.clone();
+                let sel_ctx = self.selection_ctx.clone();
+                let body = render_inline_markup_text_selectable(
                     ("html-md-li", el_id),
                     item_body,
-                    self.body_font.clone(),
-                    self.italic_of(&self.body_font),
-                    self.mono_font.clone(),
+                    body_font,
+                    italic_font,
+                    mono_font,
                     self.base_sz,
                     self.line_height_mult,
                     self.theme.colors.text_primary.gpui(),
                     self.theme,
                     HtmlAlign::Default,
-                    self.on_link.clone(),
+                    on_link,
+                    sel_ctx.as_ref(),
+                    &mut self.source_cursor,
                 );
                 out.push(
                     div()
@@ -339,42 +353,18 @@ impl<'a> HtmlRenderer<'a> {
         let line_h = self.base_sz * 1.45;
         let scroll_id = self.next_id();
 
-        let rendered_lines: Vec<AnyElement> = code_lines
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| {
-                let text = if line.is_empty() { " " } else { line.as_str() };
-                let mut runs = Vec::new();
-                if let Some(hl) = highlights.as_ref().and_then(|h| h.get(idx)) {
-                    let mut cursor = 0usize;
-                    for (r, col) in hl {
-                        let s = r.start.min(text.len());
-                        let e = r.end.min(text.len());
-                        if s > cursor {
-                            runs.push(TextRun {
-                                len: s - cursor,
-                                font: mono.clone(),
-                                color: text_primary,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            });
-                        }
-                        if e > s {
-                            runs.push(TextRun {
-                                len: e - s,
-                                font: mono.clone(),
-                                color: *col,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            });
-                            cursor = e;
-                        }
-                    }
-                    if cursor < text.len() {
+        let mut rendered_lines: Vec<AnyElement> = Vec::with_capacity(code_lines.len());
+        for (idx, line) in code_lines.iter().enumerate() {
+            let text = if line.is_empty() { " " } else { line.as_str() };
+            let mut runs = Vec::new();
+            if let Some(hl) = highlights.as_ref().and_then(|h| h.get(idx)) {
+                let mut cursor = 0usize;
+                for (r, col) in hl {
+                    let s = r.start.min(text.len());
+                    let e = r.end.min(text.len());
+                    if s > cursor {
                         runs.push(TextRun {
-                            len: text.len() - cursor,
+                            len: s - cursor,
                             font: mono.clone(),
                             color: text_primary,
                             background_color: None,
@@ -382,10 +372,21 @@ impl<'a> HtmlRenderer<'a> {
                             strikethrough: None,
                         });
                     }
+                    if e > s {
+                        runs.push(TextRun {
+                            len: e - s,
+                            font: mono.clone(),
+                            color: *col,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                        cursor = e;
+                    }
                 }
-                if runs.is_empty() {
+                if cursor < text.len() {
                     runs.push(TextRun {
-                        len: text.len(),
+                        len: text.len() - cursor,
                         font: mono.clone(),
                         color: text_primary,
                         background_color: None,
@@ -393,6 +394,30 @@ impl<'a> HtmlRenderer<'a> {
                         strikethrough: None,
                     });
                 }
+            }
+            if runs.is_empty() {
+                runs.push(TextRun {
+                    len: text.len(),
+                    font: mono.clone(),
+                    color: text_primary,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            let code_line_id = self.next_id();
+            let line_el = self.render_text_element(
+                ("html-code-line", code_line_id),
+                text.to_string(),
+                runs,
+                Vec::new(),
+                Vec::new(),
+                font_sz,
+                line_h,
+                HtmlAlign::Default,
+                false,
+            );
+            rendered_lines.push(
                 div()
                     .w_full()
                     .min_w_0()
@@ -400,10 +425,10 @@ impl<'a> HtmlRenderer<'a> {
                     .text_size(px(font_sz))
                     .line_height(px(line_h))
                     .text_color(text_primary)
-                    .child(StyledText::new(SharedString::from(text.to_string())).with_runs(runs))
-                    .into_any_element()
-            })
-            .collect();
+                    .child(line_el)
+                    .into_any_element(),
+            );
+        }
 
         let mut card = div()
             .w_full()
@@ -471,18 +496,24 @@ impl<'a> HtmlRenderer<'a> {
         let mut h_font = self.body_font.clone();
         h_font.weight = FontWeight::BOLD;
         let el_id = self.next_id();
-        let inner = render_inline_markup_text(
+        let italic_font = self.italic_of(&h_font);
+        let mono_font = self.mono_font.clone();
+        let on_link = self.on_link.clone();
+        let sel_ctx = self.selection_ctx.clone();
+        let inner = render_inline_markup_text_selectable(
             ("html-md-h", el_id),
             content,
-            h_font.clone(),
-            self.italic_of(&h_font),
-            self.mono_font.clone(),
+            h_font,
+            italic_font,
+            mono_font,
             self.base_sz * scale,
             self.line_height_mult,
             color,
             self.theme,
             align,
-            self.on_link.clone(),
+            on_link,
+            sel_ctx.as_ref(),
+            &mut self.source_cursor,
         );
         div()
             .w_full()
@@ -592,8 +623,10 @@ impl<'a> HtmlRenderer<'a> {
                         .id(("html-badge-img", el_id))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.88))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |ev: &ClickEvent, _, cx| {
+                            if click_moved_past_drag_threshold(ev) {
+                                return;
+                            }
                             open_badge_target(&href, doc_dir.as_deref(), cx);
                         })
                         .child(badge_img),
@@ -610,8 +643,10 @@ impl<'a> HtmlRenderer<'a> {
                         .id(("html-badge", el_id))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.85))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |ev: &ClickEvent, _, cx| {
+                            if click_moved_past_drag_threshold(ev) {
+                                return;
+                            }
                             open_badge_target(&href, doc_dir.as_deref(), cx);
                         })
                         .child(render_shields_badge_pill(
@@ -907,7 +942,10 @@ impl<'a> HtmlRenderer<'a> {
                                 .gap_2()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(self.theme.colors.border_subtle.gpui()))
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |ev: &ClickEvent, _, cx| {
+                                    if click_moved_past_drag_threshold(ev) {
+                                        return;
+                                    }
                                     toggle_cb(detail_key, cx);
                                 })
                                 .child(ui_icon(

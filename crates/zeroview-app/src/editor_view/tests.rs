@@ -771,6 +771,8 @@ fn hit_test_and_mode_switch_clamp_top_padding_and_empty_prefix_lines() {
             bounds: Bounds::new(point(px(40.0), px(y)), size(px(600.0), px(28.0))),
             line_height: px(28.0),
             wrapped_lines: SmallVec::new(),
+            text_align: gpui::TextAlign::Left,
+            atomic_block: false,
         };
     let records = vec![
         make_empty_record(0, r0.clone(), 380.0),
@@ -2128,4 +2130,203 @@ fn large_base64_and_ref_images_pass_hints_extraction_and_bounded_height_estimati
 
     // 3. 表格 Base64 单元格宽度估算走常数快路径
     assert_eq!(safe_table_cell_display_width(&md_para), 24);
+}
+
+#[test]
+fn selection_autoscroll_delta_and_granularity_drag_endpoints_work_accurately() {
+    use super::input::{compute_drag_selection_endpoints, compute_selection_autoscroll_delta};
+    use super::state::SelectionDragGranularity;
+    use zeroview_core::Document;
+
+    // 1. 边缘自动滚动：安全区为 0，顶部正值、底部负值、越界平滑加速
+    assert_eq!(compute_selection_autoscroll_delta(250.0, 100.0, 500.0), 0.0);
+    assert_eq!(compute_selection_autoscroll_delta(50.0, 100.0, 100.5), 0.0);
+    let top_edge = compute_selection_autoscroll_delta(110.0, 100.0, 500.0);
+    let top_far = compute_selection_autoscroll_delta(20.0, 100.0, 500.0);
+    assert!(top_edge > 0.0 && top_far > top_edge && top_far <= 36.01);
+    let bot_edge = compute_selection_autoscroll_delta(490.0, 100.0, 500.0);
+    let bot_far = compute_selection_autoscroll_delta(580.0, 100.0, 500.0);
+    assert!(bot_edge < 0.0 && bot_far < bot_edge && bot_far >= -36.01);
+
+    // 2. 双击按词拖选与三击按行拖选：正反向拖动均始终保留初始锚词/锚行
+    let doc = Document::new(1, "alpha beta gamma\nsecond line here\nthird row", None);
+    let beta_start = "alpha ".len();
+    let beta_end = beta_start + "beta".len();
+    let word_mode = SelectionDragGranularity::Word {
+        anchor_range: beta_start..beta_end,
+    };
+    let (a_fwd, h_fwd) = compute_drag_selection_endpoints(&doc, &word_mode, beta_end + 3);
+    assert_eq!((a_fwd, h_fwd), (beta_start, "alpha beta gamma".len()));
+    let (a_rev, h_rev) = compute_drag_selection_endpoints(&doc, &word_mode, 2);
+    assert_eq!((a_rev, h_rev), (beta_end, 0));
+
+    let line2_start = "alpha beta gamma\n".len();
+    let line2_range = doc.buffer.line_select_range(line2_start + 2);
+    let line_mode = SelectionDragGranularity::Line {
+        anchor_range: line2_range.clone(),
+    };
+    let (la_up, lh_up) = compute_drag_selection_endpoints(&doc, &line_mode, 3);
+    assert_eq!((la_up, lh_up), (line2_range.end, 0));
+    let (la_dn, lh_dn) =
+        compute_drag_selection_endpoints(&doc, &line_mode, doc.buffer.len_bytes() - 2);
+    assert_eq!((la_dn, lh_dn), (line2_range.start, doc.buffer.len_bytes()));
+}
+
+#[test]
+fn effective_active_block_freezes_morph_during_drag_and_multi_block_selection() {
+    use super::input::resolve_effective_active_block;
+    use zeroview_core::{BlockKind, Document, Selection};
+
+    let md = "第一段\n\n$$\nx^2 + y^2\n$$\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n尾段";
+    let mut doc = Document::new(1, md, None);
+    let para_ix = 0usize;
+    let math_ix = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b.kind, BlockKind::MathBlock { .. }))
+        .unwrap();
+    let table_ix = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b.kind, BlockKind::Table { .. }))
+        .unwrap();
+    let math_range = doc.blocks[math_ix].range.clone();
+
+    // 1. 折叠光标落入数学块：允许展开编辑
+    doc.selection = Selection::collapsed(math_range.start + 3);
+    assert_eq!(
+        resolve_effective_active_block(&doc, false, None, None),
+        Some(math_ix)
+    );
+
+    // 2. 从段落起拖扫过数学块与表格：拖动中保持冻结原激活块，不临时引爆数学块/表格工具栏
+    doc.selection = Selection::new(0, doc.blocks[table_ix].range.start + 2);
+    assert_eq!(
+        resolve_effective_active_block(&doc, true, Some(para_ix), Some(para_ix)),
+        Some(para_ix)
+    );
+
+    // 3. 跨块拖选松手后：不激活终点处的表格工具栏或数学块源码框
+    assert_eq!(
+        resolve_effective_active_block(&doc, false, None, Some(para_ix)),
+        None
+    );
+
+    // 4. 已打开数学块编辑态后在其内部拖选：保持展开可继续选中复制公式源码
+    doc.selection = Selection::new(math_range.start + 3, math_range.end - 3);
+    assert_eq!(
+        resolve_effective_active_block(&doc, false, None, Some(math_ix)),
+        Some(math_ix)
+    );
+}
+
+#[test]
+fn hit_test_in_records_with_viewport_handles_clipping_edge_dist_2d_tables_and_atomic_blocks() {
+    use super::LineLayoutRecord;
+    use super::input::hit_test_in_records_with_viewport;
+    use gpui::{Bounds, TextAlign, point, px, size};
+    use smallvec::SmallVec;
+    use zeroview_core::{Document, ProjectedLine, Selection};
+
+    let md = "OverscanTop\n# BigHeading\nShortPara\n| LeftCol | RightCol |\n|---|---|\n| L1 | R1 |\n![img](a.png)";
+    let doc = Document::new(1, md, None);
+    let make_rec = |line_index: usize,
+                    range: std::ops::Range<usize>,
+                    x: f32,
+                    y: f32,
+                    w: f32,
+                    h: f32,
+                    atomic_block: bool| LineLayoutRecord {
+        line_index,
+        buffer_range: range.clone(),
+        projected: ProjectedLine::empty_atomic(range),
+        bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        line_height: px(h),
+        wrapped_lines: SmallVec::new(),
+        text_align: TextAlign::Left,
+        atomic_block,
+    };
+
+    let r0 = doc.buffer.line_byte_range(0);
+    let r1 = doc.buffer.line_byte_range(1);
+    let r2 = doc.buffer.line_byte_range(2);
+    let table_ranges = zeroview_core::split_table_row_ranges(
+        &doc.buffer.line_text(3),
+        doc.buffer.line_byte_range(3).start,
+    )
+    .unwrap();
+    let r_img = doc.buffer.line_byte_range(6);
+
+    let records = vec![
+        // 位于视口外上方（y = -100..-72）的预取行
+        make_rec(0, r0.clone(), 40.0, -100.0, 600.0, 28.0, false),
+        // 视口内高标题（y = 10..90，高 80px）
+        make_rec(1, r1.clone(), 40.0, 10.0, 600.0, 80.0, false),
+        // 视口内紧邻下方矮段落（y = 100..124，高 24px），间隙为 [90, 100]
+        make_rec(2, r2.clone(), 40.0, 100.0, 600.0, 24.0, false),
+        // 同行双列表格单元格（y = 130..158）
+        make_rec(3, table_ranges[0].clone(), 40.0, 130.0, 280.0, 28.0, false),
+        make_rec(3, table_ranges[1].clone(), 340.0, 130.0, 280.0, 28.0, false),
+        // 原子图片块（y = 170..370，高 200px）
+        make_rec(6, r_img.clone(), 40.0, 170.0, 600.0, 200.0, true),
+    ];
+
+    let vp = Some((px(0.0), px(400.0)));
+
+    // 1. 视口顶部越界应忽略屏外预取行 r0，落至首个可视行 r1 的可见内容起点
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(80.0), px(2.0)), vp),
+        r1.start + "# ".len()
+    );
+
+    // 2. 落入高标题与矮段落间隙 y=92（距标题底边 2px，距段落顶边 8px）：按边距离命中标题而非中点更近的矮段落
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(80.0), px(92.0)), vp),
+        r1.start + "# ".len()
+    );
+
+    // 3. 表格同行双列二维命中：左列/右列分别返回对应单元格字节起点
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(100.0), px(140.0)), vp),
+        table_ranges[0].start
+    );
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(420.0), px(140.0)), vp),
+        table_ranges[1].start
+    );
+
+    // 4. 原子图片块（高 200px，中线 y=270）：上半命中块起点，下半命中块终点
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(200.0), px(220.0)), vp),
+        r_img.start
+    );
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(200.0), px(320.0)), vp),
+        r_img.end
+    );
+
+    // 5. 末行下方越界：直接吸附到末个可视记录末尾
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &records, point(px(50.0), px(395.0)), vp),
+        r_img.end
+    );
+
+    // 6. 文本记录嵌套在原子兜底探针内时，点击文本区优先命中非原子记录
+    let nested = vec![
+        make_rec(6, r_img.clone(), 40.0, 170.0, 600.0, 200.0, true),
+        LineLayoutRecord {
+            line_index: 2,
+            buffer_range: r2.clone(),
+            projected: ProjectedLine::project("", r2.start, 0, false, &Selection::collapsed(r2.start), false, 0),
+            bounds: Bounds::new(point(px(60.0), px(190.0)), size(px(200.0), px(24.0))),
+            line_height: px(24.0),
+            wrapped_lines: SmallVec::new(),
+            text_align: TextAlign::Left,
+            atomic_block: false,
+        },
+    ];
+    assert_eq!(
+        hit_test_in_records_with_viewport(&doc, &nested, point(px(100.0), px(200.0)), vp),
+        r2.start
+    );
 }

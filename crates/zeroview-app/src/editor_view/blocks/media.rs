@@ -6,11 +6,12 @@ use super::super::{
     EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint_with_prefix,
     clamp_offset_out_of_hidden_prefix, line_has_inline_image_hint,
 };
+use super::super::viewport::LineLayoutRecord;
 use super::BlockRenderCtx;
 use crate::html_render::{
-    DimHint, HtmlRenderer, ImagePopOutHandler, ImgStyleHints, ShieldsBadgeFallback,
-    compute_html_img_display_size, parse_img_style_hints, parse_shields_badge_fallback,
-    render_shields_badge_pill,
+    DimHint, HtmlRenderer, HtmlSelectionContext, HtmlTextLayoutReport, ImagePopOutHandler,
+    ImgStyleHints, ShieldsBadgeFallback, compute_html_img_display_size, parse_img_style_hints,
+    parse_shields_badge_fallback, render_shields_badge_pill,
 };
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
@@ -534,8 +535,10 @@ impl MarkdownEditor {
                         .max_w_full()
                         .min_w_0()
                         .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            if this.should_ignore_block_click(ev) {
+                                return;
+                            }
                             this.focus_image_source_at(jump_offset, window, cx);
                         }))
                         .child(inner)
@@ -548,8 +551,10 @@ impl MarkdownEditor {
                         .max_w_full()
                         .min_w_0()
                         .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            if this.should_ignore_block_click(ev) {
+                                return;
+                            }
                             this.focus_image_source_at(jump_offset, window, cx);
                         }))
                         .child(inner),
@@ -641,8 +646,11 @@ impl MarkdownEditor {
             box_el.into_any_element()
         } else {
             let jump_offset = content_range.start;
+            let block_range = ctx.block.range.clone();
+            let line_idx = ctx.block.line_range.start;
             div()
                 .id(("math-block", block_ix))
+                .relative()
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
@@ -657,7 +665,10 @@ impl MarkdownEditor {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    if this.should_ignore_block_click(ev) {
+                        return;
+                    }
                     window.focus(&this.focus_handle);
                     this.doc.set_cursor(jump_offset, false);
                     cx.notify();
@@ -680,6 +691,7 @@ impl MarkdownEditor {
                     }
                     .into_any_element()
                 })
+                .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                 .into_any_element()
         }
     }
@@ -765,6 +777,29 @@ impl MarkdownEditor {
             return div().w_full().h(px(2.0)).into_any_element();
         }
 
+        let html_start_line = ctx.block.line_range.start;
+        let html_block_range = ctx.block.range.clone();
+        let html_sel = self.doc.selection.range();
+        let html_records = self.cache.line_records.clone();
+        let selection_ctx = HtmlSelectionContext {
+            raw_source: std::rc::Rc::<str>::from(raw),
+            block_start_byte: html_block_range.start,
+            selection_range: html_sel.clone(),
+            selection_bg: self.theme.colors.selection_bg.gpui(),
+            on_layout: std::rc::Rc::new(move |report: HtmlTextLayoutReport| {
+                html_records.borrow_mut().push(LineLayoutRecord {
+                    line_index: html_start_line,
+                    buffer_range: report.projected.buffer_range.clone(),
+                    projected: report.projected,
+                    bounds: report.bounds,
+                    line_height: report.line_height,
+                    wrapped_lines: report.wrapped_lines,
+                    text_align: report.text_align,
+                    atomic_block: false,
+                });
+            }),
+        };
+
         let rendered = HtmlRenderer::render_block_nodes(
             &html_nodes,
             &self.theme,
@@ -785,7 +820,11 @@ impl MarkdownEditor {
             },
             self.link_click_handler(cx),
             Some(self.image_popout_handler(cx)),
+            Some(selection_ctx),
         );
+        let html_has_text = html_nodes
+            .iter()
+            .any(|n| !n.plain_text().trim().is_empty());
         let start_byte = ctx.block.range.start;
         div()
             .group("html-block")
@@ -795,6 +834,12 @@ impl MarkdownEditor {
             .flex()
             .flex_col()
             .child(rendered)
+            .child(self.block_selection_probe(
+                html_start_line,
+                html_block_range,
+                6.0,
+                !html_has_text,
+            ))
             .child(
                 div().absolute().top(px(2.0)).right(px(2.0)).child(
                     div()
@@ -991,8 +1036,11 @@ impl MarkdownEditor {
             None => (None, None),
         };
 
+        let link_def_range = ctx.block.range.clone();
+        let link_def_line = ctx.block.line_range.start;
         div()
             .id(("link-def", block_ix))
+            .relative()
             .w_full()
             .min_w_0()
             .my_1()
@@ -1008,8 +1056,10 @@ impl MarkdownEditor {
             .gap_2()
             .cursor_pointer()
             .hover(|s| s.border_color(self.theme.colors.border.gpui()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if this.should_ignore_block_click(ev) {
+                    return;
+                }
                 window.focus(&this.focus_handle);
                 this.active_source_block = Some(block_ix);
                 this.doc.set_cursor(start_byte, false);
@@ -1038,6 +1088,7 @@ impl MarkdownEditor {
                     .child(summary_text),
             )
             .when_some(pop_btn, |d, btn| d.child(btn))
+            .child(self.block_selection_probe(link_def_line, link_def_range, 6.0, true))
             .into_any_element()
     }
 
@@ -1284,6 +1335,7 @@ impl MarkdownEditor {
         }
 
         let jump_offset = ctx.block.range.start;
+        let block_range = ctx.block.range.clone();
         match local_state {
             LocalImageState::Ready {
                 path: local_path,
@@ -1316,6 +1368,7 @@ impl MarkdownEditor {
                 let group_name: SharedString = format!("img-local-grp-{block_ix}").into();
                 div()
                     .id(("img-block", block_ix))
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .my_3()
@@ -1331,8 +1384,10 @@ impl MarkdownEditor {
                             .flex()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                if this.should_ignore_block_click(ev) {
+                                    return;
+                                }
                                 this.focus_image_source_at(jump_offset, window, cx);
                             }))
                             .child(img_el)
@@ -1355,13 +1410,18 @@ impl MarkdownEditor {
                                 .text_xs()
                                 .text_color(self.theme.colors.text_muted.gpui())
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus_image_source_at(jump_offset, window, cx);
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, ev: &gpui::ClickEvent, window, cx| {
+                                        if this.should_ignore_block_click(ev) {
+                                            return;
+                                        }
+                                        this.focus_image_source_at(jump_offset, window, cx);
+                                    },
+                                ))
                                 .child(caption),
                         )
                     })
+                    .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                     .into_any_element()
             }
             LocalImageState::Loading => {
@@ -1372,6 +1432,7 @@ impl MarkdownEditor {
                 };
                 div()
                     .id(("img-block-loading", block_ix))
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .my_3()
@@ -1386,11 +1447,14 @@ impl MarkdownEditor {
                     .text_xs()
                     .text_color(self.theme.colors.text_muted.gpui())
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        if this.should_ignore_block_click(ev) {
+                            return;
+                        }
                         this.focus_image_source_at(jump_offset, window, cx);
                     }))
                     .child(caption)
+                    .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                     .into_any_element()
             }
             LocalImageState::Missing => div().into_any_element(),
@@ -1489,6 +1553,7 @@ impl MarkdownEditor {
         }
 
         let jump_offset = ctx.block.range.start;
+        let block_range = ctx.block.range.clone();
         match remote_state {
             RemoteOrDataImageState::Ready(render_img, sz) => {
                 let caption = alt.to_string();
@@ -1503,6 +1568,7 @@ impl MarkdownEditor {
                 let group_name: SharedString = format!("img-remote-grp-{block_ix}").into();
                 div()
                     .id(("img-block-remote", block_ix))
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .my_3()
@@ -1518,8 +1584,10 @@ impl MarkdownEditor {
                             .flex()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                if this.should_ignore_block_click(ev) {
+                                    return;
+                                }
                                 this.focus_image_source_at(jump_offset, window, cx);
                             }))
                             .child(img_el)
@@ -1542,13 +1610,18 @@ impl MarkdownEditor {
                                 .text_xs()
                                 .text_color(self.theme.colors.text_muted.gpui())
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus_image_source_at(jump_offset, window, cx);
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, ev: &gpui::ClickEvent, window, cx| {
+                                        if this.should_ignore_block_click(ev) {
+                                            return;
+                                        }
+                                        this.focus_image_source_at(jump_offset, window, cx);
+                                    },
+                                ))
                                 .child(caption),
                         )
                     })
+                    .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                     .into_any_element()
             }
             RemoteOrDataImageState::Loading => {
@@ -1557,6 +1630,8 @@ impl MarkdownEditor {
                 {
                     return self.render_image_block_shields_pill(
                         ("img-block-shields-loading", block_ix),
+                        line_idx,
+                        block_range,
                         jump_offset,
                         &badge,
                         base_sz,
@@ -1569,6 +1644,7 @@ impl MarkdownEditor {
                     format!("正在加载图片：{alt}…")
                 };
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .my_3()
@@ -1586,12 +1662,15 @@ impl MarkdownEditor {
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                if this.should_ignore_block_click(ev) {
+                                    return;
+                                }
                                 this.focus_image_source_at(jump_offset, window, cx);
                             }))
                             .child(label),
                     )
+                    .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                     .into_any_element()
             }
             RemoteOrDataImageState::Failed(reason) => {
@@ -1600,6 +1679,8 @@ impl MarkdownEditor {
                 {
                     return self.render_image_block_shields_pill(
                         ("img-block-shields-fallback", block_ix),
+                        line_idx,
+                        block_range,
                         jump_offset,
                         &badge,
                         base_sz,
@@ -1613,6 +1694,7 @@ impl MarkdownEditor {
                     format!("{alt} 加载失败：{reason}")
                 };
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .my_3()
@@ -1638,8 +1720,10 @@ impl MarkdownEditor {
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                if this.should_ignore_block_click(ev) {
+                                    return;
+                                }
                                 this.focus_image_source_at(jump_offset, window, cx);
                             }))
                             .child(headline)
@@ -1686,15 +1770,19 @@ impl MarkdownEditor {
                                     .child("编辑源码"),
                             ),
                     )
+                    .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                     .into_any_element()
             }
         }
     }
 
     /// 渲染 `shields.io` 徽章在加载过渡或离线降级时的可点击原生胶囊。
+    #[allow(clippy::too_many_arguments)]
     fn render_image_block_shields_pill(
         &self,
         id: (&'static str, usize),
+        line_idx: usize,
+        block_range: Range<usize>,
         jump_offset: usize,
         badge: &ShieldsBadgeFallback,
         base_sz: f32,
@@ -1702,6 +1790,7 @@ impl MarkdownEditor {
     ) -> gpui::AnyElement {
         div()
             .id(id)
+            .relative()
             .w_full()
             .min_w_0()
             .my_2()
@@ -1709,11 +1798,14 @@ impl MarkdownEditor {
             .flex_col()
             .items_center()
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if this.should_ignore_block_click(ev) {
+                    return;
+                }
                 this.focus_image_source_at(jump_offset, window, cx);
             }))
             .child(render_shields_badge_pill(badge, &self.theme, base_sz))
+            .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
             .into_any_element()
     }
 }

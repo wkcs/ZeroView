@@ -104,6 +104,75 @@ pub(in crate::editor_view) struct RenderPendingJobs {
     pub(in crate::editor_view) mermaid: Vec<MermaidRenderJob>,
 }
 
+/// 鼠标拖选粒度（单击按字符、双击按词、三击按行/段）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(in crate::editor_view) enum SelectionDragGranularity {
+    #[default]
+    Char,
+    Word {
+        anchor_range: Range<usize>,
+    },
+    Line {
+        anchor_range: Range<usize>,
+    },
+}
+
+/// 文本鼠标拖选会话状态：统一管理多击拖选粒度、窗口外指针追踪、边缘自动滚动单飞锁、
+/// 滚轮联动标记以及拖动期间的块级激活态冻结。
+#[derive(Default)]
+pub(in crate::editor_view) struct SelectionDragState {
+    pub(in crate::editor_view) active: bool,
+    pub(in crate::editor_view) granularity: SelectionDragGranularity,
+    /// 最近一次鼠标指针窗口坐标（供自动滚动与滚轮跟手重算选区终点）。
+    pub(in crate::editor_view) pointer: Option<Point<Pixels>>,
+    /// 按下左键时的原始窗口坐标，用于区分极短点击与有效拖选。
+    pub(in crate::editor_view) press_origin: Option<Point<Pixels>>,
+    /// 本次左键拖动位移是否已超过点击阈值（供块/单元格 `on_click` 避让）。
+    pub(in crate::editor_view) moved_past_threshold: bool,
+    /// 拖选开始时冻结的激活块下标，防止拖动路过表格/图片/数学块时原地变形跳动。
+    pub(in crate::editor_view) frozen_active_block: Option<usize>,
+    /// 拖选结束后若选区仍局限在原已展开块内部，允许继续保持该块编辑态。
+    pub(in crate::editor_view) retained_active_block: Option<usize>,
+    /// 已排期边缘自动滚动/滚轮同步的下一帧回调，避免重复排帧。
+    pub(in crate::editor_view) frame_pending: bool,
+    /// 拖选期间触发了滚轮滚动，需在下一帧布局完成后刷新选区终点。
+    pub(in crate::editor_view) wheel_sync_pending: bool,
+    /// 上一帧自动滚动移动了滚动偏移，需在下一帧新行记录就绪后补算一次终点。
+    pub(in crate::editor_view) did_autoscroll: bool,
+}
+
+impl SelectionDragState {
+    /// 开始一次新的文本拖选会话，保留本帧冻结的块激活态与按下起点。
+    pub(in crate::editor_view) fn begin(
+        &mut self,
+        granularity: SelectionDragGranularity,
+        press_origin: Point<Pixels>,
+        frozen_active_block: Option<usize>,
+    ) {
+        self.active = true;
+        self.granularity = granularity;
+        self.pointer = Some(press_origin);
+        self.press_origin = Some(press_origin);
+        self.moved_past_threshold = false;
+        self.frozen_active_block = frozen_active_block;
+        self.retained_active_block = frozen_active_block;
+        self.wheel_sync_pending = false;
+        self.did_autoscroll = false;
+    }
+
+    /// 结束当前拖选会话，保留 `frame_pending` 单飞锁由已排队帧自然收口。
+    pub(in crate::editor_view) fn finish(&mut self) {
+        self.active = false;
+        self.granularity = SelectionDragGranularity::Char;
+        self.pointer = None;
+        self.press_origin = None;
+        self.moved_past_threshold = false;
+        self.frozen_active_block = None;
+        self.wheel_sync_pending = false;
+        self.did_autoscroll = false;
+    }
+}
+
 /// 链接悬停、修饰键状态与点击消费跟踪状态。
 #[derive(Default)]
 pub(in crate::editor_view) struct LinkState {

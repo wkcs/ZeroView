@@ -1,6 +1,7 @@
 //! 行内 Markdown/HTML 标记文本解析、`<br>` 拆分与单行/多行单元渲染。
 
 use super::LinkClickHandler;
+use super::selectable_text::{HtmlSelectionContext, build_selectable_html_element};
 use crate::math_render::math_serif_font;
 use crate::theme_ext::RgbaExt;
 use gpui::{
@@ -236,6 +237,7 @@ fn render_single_inline_markup_line(
     align: HtmlAlign,
     on_link: Option<LinkClickHandler>,
     link_defs: Option<&HashMap<String, String>>,
+    selection: Option<(&HtmlSelectionContext, &mut usize)>,
 ) -> AnyElement {
     let projected = ProjectedLine::project_with_refs(
         raw,
@@ -264,10 +266,10 @@ fn render_single_inline_markup_line(
         theme,
     );
 
-    let text: SharedString = projected.display_text.into();
+    let text_str = projected.display_text;
     if runs.is_empty() {
         runs.push(TextRun {
-            len: text.len(),
+            len: text_str.len(),
             font: font.clone(),
             color: text_color,
             background_color: None,
@@ -275,20 +277,42 @@ fn render_single_inline_markup_line(
             strikethrough: None,
         });
     }
-    let styled = StyledText::new(text).with_runs(runs);
-    let inner: AnyElement = match on_link {
-        Some(on_link) if !clickable_ranges.is_empty() => InteractiveText::new(id_base, styled)
-            .on_click(clickable_ranges, move |ix, _, cx| {
-                if let Some(u) = urls.get(ix)
-                    && !u.is_empty()
-                {
-                    on_link(u, cx);
-                }
-            })
-            // 悬停字符变化时重绘，链接上的手型光标才能及时出现/消失。
-            .on_hover(|_, _, window, _| window.refresh())
-            .into_any_element(),
-        _ => styled.into_any_element(),
+    let line_h_px = font_size * line_height_mult;
+    let inner: AnyElement = if let Some((sel_ctx, source_cursor)) = selection {
+        let text_align = match align {
+            HtmlAlign::Center => TextAlign::Center,
+            HtmlAlign::Right => TextAlign::Right,
+            HtmlAlign::Default | HtmlAlign::Left => TextAlign::Left,
+        };
+        build_selectable_html_element(
+            text_str,
+            runs,
+            clickable_ranges,
+            urls,
+            font_size,
+            line_h_px,
+            text_align,
+            false,
+            sel_ctx,
+            source_cursor,
+        )
+    } else {
+        let text: SharedString = text_str.into();
+        let styled = StyledText::new(text).with_runs(runs);
+        match on_link {
+            Some(on_link) if !clickable_ranges.is_empty() => InteractiveText::new(id_base, styled)
+                .on_click(clickable_ranges, move |ix, _, cx| {
+                    if let Some(u) = urls.get(ix)
+                        && !u.is_empty()
+                    {
+                        on_link(u, cx);
+                    }
+                })
+                // 悬停字符变化时重绘，链接上的手型光标才能及时出现/消失。
+                .on_hover(|_, _, window, _| window.refresh())
+                .into_any_element(),
+            _ => styled.into_any_element(),
+        }
     };
 
     div()
@@ -296,7 +320,7 @@ fn render_single_inline_markup_line(
         .min_w_0()
         .font(font)
         .text_size(px(font_size))
-        .line_height(px(font_size * line_height_mult))
+        .line_height(px(line_h_px))
         .text_color(text_color)
         .when(align == HtmlAlign::Center, |d| {
             d.text_align(TextAlign::Center)
@@ -308,10 +332,9 @@ fn render_single_inline_markup_line(
         .into_any_element()
 }
 
-/// 渲染单行或包含 `<br>` 多行的表格单元格 / Markdown 行内片段。
-/// 无 `<br>` 时保持既有单行直通零额外开销；拆分出多行时垂直堆叠并隔离各子行元素 ID。
+/// 渲染支持可选 HTML 选区上下文的单行或 `<br>` 多行 Markdown 行内片段。
 #[allow(clippy::too_many_arguments)]
-pub fn render_inline_markup_text(
+pub(super) fn render_inline_markup_text_selectable(
     id_base: (&'static str, usize),
     raw: &str,
     font: Font,
@@ -323,21 +346,59 @@ pub fn render_inline_markup_text(
     theme: &Theme,
     align: HtmlAlign,
     on_link: Option<LinkClickHandler>,
+    selection_ctx: Option<&HtmlSelectionContext>,
+    source_cursor: &mut usize,
 ) -> AnyElement {
-    render_inline_markup_text_with_refs(
-        id_base,
-        raw,
-        font,
-        italic_font,
-        mono_font,
-        font_size,
-        line_height_mult,
-        text_color,
-        theme,
-        align,
-        on_link,
-        None,
-    )
+    let lines = split_table_cell_br_lines(raw);
+    if lines.len() <= 1 {
+        return render_single_inline_markup_line(
+            id_base,
+            lines.first().copied().unwrap_or(raw),
+            font,
+            italic_font,
+            mono_font,
+            font_size,
+            line_height_mult,
+            text_color,
+            theme,
+            align,
+            on_link,
+            None,
+            selection_ctx.map(|ctx| (ctx, &mut *source_cursor)),
+        );
+    }
+    const MULTILINE_SUB_ID_BIT: usize = 1usize << (usize::BITS - 1);
+    let mut children = Vec::with_capacity(lines.len());
+    for (sub_ix, segment) in lines.into_iter().enumerate() {
+        let mixed = id_base.1.wrapping_mul(0x9E37_79B9).wrapping_add(sub_ix);
+        let sub_id = (
+            id_base.0,
+            MULTILINE_SUB_ID_BIT | (mixed & !MULTILINE_SUB_ID_BIT),
+        );
+        children.push(render_single_inline_markup_line(
+            sub_id,
+            segment,
+            font.clone(),
+            italic_font.clone(),
+            mono_font.clone(),
+            font_size,
+            line_height_mult,
+            text_color,
+            theme,
+            align,
+            on_link.clone(),
+            None,
+            selection_ctx.map(|ctx| (ctx, &mut *source_cursor)),
+        ));
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children(children)
+        .into_any_element()
 }
 
 /// 渲染支持 Markdown 引用式链接/图片定义表的单行或多行 `<br>` 行内片段。
@@ -371,6 +432,7 @@ pub fn render_inline_markup_text_with_refs(
             align,
             on_link,
             link_defs,
+            None,
         );
     }
 
@@ -398,6 +460,7 @@ pub fn render_inline_markup_text_with_refs(
                 align,
                 on_link.clone(),
                 link_defs,
+                None,
             )
         })
         .collect();
