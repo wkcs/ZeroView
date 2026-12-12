@@ -13,7 +13,10 @@ use super::state::{
     CodeLangPickerRequest, EditorContextMenuRequest, EditorEvent, HeadingLevelPickerRequest,
     SelectionDragGranularity,
 };
-use super::table::{ActiveTableCell, first_link_in_markdown_cell};
+use super::table::{
+    ActiveTableCell, first_link_in_markdown_cell, locate_table_cell_at_byte,
+    try_clear_table_selection_safely,
+};
 use super::viewport::LineLayoutRecord;
 use crate::actions::*;
 use crate::html_render::LinkClickHandler;
@@ -857,6 +860,13 @@ impl MarkdownEditor {
         if self.table.active_cell.is_some() || self.doc.is_loading_full {
             return;
         }
+        if self.table.active_source.is_none()
+            && self.active_source_block.is_none()
+            && try_clear_table_selection_safely(&mut self.doc)
+        {
+            self.emit_changed(cx);
+            return;
+        }
         self.doc.backspace();
         self.emit_changed(cx);
     }
@@ -868,6 +878,13 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         if self.table.active_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        if self.table.active_source.is_none()
+            && self.active_source_block.is_none()
+            && try_clear_table_selection_safely(&mut self.doc)
+        {
+            self.emit_changed(cx);
             return;
         }
         self.doc.delete_forward();
@@ -908,10 +925,24 @@ impl MarkdownEditor {
     pub(in crate::editor_view) fn on_enter(
         &mut self,
         _: &Enter,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.table.active_cell.is_some() || self.doc.is_loading_full {
+            return;
+        }
+        // 可视化表格内直接按 Enter：优先安全清格或进入所在单元格编辑，绝不插入原始 `\n` 拆裂表格管道结构。
+        if self.doc.view_mode == ViewMode::LivePreview
+            && self.table.active_source.is_none()
+            && let Some((block_ix, cell_id)) =
+                locate_table_cell_at_byte(&self.doc, self.doc.cursor_byte())
+            && self.active_source_block != Some(block_ix)
+        {
+            if try_clear_table_selection_safely(&mut self.doc) {
+                self.emit_changed(cx);
+            } else {
+                self.focus_table_cell_at(cell_id, None, window, cx);
+            }
             return;
         }
         self.doc.smart_enter();
@@ -930,6 +961,20 @@ impl MarkdownEditor {
         }
         let was_composing = self.commit_active_composition(false, cx);
         let rev_before = self.doc.edit_revision;
+        if self.doc.view_mode == ViewMode::LivePreview
+            && self.table.active_source.is_none()
+            && let Some((block_ix, _)) =
+                locate_table_cell_at_byte(&self.doc, self.doc.cursor_byte())
+            && self.active_source_block != Some(block_ix)
+        {
+            if !try_clear_table_selection_safely(&mut self.doc) {
+                self.doc.insert_text("<br>");
+            }
+            if self.doc.edit_revision != rev_before || was_composing {
+                self.emit_changed(cx);
+            }
+            return;
+        }
         self.doc.smart_soft_break();
         if self.doc.edit_revision != rev_before || was_composing {
             self.emit_changed(cx);
@@ -1461,7 +1506,8 @@ impl MarkdownEditor {
         self.preferred_x = None;
         let prev_active_block = self.effective_active_block();
         let offset = self.hit_test(event.position);
-        self.links.pending_click = if event.modifiers.shift || link_modifier_held(&event.modifiers) {
+        self.links.pending_click = if event.modifiers.shift || link_modifier_held(&event.modifiers)
+        {
             None
         } else {
             self.link_at_point_strict(event.position)
@@ -1683,9 +1729,8 @@ impl MarkdownEditor {
                 let gpui_max = f32::from(this.viewport.scroll_handle.max_offset().height);
                 let vp_h = f32::from(this.viewport.scroll_handle.bounds().size.height);
                 let (_, bottom_pad) = this.typewriter_padding();
-                let model_max = (this.viewport.vlayout.borrow().content_height() + bottom_pad
-                    - vp_h)
-                    .max(0.0);
+                let model_max =
+                    (this.viewport.vlayout.borrow().content_height() + bottom_pad - vp_h).max(0.0);
                 let max_y = if gpui_max > 1.0 { gpui_max } else { model_max };
                 let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
                 if (next_y - f32::from(cur.y)).abs() > 0.05 {
@@ -1835,11 +1880,14 @@ impl MarkdownEditor {
         self.finish_table_drag(window, cx);
         self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
-        // 点一下就松开、没有拖选出选区，才把它当作链接跳转。
-        if let Some(url) = pending_link
-            && self.doc.selection.is_collapsed()
-        {
+        // 点一下就松开（未超过 4px 拖动阈值转换为选区），直接作为链接跳转；
+        // 即便之前页面已有旧选区也能正常打开链接并清掉陈旧选区。
+        if let Some(url) = pending_link {
+            if !self.doc.selection.is_collapsed() {
+                self.doc.set_cursor(self.doc.cursor_byte(), false);
+            }
             self.activate_link(&url, cx);
+            cx.notify();
             return;
         }
         // 拖选松手后通知重绘（用于结束拖动期块级激活冻结或刷新最终选区视觉态）。

@@ -507,5 +507,8 @@ fn base64_picture_srcset_and_css_background_image_helpers() {
         .as_deref(),
         Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")
     );
-    assert_eq!(extract_css_background_image_url("color: red; width: 40px"), None);
+    assert_eq!(
+        extract_css_background_image_url("color: red; width: 40px"),
+        None
+    );
 }

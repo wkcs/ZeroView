@@ -469,6 +469,18 @@ fn wrapped_index_for_position(
     clamp_char_boundary(text, raw_idx)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TextInputDragGranularity {
+    #[default]
+    Char,
+    Word {
+        anchor_range: Range<usize>,
+    },
+    Line {
+        anchor_range: Range<usize>,
+    },
+}
+
 pub struct SimpleTextInput {
     pub focus_handle: FocusHandle,
     pub content: SharedString,
@@ -486,6 +498,9 @@ pub struct SimpleTextInput {
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    drag_granularity: TextInputDragGranularity,
+    drag_press_origin: Option<Point<Pixels>>,
+    drag_moved: bool,
     accent_color: Hsla,
     text_color: Hsla,
     muted_color: Hsla,
@@ -508,6 +523,9 @@ impl SimpleTextInput {
             last_line_height: px(20.0),
             last_bounds: None,
             is_selecting: false,
+            drag_granularity: TextInputDragGranularity::Char,
+            drag_press_origin: None,
+            drag_moved: false,
             accent_color: rgba(0x0969DAFF).into(),
             text_color: rgba(0x24292FFF).into(),
             muted_color: rgba(0x6E7781FF).into(),
@@ -556,6 +574,26 @@ impl SimpleTextInput {
         let len = s.len();
         self.content = s;
         self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    /// 设置输入文本并将折叠光标精准落到 `cursor_byte`（自动钳位至合法 UTF-8 字符边界），
+    /// 用于点击表格单元格时直接把光标放到点击字符处。
+    pub fn set_text_with_cursor(
+        &mut self,
+        text: impl Into<SharedString>,
+        cursor_byte: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let s: SharedString = text.into();
+        let mut pos = cursor_byte.min(s.len());
+        while pos > 0 && !s.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        self.content = s;
+        self.selected_range = pos..pos;
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
@@ -917,27 +955,38 @@ impl SimpleTextInput {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         let idx = self.index_for_mouse_position(event.position);
+        self.drag_press_origin = Some(event.position);
+        self.drag_moved = false;
         if event.click_count >= 3 {
-            // 多行输入框三击选中当前逻辑行，单行输入框全选整个内容，并关闭拖选避免松手微动缩回选区
-            self.is_selecting = false;
-            self.selection_reversed = false;
-            self.selected_range = if self.allow_newlines {
+            // 多行输入框三击选中当前逻辑行并允许继续按行拖选；单行输入框全选整个内容。
+            let r = if self.allow_newlines {
                 line_start_at(&self.content, idx)..line_end_at(&self.content, idx)
             } else {
                 0..self.content.len()
+            };
+            self.selection_reversed = false;
+            self.selected_range = r.clone();
+            self.is_selecting = self.allow_newlines;
+            self.drag_granularity = if self.allow_newlines {
+                TextInputDragGranularity::Line { anchor_range: r }
+            } else {
+                TextInputDragGranularity::Char
             };
             cx.notify();
             return;
         }
         if event.click_count == 2 {
-            // 双击按 UAX#29 词边界（合并下划线标识符）选中整个词
-            self.is_selecting = false;
+            // 双击按 UAX#29 词边界（合并下划线标识符）选中整个词，移动超阈值后支持按词续拖。
+            let r = word_range_at_str(&self.content, idx);
             self.selection_reversed = false;
-            self.selected_range = word_range_at_str(&self.content, idx);
+            self.selected_range = r.clone();
+            self.is_selecting = true;
+            self.drag_granularity = TextInputDragGranularity::Word { anchor_range: r };
             cx.notify();
             return;
         }
         self.is_selecting = true;
+        self.drag_granularity = TextInputDragGranularity::Char;
         if event.modifiers.shift {
             self.select_to(idx, cx);
         } else {
@@ -947,11 +996,53 @@ impl SimpleTextInput {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.drag_granularity = TextInputDragGranularity::Char;
+        self.drag_press_origin = None;
+        self.drag_moved = false;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+        if !self.is_selecting {
+            return;
+        }
+        if let Some(origin) = self.drag_press_origin {
+            let dx = f32::from(event.position.x - origin.x);
+            let dy = f32::from(event.position.y - origin.y);
+            if dx * dx + dy * dy > 16.0 {
+                self.drag_moved = true;
+            }
+        }
+        let idx = self.index_for_mouse_position(event.position);
+        match self.drag_granularity.clone() {
+            TextInputDragGranularity::Char => self.select_to(idx, cx),
+            TextInputDragGranularity::Word { anchor_range } => {
+                if !self.drag_moved {
+                    return;
+                }
+                let target = word_range_at_str(&self.content, idx);
+                if idx < anchor_range.start {
+                    self.selected_range = target.start.min(anchor_range.start)..anchor_range.end;
+                    self.selection_reversed = true;
+                } else {
+                    self.selected_range = anchor_range.start..target.end.max(anchor_range.end);
+                    self.selection_reversed = false;
+                }
+                cx.notify();
+            }
+            TextInputDragGranularity::Line { anchor_range } => {
+                if !self.drag_moved {
+                    return;
+                }
+                let target = line_start_at(&self.content, idx)..line_end_at(&self.content, idx);
+                if idx < anchor_range.start {
+                    self.selected_range = target.start.min(anchor_range.start)..anchor_range.end;
+                    self.selection_reversed = true;
+                } else {
+                    self.selected_range = anchor_range.start..target.end.max(anchor_range.end);
+                    self.selection_reversed = false;
+                }
+                cx.notify();
+            }
         }
     }
 }

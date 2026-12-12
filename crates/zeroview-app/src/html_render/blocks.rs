@@ -6,12 +6,12 @@ use super::badges::{
     parse_shields_badge, render_shields_badge_pill,
 };
 use super::inline_markup::render_inline_markup_text_selectable;
-use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use super::media_table::{
     ImgStyleHints, extract_css_background_image_url, extract_picture_source_url,
     parse_img_style_hints,
 };
 use super::rich_inline::is_rendered_as_block;
+use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
     LocalImageState, RemoteOrDataImageState, fast_local_img, resolve_cached_local_image,
@@ -1009,7 +1009,9 @@ impl<'a> HtmlRenderer<'a> {
                     None => {
                         let filtered: Vec<HtmlNode> = children
                             .iter()
-                            .filter(|c| !matches!(c, HtmlNode::Element { tag, .. } if tag == "source"))
+                            .filter(
+                                |c| !matches!(c, HtmlNode::Element { tag, .. } if tag == "source"),
+                            )
                             .cloned()
                             .collect();
                         self.render_children(&filtered, align)

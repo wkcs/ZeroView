@@ -776,7 +776,8 @@ mod tests {
         let buf = TextBuffer::from_text(multiline_img);
         assert_eq!(detect_html_block_end(&buf, 0), Some(6));
 
-        let svg_block = "<svg viewBox=\"0 0 10 10\">\n  <circle cx=\"5\" cy=\"5\" r=\"4\"/>\n</svg>\nnext";
+        let svg_block =
+            "<svg viewBox=\"0 0 10 10\">\n  <circle cx=\"5\" cy=\"5\" r=\"4\"/>\n</svg>\nnext";
         let buf_svg = TextBuffer::from_text(svg_block);
         assert_eq!(detect_html_block_end(&buf_svg, 0), Some(3));
     }

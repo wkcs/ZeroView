@@ -30,8 +30,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use zeroview_core::{
-    BlockKind, Document, HtmlAlign, InlineSpanKind, MarkdownBlock, TableAlign, TableModel,
-    parse_inline_spans, split_table_row_ranges,
+    BlockKind, Document, HtmlAlign, InlineSpanKind, MarkdownBlock, Selection, TableAlign,
+    TableModel, ViewMode, parse_inline_spans, split_table_row_ranges,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +430,201 @@ pub(in crate::editor_view) fn table_cell_markdown_to_edit_text(md: &str) -> Stri
     out
 }
 
+/// 将单元格原始 Markdown 内的字节偏移 `md_byte` 映射为 `table_cell_markdown_to_edit_text`
+/// 对应编辑字符串中的字节偏移（精确处理行内代码外 `<br>` → `\n` 与 `\|` → `|` 反转义）。
+pub(in crate::editor_view) fn map_cell_markdown_offset_to_edit_offset(
+    md: &str,
+    md_byte: usize,
+) -> usize {
+    let mut target = md_byte.min(md.len());
+    while target > 0 && !md.is_char_boundary(target) {
+        target -= 1;
+    }
+    let segments = split_table_cell_br_lines(md);
+    let base_ptr = md.as_ptr() as usize;
+    let mut edit_len = 0usize;
+
+    let unescaped_prefix_len = |seg: &str, limit_bytes: usize| -> usize {
+        let mut out_len = 0usize;
+        let mut backslashes = 0usize;
+        for (i, ch) in seg.char_indices() {
+            if i >= limit_bytes {
+                break;
+            }
+            match ch {
+                '\\' => {
+                    out_len += 1;
+                    backslashes += 1;
+                }
+                '|' => {
+                    if !backslashes.is_multiple_of(2) {
+                        out_len = out_len.saturating_sub(1);
+                    }
+                    out_len += 1;
+                    backslashes = 0;
+                }
+                other => {
+                    out_len += other.len_utf8();
+                    backslashes = 0;
+                }
+            }
+        }
+        out_len
+    };
+
+    for (seg_ix, seg) in segments.iter().enumerate() {
+        let seg_start = seg.as_ptr() as usize - base_ptr;
+        let seg_end = seg_start + seg.len();
+        if seg_ix > 0 {
+            if target < seg_start {
+                return edit_len;
+            }
+            edit_len += 1; // '\n'
+            if target == seg_start {
+                return edit_len;
+            }
+        }
+        if target <= seg_end {
+            let rel = target.saturating_sub(seg_start);
+            return edit_len + unescaped_prefix_len(seg, rel);
+        }
+        edit_len += unescaped_prefix_len(seg, seg.len());
+    }
+    edit_len
+}
+
+/// 当非空选区完全落在可视化 GFM 表格内部（未覆盖整张表）且跨越了 `|` 分隔符或行边界时，
+/// 仅清空被选中的单元格文本切片而保留所有竖线分隔符与 `|---|---|` 对齐行（单步可撤销）；
+/// 返回 `true` 表示已执行安全清格，返回 `false` 表示应交由常规文本删除路径处理。
+pub(in crate::editor_view) fn try_clear_table_selection_safely(doc: &mut Document) -> bool {
+    if doc.view_mode != ViewMode::LivePreview || doc.selection.is_collapsed() {
+        return false;
+    }
+    let sel = doc
+        .buffer
+        .clamp_range_to_char_boundary(doc.selection.range());
+    if sel.is_empty() {
+        return false;
+    }
+    let Some(block_ix) = doc.blocks.iter().position(|b| {
+        matches!(b.kind, BlockKind::Table { .. })
+            && sel.start >= b.range.start
+            && sel.end <= b.range.end
+    }) else {
+        return false;
+    };
+    let block = doc.blocks[block_ix].clone();
+    // 选中整张表时交给常规删除以删除整张表格。
+    if sel.start <= block.range.start && sel.end >= block.range.end {
+        return false;
+    }
+    let selected_slice = doc.buffer.slice_string(sel.clone());
+    if !selected_slice.contains('|') && !selected_slice.contains('\n') {
+        return false;
+    }
+
+    let sep_line = block.line_range.start + 1;
+    let mut clear_ranges: Vec<Range<usize>> = Vec::new();
+    for li in block.line_range.clone() {
+        if li == sep_line || li >= doc.buffer.len_lines() {
+            continue;
+        }
+        let line_start = doc.buffer.line_byte_range(li).start;
+        let line_text = doc.buffer.line_text(li);
+        let Some(cell_ranges) = split_table_row_ranges(&line_text, line_start) else {
+            continue;
+        };
+        for cr in cell_ranges {
+            let s = cr.start.max(sel.start);
+            let e = cr.end.min(sel.end);
+            if s < e {
+                clear_ranges.push(s..e);
+            }
+        }
+    }
+    if clear_ranges.is_empty() {
+        // 选区仅落在分隔行/管道符上：折叠光标且不破坏表格结构。
+        doc.set_cursor(sel.start, false);
+        return true;
+    }
+
+    let raw_block = doc.buffer.slice_string(block.range.clone());
+    let base = block.range.start;
+    let mut rebuilt = String::with_capacity(raw_block.len());
+    let mut cursor = 0usize;
+    let first_caret = clear_ranges[0].start;
+    for r in &clear_ranges {
+        let rel_s = r.start.saturating_sub(base).min(raw_block.len());
+        let rel_e = r.end.saturating_sub(base).min(raw_block.len());
+        if rel_s > cursor {
+            rebuilt.push_str(&raw_block[cursor..rel_s]);
+        }
+        cursor = cursor.max(rel_e);
+    }
+    if cursor < raw_block.len() {
+        rebuilt.push_str(&raw_block[cursor..]);
+    }
+    doc.replace_range_with_selection(
+        block.range.clone(),
+        &rebuilt,
+        Selection::collapsed(first_caret),
+    );
+    true
+}
+
+/// 若给定字节偏移 `offset` 位于实时预览下的某张可视化 GFM 表格内，定位其对应的 `(block_ix, ActiveTableCell)`。
+pub(in crate::editor_view) fn locate_table_cell_at_byte(
+    doc: &Document,
+    offset: usize,
+) -> Option<(usize, ActiveTableCell)> {
+    let clamped = doc.buffer.clamp_byte_to_char_boundary(offset);
+    let block_ix = doc.blocks.iter().position(|b| {
+        matches!(b.kind, BlockKind::Table { .. })
+            && clamped >= b.range.start
+            && clamped <= b.range.end
+    })?;
+    let block = &doc.blocks[block_ix];
+    let BlockKind::Table { model, .. } = &block.kind else {
+        return None;
+    };
+    let line_idx = doc.buffer.byte_to_line(clamped);
+    let start_line = block.line_range.start;
+    let (is_header, row_ix, target_line) = if line_idx <= start_line + 1 {
+        (true, 0, start_line)
+    } else {
+        let r = (line_idx - start_line - 2).min(model.rows.len().saturating_sub(1));
+        (false, r, start_line + 2 + r)
+    };
+    let line_start = doc.buffer.line_byte_range(target_line).start;
+    let line_text = doc.buffer.line_text(target_line);
+    let col_ix = split_table_row_ranges(&line_text, line_start)
+        .and_then(|ranges| {
+            ranges
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| {
+                    if clamped < r.start {
+                        r.start - clamped
+                    } else {
+                        clamped.saturating_sub(r.end)
+                    }
+                })
+                .map(|(ix, _)| ix)
+        })
+        .unwrap_or(0)
+        .min(model.col_count().saturating_sub(1));
+
+    Some((
+        block_ix,
+        ActiveTableCell {
+            block_ix,
+            is_header,
+            row_ix,
+            col_ix,
+        },
+    ))
+}
+
 /// 将表格单元格多行编辑文本序列化回 Markdown 单元格语法：
 /// 将 `\r\n` / `\r` / `\n` 统一序列化为 `<br>`，并将未转义的 `|` 转义为 `\|`（避免对已有 `\|` 二次转义）。
 pub(in crate::editor_view) fn table_cell_edit_text_to_markdown(edit: &str) -> String {
@@ -514,9 +709,10 @@ impl MarkdownEditor {
         }
     }
 
-    fn focus_table_cell(
+    pub(in crate::editor_view) fn focus_table_cell_at(
         &mut self,
         cell: ActiveTableCell,
+        click_pos: Option<Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,7 +722,7 @@ impl MarkdownEditor {
         let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
             return;
         };
-        if let BlockKind::Table { model, .. } = block.kind {
+        if let BlockKind::Table { ref model, .. } = block.kind {
             let text = if cell.is_header {
                 model.headers.get(cell.col_ix).cloned().unwrap_or_default()
             } else {
@@ -537,14 +733,43 @@ impl MarkdownEditor {
                     .cloned()
                     .unwrap_or_default()
             };
+            let edit_text = table_cell_markdown_to_edit_text(&text);
+            let target_cursor = click_pos.and_then(|pos| {
+                let line_idx = table_row_line_index(&block, cell);
+                if line_idx >= self.doc.buffer.len_lines() {
+                    return None;
+                }
+                let line_start = self.doc.buffer.line_byte_range(line_idx).start;
+                let line_text = self.doc.buffer.line_text(line_idx);
+                let cell_range = split_table_row_ranges(&line_text, line_start)?
+                    .get(cell.col_ix)?
+                    .clone();
+                let hit = self.hit_test(pos).clamp(cell_range.start, cell_range.end);
+                let raw_cell = self.doc.buffer.slice_string(cell_range.clone());
+                let rel_md = hit.saturating_sub(cell_range.start).min(raw_cell.len());
+                Some(map_cell_markdown_offset_to_edit_offset(&raw_cell, rel_md))
+            });
             self.table.active_cell = Some(cell);
             self.doc.set_cursor(block.range.start, false);
             self.table.cell_input.update(cx, |i, cx| {
-                i.set_text(table_cell_markdown_to_edit_text(&text), cx);
+                if let Some(cursor) = target_cursor {
+                    i.set_text_with_cursor(edit_text, cursor, cx);
+                } else {
+                    i.set_text(edit_text, cx);
+                }
             });
             window.focus(&self.table.cell_input.read(cx).focus_handle);
             cx.notify();
         }
+    }
+
+    fn focus_table_cell(
+        &mut self,
+        cell: ActiveTableCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_table_cell_at(cell, None, window, cx);
     }
 
     pub(in crate::editor_view) fn advance_table_cell_row(&mut self, cx: &mut Context<Self>) {
@@ -1297,11 +1522,7 @@ impl MarkdownEditor {
             spread_radius: px(0.0),
         }];
 
-        let table_start_line = self
-            .doc
-            .blocks
-            .get(block_ix)
-            .map(|b| b.line_range.start);
+        let table_start_line = self.doc.blocks.get(block_ix).map(|b| b.line_range.start);
         let header_cell_ranges: Vec<Range<usize>> = table_start_line
             .filter(|&li| li < self.doc.buffer.len_lines())
             .and_then(|li| {
@@ -1340,8 +1561,7 @@ impl MarkdownEditor {
             let mut hdr_font = body_font.clone();
             hdr_font.weight = FontWeight::SEMIBOLD;
 
-            let cell_source = table_start_line
-                .zip(header_cell_ranges.get(col_ix).cloned());
+            let cell_source = table_start_line.zip(header_cell_ranges.get(col_ix).cloned());
             let cell_body: gpui::AnyElement = if is_editing {
                 div()
                     .w_full()
@@ -1437,7 +1657,7 @@ impl MarkdownEditor {
                         this.table.suppress_cell_click = false;
                         return;
                     }
-                    this.focus_table_cell(cell_id, window, cx);
+                    this.focus_table_cell_at(cell_id, Some(ev.position()), window, cx);
                 }))
                 .child(div().w_full().min_w_0().overflow_hidden().child(cell_body))
                 .child(self.table_slot_probe(block_ix, ProbeKind::Col, col_ix));
@@ -1629,7 +1849,7 @@ impl MarkdownEditor {
                             this.table.suppress_cell_click = false;
                             return;
                         }
-                        this.focus_table_cell(cell_id, window, cx);
+                        this.focus_table_cell_at(cell_id, Some(ev.position()), window, cx);
                     }))
                     .child(cell_body);
                 cell_box = size_table_cell(cell_box, col_w, total_est, use_horizontal_scroll);
@@ -1894,9 +2114,8 @@ impl MarkdownEditor {
         let pop_hover = self.theme.colors.accent_soft.gpui();
 
         for (img_ix, spec) in cell_images.iter().enumerate() {
-            let thumb_id = ElementId::Name(
-                format!("{}-img-{}-{}", id_base.0, id_base.1, img_ix).into(),
-            );
+            let thumb_id =
+                ElementId::Name(format!("{}-img-{}-{}", id_base.0, id_base.1, img_ix).into());
             let group_name: SharedString =
                 format!("{}-img-grp-{}-{}", id_base.0, id_base.1, img_ix).into();
 
@@ -2004,13 +2223,13 @@ impl MarkdownEditor {
                                 }
                             }
                             LocalImageState::Loading => CellImgReady::Chip("加载中…".to_string()),
-                            LocalImageState::Missing => CellImgReady::Chip(
-                                if spec.alt.is_empty() {
+                            LocalImageState::Missing => {
+                                CellImgReady::Chip(if spec.alt.is_empty() {
                                     "图片缺失".to_string()
                                 } else {
                                     format!("图片缺失：{}", spec.alt)
-                                },
-                            ),
+                                })
+                            }
                         }
                     }
                     kind @ (zeroview_export::ImageSourceKind::RemoteHttp(_)

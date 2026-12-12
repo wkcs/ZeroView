@@ -2,11 +2,11 @@
 
 use super::super::live_line::LiveLineSpec;
 use super::super::state::RenderPendingJobs;
+use super::super::viewport::LineLayoutRecord;
 use super::super::{
     EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint_with_prefix,
     clamp_offset_out_of_hidden_prefix, line_has_inline_image_hint,
 };
-use super::super::viewport::LineLayoutRecord;
 use super::BlockRenderCtx;
 use crate::html_render::{
     DimHint, HtmlRenderer, HtmlSelectionContext, HtmlTextLayoutReport, ImagePopOutHandler,
@@ -181,7 +181,11 @@ impl MarkdownEditor {
         let rel = prefix_len.min(line_text.len());
         let link_defs = (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs);
         if line_text.is_char_boundary(rel) {
-            extract_inline_images_from_line_with_refs(&line_text[rel..], line_start + rel, link_defs)
+            extract_inline_images_from_line_with_refs(
+                &line_text[rel..],
+                line_start + rel,
+                link_defs,
+            )
         } else {
             extract_inline_images_from_line_with_refs(&line_text, line_start, link_defs)
         }
@@ -341,9 +345,7 @@ impl MarkdownEditor {
                                                     h = MAX_INLINE_STRIP_IMG_HEIGHT;
                                                     w *= s;
                                                 }
-                                                img_el = img_el
-                                                    .w(px(w.max(1.0)))
-                                                    .h(px(h.max(1.0)));
+                                                img_el = img_el.w(px(w.max(1.0))).h(px(h.max(1.0)));
                                                 (w, h)
                                             }
                                             (Some(wd), None) => {
@@ -388,7 +390,8 @@ impl MarkdownEditor {
                             }
                         }
                     }
-                    source_kind @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
+                    source_kind
+                    @ (ImageSourceKind::RemoteHttp(_) | ImageSourceKind::DataUri(_)) => {
                         let remote_http_url = match &source_kind {
                             ImageSourceKind::RemoteHttp(u) => Some(u.as_str()),
                             _ => None,
@@ -509,10 +512,8 @@ impl MarkdownEditor {
             };
 
             if let Some(preview) = ready_preview {
-                let group_name: SharedString =
-                    format!("inline-img-grp-{block_ix}-{img_ix}").into();
-                let show_toolbar =
-                    preview.display_size.0 >= 28.0 && preview.display_size.1 >= 24.0;
+                let group_name: SharedString = format!("inline-img-grp-{block_ix}-{img_ix}").into();
+                let show_toolbar = preview.display_size.0 >= 28.0 && preview.display_size.1 >= 24.0;
                 let toolbar_jump = (preview.display_size.0 >= 62.0).then_some(jump_offset);
                 let toolbar = show_toolbar.then(|| {
                     self.render_image_hover_toolbar(
@@ -822,9 +823,7 @@ impl MarkdownEditor {
             Some(self.image_popout_handler(cx)),
             Some(selection_ctx),
         );
-        let html_has_text = html_nodes
-            .iter()
-            .any(|n| !n.plain_text().trim().is_empty());
+        let html_has_text = html_nodes.iter().any(|n| !n.plain_text().trim().is_empty());
         let start_byte = ctx.block.range.start;
         div()
             .group("html-block")
@@ -1155,9 +1154,11 @@ impl MarkdownEditor {
             }
             ImageSourceKind::Local => {
                 let lower = trimmed.to_ascii_lowercase();
-                let looks_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"]
-                    .iter()
-                    .any(|ext| lower.ends_with(ext));
+                let looks_img = [
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico",
+                ]
+                .iter()
+                .any(|ext| lower.ends_with(ext));
                 if !looks_img {
                     return None;
                 }
@@ -1195,9 +1196,11 @@ impl MarkdownEditor {
                     .next()
                     .unwrap_or(http_url)
                     .to_ascii_lowercase();
-                let looks_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif"]
-                    .iter()
-                    .any(|ext| path_part.ends_with(ext));
+                let looks_img = [
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".avif",
+                ]
+                .iter()
+                .any(|ext| path_part.ends_with(ext));
                 if !looks_img {
                     return None;
                 }
@@ -1384,12 +1387,14 @@ impl MarkdownEditor {
                             .flex()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                if this.should_ignore_block_click(ev) {
-                                    return;
-                                }
-                                this.focus_image_source_at(jump_offset, window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, ev: &gpui::ClickEvent, window, cx| {
+                                    if this.should_ignore_block_click(ev) {
+                                        return;
+                                    }
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                },
+                            ))
                             .child(img_el)
                             .child(self.render_image_hover_toolbar(
                                 "img-local",
@@ -1584,12 +1589,14 @@ impl MarkdownEditor {
                             .flex()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                if this.should_ignore_block_click(ev) {
-                                    return;
-                                }
-                                this.focus_image_source_at(jump_offset, window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, ev: &gpui::ClickEvent, window, cx| {
+                                    if this.should_ignore_block_click(ev) {
+                                        return;
+                                    }
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                },
+                            ))
                             .child(img_el)
                             .child(self.render_image_hover_toolbar(
                                 "img-remote",
@@ -1662,12 +1669,14 @@ impl MarkdownEditor {
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                if this.should_ignore_block_click(ev) {
-                                    return;
-                                }
-                                this.focus_image_source_at(jump_offset, window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, ev: &gpui::ClickEvent, window, cx| {
+                                    if this.should_ignore_block_click(ev) {
+                                        return;
+                                    }
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                },
+                            ))
                             .child(label),
                     )
                     .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
@@ -1720,12 +1729,14 @@ impl MarkdownEditor {
                             .text_xs()
                             .text_color(self.theme.colors.text_muted.gpui())
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                                if this.should_ignore_block_click(ev) {
-                                    return;
-                                }
-                                this.focus_image_source_at(jump_offset, window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, ev: &gpui::ClickEvent, window, cx| {
+                                    if this.should_ignore_block_click(ev) {
+                                        return;
+                                    }
+                                    this.focus_image_source_at(jump_offset, window, cx);
+                                },
+                            ))
                             .child(headline)
                             .child(
                                 div()

@@ -2317,7 +2317,15 @@ fn hit_test_in_records_with_viewport_handles_clipping_edge_dist_2d_tables_and_at
         LineLayoutRecord {
             line_index: 2,
             buffer_range: r2.clone(),
-            projected: ProjectedLine::project("", r2.start, 0, false, &Selection::collapsed(r2.start), false, 0),
+            projected: ProjectedLine::project(
+                "",
+                r2.start,
+                0,
+                false,
+                &Selection::collapsed(r2.start),
+                false,
+                0,
+            ),
             bounds: Bounds::new(point(px(60.0), px(190.0)), size(px(200.0), px(24.0))),
             line_height: px(24.0),
             wrapped_lines: SmallVec::new(),
@@ -2329,4 +2337,97 @@ fn hit_test_in_records_with_viewport_handles_clipping_edge_dist_2d_tables_and_at
         hit_test_in_records_with_viewport(&doc, &nested, point(px(100.0), px(200.0)), vp),
         r2.start
     );
+}
+
+#[test]
+fn table_cell_caret_mapping_and_safe_multi_cell_clear_preserve_table_structure() {
+    use super::table::{
+        ActiveTableCell, locate_table_cell_at_byte, map_cell_markdown_offset_to_edit_offset,
+        table_cell_markdown_to_edit_text, try_clear_table_selection_safely,
+    };
+    use zeroview_core::{BlockKind, Document, Selection, ViewMode};
+
+    // 1. 单元格点击字节偏移映射到编辑框偏移（含 `<br>`、`\|`、`\\|`、行内代码与 UTF-8 中文）
+    let raw = "第一行 \\| 甲<br>第二行 `<br>` 尾";
+    let edit = table_cell_markdown_to_edit_text(raw);
+    assert_eq!(edit, "第一行 | 甲\n第二行 `<br>` 尾");
+    let pos_jia_md = raw.find("甲").unwrap();
+    let pos_jia_edit = map_cell_markdown_offset_to_edit_offset(raw, pos_jia_md);
+    assert_eq!(&edit[pos_jia_edit..pos_jia_edit + "甲".len()], "甲");
+    let pos_line2_md = raw.find("第二行").unwrap();
+    let pos_line2_edit = map_cell_markdown_offset_to_edit_offset(raw, pos_line2_md);
+    assert_eq!(
+        &edit[pos_line2_edit..pos_line2_edit + "第二行".len()],
+        "第二行"
+    );
+    assert_eq!(
+        map_cell_markdown_offset_to_edit_offset(raw, raw.len()),
+        edit.len()
+    );
+
+    // 2. 可视化表格内多格安全清除与单格/整表放行策略
+    let md = "前文\n\n| 列一 | 列二 |\n|---|---|\n| 数值A | 数值B |\n\n后文";
+    let mut doc = Document::new(1, md, None);
+    let table_ix = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b.kind, BlockKind::Table { .. }))
+        .unwrap();
+
+    // 定位表头与数据单元格
+    let col2_off = md.find("列二").unwrap();
+    let val_a_off = md.find("数值A").unwrap();
+    assert_eq!(
+        locate_table_cell_at_byte(&doc, col2_off),
+        Some((
+            table_ix,
+            ActiveTableCell {
+                block_ix: table_ix,
+                is_header: true,
+                row_ix: 0,
+                col_ix: 1,
+            }
+        ))
+    );
+    assert_eq!(
+        locate_table_cell_at_byte(&doc, val_a_off),
+        Some((
+            table_ix,
+            ActiveTableCell {
+                block_ix: table_ix,
+                is_header: false,
+                row_ix: 0,
+                col_ix: 0,
+            }
+        ))
+    );
+    assert_eq!(locate_table_cell_at_byte(&doc, 0), None);
+
+    // 2a. 单单元格内选区不触发多格清格（交由常规删除替换）
+    doc.selection = Selection::new(val_a_off, val_a_off + "数值A".len());
+    assert!(!try_clear_table_selection_safely(&mut doc));
+
+    // 2b. 跨表头、分隔行与数据行的多格选区：仅清格并完整保留 `|` 与 `|---|---|`，且单步撤销可恢复
+    doc.selection = Selection::new(col2_off, val_a_off + "数值A".len());
+    assert!(try_clear_table_selection_safely(&mut doc));
+    assert!(
+        doc.blocks
+            .iter()
+            .any(|b| matches!(b.kind, BlockKind::Table { .. })),
+        "安全清格后仍应保持合法 GFM 表格块"
+    );
+    assert!(doc.buffer.text().contains("| 列一 |  |"));
+    assert!(doc.buffer.text().contains("|---|---|"));
+    assert!(doc.buffer.text().contains("|  | 数值B |"));
+    assert!(doc.undo());
+    assert_eq!(doc.buffer.text(), md);
+
+    // 2c. 选中整张表或源码模式下不拦截，允许直接删除整表/原生源码编辑
+    let table_range = doc.blocks[table_ix].range.clone();
+    doc.selection = Selection::new(table_range.start, table_range.end);
+    assert!(!try_clear_table_selection_safely(&mut doc));
+
+    doc.view_mode = ViewMode::Source;
+    doc.selection = Selection::new(col2_off, val_a_off + "数值A".len());
+    assert!(!try_clear_table_selection_safely(&mut doc));
 }

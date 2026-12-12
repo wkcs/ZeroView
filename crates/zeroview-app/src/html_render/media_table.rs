@@ -187,11 +187,8 @@ impl<'a> HtmlRenderer<'a> {
             ImageSourceKind::RemoteHttp(ref url) => {
                 match resolve_cached_remote_or_data_image(src, self.pending_remote_images) {
                     RemoteOrDataImageState::Ready(render_img, sz) => {
-                        let (w, h) = compute_html_img_display_size(
-                            (sz.width, sz.height),
-                            hints,
-                            safe_max_w,
-                        );
+                        let (w, h) =
+                            compute_html_img_display_size((sz.width, sz.height), hints, safe_max_w);
                         let (w, h) = clamp_html_img_render_size(w, h);
                         let img_el = gpui::img(render_img.clone())
                             .w(px(w))
@@ -233,11 +230,8 @@ impl<'a> HtmlRenderer<'a> {
             ImageSourceKind::DataUri(_) => {
                 match resolve_cached_remote_or_data_image(src, self.pending_remote_images) {
                     RemoteOrDataImageState::Ready(render_img, sz) => {
-                        let (w, h) = compute_html_img_display_size(
-                            (sz.width, sz.height),
-                            hints,
-                            safe_max_w,
-                        );
+                        let (w, h) =
+                            compute_html_img_display_size((sz.width, sz.height), hints, safe_max_w);
                         let (w, h) = clamp_html_img_render_size(w, h);
                         let img_el = gpui::img(render_img.clone())
                             .w(px(w))
@@ -378,11 +372,7 @@ impl<'a> HtmlRenderer<'a> {
                 Some(self.render_embedded_resource_card(tag, src, mime_attr.as_deref(), title))
             }
             "video" => {
-                if let Some(poster) = node
-                    .attr("poster")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(poster) = node.attr("poster").map(str::trim).filter(|s| !s.is_empty()) {
                     let poster_el = self.render_image_from_src(
                         poster,
                         "视频封面",
@@ -1191,9 +1181,7 @@ pub(crate) fn parse_srcset_first_url(srcset: &str) -> Option<String> {
     }
     if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
         // data: URI 本身包含 `,` 分隔头与 Base64 载荷，不能按逗号拆分，取至首个空白为止。
-        let end = trimmed
-            .find(char::is_whitespace)
-            .unwrap_or(trimmed.len());
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         let url = trimmed[..end].trim_end_matches(',');
         if url.is_empty() {
             None

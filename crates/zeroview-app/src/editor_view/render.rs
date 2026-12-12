@@ -148,8 +148,7 @@ where
             if !has_tag_hint && bytes_have_inline_image_hint(bridge_slice, bridge_at_end) {
                 has_tag_hint = true;
             }
-            if !has_embedded_marker
-                && bytes_have_embedded_media_marker(bridge_slice, bridge_at_end)
+            if !has_embedded_marker && bytes_have_embedded_media_marker(bridge_slice, bridge_at_end)
             {
                 has_embedded_marker = true;
             }

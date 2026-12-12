@@ -149,7 +149,9 @@ impl MarkdownEditor {
                 url,
                 title,
                 ..
-            } => self.render_link_def_block(&ctx, display_label, url, title.as_deref(), pending, cx),
+            } => {
+                self.render_link_def_block(&ctx, display_label, url, title.as_deref(), pending, cx)
+            }
         };
 
         let _ = window;

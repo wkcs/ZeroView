@@ -364,16 +364,156 @@ fn strip_block_prefixes(line: &str) -> &str {
     cur
 }
 
-/// 将 Markdown 文本剥离为纯文本：跳过围栏行、去除块级前缀，并对非代码块正文剥离行内格式标记。
+/// 判断单行是否为 GFM 表格对齐分隔行（如 `|---|:---:|---:|`）。
+fn is_gfm_table_separator_line(line: &str) -> bool {
+    let Some(cells) = crate::table_edit::split_table_row(line) else {
+        return false;
+    };
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':') && t.contains('-')
+        })
+}
+
+/// 判断标签名是否为常见 HTML 标签，用于纯文本剥离时精准移除 HTML 标记而保留 `Vec<String>` 等代码泛型。
+fn is_known_html_tag_name(tag: &str) -> bool {
+    crate::html::is_block_html_tag(tag)
+        || matches!(
+            tag,
+            "a" | "abbr"
+                | "b"
+                | "bdi"
+                | "bdo"
+                | "big"
+                | "cite"
+                | "code"
+                | "data"
+                | "del"
+                | "dfn"
+                | "em"
+                | "font"
+                | "i"
+                | "input"
+                | "ins"
+                | "kbd"
+                | "label"
+                | "mark"
+                | "q"
+                | "rb"
+                | "rp"
+                | "rt"
+                | "ruby"
+                | "s"
+                | "samp"
+                | "small"
+                | "source"
+                | "span"
+                | "strike"
+                | "strong"
+                | "sub"
+                | "sup"
+                | "time"
+                | "tt"
+                | "u"
+                | "var"
+                | "wbr"
+        )
+}
+
+/// 剥离单行文本中的 HTML 注释与已知 HTML 标签，并解码 HTML 实体（保留非 HTML 尖括号如 `Vec<String>` 与行内反引号）。
+fn strip_known_html_tags_and_entities(input: &str, br_replacement: &str) -> (String, bool) {
+    if !input.contains('<') && !input.contains('&') {
+        return (input.to_string(), false);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut stripped_any_tag = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_code_ticks = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            if in_code_ticks == 0 {
+                in_code_ticks = tick_len;
+            } else if in_code_ticks == tick_len {
+                in_code_ticks = 0;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if in_code_ticks == 0 && bytes[i] == b'<' {
+            if input[i..].starts_with("<!--") {
+                stripped_any_tag = true;
+                if let Some(rel) = input[i + 4..].find("-->") {
+                    i += 4 + rel + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if let Some((tag, is_closing)) = crate::html::peek_html_tag_name(&input[i..])
+                && is_known_html_tag_name(&tag)
+                && let Some(close_rel) = crate::html::find_tag_close(&input[i..])
+            {
+                stripped_any_tag = true;
+                let after = i + close_rel + 1;
+                if tag == "br" {
+                    out.push_str(br_replacement);
+                } else if is_closing && matches!(tag.as_str(), "td" | "th") {
+                    // 若同行后面紧跟下一个 `<td>`/`<th>`，插入制表符保持表格列分隔。
+                    let rest = input[after..].trim_start();
+                    if rest.starts_with("<td")
+                        || rest.starts_with("<TD")
+                        || rest.starts_with("<th")
+                        || rest.starts_with("<TH")
+                    {
+                        out.push('\t');
+                    }
+                }
+                i = after;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = if out.contains('&') {
+        crate::html::decode_html_entities(&out)
+    } else {
+        out
+    };
+    (decoded, stripped_any_tag)
+}
+
+/// 将 Markdown 文本剥离为纯文本：
+/// - 跳过围栏行并原样保留代码块内容；
+/// - 跳过 GFM 表格对齐分隔行并将表格行转为 `\t` 分隔的干净制表文本；
+/// - 去除块级前缀、行内格式标记、常见 HTML 标签及实体编码。
 pub fn strip_markdown_to_plain_text(md: &str) -> String {
     if md.is_empty() {
         return String::new();
     }
+    let raw_lines: Vec<&str> = md
+        .split('\n')
+        .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
+        .collect();
+    let sep_flags: Vec<bool> = raw_lines
+        .iter()
+        .map(|l| is_gfm_table_separator_line(l))
+        .collect();
+
     let mut out_lines = Vec::new();
     let mut active_fence: Option<(char, usize)> = None;
 
-    for raw_line in md.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for (idx, &line) in raw_lines.iter().enumerate() {
         if let Some((fence_char, min_len)) = active_fence {
             if is_fence_close_line(line, fence_char, min_len) {
                 active_fence = None;
@@ -388,12 +528,47 @@ pub fn strip_markdown_to_plain_text(md: &str) -> String {
             continue;
         }
 
+        // GFM 表格分隔行直接跳过；表头/数据行转为 `\t` 分隔的纯文本单元格。
+        if sep_flags[idx] {
+            continue;
+        }
+        let trimmed = line.trim();
+        let near_table_sep =
+            (idx > 0 && sep_flags[idx - 1]) || (idx + 1 < sep_flags.len() && sep_flags[idx + 1]);
+        let looks_like_table_row =
+            (trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2)
+                || (near_table_sep && trimmed.contains('|'));
+        if looks_like_table_row && let Some(cells) = crate::table_edit::split_table_row(line) {
+            let plain_cells: Vec<String> = cells
+                .into_iter()
+                .map(|c| {
+                    let unescaped = c.replace("\\|", "|");
+                    let (no_html, _) = strip_known_html_tags_and_entities(&unescaped, " ");
+                    strip_inline_markdown(&no_html).trim().to_string()
+                })
+                .collect();
+            out_lines.push(plain_cells.join("\t"));
+            continue;
+        }
+
         let stripped_block = strip_block_prefixes(line);
         if stripped_block.trim().is_empty() {
             out_lines.push(String::new());
-        } else {
-            out_lines.push(strip_inline_markdown(stripped_block));
+            continue;
         }
+
+        let (no_html, stripped_html) = strip_known_html_tags_and_entities(stripped_block, "\n");
+        let plain_line = strip_inline_markdown(&no_html);
+        // 仅由 HTML 包装标签（如 `<div align="center">` / `</div>`）组成的行剥离后直接忽略，避免插入多余空行。
+        if stripped_html && plain_line.trim().is_empty() {
+            continue;
+        }
+        let cleaned = if stripped_html && stripped_block.trim_start().starts_with('<') {
+            plain_line.trim_start().to_string()
+        } else {
+            plain_line
+        };
+        out_lines.push(cleaned);
     }
 
     out_lines.join("\n")
@@ -1487,6 +1662,20 @@ let s = `keep_backticks`;
         assert_eq!(
             strip_markdown_to_plain_text("## 标题 ##\n## C#"),
             "标题\nC#"
+        );
+
+        // GFM 表格转为 TSV，自动跳过分隔行并清理行内样式与 `<br>`
+        let table_md = "| **指标** | 数值 |\n|:---|---:|\n| 平均质量 | `70.8%`<br>+30pp |";
+        assert_eq!(
+            strip_markdown_to_plain_text(table_md),
+            "指标\t数值\n平均质量\t70.8% +30pp"
+        );
+
+        // HTML 块剥离包装标签与注释、解码实体，同时保留非 HTML 泛型 `Vec<String>`
+        let html_md = "<div align=\"center\">\n  <!-- note -->\n  <h1>ZeroView</h1>\n  <p>Fast &amp; <b>中文</b><br/>Vec<String></p>\n</div>";
+        assert_eq!(
+            strip_markdown_to_plain_text(html_md),
+            "ZeroView\nFast & 中文\nVec<String>"
         );
     }
 

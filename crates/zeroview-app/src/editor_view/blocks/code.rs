@@ -439,6 +439,10 @@ impl MarkdownEditor {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        // Shift+点击放行给主编辑器扩选，不劫持为 Mermaid 图表平移。
+                        if event.modifiers.shift {
+                            return;
+                        }
                         cx.stop_propagation();
                         this.clear_block_hover_state();
                         // Cmd/Ctrl + 点击：回到围栏源码编辑。
@@ -549,7 +553,8 @@ impl MarkdownEditor {
                             .border_1()
                             .border_color(accent),
                     )
-                });
+                })
+                .child(self.block_selection_probe(start_line, block.range.clone(), 4.0, true));
             body = body.child(zone);
         }
 
@@ -596,6 +601,7 @@ impl MarkdownEditor {
         } else if mermaid_pending {
             body = body.child(
                 div()
+                    .relative()
                     .w_full()
                     .py_5()
                     .flex()
@@ -603,7 +609,8 @@ impl MarkdownEditor {
                     .justify_center()
                     .text_xs()
                     .text_color(self.theme.colors.text_muted.gpui())
-                    .child("正在渲染 Mermaid 图表..."),
+                    .child("正在渲染 Mermaid 图表...")
+                    .child(self.block_selection_probe(start_line, block.range.clone(), 4.0, true)),
             );
         } else if show_fences {
             body = body.child(wrap_code_line(

@@ -1,9 +1,9 @@
 //! HTML 富行内混排状态机（文本、`<img>` 与 `<sub>`/`<sup>`）及行内样式辅助。
 
-use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use super::media_table::{
     extract_css_background_image_url, normalize_html_whitespace, parse_img_style_hints,
 };
+use super::{HtmlRenderer, click_moved_past_drag_threshold};
 use crate::math_render::math_serif_font;
 use crate::theme_ext::RgbaExt;
 use gpui::{

@@ -16,8 +16,8 @@ pub(crate) use media_table::{
     DimHint, ImgStyleHints, compute_html_img_display_size, parse_img_style_hints,
 };
 use rich_inline::is_rendered_as_block;
-pub use selectable_text::{HtmlSelectionContext, HtmlTextLayoutReport};
 use selectable_text::build_selectable_html_element;
+pub use selectable_text::{HtmlSelectionContext, HtmlTextLayoutReport};
 
 use crate::image_fast::{
     ImageProbeKey, PreviewImageSource, RemoteImageRequest, spawn_image_probes,

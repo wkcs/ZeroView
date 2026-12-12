@@ -401,8 +401,8 @@ impl ProjectedLine {
                         let label = if rs < re && re <= line_text.len() {
                             let raw_tag = &line_text[rs..re];
                             if raw_tag.starts_with('<') {
-                                let is_svg_tag = raw_tag.len() >= 4
-                                    && raw_tag[..4].eq_ignore_ascii_case("<svg");
+                                let is_svg_tag =
+                                    raw_tag.len() >= 4 && raw_tag[..4].eq_ignore_ascii_case("<svg");
                                 match extract_html_img_alt(raw_tag) {
                                     Some(alt) => format!("[{alt}]"),
                                     None if is_svg_tag => "[SVG]".to_string(),
@@ -592,7 +592,12 @@ impl ProjectedLine {
                         .map(|r| r.range.end.saturating_sub(r.range.start))
                         .sum::<usize>(),
                 )
-                .saturating_add(clean_replacements.iter().map(|r| r.display.len()).sum::<usize>());
+                .saturating_add(
+                    clean_replacements
+                        .iter()
+                        .map(|r| r.display.len())
+                        .sum::<usize>(),
+                );
             if estimated_visible > DISPLAY_LINE_MAX_BYTES {
                 return Self::project_long_line_window(line_text, line_start_byte, selection);
             }

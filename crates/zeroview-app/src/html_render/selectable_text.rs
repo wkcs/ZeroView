@@ -118,9 +118,8 @@ impl Element for SelectableHtmlText {
         let line_height = self.line_height;
         let allow_shrink = self.allow_shrink_width;
 
-        let layout_id = window.request_measured_layout(
-            style,
-            move |known_dims, available, window, _| {
+        let layout_id =
+            window.request_measured_layout(style, move |known_dims, available, window, _| {
                 if known_dims.width.is_some_and(|w| w <= px(2.0))
                     || (known_dims.width.is_none()
                         && matches!(available.width, AvailableSpace::Definite(w) if w <= px(2.0)))
@@ -177,8 +176,7 @@ impl Element for SelectableHtmlText {
                     guard.wrap_width = wrap_width;
                 }
                 size(out_w, total_h)
-            },
-        );
+            });
         (layout_id, shared)
     }
 
@@ -291,15 +289,12 @@ impl Element for SelectableHtmlText {
     }
 }
 
-fn row_align_x_offset(
+fn row_align_metrics(
     wl: &WrappedLine,
     row_ix: usize,
     align: TextAlign,
     align_width: Pixels,
-) -> Pixels {
-    if align == TextAlign::Left {
-        return px(0.0);
-    }
+) -> (Pixels, Pixels) {
     let layout = &wl.unwrapped_layout;
     let row_start_x = if row_ix == 0 {
         px(0.0)
@@ -324,11 +319,12 @@ fn row_align_x_offset(
         layout.width
     };
     let line_width = (row_end_x - row_start_x).max(px(0.0));
-    match align {
+    let x_offset = match align {
         TextAlign::Left => px(0.0),
         TextAlign::Center => ((align_width - line_width) * 0.5).max(px(0.0)),
         TextAlign::Right => (align_width - line_width).max(px(0.0)),
-    }
+    };
+    (x_offset, line_width)
 }
 
 fn html_wrapped_selection_quads(
@@ -344,6 +340,7 @@ fn html_wrapped_selection_quads(
     if wrapped.is_empty() {
         return quads;
     }
+    const NEWLINE_CAP: Pixels = px(8.0);
     let (sel_start, sel_end) = (sel.start.min(sel.end), sel.start.max(sel.end));
     let mut seg_start = 0usize;
     let mut y_acc = px(0.0);
@@ -365,13 +362,16 @@ fn html_wrapped_selection_quads(
                 let p2 = wl.position_for_index(loc_e, lh).unwrap_or(p1);
                 let row1 = (f32::from(p1.y) / lh_f).round().max(0.0) as usize;
                 let row2 = (f32::from(p2.y) / lh_f).round().max(0.0) as usize;
-                let off1 = row_align_x_offset(wl, row1, text_align, bounds.size.width);
+                let (off1, w1) = row_align_metrics(wl, row1, text_align, bounds.size.width);
                 if f32::from(p1.y - p2.y).abs() < 1.0 {
                     let left_x = bounds.left() + off1 + p1.x;
+                    let raw_end_x = bounds.left() + off1 + p2.x;
                     let right_x = if includes_trailing {
-                        bounds.right().max(left_x + px(4.0))
+                        (raw_end_x + NEWLINE_CAP)
+                            .min(bounds.right())
+                            .max(left_x + px(4.0))
                     } else {
-                        (bounds.left() + off1 + p2.x).max(left_x + px(4.0))
+                        raw_end_x.max(left_x + px(4.0))
                     };
                     quads.push(fill(
                         Bounds::from_corners(
@@ -381,31 +381,42 @@ fn html_wrapped_selection_quads(
                         bg,
                     ));
                 } else {
+                    let first_left = bounds.left() + off1 + p1.x;
+                    let first_right = (bounds.left() + off1 + w1)
+                        .min(bounds.right())
+                        .max(first_left + px(4.0));
                     quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + off1 + p1.x, seg_top + p1.y),
-                            point(bounds.right(), seg_top + p1.y + lh),
+                            point(first_left, seg_top + p1.y),
+                            point(first_right, seg_top + p1.y + lh),
                         ),
                         bg,
                     ));
                     let mut row = row1 + 1;
                     let mut y = p1.y + lh;
                     while y + px(1.0) < p2.y {
-                        let off_mid = row_align_x_offset(wl, row, text_align, bounds.size.width);
+                        let (off_mid, w_mid) =
+                            row_align_metrics(wl, row, text_align, bounds.size.width);
+                        let mid_left = bounds.left() + off_mid;
+                        let mid_right = (mid_left + w_mid)
+                            .min(bounds.right())
+                            .max(mid_left + px(4.0));
                         quads.push(fill(
                             Bounds::from_corners(
-                                point(bounds.left() + off_mid, seg_top + y),
-                                point(bounds.right(), seg_top + y + lh),
+                                point(mid_left, seg_top + y),
+                                point(mid_right, seg_top + y + lh),
                             ),
                             bg,
                         ));
                         row += 1;
                         y += lh;
                     }
-                    let off2 = row_align_x_offset(wl, row2, text_align, bounds.size.width);
+                    let (off2, _) = row_align_metrics(wl, row2, text_align, bounds.size.width);
                     let last_left = bounds.left() + off2;
                     let last_right = if includes_trailing {
-                        bounds.right()
+                        (last_left + p2.x + NEWLINE_CAP)
+                            .min(bounds.right())
+                            .max(last_left + px(4.0))
                     } else {
                         last_left + p2.x
                     };

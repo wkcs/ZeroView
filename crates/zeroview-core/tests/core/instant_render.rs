@@ -850,17 +850,32 @@ fn split_table_row_ranges_maps_exact_trimmed_cell_bytes_with_utf8_and_escapes() 
     let line = "| **指标** | a \\| b |   | 右对齐 |";
     let ranges = zeroview_core::split_table_row_ranges(line, base).expect("有效表格行");
     assert_eq!(ranges.len(), 4);
-    assert_eq!(&line[ranges[0].start - base..ranges[0].end - base], "**指标**");
-    assert_eq!(&line[ranges[1].start - base..ranges[1].end - base], "a \\| b");
+    assert_eq!(
+        &line[ranges[0].start - base..ranges[0].end - base],
+        "**指标**"
+    );
+    assert_eq!(
+        &line[ranges[1].start - base..ranges[1].end - base],
+        "a \\| b"
+    );
     assert!(ranges[2].is_empty());
-    assert_eq!(&line[ranges[3].start - base..ranges[3].end - base], "右对齐");
+    assert_eq!(
+        &line[ranges[3].start - base..ranges[3].end - base],
+        "右对齐"
+    );
 
     // 无首尾管道符表格行同样准确映射
     let bare = "Alpha | Beta";
     let bare_ranges = zeroview_core::split_table_row_ranges(bare, 10).expect("无首尾竖线表格行");
     assert_eq!(bare_ranges.len(), 2);
-    assert_eq!(&bare[bare_ranges[0].start - 10..bare_ranges[0].end - 10], "Alpha");
-    assert_eq!(&bare[bare_ranges[1].start - 10..bare_ranges[1].end - 10], "Beta");
+    assert_eq!(
+        &bare[bare_ranges[0].start - 10..bare_ranges[0].end - 10],
+        "Alpha"
+    );
+    assert_eq!(
+        &bare[bare_ranges[1].start - 10..bare_ranges[1].end - 10],
+        "Beta"
+    );
 }
 
 #[test]

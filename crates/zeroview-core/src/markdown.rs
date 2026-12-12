@@ -1494,8 +1494,7 @@ fn parse_large_line_with_embedded_media(
             while safe_end > content_start && !text.is_char_boundary(safe_end) {
                 safe_end -= 1;
             }
-            if let Some(close_rel) =
-                find_closing_ticks(&text[content_start..safe_end], tick_count)
+            if let Some(close_rel) = find_closing_ticks(&text[content_start..safe_end], tick_count)
             {
                 i = content_start + close_rel + tick_count;
                 continue;
@@ -2491,7 +2490,8 @@ mod base64_and_ref_tests {
         assert!(proj.display_text.len() < 128);
 
         // 行内 <svg> 与 <object>/<embed>
-        let inline_svg_line = r#"图标 <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg> 文本"#;
+        let inline_svg_line =
+            r#"图标 <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg> 文本"#;
         let svg_spans = parse_inline_spans_with_refs(inline_svg_line, 0, None);
         assert_eq!(svg_spans.len(), 1);
         assert_eq!(svg_spans[0].kind, InlineSpanKind::Image);
@@ -2510,6 +2510,9 @@ mod base64_and_ref_tests {
         let end = doc.buffer.len_bytes();
         doc.selection = Selection::collapsed(end);
         doc.insert_text("[b]: data:image/jpeg;base64,BBBB\n");
-        assert_eq!(doc.resolve_ref_url("b"), Some("data:image/jpeg;base64,BBBB"));
+        assert_eq!(
+            doc.resolve_ref_url("b"),
+            Some("data:image/jpeg;base64,BBBB")
+        );
     }
 }

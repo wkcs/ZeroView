@@ -389,17 +389,13 @@ pub(in crate::editor_view) fn estimate_block_height(
         BlockKind::Paragraph { .. } => {
             let inline_img = has_inline_img(0);
             let eff_bytes = text_bytes_for_rows(0, inline_img);
-            rows(eff_bytes, line_count, body_cpr) * lh
-                + 6.0
-                + if inline_img { 120.0 } else { 0.0 }
+            rows(eff_bytes, line_count, body_cpr) * lh + 6.0 + if inline_img { 120.0 } else { 0.0 }
         }
         BlockKind::Blockquote { marker_range, .. } => {
             let prefix_len = marker_range.len();
             let inline_img = has_inline_img(prefix_len);
             let eff_bytes = text_bytes_for_rows(prefix_len, inline_img);
-            rows(eff_bytes, line_count, body_cpr) * lh
-                + 14.0
-                + if inline_img { 120.0 } else { 0.0 }
+            rows(eff_bytes, line_count, body_cpr) * lh + 14.0 + if inline_img { 120.0 } else { 0.0 }
         }
         BlockKind::ListItem { content_range, .. } => {
             let prefix_len = content_range.start.saturating_sub(block.range.start);

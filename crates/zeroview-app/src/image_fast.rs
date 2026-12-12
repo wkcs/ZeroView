@@ -1180,10 +1180,7 @@ pub(crate) fn decode_data_uri_image(uri: &str) -> Result<(Vec<u8>, Option<String
         && (raw_mime.is_empty()
             || matches!(
                 raw_mime.as_str(),
-                "application/octet-stream"
-                    | "binary/octet-stream"
-                    | "application/xml"
-                    | "text/xml"
+                "application/octet-stream" | "binary/octet-stream" | "application/xml" | "text/xml"
             ))
     {
         needs_magic_sniff = true;
@@ -2632,10 +2629,9 @@ mod tests {
         assert_eq!(dec_pct, png_bytes);
 
         // 省略/通用 MIME 的 PNG 魔数嗅探放行，且仍拒绝非图片文本载荷
-        let (dec_generic, sniffed_mime) = decode_data_uri_image(&format!(
-            "data:application/octet-stream;base64,{std_b64}"
-        ))
-        .expect("通用二进制 MIME 携带合法 PNG 魔数应自动嗅探通过");
+        let (dec_generic, sniffed_mime) =
+            decode_data_uri_image(&format!("data:application/octet-stream;base64,{std_b64}"))
+                .expect("通用二进制 MIME 携带合法 PNG 魔数应自动嗅探通过");
         assert_eq!(dec_generic, png_bytes);
         assert_eq!(sniffed_mime.as_deref(), Some("image/png"));
 
@@ -2666,10 +2662,12 @@ mod tests {
         assert_eq!(loaded_png.natural_size, gpui::size(4.0, 4.0));
 
         let svg_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10" width="20" height="10"><rect width="20" height="10" fill="#ff0000"/></svg>"##;
-        let svg_1x = decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 1.0)
-            .expect("SVG 1x 栅格化应成功");
-        let svg_4x = decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 4.0)
-            .expect("SVG 4x 栅格化应成功");
+        let svg_1x =
+            decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 1.0)
+                .expect("SVG 1x 栅格化应成功");
+        let svg_4x =
+            decode_preview_bytes_at_density(svg_xml.as_bytes(), Some("image/svg+xml"), 4.0)
+                .expect("SVG 4x 栅格化应成功");
         assert!(svg_1x.is_vector && svg_4x.is_vector);
         assert_eq!(svg_1x.natural_size, gpui::size(20.0, 10.0));
         assert_eq!(svg_4x.natural_size, gpui::size(20.0, 10.0));

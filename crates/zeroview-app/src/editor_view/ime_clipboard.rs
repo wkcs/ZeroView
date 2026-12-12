@@ -4,6 +4,7 @@ use super::MarkdownEditor;
 use super::blocks::media::expand_image_save_folder;
 use super::live_line::wrapped_lines_position_for_index;
 use super::state::{DocumentChangeMeta, EditorEvent};
+use super::table::try_clear_table_selection_safely;
 use crate::actions::{Copy, CopyAsHtml, CopyAsPlainText, Cut, Paste, PasteAsPlainText};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, FocusHandle,
@@ -142,7 +143,12 @@ impl MarkdownEditor {
         if !range.is_empty() {
             let selected = self.doc.buffer.slice_string(range.clone());
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
-            self.doc.replace_range(range, "", CoalesceKind::None);
+            if !(self.table.active_source.is_none()
+                && self.active_source_block.is_none()
+                && try_clear_table_selection_safely(&mut self.doc))
+            {
+                self.doc.replace_range(range, "", CoalesceKind::None);
+            }
         }
         if self.doc.edit_revision != rev_before || was_composing {
             self.emit_changed(cx);

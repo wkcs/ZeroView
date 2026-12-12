@@ -129,10 +129,7 @@ pub fn compute_cursor_anchored_pan(
     let ratio = new_zoom / old_zoom;
     let dx = cursor.0 - viewport.0 * 0.5;
     let dy = cursor.1 - viewport.1 * 0.5;
-    (
-        dx - (dx - pan.0) * ratio,
-        dy - (dy - pan.1) * ratio,
-    )
+    (dx - (dx - pan.0) * ratio, dy - (dy - pan.1) * ratio)
 }
 
 fn format_window_title(raw_title: &str) -> String {
@@ -835,7 +832,10 @@ mod tests {
     #[test]
     fn format_window_title_strips_newlines_and_truncates() {
         assert_eq!(format_window_title("  "), "图片预览");
-        assert_eq!(format_window_title("架构图\n第二行"), "图片预览 — 架构图第二行");
+        assert_eq!(
+            format_window_title("架构图\n第二行"),
+            "图片预览 — 架构图第二行"
+        );
         let long = "a".repeat(80);
         let titled = format_window_title(&long);
         assert!(titled.starts_with("图片预览 — "));

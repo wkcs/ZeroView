@@ -5,11 +5,11 @@ use super::viewport::LineLayoutRecord;
 use crate::math_render::math_serif_font;
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    App, AvailableSpace, Bounds, Context, Element, ElementId, ElementInputHandler, Entity, Font,
-    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
-    LayoutId, PaintQuad, Pixels, Point, Position, SharedString, StrikethroughStyle, Style,
-    TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, BorderStyle, fill, point, px,
-    relative, size,
+    App, AvailableSpace, BorderStyle, Bounds, Context, Element, ElementId, ElementInputHandler,
+    Entity, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, PaintQuad, Pixels, Point, Position, SharedString, StrikethroughStyle,
+    Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, relative,
+    size,
 };
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -414,17 +414,14 @@ pub(in crate::editor_view) fn wrapped_lines_position_for_index(
     Some(point(local_pos.x, px(y_offset) + local_pos.y))
 }
 
-/// 计算 `WrappedLine` 第 `row_ix` 个折行在给定对齐方式与容器宽度下的水平起点偏移，
+/// 计算 `WrappedLine` 第 `row_ix` 个折行在给定对齐方式与容器宽度下的 `(水平起点偏移, 该折行实际字形宽度)`，
 /// 与 GPUI `paint_line` 中的 `aligned_origin_x` 严格一致。
-pub(crate) fn wrapped_line_row_x_offset(
+pub(crate) fn wrapped_line_row_metrics(
     wl: &WrappedLine,
     row_ix: usize,
     align: TextAlign,
     align_width: Pixels,
-) -> Pixels {
-    if align == TextAlign::Left {
-        return px(0.0);
-    }
+) -> (Pixels, Pixels) {
     let layout = &wl.unwrapped_layout;
     let row_start_x = if row_ix == 0 {
         px(0.0)
@@ -449,11 +446,25 @@ pub(crate) fn wrapped_line_row_x_offset(
         layout.width
     };
     let line_width = (row_end_x - row_start_x).max(px(0.0));
-    match align {
+    let x_offset = match align {
         TextAlign::Left => px(0.0),
         TextAlign::Center => ((align_width - line_width) * 0.5).max(px(0.0)),
         TextAlign::Right => (align_width - line_width).max(px(0.0)),
+    };
+    (x_offset, line_width)
+}
+
+/// 计算 `WrappedLine` 第 `row_ix` 个折行在给定对齐方式与容器宽度下的水平起点偏移。
+pub(crate) fn wrapped_line_row_x_offset(
+    wl: &WrappedLine,
+    row_ix: usize,
+    align: TextAlign,
+    align_width: Pixels,
+) -> Pixels {
+    if align == TextAlign::Left {
+        return px(0.0);
     }
+    wrapped_line_row_metrics(wl, row_ix, align, align_width).0
 }
 
 /// 对齐感知版多段 `WrappedLine` 像素命中：支持表格居中/右对齐列及 HTML 居中标题的精准字形定位。
@@ -564,14 +575,23 @@ pub(crate) fn wrapped_lines_selection_quads_aligned(
                 let p2 = wl.position_for_index(loc_e, lh).unwrap_or(p1);
                 let row1 = (f32::from(p1.y) / lh_f).round().max(0.0) as usize;
                 let row2 = (f32::from(p2.y) / lh_f).round().max(0.0) as usize;
-                let off1 = wrapped_line_row_x_offset(wl, row1, text_align, bounds.size.width);
+                let (off1, w1) = wrapped_line_row_metrics(wl, row1, text_align, bounds.size.width);
+                const NEWLINE_CAP: Pixels = px(8.0);
                 if f32::from(p1.y - p2.y).abs() < 1.0 {
                     let min_w = if seg_len == 0 { px(10.0) } else { px(4.0) };
                     let left_x = bounds.left() + off1 + p1.x;
+                    let raw_end_x = bounds.left() + off1 + p2.x;
+                    // 跨行选区紧贴当前行实际字形右缘 + 8px 换行尾帽（与 Typora 一致），不再把右侧大片空白涂蓝。
                     let right_x = if includes_trailing_break {
-                        bounds.right().max(left_x + min_w)
+                        if seg_len == 0 {
+                            (left_x + min_w).min(bounds.right().max(left_x + px(4.0)))
+                        } else {
+                            (raw_end_x + NEWLINE_CAP)
+                                .min(bounds.right())
+                                .max(left_x + min_w)
+                        }
                     } else {
-                        (bounds.left() + off1 + p2.x).max(left_x + min_w)
+                        raw_end_x.max(left_x + min_w)
                     };
                     quads.push(fill(
                         Bounds::from_corners(
@@ -581,33 +601,44 @@ pub(crate) fn wrapped_lines_selection_quads_aligned(
                         bg,
                     ));
                 } else {
-                    // 段内软折多行选区
+                    // 段内软折多行选区：每行紧贴该折行的真实字形宽度，末行带可选 8px 换行尾帽。
+                    let first_left = bounds.left() + off1 + p1.x;
+                    let first_right = (bounds.left() + off1 + w1)
+                        .min(bounds.right())
+                        .max(first_left + px(4.0));
                     quads.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + off1 + p1.x, seg_top + p1.y),
-                            point(bounds.right(), seg_top + p1.y + lh),
+                            point(first_left, seg_top + p1.y),
+                            point(first_right, seg_top + p1.y + lh),
                         ),
                         bg,
                     ));
                     let mut row = row1 + 1;
                     let mut y = p1.y + lh;
                     while y + px(1.0) < p2.y {
-                        let off_mid =
-                            wrapped_line_row_x_offset(wl, row, text_align, bounds.size.width);
+                        let (off_mid, w_mid) =
+                            wrapped_line_row_metrics(wl, row, text_align, bounds.size.width);
+                        let mid_left = bounds.left() + off_mid;
+                        let mid_right = (mid_left + w_mid)
+                            .min(bounds.right())
+                            .max(mid_left + px(4.0));
                         quads.push(fill(
                             Bounds::from_corners(
-                                point(bounds.left() + off_mid, seg_top + y),
-                                point(bounds.right(), seg_top + y + lh),
+                                point(mid_left, seg_top + y),
+                                point(mid_right, seg_top + y + lh),
                             ),
                             bg,
                         ));
                         row += 1;
                         y += lh;
                     }
-                    let off2 = wrapped_line_row_x_offset(wl, row2, text_align, bounds.size.width);
+                    let (off2, _) =
+                        wrapped_line_row_metrics(wl, row2, text_align, bounds.size.width);
                     let last_left = bounds.left() + off2;
                     let last_right = if includes_trailing_break {
-                        bounds.right()
+                        (last_left + p2.x + NEWLINE_CAP)
+                            .min(bounds.right())
+                            .max(last_left + px(4.0))
                     } else {
                         last_left + p2.x
                     };
@@ -1479,7 +1510,10 @@ impl MarkdownEditor {
         text_align: TextAlign,
         cx: &Context<Self>,
     ) -> LiveLineElement {
-        let clamped_s = self.doc.buffer.clamp_byte_to_char_boundary(cell_range.start);
+        let clamped_s = self
+            .doc
+            .buffer
+            .clamp_byte_to_char_boundary(cell_range.start);
         let clamped_e = self
             .doc
             .buffer
@@ -1676,7 +1710,9 @@ impl Element for BlockSelectionProbe {
         window: &mut Window,
         _: &mut App,
     ) {
-        if self.selected && f32::from(bounds.size.width) > 0.5 && f32::from(bounds.size.height) > 0.5
+        if self.selected
+            && f32::from(bounds.size.width) > 0.5
+            && f32::from(bounds.size.height) > 0.5
         {
             window.paint_quad(gpui::quad(
                 bounds,

@@ -18,9 +18,9 @@ pub use document::{
     AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, FileEncoding,
     FileFormat, LineEnding, ParsedDiskSnapshot, ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES,
     STAGED_OPEN_THRESHOLD_BYTES, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode,
-    decode_markdown_bytes_with_format, extract_link_defs, format_open_error, is_cloud_provider_error,
-    load_full_disk_snapshot, parse_disk_snapshot_bytes, probe_external_file_change,
-    read_disk_bytes_with_stamp, save_rope_to_disk,
+    decode_markdown_bytes_with_format, extract_link_defs, format_open_error,
+    is_cloud_provider_error, load_full_disk_snapshot, parse_disk_snapshot_bytes,
+    probe_external_file_change, read_disk_bytes_with_stamp, save_rope_to_disk,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use html_to_md::{
