@@ -7763,7 +7763,7 @@ dependencies = [
 
 [[package]]
 name = "zeroview-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7790,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "zeroview-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "encoding_rs",
  "regex",
@@ -7802,7 +7802,7 @@ dependencies = [
 
 [[package]]
 name = "zeroview-export"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "pulldown-cmark",
@@ -7815,7 +7815,7 @@ dependencies = [
 
 [[package]]
 name = "zeroview-theme"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -7824,7 +7824,7 @@ dependencies = [
 
 [[package]]
 name = "zeroview-workspace"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "directories",
  "libc",
