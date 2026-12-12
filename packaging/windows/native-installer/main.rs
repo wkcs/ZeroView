@@ -14,7 +14,7 @@ use zip_inflate::{extract_entry, parse_zip};
 
 const MAGIC_FOOTER: &[u8; 8] = b"ZVINST01";
 /// 当安装包内置 `install-meta.txt` 缺失时使用的兜底版本号，由版本管理脚本同步维护。
-const DEFAULT_VERSION: &str = "0.3.0";
+const DEFAULT_VERSION: &str = "0.3.1";
 
 const IDC_PATH_EDIT: usize = 101;
 const IDC_BROWSE_BTN: usize = 102;
