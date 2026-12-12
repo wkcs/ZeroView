@@ -624,7 +624,7 @@ impl MarkdownEditor {
                 .flex_row()
                 .items_center()
                 .gap_2p5()
-                .overflow_hidden()
+                .min_w_0()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -632,14 +632,24 @@ impl MarkdownEditor {
                         .text_color(self.theme.colors.text_muted.gpui())
                         .child("LaTeX"),
                 )
-                .child(MathElement {
-                    expr: expr.to_string(),
-                    font_size: (ctx.base_sz * 1.04).max(12.0),
-                    color: ctx.text_primary,
-                    text_font: ctx.body_font.clone(),
-                    mono_font: ctx.mono_font.clone(),
-                    display_mode: false,
-                })
+                .child(
+                    div()
+                        .id(("inline-math-preview", line_idx))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(div().flex_shrink_0().child(MathElement {
+                            expr: expr.to_string(),
+                            font_size: (ctx.base_sz * 1.04).max(12.0),
+                            color: ctx.text_primary,
+                            text_font: ctx.body_font.clone(),
+                            mono_font: ctx.mono_font.clone(),
+                            display_mode: false,
+                        })),
+                )
                 .into_any_element(),
         )
     }

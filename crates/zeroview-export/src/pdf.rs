@@ -356,7 +356,11 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
 
 fn summarize_pdf_image_url(url: &str) -> String {
     let trimmed = url.trim();
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    {
         let rest = &trimmed[5..];
         let header = rest.split(',').next().unwrap_or("");
         let mime = header.split(';').next().unwrap_or("").trim();

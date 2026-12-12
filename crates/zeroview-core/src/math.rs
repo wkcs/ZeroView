@@ -9,6 +9,7 @@ pub enum MathTextStyle {
     Punctuation,
     Text,
     Bold,
+    BoldItalic,
     Blackboard,
     Calligraphic,
     Monospace,
@@ -104,44 +105,57 @@ enum Token {
     Char(char),
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpannedToken {
+    token: Token,
+    start: usize,
+    end: usize,
+}
+
+fn tokenize(input: &str) -> Vec<SpannedToken> {
     let mut tokens = Vec::new();
-    let mut it = input.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
+    let mut it = input.char_indices().peekable();
+    while let Some((start, c)) = it.next() {
+        let mut end = start + c.len_utf8();
+        let token = match c {
             '\\' => {
-                if let Some(&next) = it.peek() {
+                if let Some(&(next_idx, next)) = it.peek() {
                     if next.is_ascii_alphabetic() {
                         let mut cmd = String::new();
-                        while let Some(&ch) = it.peek() {
+                        while let Some(&(ch_idx, ch)) = it.peek() {
                             if ch.is_ascii_alphabetic() {
                                 cmd.push(ch);
+                                end = ch_idx + ch.len_utf8();
                                 it.next();
                             } else {
                                 break;
                             }
                         }
-                        tokens.push(Token::Command(cmd));
+                        Token::Command(cmd)
                     } else {
                         it.next();
-                        tokens.push(Token::Command(next.to_string()));
+                        end = next_idx + next.len_utf8();
+                        Token::Command(next.to_string())
                     }
+                } else {
+                    continue;
                 }
             }
-            '{' => tokens.push(Token::LBrace),
-            '}' => tokens.push(Token::RBrace),
-            '[' => tokens.push(Token::LBracket),
-            ']' => tokens.push(Token::RBracket),
-            '(' => tokens.push(Token::LParen),
-            ')' => tokens.push(Token::RParen),
-            '^' => tokens.push(Token::Caret),
-            '_' => tokens.push(Token::Underscore),
-            '&' => tokens.push(Token::Ampersand),
-            '~' => tokens.push(Token::Tilde),
-            '\'' => tokens.push(Token::Prime),
-            ch if ch.is_whitespace() => {}
-            ch => tokens.push(Token::Char(ch)),
-        }
+            '{' => Token::LBrace,
+            '}' => Token::RBrace,
+            '[' => Token::LBracket,
+            ']' => Token::RBracket,
+            '(' => Token::LParen,
+            ')' => Token::RParen,
+            '^' => Token::Caret,
+            '_' => Token::Underscore,
+            '&' => Token::Ampersand,
+            '~' => Token::Tilde,
+            '\'' => Token::Prime,
+            ch if ch.is_whitespace() => continue,
+            ch => Token::Char(ch),
+        };
+        tokens.push(SpannedToken { token, start, end });
     }
     tokens
 }
@@ -149,14 +163,14 @@ fn tokenize(input: &str) -> Vec<Token> {
 pub fn parse_latex_math(input: &str) -> MathNode {
     let tokens = tokenize(input);
     // 顶层多行公式支持：`$$a = 1 \\ b = 2$$`（在 brace/env 深度 0 处按 `\\` 拆分为垂直堆叠行）
-    let mut top_rows: Vec<Vec<Token>> = Vec::new();
-    let mut cur: Vec<Token> = Vec::new();
+    let mut top_rows: Vec<Vec<SpannedToken>> = Vec::new();
+    let mut cur: Vec<SpannedToken> = Vec::new();
     let mut brace_depth = 0usize;
     let mut env_depth = 0usize;
     let mut has_top_break = false;
     let mut i = 0usize;
     while i < tokens.len() {
-        match &tokens[i] {
+        match &tokens[i].token {
             Token::LBrace => {
                 brace_depth += 1;
                 cur.push(tokens[i].clone());
@@ -177,14 +191,14 @@ pub fn parse_latex_math(input: &str) -> MathNode {
                 has_top_break = true;
                 top_rows.push(std::mem::take(&mut cur));
                 // 跳过可选行距参数 `[4pt]`
-                if matches!(tokens.get(i + 1), Some(Token::LBracket)) {
+                if matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::LBracket)) {
                     i += 1;
-                    while i < tokens.len() && !matches!(tokens[i], Token::RBracket) {
+                    while i < tokens.len() && !matches!(tokens[i].token, Token::RBracket) {
                         i += 1;
                     }
                 }
             }
-            other => cur.push(other.clone()),
+            _ => cur.push(tokens[i].clone()),
         }
         i += 1;
     }
@@ -231,18 +245,18 @@ enum StopMode {
 }
 
 struct Parser<'a> {
-    tokens: &'a [Token],
+    tokens: &'a [SpannedToken],
     pos: usize,
     raw: &'a str,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
+        self.tokens.get(self.pos).map(|st| &st.token)
     }
 
     fn next(&mut self) -> Option<Token> {
-        let t = self.tokens.get(self.pos).cloned();
+        let t = self.tokens.get(self.pos).map(|st| st.token.clone());
         if t.is_some() {
             self.pos += 1;
         }
@@ -257,9 +271,32 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break;
                 }
-                Token::RBrace if stop != StopMode::RBrace => {
+                Token::RBrace => {
+                    // 忽略多余未配对的 `}`，避免静默截断后续整段公式。
                     self.pos += 1;
-                    break;
+                    continue;
+                }
+                Token::Command(ref c)
+                    if !items.is_empty() && matches!(c.as_str(), "choose" | "over" | "atop") =>
+                {
+                    let op = c.clone();
+                    self.pos += 1;
+                    let num = simplify_row(items);
+                    let den = self.parse_sequence(stop);
+                    let frac = MathNode::Frac {
+                        num: Box::new(num),
+                        den: Box::new(den),
+                        has_bar: op == "over",
+                    };
+                    return if op == "choose" {
+                        MathNode::Delimited {
+                            left: "(".into(),
+                            right: ")".into(),
+                            body: Box::new(frac),
+                        }
+                    } else {
+                        frac
+                    };
                 }
                 Token::Command(ref c) if c == "right" && stop == StopMode::RightDelim => {
                     break;
@@ -267,9 +304,7 @@ impl<'a> Parser<'a> {
                 Token::Command(ref c) if c == "end" && stop == StopMode::EndEnv => {
                     break;
                 }
-                Token::Ampersand | Token::Command(_)
-                    if stop == StopMode::EndEnv && matches!(tok, Token::Ampersand) =>
-                {
+                Token::Ampersand if stop == StopMode::EndEnv => {
                     break;
                 }
                 Token::Command(ref c) if c == "\\" && stop == StopMode::EndEnv => {
@@ -339,8 +374,9 @@ impl<'a> Parser<'a> {
                 MathNode::Text { text, .. }
                     if matches!(
                         text.as_str(),
-                        "∑" | "∏" | "∐" | "⋃" | "⋂" | "⋁" | "⋀" | "lim" | "limsup" | "liminf"
-                            | "sup" | "inf" | "max" | "min" | "argmax" | "argmin"
+                        "∑" | "∏" | "∐" | "⋃" | "⋂" | "⋁" | "⋀" | "⨁" | "⨂"
+                            | "lim" | "limsup" | "liminf" | "sup" | "inf"
+                            | "max" | "min" | "argmax" | "argmin"
                     )
             );
             let limits = limits_override.unwrap_or(default_limits);
@@ -829,9 +865,17 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
                 Some(restyle_math_node(inner, MathTextStyle::UprightOp))
             }
-            "mathbf" | "textbf" | "boldsymbol" | "bm" => {
+            "bmod" => Some(MathNode::Text {
+                text: "mod".to_string(),
+                style: MathTextStyle::UprightOp,
+            }),
+            "mathbf" | "textbf" => {
                 let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
                 Some(restyle_math_node(inner, MathTextStyle::Bold))
+            }
+            "boldsymbol" | "bm" => {
+                let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(restyle_math_node(inner, MathTextStyle::BoldItalic))
             }
             "mathit" | "textit" => {
                 let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
@@ -902,9 +946,14 @@ impl<'a> Parser<'a> {
                         style: MathTextStyle::BinaryOp,
                     })
                 } else if let Some(sym) = lookup_symbol(cmd) {
+                    let style = if is_lowercase_greek_cmd(cmd) {
+                        MathTextStyle::ItalicVar
+                    } else {
+                        MathTextStyle::Symbol
+                    };
                     Some(MathNode::Text {
                         text: sym.to_string(),
-                        style: MathTextStyle::Symbol,
+                        style,
                     })
                 } else {
                     Some(MathNode::Text {
@@ -926,63 +975,92 @@ impl<'a> Parser<'a> {
 }
 
 fn extract_plain_text_preserves_spaces(p: &mut Parser<'_>) -> String {
-    // Re-read raw substring if `{ ... }` is balanced so spaces inside `\text{if } x > 0` survive
-    let _ = p.raw;
-    // Fallback on tokens with clean space preservation between words/commands
     if !matches!(p.peek(), Some(Token::LBrace)) {
         return p.parse_raw_group_text();
     }
+    let open_end = p.tokens[p.pos].end;
     p.pos += 1;
-    let mut out = String::new();
     let mut depth = 1usize;
-    let mut need_space = false;
-    while let Some(t) = p.next() {
-        match t {
-            Token::LBrace => {
-                depth += 1;
-                out.push('{');
-                need_space = false;
-            }
+    let mut close_start = p.raw.len();
+    while let Some(st) = p.tokens.get(p.pos) {
+        p.pos += 1;
+        match st.token {
+            Token::LBrace => depth += 1,
             Token::RBrace => {
                 depth -= 1;
                 if depth == 0 {
+                    close_start = st.start;
                     break;
                 }
-                out.push('}');
-                need_space = false;
             }
-            Token::Tilde => {
+            _ => {}
+        }
+    }
+    if open_end > close_start || close_start > p.raw.len() {
+        return String::new();
+    }
+    decode_latex_text_preserving_spaces(&p.raw[open_end..close_start])
+}
+
+/// 解析 `\text{...}` 原始切片，完整保留词间与首尾空格并还原常见 LaTeX 文本转义。
+fn decode_latex_text_preserving_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    let mut last_was_space = false;
+    while let Some(ch) = it.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            '~' => {
                 out.push(' ');
-                need_space = false;
+                last_was_space = true;
             }
-            Token::Command(c) => {
-                if let Some(sym) = lookup_symbol(&c) {
-                    out.push_str(sym);
-                } else if c == " " || c == "," {
-                    out.push(' ');
-                } else {
-                    out.push_str(&c);
+            '{' | '}' => {}
+            '\\' => {
+                if let Some(&next) = it.peek() {
+                    if next.is_ascii_alphabetic() {
+                        let mut cmd = String::new();
+                        while let Some(&c) = it.peek() {
+                            if c.is_ascii_alphabetic() {
+                                cmd.push(c);
+                                it.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(sym) = lookup_symbol(&cmd) {
+                            out.push_str(sym);
+                            last_was_space = false;
+                        } else if matches!(cmd.as_str(), "quad" | "qquad") {
+                            out.push(' ');
+                            last_was_space = true;
+                        } else {
+                            out.push_str(&cmd);
+                            last_was_space = false;
+                        }
+                    } else {
+                        it.next();
+                        match next {
+                            ' ' | ',' | ';' | ':' => {
+                                out.push(' ');
+                                last_was_space = true;
+                            }
+                            other => {
+                                out.push(other);
+                                last_was_space = false;
+                            }
+                        }
+                    }
                 }
-                need_space = false;
             }
-            Token::Char(ch) => {
-                if need_space
-                    && ch.is_alphanumeric()
-                    && out.chars().last().is_some_and(|l| l == ',')
-                {
-                    out.push(' ');
-                }
-                out.push(ch);
-                need_space = ch == ',';
+            other => {
+                out.push(other);
+                last_was_space = false;
             }
-            Token::LParen => out.push('('),
-            Token::RParen => out.push(')'),
-            Token::LBracket => out.push('['),
-            Token::RBracket => out.push(']'),
-            Token::Prime => out.push('\''),
-            Token::Caret => out.push('^'),
-            Token::Underscore => out.push('_'),
-            Token::Ampersand => out.push('&'),
         }
     }
     out
@@ -1054,13 +1132,42 @@ fn classify_char(ch: char) -> MathNode {
 
 fn to_blackboard_char(c: char) -> char {
     match c {
+        'A' => '𝔸',
+        'B' => '𝔹',
         'C' => 'ℂ',
+        'D' => '𝔻',
+        'E' => '𝔼',
+        'F' => '𝔽',
+        'G' => '𝔾',
         'H' => 'ℍ',
+        'I' => '𝕀',
+        'J' => '𝕁',
+        'K' => '𝕂',
+        'L' => '𝕃',
+        'M' => '𝕄',
         'N' => 'ℕ',
+        'O' => '𝕆',
         'P' => 'ℙ',
         'Q' => 'ℚ',
         'R' => 'ℝ',
+        'S' => '𝕊',
+        'T' => '𝕋',
+        'U' => '𝕌',
+        'V' => '𝕍',
+        'W' => '𝕎',
+        'X' => '𝕏',
+        'Y' => '𝕐',
         'Z' => 'ℤ',
+        '0' => '𝟘',
+        '1' => '𝟙',
+        '2' => '𝟚',
+        '3' => '𝟛',
+        '4' => '𝟜',
+        '5' => '𝟝',
+        '6' => '𝟞',
+        '7' => '𝟟',
+        '8' => '𝟠',
+        '9' => '𝟡',
         _ => c,
     }
 }
@@ -1134,8 +1241,42 @@ fn is_upright_function(cmd: &str) -> bool {
             | "ker"
             | "deg"
             | "mod"
-            | "bmod"
             | "Pr"
+    )
+}
+
+fn is_lowercase_greek_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "alpha"
+            | "beta"
+            | "gamma"
+            | "delta"
+            | "epsilon"
+            | "varepsilon"
+            | "zeta"
+            | "eta"
+            | "theta"
+            | "vartheta"
+            | "iota"
+            | "kappa"
+            | "lambda"
+            | "mu"
+            | "nu"
+            | "xi"
+            | "pi"
+            | "varpi"
+            | "rho"
+            | "varrho"
+            | "sigma"
+            | "varsigma"
+            | "tau"
+            | "upsilon"
+            | "phi"
+            | "varphi"
+            | "chi"
+            | "psi"
+            | "omega"
     )
 }
 
@@ -1282,8 +1423,8 @@ fn lookup_symbol(cmd: &str) -> Option<&'static str> {
         "coprod" => "∐",
         "bigcup" => "⋃",
         "bigcap" => "⋂",
-        "bigoplus" => "⊕",
-        "bigotimes" => "⊗",
+        "bigoplus" => "⨁",
+        "bigotimes" => "⨂",
         "bigvee" => "⋁",
         "bigwedge" => "⋀",
         // Arrows & logic
@@ -1528,7 +1669,7 @@ fn render_node_unicode(node: &MathNode, out: &mut String) {
     }
 }
 
-/// 递归将字体修饰（`\mathbf` / `\mathrm` / `\mathit`）应用到 AST 内层文本节点，完整保留嵌套上下标与重音结构。
+/// 递归将字体修饰（`\mathbf` / `\bm` / `\mathrm` / `\mathit`）应用到 AST 内层文本节点，完整保留嵌套上下标与重音结构。
 fn restyle_math_node(node: MathNode, target: MathTextStyle) -> MathNode {
     match node {
         MathNode::Text { text, style } => {
@@ -1537,6 +1678,11 @@ fn restyle_math_node(node: MathNode, target: MathTextStyle) -> MathNode {
                 | MathTextStyle::Number
                 | MathTextStyle::UprightOp
                 | MathTextStyle::Text => target,
+                MathTextStyle::Symbol
+                    if matches!(target, MathTextStyle::Bold | MathTextStyle::BoldItalic) =>
+                {
+                    target
+                }
                 other => other,
             };
             MathNode::Text {
@@ -1745,6 +1891,11 @@ fn push_math_html(node: &MathNode, display_mode: bool, out: &mut String) {
                 out.push_str("<strong class=\"zv-math-bf\">");
                 push_escaped_math_html(text, out);
                 out.push_str("</strong>");
+            }
+            MathTextStyle::BoldItalic => {
+                out.push_str("<strong class=\"zv-math-bf\"><var>");
+                push_escaped_math_html(text, out);
+                out.push_str("</var></strong>");
             }
             MathTextStyle::Monospace => {
                 out.push_str("<code class=\"zv-math-tt\">");

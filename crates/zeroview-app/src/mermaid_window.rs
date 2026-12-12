@@ -100,11 +100,13 @@ impl Render for MermaidPreview {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    // 双击回到 1:1 并居中。
+                    // 双击回到 1:1 并居中；若当前位图密度与 1.0 不一致则同步触发重栅格化，避免缩小后复位发糊。
                     if event.click_count >= 2 {
                         this.zoom = 1.0;
                         this.pan = (0.0, 0.0);
                         this.drag = None;
+                        this.epoch = this.epoch.wrapping_add(1);
+                        this.schedule_sharpen(cx);
                         cx.notify();
                         return;
                     }

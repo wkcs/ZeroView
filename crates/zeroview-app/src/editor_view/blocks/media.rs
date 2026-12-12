@@ -499,6 +499,9 @@ impl MarkdownEditor {
                             display_size: (w, h),
                         });
                         gpui::img(render_img)
+                            .id(ElementId::Name(
+                                format!("zv-inline-svg-{block_ix}-{img_ix}").into(),
+                            ))
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(4.0))
@@ -668,6 +671,9 @@ impl MarkdownEditor {
                                     display_size: (w, h),
                                 });
                                 gpui::img(render_img)
+                                    .id(ElementId::Name(
+                                        format!("zv-inline-img-{block_ix}-{img_ix}").into(),
+                                    ))
                                     .w(px(w))
                                     .h(px(h))
                                     .rounded(px(4.0))
@@ -870,16 +876,15 @@ impl MarkdownEditor {
                         .overflow_x_scroll()
                         .flex()
                         .flex_row()
-                        .justify_center()
                         .items_center()
-                        .child(MathElement {
+                        .child(div().mx_auto().flex_shrink_0().child(MathElement {
                             expr: trimmed_expr,
                             font_size: base_sz * 1.18,
                             color: text_primary,
                             text_font: ctx.body_font.clone(),
                             mono_font: ctx.mono_font.clone(),
                             display_mode: true,
-                        }),
+                        })),
                 );
             }
             box_el.into_any_element()
@@ -902,7 +907,6 @@ impl MarkdownEditor {
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                     if this.should_ignore_block_click(ev) {
@@ -914,21 +918,25 @@ impl MarkdownEditor {
                 }))
                 .child(if trimmed_expr.is_empty() {
                     div()
+                        .mx_auto()
                         .text_center()
                         .text_size(px(base_sz * 1.0))
                         .text_color(self.theme.colors.text_muted.gpui())
                         .child("$$ ... $$")
                         .into_any_element()
                 } else {
-                    MathElement {
-                        expr: trimmed_expr,
-                        font_size: base_sz * 1.24,
-                        color: text_primary,
-                        text_font: ctx.body_font.clone(),
-                        mono_font: ctx.mono_font.clone(),
-                        display_mode: true,
-                    }
-                    .into_any_element()
+                    div()
+                        .mx_auto()
+                        .flex_shrink_0()
+                        .child(MathElement {
+                            expr: trimmed_expr,
+                            font_size: base_sz * 1.24,
+                            color: text_primary,
+                            text_font: ctx.body_font.clone(),
+                            mono_font: ctx.mono_font.clone(),
+                            display_mode: true,
+                        })
+                        .into_any_element()
                 })
                 .child(self.block_selection_probe(line_idx, block_range, 6.0, true))
                 .into_any_element()
@@ -1206,8 +1214,8 @@ impl MarkdownEditor {
                 ));
             }
             // 若该引用定义为图片，编辑态下方顺带展示缩略预览并通过悬浮图标弹出独立窗口
-            if let Some((thumb_el, pop_src, pop_title, pop_img, pop_sz)) =
-                self.resolve_link_def_image_preview(display_label, url, 220.0, 140.0, pending)
+            if let Some((thumb_el, pop_src, pop_title, pop_img, pop_sz)) = self
+                .resolve_link_def_image_preview(block_ix, display_label, url, 220.0, 140.0, pending)
             {
                 let group_name: SharedString = format!("link-def-edit-img-{block_ix}").into();
                 box_el = box_el.child(
@@ -1241,7 +1249,7 @@ impl MarkdownEditor {
         let start_byte = ctx.block.range.start;
         let data_summary = summarize_data_uri(url);
         let preview_info = if data_summary.as_ref().is_none_or(|s| s.is_image) {
-            self.resolve_link_def_image_preview(display_label, url, 32.0, 22.0, pending)
+            self.resolve_link_def_image_preview(block_ix, display_label, url, 32.0, 22.0, pending)
         } else {
             None
         };
@@ -1368,6 +1376,7 @@ impl MarkdownEditor {
     #[allow(clippy::type_complexity)]
     fn resolve_link_def_image_preview(
         &self,
+        block_ix: usize,
         display_label: &str,
         url: &str,
         max_w: f32,
@@ -1390,6 +1399,7 @@ impl MarkdownEditor {
                     .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
                 return Some((
                     gpui::img(img.clone())
+                        .id(("zv-ref-svg-thumb", block_ix))
                         .w(px(w))
                         .h(px(h))
                         .rounded(px(3.0))
@@ -1414,6 +1424,7 @@ impl MarkdownEditor {
                         .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
                     return Some((
                         gpui::img(img.clone())
+                            .id(("zv-ref-data-thumb", block_ix))
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(3.0))
@@ -1485,6 +1496,7 @@ impl MarkdownEditor {
                         .unwrap_or((max_w.min(32.0), max_h.min(22.0)));
                     return Some((
                         gpui::img(img.clone())
+                            .id(("zv-ref-http-thumb", block_ix))
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(3.0))
@@ -1646,9 +1658,13 @@ impl MarkdownEditor {
                 let mut img_el = fast_local_img(local_path).rounded(px(6.0));
                 if let Some(w) = img_w {
                     img_el = img_el.w(px(w));
+                } else {
+                    img_el = img_el.max_w(px(max_w));
                 }
                 if let Some(h) = img_h {
                     img_el = img_el.h(px(h));
+                } else {
+                    img_el = img_el.max_h(px(460.0));
                 }
                 let group_name: SharedString = format!("img-local-grp-{block_ix}").into();
                 let zoom_range =
@@ -1805,7 +1821,9 @@ impl MarkdownEditor {
             ));
             if let RemoteOrDataImageState::Ready(render_img, sz) = remote_state {
                 let preview_max_w = (base_sz * 26.0).max(80.0);
-                let mut img_el = gpui::img(render_img.clone()).rounded_md();
+                let mut img_el = gpui::img(render_img.clone())
+                    .id(("zv-remote-edit-img", block_ix))
+                    .rounded_md();
                 if let Some((w, h)) =
                     fitted_image_box_f32((sz.width, sz.height), preview_max_w, 220.0)
                 {
@@ -1852,7 +1870,9 @@ impl MarkdownEditor {
             RemoteOrDataImageState::Ready(render_img, sz) => {
                 let caption = alt.to_string();
                 let max_w = (ctx.max_content_w - 4.0).max(80.0);
-                let mut img_el = gpui::img(render_img.clone()).rounded(px(6.0));
+                let mut img_el = gpui::img(render_img.clone())
+                    .id(("zv-remote-block-img", block_ix))
+                    .rounded(px(6.0));
                 if let Some((w, h)) = fitted_image_box_f32((sz.width, sz.height), max_w, 460.0) {
                     img_el = img_el.w(px(w)).h(px(h));
                 } else {
@@ -2200,7 +2220,11 @@ pub(in crate::editor_view) fn parse_file_url_to_path_and_anchor(
     target: &str,
 ) -> Option<(PathBuf, Option<String>)> {
     let trimmed = target.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+    {
         return None;
     }
     let rest = &trimmed[7..];

@@ -17,6 +17,8 @@ use smallvec::SmallVec;
 pub const RASTER_SCALE: f32 = 2.0;
 /// 缓存上限：超出时按插入顺序 FIFO 淘汰最旧条目，避免整表清空引起当前视口抖动。
 const MAX_CACHE_ENTRIES: usize = 192;
+/// 位图缓存总像素预算（64M ≈ 256MB RGBA），防止多张高倍率放大图表耗尽内存。
+const MAX_CACHE_TOTAL_PIXELS: u64 = 64_000_000;
 /// 单张位图的边长与总像素上限，防止放大到极限时耗尽显存。
 const MAX_BITMAP_EDGE: f32 = 8192.0;
 const MAX_BITMAP_PIXELS: f32 = 24_000_000.0;
@@ -27,6 +29,8 @@ pub struct MermaidImage {
     /// 逻辑显示尺寸（px），与栅格化密度无关，缩放时由调用方再乘倍数。
     pub width: f32,
     pub height: f32,
+    /// 底层光栅位图的总像素数，供缓存内存预算统计。
+    pub bitmap_pixels: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,10 +84,72 @@ impl<K: Eq + Hash + Clone, V: Clone> FifoCache<K, V> {
     }
 }
 
+type CachedMermaidResult = Result<Arc<MermaidImage>, Arc<str>>;
+type CachedSvgResult = Result<Arc<str>, Arc<str>>;
+
+struct BoundedBitmapCache {
+    map: HashMap<CacheKey, CachedMermaidResult>,
+    order: VecDeque<CacheKey>,
+    total_pixels: u64,
+    entry_limit: usize,
+    pixel_limit: u64,
+}
+
+impl BoundedBitmapCache {
+    fn new(entry_limit: usize, pixel_limit: u64) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            total_pixels: 0,
+            entry_limit,
+            pixel_limit,
+        }
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<Result<Arc<MermaidImage>, Arc<str>>> {
+        self.map.get(key).cloned()
+    }
+
+    fn entry_pixels(val: &Result<Arc<MermaidImage>, Arc<str>>) -> u64 {
+        match val {
+            Ok(img) => img.bitmap_pixels,
+            Err(_) => 0,
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, value: Result<Arc<MermaidImage>, Arc<str>>) {
+        let new_px = Self::entry_pixels(&value);
+        if let Some(prev) = self.map.insert(key, value) {
+            self.total_pixels = self
+                .total_pixels
+                .saturating_sub(Self::entry_pixels(&prev))
+                .saturating_add(new_px);
+        } else {
+            self.order.push_back(key);
+            self.total_pixels = self.total_pixels.saturating_add(new_px);
+        }
+        while self.map.len() > self.entry_limit
+            || (self.total_pixels > self.pixel_limit && self.map.len() > 1)
+        {
+            let Some(old) = self.order.pop_front() else {
+                self.map.clear();
+                self.total_pixels = 0;
+                break;
+            };
+            if let Some(removed) = self.map.remove(&old) {
+                self.total_pixels = self
+                    .total_pixels
+                    .saturating_sub(Self::entry_pixels(&removed));
+            }
+        }
+    }
+}
+
 /// 非阻塞 Mermaid 缓存查询结果。
 pub enum MermaidCacheState {
     Hit(Arc<MermaidImage>),
-    Failed,
+    /// 渲染失败，携带清洗后的可读诊断原因（空串表示源码为空）。
+    Failed(Arc<str>),
     Pending(MermaidRenderJob),
 }
 
@@ -97,13 +163,32 @@ pub struct MermaidRenderJob {
     density: f32,
 }
 
-static CACHE: LazyLock<Mutex<FifoCache<CacheKey, Option<Arc<MermaidImage>>>>> =
-    LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
-static SVG_CACHE: LazyLock<Mutex<FifoCache<SvgKey, Option<Arc<str>>>>> =
+static CACHE: LazyLock<Mutex<BoundedBitmapCache>> = LazyLock::new(|| {
+    Mutex::new(BoundedBitmapCache::new(
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_TOTAL_PIXELS,
+    ))
+});
+static SVG_CACHE: LazyLock<Mutex<FifoCache<SvgKey, CachedSvgResult>>> =
     LazyLock::new(|| Mutex::new(FifoCache::new(MAX_CACHE_ENTRIES)));
 static IN_FLIGHT: LazyLock<Mutex<HashSet<CacheKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static FONT_DB: LazyLock<Mutex<Option<Arc<usvg::fontdb::Database>>>> =
     LazyLock::new(|| Mutex::new(None));
+static PRIMARY_SVG_FONT: LazyLock<String> = LazyLock::new(|| {
+    let db = shared_svg_fontdb();
+    resolve_installed_primary_svg_font(&db)
+});
+
+/// `IN_FLIGHT` 析构守卫：即使底层图表布局库发生 panic，也能确保释放单飞占位键，不永久卡死在 Pending。
+struct InFlightGuard(CacheKey);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = IN_FLIGHT.lock() {
+            in_flight.remove(&self.0);
+        }
+    }
+}
 
 fn build_cache_key(source: &str, dark: bool, max_width: f32, density: f32) -> (CacheKey, f32, f32) {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -130,15 +215,15 @@ pub fn lookup_cached_mermaid(
 ) -> MermaidCacheState {
     let source = source.trim_end();
     if source.trim().is_empty() {
-        return MermaidCacheState::Failed;
+        return MermaidCacheState::Failed(Arc::from(""));
     }
     let (key, width, quant_density) = build_cache_key(source, dark, max_width, density);
     if let Ok(cache) = CACHE.lock()
         && let Some(hit) = cache.get(&key)
     {
         return match hit {
-            Some(img) => MermaidCacheState::Hit(img),
-            None => MermaidCacheState::Failed,
+            Ok(img) => MermaidCacheState::Hit(img),
+            Err(reason) => MermaidCacheState::Failed(reason),
         };
     }
     MermaidCacheState::Pending(MermaidRenderJob {
@@ -177,10 +262,8 @@ pub fn spawn_mermaid_renders<V: 'static>(jobs: Vec<MermaidRenderJob>, cx: &Conte
     cx.spawn(async move |this, cx| {
         crate::io_pool::run_compute(move || {
             for job in queued {
-                let _ = render_mermaid(&job.source, job.dark, job.max_width, job.density);
-                if let Ok(mut in_flight) = IN_FLIGHT.lock() {
-                    in_flight.remove(&job.key);
-                }
+                let _guard = InFlightGuard(job.key);
+                let _ = render_mermaid_result(&job.source, job.dark, job.max_width, job.density);
             }
         })
         .await;
@@ -199,9 +282,19 @@ pub fn render_mermaid(
     max_width: f32,
     density: f32,
 ) -> Option<Arc<MermaidImage>> {
+    render_mermaid_result(source, dark, max_width, density).ok()
+}
+
+/// 渲染 Mermaid 源码并返回带可读诊断信息的 `Result`，供缓存与 UI 失败提示共用。
+pub fn render_mermaid_result(
+    source: &str,
+    dark: bool,
+    max_width: f32,
+    density: f32,
+) -> Result<Arc<MermaidImage>, Arc<str>> {
     let source = source.trim_end();
     if source.trim().is_empty() {
-        return None;
+        return Err(Arc::from(""));
     }
     let (key, width, quant_density) = build_cache_key(source, dark, max_width, density);
     if let Ok(cache) = CACHE.lock()
@@ -210,7 +303,9 @@ pub fn render_mermaid(
         return hit;
     }
 
-    let rendered = rasterize(source, dark, width, quant_density).map(Arc::new);
+    let rendered = rasterize(source, dark, width, quant_density)
+        .map(Arc::new)
+        .map_err(Arc::<str>::from);
     if let Ok(mut cache) = CACHE.lock() {
         cache.insert(key, rendered.clone());
     }
@@ -218,7 +313,7 @@ pub fn render_mermaid(
 }
 
 /// 生成 SVG 并缓存：缩放只改变栅格化密度，不必重新做图表布局。
-fn cached_svg(source: &str, dark: bool) -> Option<Arc<str>> {
+fn cached_svg(source: &str, dark: bool) -> Result<Arc<str>, Arc<str>> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     let key = SvgKey {
@@ -231,14 +326,38 @@ fn cached_svg(source: &str, dark: bool) -> Option<Arc<str>> {
     {
         return hit;
     }
-    let rendered = render_svg(source, dark).map(Arc::from);
+    let rendered = render_svg(source, dark)
+        .map(Arc::from)
+        .map_err(Arc::<str>::from);
     if let Ok(mut cache) = SVG_CACHE.lock() {
         cache.insert(key, rendered.clone());
     }
     rendered
 }
 
-fn render_svg(source: &str, dark: bool) -> Option<String> {
+fn format_mermaid_error(raw: &str) -> String {
+    let compact: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut out = String::new();
+    for (idx, ch) in compact.chars().enumerate() {
+        if idx >= 180 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "语法错误或暂不支持该图表类型".to_string()
+    } else {
+        out
+    }
+}
+
+fn render_svg(source: &str, dark: bool) -> Result<String, String> {
     let mut theme = if dark {
         MermaidTheme::dark()
     } else {
@@ -251,16 +370,23 @@ fn render_svg(source: &str, dark: bool) -> Option<String> {
         theme,
         layout: LayoutConfig::default(),
     };
-    mermaid_rs_renderer::render_with_options(source, options).ok()
+    mermaid_rs_renderer::render_with_options(source, options)
+        .map_err(|err| format_mermaid_error(&err.to_string()))
 }
 
-fn rasterize(source: &str, dark: bool, max_width: f32, density: f32) -> Option<MermaidImage> {
-    let svg = cached_svg(source, dark)?;
+fn rasterize(
+    source: &str,
+    dark: bool,
+    max_width: f32,
+    density: f32,
+) -> Result<MermaidImage, String> {
+    let svg = cached_svg(source, dark).map_err(|e| e.to_string())?;
     let opt = parse_options();
-    let tree = usvg::Tree::from_str(svg.as_ref(), &opt).ok()?;
+    let tree = usvg::Tree::from_str(svg.as_ref(), &opt)
+        .map_err(|err| format_mermaid_error(&format!("SVG 解析失败：{err}")))?;
     let size = tree.size();
     if !(size.width() > 1.0 && size.height() > 1.0) {
-        return None;
+        return Err("生成的图表尺寸为空".to_string());
     }
 
     // 逻辑显示尺寸：不超过图表自然尺寸，也不超过可用宽度。
@@ -279,30 +405,63 @@ fn rasterize(source: &str, dark: bool, max_width: f32, density: f32) -> Option<M
     px_h = (px_h * guard).ceil().max(1.0);
     let px_w = px_w as u32;
     let px_h = px_h as u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(px_w, px_h)?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px_w, px_h)
+        .ok_or_else(|| "无法分配图表光栅画布".to_string())?;
     resvg::render(
         &tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
 
-    // tiny-skia 输出预乘 RGBA，GPUI 纹理是 BGRA：逐像素交换 R/B。
+    // tiny-skia 输出预乘 RGBA，必须反预乘后再转为 GPUI 所需的直通 BGRA，避免抗锯齿边与半透明填色发暗。
     let mut pixels = pixmap.take();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(px_w, px_h, pixels)?;
+    crate::image_fast::premul_rgba_to_straight_bgra(&mut pixels);
+    let buffer = image::RgbaImage::from_raw(px_w, px_h, pixels)
+        .ok_or_else(|| "构建图表图像缓冲失败".to_string())?;
     let frame = image::Frame::new(buffer);
     let image = RenderImage::new(SmallVec::<[image::Frame; 1]>::from_elem(frame, 1));
 
-    Some(MermaidImage {
+    Ok(MermaidImage {
         image: Arc::new(image),
         width: logic_w,
         height: logic_h,
+        bitmap_pixels: u64::from(px_w) * u64::from(px_h),
     })
 }
 
-/// 获取全进程唯一共享的系统字体库（供 Mermaid 与远程/内联 SVG 栅格化共同复用，
+/// 在系统已安装字体库中选择首个实际存在的 CJK+拉丁无衬线字体作为 `usvg::Options::font_family` 单一字族名。
+fn resolve_installed_primary_svg_font(db: &usvg::fontdb::Database) -> String {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Arial"]
+    } else if cfg!(target_os = "macos") {
+        &["PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Arial"]
+    } else {
+        &[
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ]
+    };
+    for &name in candidates {
+        let query = usvg::fontdb::Query {
+            families: &[usvg::fontdb::Family::Name(name)],
+            ..Default::default()
+        };
+        if db.query(&query).is_some() {
+            return name.to_string();
+        }
+    }
+    candidates[0].to_string()
+}
+
+/// 返回供 `usvg::Options::font_family` 使用的单一有效字族名（`usvg` 不解析逗号分隔 CSS 字体栈）。
+pub(crate) fn primary_svg_font_family() -> &'static str {
+    PRIMARY_SVG_FONT.as_str()
+}
+
+/// 获取全进程唯一共享的系统字体库（供 Mermaid 与本地/远程/内联 SVG 栅格化共同复用，
 /// 避免重复扫描系统字体及双份内存常驻）。
 pub(crate) fn shared_svg_fontdb() -> Arc<usvg::fontdb::Database> {
     let mut cache = match FONT_DB.lock() {
@@ -313,6 +472,8 @@ pub(crate) fn shared_svg_fontdb() -> Arc<usvg::fontdb::Database> {
         .get_or_insert_with(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
+            let primary = resolve_installed_primary_svg_font(&db);
+            db.set_sans_serif_family(primary);
             Arc::new(db)
         })
         .clone()
@@ -321,7 +482,7 @@ pub(crate) fn shared_svg_fontdb() -> Arc<usvg::fontdb::Database> {
 /// 解析 SVG 用的选项：复用一份系统字体库，避免每张图都重新扫描字体。
 fn parse_options() -> usvg::Options<'static> {
     usvg::Options {
-        font_family: font_stack(),
+        font_family: primary_svg_font_family().to_string(),
         fontdb: shared_svg_fontdb(),
         ..Default::default()
     }
@@ -330,11 +491,13 @@ fn parse_options() -> usvg::Options<'static> {
 /// 后台静默预热系统字体库，避免主线程首次渲染 Mermaid 图表时因扫描系统字体卡顿。
 pub fn warmup_font_db() {
     let _ = shared_svg_fontdb();
+    let _ = primary_svg_font_family();
 }
 
 fn font_stack() -> String {
     if cfg!(target_os = "windows") {
-        "Segoe UI, Microsoft YaHei UI, Arial, sans-serif".to_string()
+        // 将含完整中文字形的雅黑置于首位，避免 usvg 锁定无中文字形的 Segoe UI 后随机回退至宋体/明体。
+        "Microsoft YaHei UI, Segoe UI, Arial, sans-serif".to_string()
     } else if cfg!(target_os = "macos") {
         "PingFang SC, Helvetica Neue, Arial, sans-serif".to_string()
     } else {
@@ -422,7 +585,11 @@ mod tests {
         assert!(render_mermaid(fresh_invalid, false, 540.0, RASTER_SCALE).is_none());
         assert!(matches!(
             lookup_cached_mermaid(fresh_invalid, false, 540.0, RASTER_SCALE),
-            MermaidCacheState::Failed
+            MermaidCacheState::Failed(ref msg) if !msg.is_empty()
         ));
+
+        // 验证 usvg 主字族名不含逗号（避免传入整条 CSS 栈导致字族失配）
+        let primary_font = super::primary_svg_font_family();
+        assert!(!primary_font.is_empty() && !primary_font.contains(','));
     }
 }

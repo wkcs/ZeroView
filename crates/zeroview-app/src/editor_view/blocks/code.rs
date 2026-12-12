@@ -132,6 +132,7 @@ impl MarkdownEditor {
         // 图表可用的内容宽度，缩放时位图密度按它来算。
         let mermaid_max_w = (ctx.max_content_w - 48.0).max(160.0);
         let mut mermaid_pending = false;
+        let mut mermaid_error: Option<std::sync::Arc<str>> = None;
         let (mermaid, mermaid_view, committed_mermaid_zoom) = if is_mermaid && !show_fences {
             let source = self.doc.buffer.slice_string(code_range.clone());
             let view = self
@@ -154,7 +155,12 @@ impl MarkdownEditor {
                     mermaid_pending = true;
                     None
                 }
-                MermaidCacheState::Failed => None,
+                MermaidCacheState::Failed(reason) => {
+                    if !reason.is_empty() {
+                        mermaid_error = Some(reason);
+                    }
+                    None
+                }
             };
             (diagram, view, committed)
         } else {
@@ -628,6 +634,23 @@ impl MarkdownEditor {
         }
 
         if mermaid.is_none() && !mermaid_pending {
+            if let Some(ref reason) = mermaid_error {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mb_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(4.0))
+                        .bg(self.theme.colors.danger.gpui_alpha(22))
+                        .border_1()
+                        .border_color(self.theme.colors.danger.gpui_alpha(84))
+                        .text_xs()
+                        .text_color(self.theme.colors.danger.gpui())
+                        .child(format!("Mermaid 渲染失败：{reason}")),
+                );
+            }
             if inner_start >= inner_end && !show_fences {
                 let placeholder = Some(SharedString::from(" "));
                 body = body.child(wrap_code_line(

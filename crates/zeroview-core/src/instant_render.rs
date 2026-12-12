@@ -157,7 +157,11 @@ pub fn try_to_unicode_subscript(text: &str) -> Option<String> {
 /// 从行内 HTML `<img ...>` / `<svg ...>` / `<object ...>` / `<embed ...>` 标签源码中提取可读标签文案。
 pub(crate) fn extract_html_img_alt(tag_raw: &str) -> Option<String> {
     let trimmed = tag_raw.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
+    if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"<svg"))
+    {
         let open_end = crate::html::find_tag_close(trimmed)?;
         let after_name = trimmed.get(4..open_end)?;
         let attr_slice = strip_html_self_closing_slash(after_name);
@@ -342,7 +346,7 @@ impl ProjectedLine {
         );
 
         let parse_rel = inline_parse_start_rel.min(line_text.len());
-        let spans = if parse_rel <= line_text.len() {
+        let mut spans = if parse_rel <= line_text.len() {
             parse_inline_spans_with_refs(
                 &line_text[parse_rel..],
                 line_start_byte + parse_rel,
@@ -351,6 +355,14 @@ impl ProjectedLine {
         } else {
             Vec::new()
         };
+        // 仅当文档中确实存在对应脚注定义时才将 `[^label]` 视为脚注引用，
+        // 防止正文里的正则字符类（如 `[^0-9]`、`[^a-z]`）被误劫持为可点上标脚注。
+        spans.retain(|s| {
+            s.kind != InlineSpanKind::FootnoteRef
+                || footnote_ordinals
+                    .and_then(|m| s.url.as_deref().and_then(|l| m.get(l)))
+                    .is_some()
+        });
 
         if is_overlong && spans.is_empty() {
             return Self::project_long_line_window(line_text, line_start_byte, selection);
@@ -417,8 +429,10 @@ impl ProjectedLine {
                         let label = if rs < re && re <= line_text.len() {
                             let raw_tag = &line_text[rs..re];
                             if raw_tag.starts_with('<') {
-                                let is_svg_tag =
-                                    raw_tag.len() >= 4 && raw_tag[..4].eq_ignore_ascii_case("<svg");
+                                let is_svg_tag = raw_tag
+                                    .as_bytes()
+                                    .get(..4)
+                                    .is_some_and(|b| b.eq_ignore_ascii_case(b"<svg"));
                                 match extract_html_img_alt(raw_tag) {
                                     Some(alt) => format!("[{alt}]"),
                                     None if is_svg_tag => "[SVG]".to_string(),
@@ -438,7 +452,7 @@ impl ProjectedLine {
                             subscript: false,
                             superscript: false,
                             inline_image: true,
-                            link_url: span.url.clone(),
+                            link_url: None,
                         });
                     } else {
                         // 非空 alt 的 Markdown 图 `![alt](url)` 隐藏标记、保留 alt 并标记 `inline_image`
@@ -1387,12 +1401,6 @@ fn compute_style_for_slice(
                 }
                 InlineSpanKind::Image => {
                     style.inline_image = true;
-                    // 仅当外层不存在链接时采用图片自身 URL，避免内层图片覆盖外层 `<a>` / `[...](url)` 目标。
-                    if style.link_url.is_none()
-                        && let Some(url) = &sp.url
-                    {
-                        style.link_url = Some(url.clone());
-                    }
                 }
                 InlineSpanKind::FootnoteRef => {
                     style.superscript = true;

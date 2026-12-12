@@ -567,7 +567,13 @@ impl Render for ImagePreview {
                 .relative()
                 .left(px(self.pan.0))
                 .top(px(self.pan.1))
-                .child(gpui::img(image).w(px(img_w)).h(px(img_h)))
+                // 绑定稳定元素 ID，确保独立预览窗口中的多帧 GIF / WebP / APNG 持续推进动画帧。
+                .child(
+                    gpui::img(image)
+                        .id("zv-preview-img")
+                        .w(px(img_w))
+                        .h(px(img_h)),
+                )
                 .into_any_element()
         } else if let Some(err) = self.error.clone() {
             div()

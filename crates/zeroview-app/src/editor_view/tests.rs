@@ -2621,3 +2621,27 @@ fn link_anchor_parser_file_url_relative_resolver_and_dedup_outline_anchors() {
         None
     );
 }
+
+#[test]
+fn p0_wide_table_scroll_threshold_cell_width_and_utf8_file_url_safety() {
+    use super::blocks::media::parse_file_url_to_path_and_anchor;
+    use super::table::{safe_table_cell_display_width, should_use_horizontal_table_scroll};
+
+    // 1. 宽表横向滚动判定：3-5 列自动折行，6 列窄表不滚，6-10 列宽表与 11+ 列启用横向滚动
+    assert!(!should_use_horizontal_table_scroll(4, 960.0, 860.0));
+    assert!(!should_use_horizontal_table_scroll(6, 504.0, 860.0));
+    assert!(should_use_horizontal_table_scroll(6, 1080.0, 860.0));
+    assert!(should_use_horizontal_table_scroll(8, 1280.0, 860.0));
+    assert!(should_use_horizontal_table_scroll(11, 924.0, 860.0));
+
+    // 2. 单元格列宽估算剥离隐藏 URL 并按 <br> 取最长单行
+    let link_cell =
+        "[文档](https://github.com/example/very-long-repository-path/blob/main/README.md)";
+    assert_eq!(safe_table_cell_display_width(link_cell), 4);
+    let br_cell = "短<br>这是一行更长的说明<br>尾";
+    assert_eq!(safe_table_cell_display_width(br_cell), 18);
+
+    // 3. 中文相对路径传入 file:// 解析器绝不触发 UTF-8 切片 panic
+    assert_eq!(parse_file_url_to_path_and_anchor("中文指南文档.md"), None);
+    assert_eq!(parse_file_url_to_path_and_anchor("a中文.md"), None);
+}

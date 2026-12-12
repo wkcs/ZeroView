@@ -525,7 +525,12 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
         BlockKind::ImageBlock { alt, url, .. } => {
             let label = if !alt.trim().is_empty() {
                 alt.trim()
-            } else if url.trim().len() >= 5 && url.trim()[..5].eq_ignore_ascii_case("data:") {
+            } else if url
+                .trim()
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+            {
                 "Base64 图片"
             } else if !url.trim().is_empty() {
                 url.trim()

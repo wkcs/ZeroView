@@ -190,7 +190,9 @@ impl<'a> HtmlRenderer<'a> {
                         let (w, h) =
                             compute_html_img_display_size((sz.width, sz.height), hints, safe_max_w);
                         let (w, h) = clamp_html_img_render_size(w, h);
+                        let img_el_id = self.next_id();
                         let img_el = gpui::img(render_img.clone())
+                            .id(("zv-html-img", img_el_id))
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(radius))
@@ -233,7 +235,9 @@ impl<'a> HtmlRenderer<'a> {
                         let (w, h) =
                             compute_html_img_display_size((sz.width, sz.height), hints, safe_max_w);
                         let (w, h) = clamp_html_img_render_size(w, h);
+                        let img_el_id = self.next_id();
                         let img_el = gpui::img(render_img.clone())
+                            .id(("zv-html-img", img_el_id))
                             .w(px(w))
                             .h(px(h))
                             .rounded(px(radius))
@@ -295,7 +299,9 @@ impl<'a> HtmlRenderer<'a> {
                 let (w, h) =
                     compute_html_img_display_size((sz.width, sz.height), &hints, safe_max_w);
                 let (w, h) = clamp_html_img_render_size(w, h);
+                let img_el_id = self.next_id();
                 let img_el = gpui::img(render_img.clone())
+                    .id(("zv-html-svg-img", img_el_id))
                     .w(px(w))
                     .h(px(h))
                     .rounded(px(radius))
@@ -1179,7 +1185,11 @@ pub(crate) fn parse_srcset_first_url(srcset: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    {
         // data: URI 本身包含 `,` 分隔头与 Base64 载荷，不能按逗号拆分，取至首个空白为止。
         let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         let url = trimmed[..end].trim_end_matches(',');

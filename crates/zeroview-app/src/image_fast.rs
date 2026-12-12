@@ -8,7 +8,7 @@ use gpui::{
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageError, ImageFormat, ImageReader,
     Limits, Rgba,
-    codecs::{gif::GifDecoder, webp::WebPDecoder},
+    codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
     imageops::FilterType,
 };
 use smallvec::SmallVec;
@@ -210,7 +210,7 @@ pub fn finish_local_image_probe(key: ImageProbeKey, result: CachedLocalImage) {
     guard.entries.insert(key, result);
 }
 
-/// 读取本地图片的原始像素尺寸（只解析文件头，带进程内 FIFO 缓存）。
+/// 读取本地图片的原始逻辑像素尺寸（光栅只解析文件头，SVG 走安全轻量解析，带进程内 FIFO 缓存）。
 /// 注意：不应在 UI `render()` 中直接调用，需由后台 I/O 探测调用并缓存结果。
 pub fn local_image_size(path: &Path) -> Option<(u32, u32)> {
     #[derive(Default)]
@@ -225,7 +225,15 @@ pub fn local_image_size(path: &Path) -> Option<(u32, u32)> {
     {
         return *hit;
     }
-    let size = image::image_dimensions(path).ok();
+    let is_svg_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let size = if is_svg_ext {
+        read_svg_logical_dimensions(path)
+    } else {
+        image::image_dimensions(path).ok()
+    };
     if let Ok(mut guard) = cache.lock() {
         let key = path.to_path_buf();
         if !guard.map.contains_key(&key) {
@@ -243,6 +251,25 @@ pub fn local_image_size(path: &Path) -> Option<(u32, u32)> {
     size
 }
 
+fn read_svg_logical_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_REMOTE_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let options = build_safe_svg_usvg_options();
+    let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
+    let sz = tree.size();
+    if !(sz.width().is_finite() && sz.height().is_finite() && sz.width() > 0.0 && sz.height() > 0.0)
+    {
+        return None;
+    }
+    Some((
+        sz.width().round().clamp(1.0, 16384.0) as u32,
+        sz.height().round().clamp(1.0, 16384.0) as u32,
+    ))
+}
+
 /// 同一路径的图片复用稳定元素 id，GPUI 才会为多帧图片持续驱动动画帧。
 fn stable_img_id(path: &Path) -> ElementId {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -250,19 +277,14 @@ fn stable_img_id(path: &Path) -> ElementId {
     ElementId::Name(format!("zv-local-img-{}", hasher.finish()).into())
 }
 
-/// Loads local raster images with bounded memory and CPU:
-/// - Animated GIF/WebP data is decoded frame-by-frame within a pixel budget so it plays like a
+/// Loads local images (raster, animated GIF/WebP/APNG, and SVG) with bounded memory and CPU:
+/// - Animated GIF/WebP/APNG data is decoded frame-by-frame within a pixel budget so it plays like a
 ///   browser; oversized animations fall back to frame 0 instead of expanding into gigabytes of RAM.
+/// - Local `.svg` files share the single process-wide `usvg` fontdb and bounded rasterizer instead
+///   of bypassing into GPUI's unbounded SVG pipeline.
 /// - Oversized frames are downscaled cleanly before texture upload.
 pub fn fast_local_img(path: PathBuf) -> Stateful<Img> {
     let id = stable_img_id(&path);
-    let is_svg = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-    if is_svg {
-        return img(path).id(id);
-    }
     let source = ImageSource::Custom(Arc::new(move |window, cx| {
         window.use_asset::<FastLocalImageAsset>(&path, cx)
     }));
@@ -283,13 +305,31 @@ impl Asset for FastLocalImageAsset {
         // 将可能阻塞网络盘的 fs::read 与图像解码放到专用 I/O 线程池，不堵死 GPUI 异步执行器。
         crate::io_pool::run_blocking_io(move || {
             let bytes = std::fs::read(&source)?;
+            if is_svg_image(&bytes, source.to_str()) {
+                let (render_img, _, _) = decode_svg_bytes_bounded(&bytes).map_err(|msg| {
+                    ImageCacheError::Io(Arc::new(io::Error::new(io::ErrorKind::InvalidData, msg)))
+                })?;
+                return Ok(render_img);
+            }
+            let limits = bounded_raster_limits();
             let frames = match image::guess_format(&bytes) {
-                Ok(ImageFormat::Gif) => decode_gif_frames(&bytes)?,
+                Ok(ImageFormat::Gif) => decode_gif_frames_with_limits(&bytes, Some(limits))?,
                 Ok(ImageFormat::WebP) => decode_webp_frames(&bytes)?,
-                Ok(fmt) => vec![static_frame(
-                    image::load_from_memory_with_format(&bytes, fmt)?.into_rgba8(),
-                )],
-                Err(_) => vec![static_frame(image::load_from_memory(&bytes)?.into_rgba8())],
+                Ok(ImageFormat::Png) => {
+                    decode_png_frames_bounded(&bytes, Some(limits), MAX_DISPLAY_EDGE_PX)?
+                }
+                Ok(fmt) => {
+                    let mut reader = ImageReader::with_format(Cursor::new(&bytes), fmt);
+                    reader.limits(limits);
+                    vec![static_frame(reader.decode()?.into_rgba8())]
+                }
+                Err(_) => {
+                    let mut reader = ImageReader::new(Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .map_err(ImageError::IoError)?;
+                    reader.limits(limits);
+                    vec![static_frame(reader.decode()?.into_rgba8())]
+                }
             };
             Ok(Arc::new(RenderImage::new(SmallVec::from_iter(frames))))
         })
@@ -363,10 +403,6 @@ impl AnimationCollector {
     }
 }
 
-fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<Frame>, ImageError> {
-    decode_gif_frames_with_limits(bytes, None)
-}
-
 fn decode_gif_frames_with_limits(
     bytes: &[u8],
     limits: Option<Limits>,
@@ -399,6 +435,31 @@ fn decode_webp_frames(bytes: &[u8]) -> Result<Vec<Frame>, ImageError> {
         }
     }
     collector.finish("webp")
+}
+
+/// 解码 PNG / APNG：若为多帧 APNG 则按统一动画预算逐帧解码，普通静态 PNG 则按指定长边缩放。
+fn decode_png_frames_bounded(
+    bytes: &[u8],
+    limits: Option<Limits>,
+    max_static_edge: u32,
+) -> Result<Vec<Frame>, ImageError> {
+    let mut decoder = PngDecoder::new(Cursor::new(bytes))?;
+    if let Some(lim) = limits {
+        decoder.set_limits(lim)?;
+    }
+    if decoder.is_apng()? {
+        let mut collector = AnimationCollector::default();
+        for frame in decoder.apng()?.into_frames() {
+            if !collector.push(frame?) {
+                break;
+            }
+        }
+        return collector.finish("apng");
+    }
+    Ok(vec![static_frame_bounded(
+        DynamicImage::from_decoder(decoder)?.into_rgba8(),
+        max_static_edge,
+    )])
 }
 
 // ============================================================================
@@ -1353,6 +1414,12 @@ fn decode_image_bytes_bounded_with_pixels(
             let frames = decode_webp_frames(bytes).map_err(|e| format!("WebP 解码失败：{e}"))?;
             (frames, w, h)
         }
+        Some(ImageFormat::Png) => {
+            let (w, h) = read_raster_dimensions_checked(bytes, Some(ImageFormat::Png))?;
+            let frames = decode_png_frames_bounded(bytes, Some(limits), MAX_DISPLAY_EDGE_PX)
+                .map_err(|e| format!("PNG 解码失败：{e}"))?;
+            (frames, w, h)
+        }
         Some(fmt) => {
             let mut reader = ImageReader::with_format(Cursor::new(bytes), fmt);
             reader.limits(limits);
@@ -1517,13 +1584,30 @@ fn has_known_raster_magic(bytes: &[u8]) -> bool {
         || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
-fn svg_font_stack() -> String {
-    if cfg!(target_os = "windows") {
-        "Segoe UI, Microsoft YaHei UI, Arial, sans-serif".to_string()
-    } else if cfg!(target_os = "macos") {
-        "PingFang SC, Helvetica Neue, Arial, sans-serif".to_string()
-    } else {
-        "Noto Sans CJK SC, DejaVu Sans, Liberation Sans, sans-serif".to_string()
+fn build_safe_svg_usvg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        resources_dir: None,
+        // 传入经系统库验证的单一有效中文字族名，避免 usvg 无法解析逗号栈而退回无中文默认字体。
+        font_family: crate::mermaid::primary_svg_font_family().to_string(),
+        // 与 mermaid.rs 共享全进程唯一系统字体库，避免重复扫描与双份常驻内存。
+        fontdb: crate::mermaid::shared_svg_fontdb(),
+        // 严格屏蔽一切外部文件/URL 引用，仅允许受体积与分辨率约束的内嵌 data: 图片。
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime, data, opt| {
+                if data.len() > MAX_REMOTE_IMAGE_BYTES {
+                    return None;
+                }
+                // 对内嵌光栅 data: 载荷做分辨率与单帧内存上限检查，防超高分辨率内嵌图炸弹。
+                if !contains_ascii_case_insensitive(mime, "svg")
+                    && read_raster_dimensions_checked(&data, None).is_err()
+                {
+                    return None;
+                }
+                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opt)
+            }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
     }
 }
 
@@ -1546,29 +1630,7 @@ pub(crate) fn decode_svg_bytes_at_density(
     max_edge: f32,
     max_pixels: f32,
 ) -> Result<(Arc<RenderImage>, gpui::Size<f32>, u64), String> {
-    let options = usvg::Options {
-        resources_dir: None,
-        font_family: svg_font_stack(),
-        // 与 mermaid.rs 共享全进程唯一系统字体库，避免重复扫描与双份常驻内存。
-        fontdb: crate::mermaid::shared_svg_fontdb(),
-        // 严格屏蔽一切外部文件/URL 引用，仅允许受体积与分辨率约束的内嵌 data: 图片。
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|mime, data, opt| {
-                if data.len() > MAX_REMOTE_IMAGE_BYTES {
-                    return None;
-                }
-                // 对内嵌光栅 data: 载荷做分辨率与单帧内存上限检查，防超高分辨率内嵌图炸弹。
-                if !contains_ascii_case_insensitive(mime, "svg")
-                    && read_raster_dimensions_checked(&data, None).is_err()
-                {
-                    return None;
-                }
-                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opt)
-            }),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..Default::default()
-    };
+    let options = build_safe_svg_usvg_options();
 
     let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| format!("SVG 解析失败：{e}"))?;
     let size = tree.size();
@@ -1690,6 +1752,12 @@ pub(crate) fn decode_preview_bytes_at_density(
             };
             (frames, w, h)
         }
+        Some(ImageFormat::Png) => {
+            let (w, h) = read_raster_dimensions_checked(bytes, Some(ImageFormat::Png))?;
+            let frames = decode_png_frames_bounded(bytes, Some(limits), MAX_PREVIEW_RASTER_EDGE_PX)
+                .map_err(|e| format!("PNG 解码失败：{e}"))?;
+            (frames, w, h)
+        }
         Some(fmt) => {
             let mut reader = ImageReader::with_format(Cursor::new(bytes), fmt);
             reader.limits(limits);
@@ -1782,7 +1850,7 @@ pub fn load_preview_image_blocking(
 
 /// 将 `tiny_skia::Pixmap` 输出的预乘 RGBA 像素转换为 GPUI `RenderImage` 所需的非预乘 BGRA，
 /// 避免半透明抗锯齿边缘或半透明色块出现偏色或变暗。
-fn premul_rgba_to_straight_bgra(pixels: &mut [u8]) {
+pub(crate) fn premul_rgba_to_straight_bgra(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         let a = px[3];
@@ -2676,5 +2744,27 @@ mod tests {
             "高倍率 SVG 重栅格化应产出更高像素密度纹理"
         );
         assert!(is_raw_svg_markup(svg_xml));
+    }
+
+    #[test]
+    fn local_svg_dimensions_and_premul_unpremultiply_work_cleanly() {
+        // 1. 本地 .svg 文件经统一安全解析器正确探测逻辑尺寸，避免无尺寸约束撑破正文
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zv_svg_probe_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let svg_path = tmp_dir.join("diagram.svg");
+        let svg_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360"><rect width="640" height="360" fill="#2563eb"/></svg>"##;
+        std::fs::write(&svg_path, svg_xml).expect("write temp svg");
+        assert_eq!(local_image_size(&svg_path), Some((640, 360)));
+        let _ = std::fs::remove_file(&svg_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+
+        // 2. 预乘 RGBA -> 直通 BGRA 反预乘验证：半透明像素不再发暗
+        let mut pixels = [64u8, 32, 0, 128]; // premul RGBA (alpha ≈ 0.502): R≈128, G≈64, B=0
+        premul_rgba_to_straight_bgra(&mut pixels);
+        assert_eq!(pixels[0], 0); // B
+        assert!((pixels[1] as i16 - 64).abs() <= 1); // G
+        assert!((pixels[2] as i16 - 128).abs() <= 1); // R
+        assert_eq!(pixels[3], 128); // A
     }
 }

@@ -1496,8 +1496,9 @@ fn parse_optional_link_title(rest: &str) -> Option<Option<String>> {
     Some(Some(title))
 }
 
-/// 从 `open_bracket`（指向 `'['`）起按反斜杠转义与嵌套层级扫描匹配的闭合 `']'` 字节下标。
+/// 从 `open_bracket`（指向 `'['`）起按反斜杠转义、行内代码跨度与嵌套层级扫描匹配的闭合 `']'` 字节下标。
 fn scan_matching_bracket(text: &str, open_bracket: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut i = open_bracket + 1;
     let mut depth = 1usize;
     while i < text.len() {
@@ -1509,6 +1510,15 @@ fn scan_matching_bracket(text: &str, open_bracket: usize) -> Option<usize> {
                 .map(|c| c.len_utf8())
                 .unwrap_or(0);
             i += 1 + next_len;
+            continue;
+        }
+        if ch == '`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(rel) = find_closing_ticks(&text[i + ticks..], ticks) {
+                i = i + ticks + rel + ticks;
+                continue;
+            }
+            i += ticks;
             continue;
         }
         if ch == '[' {
@@ -2040,8 +2050,12 @@ fn parse_inline_spans_nested(
         }
 
         // BoldItalic `***...***` or `___...___`
+        let underscore_left_ok = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
         if (b == b'*' && bytes[i..].starts_with(b"***"))
-            || (b == b'_' && bytes[i..].starts_with(b"___"))
+            || (b == b'_' && bytes[i..].starts_with(b"___") && underscore_left_ok)
         {
             let delim = &text[i..i + 3];
             if let Some(span_end) = find_closing_delim(text, i + 3, delim, b == b'_') {
@@ -2070,9 +2084,17 @@ fn parse_inline_spans_nested(
         }
 
         // Bold `**...**` or `__...__`
-        if (b == b'*' && bytes[i..].starts_with(b"**"))
-            || (b == b'_' && bytes[i..].starts_with(b"__"))
-        {
+        let allow_double_star = b == b'*'
+            && bytes[i..].starts_with(b"**")
+            && !(bytes[i..].starts_with(b"***")
+                && find_closing_delim(text, i + 1, "*", false).is_some()
+                && find_closing_delim(text, i + 2, "**", false).is_none_or(|end| {
+                    // 若按 `**` 闭合会导致内层遗留未闭合的单个 `*`（如 `***bold** italic*`），让外层 `*` 先接管。
+                    has_unpaired_single_star(&text[i + 2..end - 2])
+                }));
+        let allow_double_underscore =
+            b == b'_' && bytes[i..].starts_with(b"__") && underscore_left_ok;
+        if allow_double_star || allow_double_underscore {
             let delim = &text[i..i + 2];
             if let Some(span_end) = find_closing_delim(text, i + 2, delim, b == b'_') {
                 let content_start = i + 2;
@@ -2214,12 +2236,7 @@ fn parse_inline_spans_nested(
 
         // Italic `*...*` or `_..._`
         if b == b'*' || b == b'_' {
-            let underscore_ok = if b == b'_' {
-                let prev_char = text[..i].chars().next_back();
-                prev_char.is_none_or(|c| !c.is_alphanumeric())
-            } else {
-                true
-            };
+            let underscore_ok = if b == b'_' { underscore_left_ok } else { true };
             if underscore_ok {
                 let delim = if b == b'*' { "*" } else { "_" };
                 if let Some(span_end) = find_closing_delim(text, i + 1, delim, b == b'_') {
@@ -2371,6 +2388,39 @@ fn find_closing_inline_math(haystack: &str) -> Option<usize> {
     None
 }
 
+fn has_unpaired_single_star(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut single_stars = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_len = s[i + 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            i += 1 + next_len;
+            continue;
+        }
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if let Some(rel) = find_closing_ticks(&s[i + ticks..], ticks) {
+                i = i + ticks + rel + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        if b == b'*' {
+            let run = bytes[i..].iter().take_while(|&&c| c == b'*').count();
+            if run == 1 {
+                single_stars += 1;
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    single_stars % 2 == 1
+}
+
 fn find_closing_delim(
     text: &str,
     content_start: usize,
@@ -2384,6 +2434,7 @@ fn find_closing_delim(
         return None;
     }
 
+    let bytes = text.as_bytes();
     let mut i = content_start;
     while i + delim.len() <= text.len() {
         if !text.is_char_boundary(i) {
@@ -2400,16 +2451,82 @@ fn find_closing_delim(
             i += 1 + next_len;
             continue;
         }
-        if text[i..].starts_with(delim) && i > content_start {
-            // Do not close right after whitespace
-            if text[..i].ends_with(' ') || text[..i].ends_with('\t') {
+        // 跳过内层行内代码跨度，避免 `` **bold `a**b` end** `` 在代码内部提前闭合。
+        if ch == '`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(rel) = find_closing_ticks(&text[i + ticks..], ticks) {
+                i = i + ticks + rel + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        // 跳过内层行内数学公式，避免 `*math $a*b$ end*` 在公式内部提前闭合。
+        if ch == '$'
+            && bytes.get(i + 1) != Some(&b'$')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] != b' '
+            && bytes[i + 1] != b'$'
+            && let Some(rel) = find_closing_inline_math(&text[i + 1..])
+        {
+            i = i + 1 + rel + 1;
+            continue;
+        }
+        // 跳过链接目标括号 `](url)` 内部字符，避免 URL 中的 `*`/`_` 提前截断外层样式。
+        if ch == ']'
+            && bytes.get(i + 1) == Some(&b'(')
+            && let Some(close_paren) = scan_link_dest_close_paren(text, i + 1)
+        {
+            i = close_paren + 1;
+            continue;
+        }
+        if text[i..].starts_with(delim) {
+            if i == content_start {
+                if delim == "*" {
+                    let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
+                    if run == 2 {
+                        // 如 `***bold** italic*`：外层 `*` 紧邻内层 `**`，整段跳过内层开标记。
+                        i += 2;
+                        continue;
+                    }
+                    // 单个紧邻 `*`（如 `**foo*` 退回 `*` 时）不应把第二个 `*` 吞入斜体正文。
+                    return None;
+                }
                 i += delim.len();
                 continue;
             }
-            // Do not match `**` when closing `*` unless exact match
-            if delim == "*" && text[i..].starts_with("**") {
-                i += 1;
+            // Do not close right after whitespace
+            if text[..i].ends_with(' ') || text[..i].ends_with('\t') {
+                if delim == "*" || delim == "**" {
+                    let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
+                    i += run.max(delim.len());
+                } else {
+                    i += delim.len();
+                }
                 continue;
+            }
+            // 处理 `*` 与 `**`/`***` 嵌套边界：
+            // - `*a **b** c*` 中遇到 `**` 时整段跳过 2 个 `*`，避免落到第二个 `*` 误闭合；
+            // - `*a **b***` 中遇到 `***` 时取末尾单个 `*` 闭合外层斜体，把 `**` 留给内层加粗；
+            // - `**a *b***` 中遇到 `***` 且前文存在未闭合单个 `*` 时取末尾 `**` 闭合外层加粗。
+            if delim == "*" {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
+                if run == 2 {
+                    i += 2;
+                    continue;
+                }
+                if run >= 3 {
+                    if run % 2 == 1 {
+                        return Some(i + run);
+                    }
+                    i += run;
+                    continue;
+                }
+            } else if delim == "**" {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
+                if run == 3 && has_unpaired_single_star(&text[content_start..i]) {
+                    return Some(i + 3);
+                }
             }
             if underscore_boundary {
                 let after = text[i + delim.len()..].chars().next();
@@ -2678,7 +2795,10 @@ fn try_parse_inline_html(
             .iter()
             .find(|(k, _)| k == "type")
             .is_some_and(|(_, v)| v.trim().to_ascii_lowercase().starts_with("image/"));
-        let is_data_image = src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:");
+        let is_data_image = src
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
         if !is_image_type && !is_data_image {
             return None;
         }

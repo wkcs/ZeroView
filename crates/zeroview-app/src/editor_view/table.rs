@@ -1502,7 +1502,8 @@ impl MarkdownEditor {
         let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
         let max_w =
             self.effective_content_width(self.config.content_max_width.clamp(560.0, 1400.0));
-        let use_horizontal_scroll = cols >= 7 && (cols as f32 * 84.0) > max_w;
+        let use_horizontal_scroll = should_use_horizontal_table_scroll(cols, total_est, max_w);
+        let grid_w = total_est.max(max_w);
 
         fn size_table_cell<E: Styled>(
             cell: E,
@@ -1518,9 +1519,10 @@ impl MarkdownEditor {
         }
 
         let mut table_grid = div()
-            .w_full()
-            .when(use_horizontal_scroll, |d| d.min_w(px(total_est)))
-            .min_w_0()
+            .when(use_horizontal_scroll, |d| {
+                d.w(px(grid_w)).min_w(px(grid_w)).flex_shrink_0()
+            })
+            .when(!use_horizontal_scroll, |d| d.w_full().min_w_0())
             .flex()
             .flex_col();
 
@@ -2188,6 +2190,10 @@ impl MarkdownEditor {
                         }
                         CellImgReady::Ready {
                             el: gpui::img(img.clone())
+                                .id(ElementId::Name(
+                                    format!("{}-img-tex-{}-{}", id_base.0, id_base.1, img_ix)
+                                        .into(),
+                                ))
                                 .w(px(w))
                                 .h(px(h))
                                 .rounded(px(4.0))
@@ -2309,6 +2315,13 @@ impl MarkdownEditor {
                                 };
                                 CellImgReady::Ready {
                                     el: gpui::img(img.clone())
+                                        .id(ElementId::Name(
+                                            format!(
+                                                "{}-img-tex-{}-{}",
+                                                id_base.0, id_base.1, img_ix
+                                            )
+                                            .into(),
+                                        ))
                                         .w(px(w))
                                         .h(px(h))
                                         .rounded(px(4.0))
@@ -2463,7 +2476,25 @@ impl MarkdownEditor {
     }
 }
 
-/// 估算表格单元格视觉宽度，防止包含大体积 Base64/`<svg>` 图片的单元格触发整串 Unicode 宽度扫描并撑爆列宽。
+/// 判断 GFM 表格是否应启用横向滚动：
+/// - 当每列按最小可读宽（84px）仍超出容器宽时必定启用；
+/// - 当列数达到 6 列及以上、估算总宽超出容器宽且均分列宽低于 152px 时启用，避免 6–10 列宽表被压成极窄竖条。
+pub(in crate::editor_view) fn should_use_horizontal_table_scroll(
+    cols: usize,
+    total_est: f32,
+    max_w: f32,
+) -> bool {
+    if cols <= 1 || !total_est.is_finite() || !max_w.is_finite() || max_w <= 0.0 {
+        return false;
+    }
+    if (cols as f32 * 84.0) > max_w {
+        return true;
+    }
+    cols >= 6 && total_est > max_w && (max_w / cols as f32) < 152.0
+}
+
+/// 估算表格单元格视觉宽度，防止包含大体积 Base64/`<svg>` 图片的单元格触发整串 Unicode 宽度扫描并撑爆列宽；
+/// 同时按 `<br>` 分行取最长行并剥离链接 URL 等隐藏标记，避免链接列或换行单元格虚胖。
 pub(in crate::editor_view) fn safe_table_cell_display_width(cell: &str) -> usize {
     if cell.len() > 256 && line_has_inline_image_hint(cell) {
         return 24;
@@ -2471,7 +2502,18 @@ pub(in crate::editor_view) fn safe_table_cell_display_width(cell: &str) -> usize
     if cell.len() > 2048 {
         return 52;
     }
-    cell.width()
+    if !cell
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'<' | b'[' | b'*' | b'_' | b'`' | b'~' | b'='))
+    {
+        return cell.width();
+    }
+    split_table_cell_br_lines(cell)
+        .into_iter()
+        .map(|seg| zeroview_core::strip_inline_markdown(seg.trim()).width())
+        .max()
+        .unwrap_or(0)
 }
 
 fn segment_is_only_images(seg: &str, specs: &[InlineImageSpec]) -> bool {

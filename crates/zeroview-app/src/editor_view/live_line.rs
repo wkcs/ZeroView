@@ -835,7 +835,7 @@ pub(in crate::editor_view) fn build_projected_line_runs(
                 color: Some(style.caret_color),
                 wavy: false,
             })
-        } else if st.link_url.is_some() && !is_footnote_link {
+        } else if st.link_url.is_some() && !is_footnote_link && !st.is_marker {
             Some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(style.link_color),
@@ -1593,7 +1593,7 @@ impl MarkdownEditor {
                 reveal_inline_on_cursor: spec.reveal_inline_on_cursor,
             },
             (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
-            (!self.doc.footnote_ordinals.is_empty()).then_some(&self.doc.footnote_ordinals),
+            Some(&self.doc.footnote_ordinals),
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == spec.line_index;
@@ -1704,7 +1704,7 @@ impl MarkdownEditor {
                 reveal_inline_on_cursor: false,
             },
             (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
-            (!self.doc.footnote_ordinals.is_empty()).then_some(&self.doc.footnote_ordinals),
+            Some(&self.doc.footnote_ordinals),
         );
         let clamp_match_to_cell = |range: &Range<usize>| -> Option<Range<usize>> {
             let s = self

@@ -1129,3 +1129,183 @@ fn inline_math_box_classification_placeholder_remapping_and_html_render() {
     assert!(html.contains("zv-math-frac"));
     assert!(html.contains("zv-math-sqrt"));
 }
+
+#[test]
+fn p0_utf8_emoji_nested_inline_footnote_and_math_regressions() {
+    use std::collections::HashMap;
+    use zeroview_core::{
+        InlineSpanKind, LineProjectionOpts, MathNode, MathTextStyle, ProjectedLine, Selection,
+        expand_emoji_shortcodes_in_text, parse_inline_spans, parse_latex_math, render_math_to_html,
+    };
+
+    // 1. UTF-8 非字符边界前缀切片安全：中文 <embed>/<object>/<svg> 绝不 panic
+    let utf8_html = r#"<embed src="中文.png" type="image/png"> <object data="图片.svg" type="image/svg+xml"></object> <a中>"#;
+    let html_spans = parse_inline_spans(utf8_html, 0);
+    assert_eq!(
+        html_spans
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Image)
+            .count(),
+        2
+    );
+    let _ = ProjectedLine::project_with_options(
+        utf8_html,
+        0,
+        &Selection::collapsed(0),
+        LineProjectionOpts::default(),
+    );
+
+    // 2. Rust / C++ 双冒号路径不被 Emoji 误伤，同时保留合法连续短码
+    assert_eq!(
+        expand_emoji_shortcodes_in_text(
+            "std::x::y crate::link::open A::key::B ::std::v::init a:x:b :x::y"
+        ),
+        "std::x::y crate::link::open A::key::B ::std::v::init a:x:b :x::y"
+    );
+    assert_eq!(
+        expand_emoji_shortcodes_in_text("好评:smile::rocket:赞 :white_check_mark:"),
+        "好评😄🚀赞 ✅"
+    );
+
+    // 3. 嵌套行内粗体/斜体/代码/公式/链接与双下划线词内保护
+    let nested_italic = "*this is **very** important*";
+    let p_ni = ProjectedLine::project_with_options(
+        nested_italic,
+        0,
+        &Selection::collapsed(100),
+        LineProjectionOpts::default(),
+    );
+    assert_eq!(p_ni.display_text, "this is very important");
+    assert!(p_ni.runs.iter().any(|r| {
+        &p_ni.display_text[r.display_range.clone()] == "very" && r.style.bold && r.style.italic
+    }));
+
+    for (src, expected_text) in [
+        ("*a **b***", "a b"),
+        ("**bold *italic***", "bold italic"),
+        ("***bold** italic*", "bold italic"),
+        ("***italic* bold**", "italic bold"),
+        ("**bold `a**b` end**", "bold a**b end"),
+        ("*math $a*b$ end*", "math a ∗ b end"),
+        ("**see [x](https://a/b**c)**", "see x"),
+    ] {
+        let p = ProjectedLine::project_with_options(
+            src,
+            0,
+            &Selection::collapsed(1000),
+            LineProjectionOpts::default(),
+        );
+        assert_eq!(p.display_text, expected_text, "nested inline failed: {src}");
+    }
+
+    // 含 `]` 的代码链接 `` [`a]b`](url) ``
+    let code_link = "[`a]b`](https://x.test)";
+    let p_cl = ProjectedLine::project_with_options(
+        code_link,
+        0,
+        &Selection::collapsed(100),
+        LineProjectionOpts::default(),
+    );
+    assert_eq!(p_cl.display_text, "a]b");
+    assert!(
+        p_cl.runs
+            .iter()
+            .any(|r| r.style.code && r.style.link_url.as_deref() == Some("https://x.test"))
+    );
+
+    // 词内下划线 `foo__bar__`、`a___b___c` 与 `my_var_name` 不误加粗或斜体
+    let py_dunder = "foo__bar__ and a___b___c and my_var_name";
+    let p_py = ProjectedLine::project_with_options(
+        py_dunder,
+        0,
+        &Selection::collapsed(100),
+        LineProjectionOpts::default(),
+    );
+    assert_eq!(p_py.display_text, py_dunder);
+    assert!(p_py.runs.iter().all(|r| !r.style.bold && !r.style.italic));
+
+    // 4. 未定义脚注正则字符类 `[^0-9]` / `[^a-z]` 不被劫持，已定义脚注正常渲染
+    let mut fn_map = HashMap::new();
+    fn_map.insert("1".to_string(), 1usize);
+    let regex_line = "正则 [^0-9] 与 [^a-z]，真脚注[^1]";
+    let p_fn = ProjectedLine::project_with_context(
+        regex_line,
+        0,
+        &Selection::collapsed(0),
+        LineProjectionOpts::default(),
+        None,
+        Some(&fn_map),
+    );
+    assert!(p_fn.display_text.contains("[^0-9]"));
+    assert!(p_fn.display_text.contains("[^a-z]"));
+    assert!(p_fn.display_text.contains("⁽¹⁾"));
+
+    // 5. 普通行内图片与内联 <svg> 不污染 link_url；外包链接的徽章保留外层 URL
+    let plain_img = r#"看 ![图](pic.png) 与 <svg viewBox="0 0 10 10"></svg>"#;
+    let p_img = ProjectedLine::project_with_options(
+        plain_img,
+        0,
+        &Selection::collapsed(0),
+        LineProjectionOpts::default(),
+    );
+    assert!(p_img.runs.iter().all(|r| r.style.link_url.is_none()));
+
+    // 6. LaTeX 数学解析 P0 修复校验
+    let text_ast = parse_latex_math(r"\text{if and only if}");
+    assert!(matches!(
+        text_ast,
+        MathNode::Text { ref text, style: MathTextStyle::Text } if text == "if and only if"
+    ));
+    let spaced_text = parse_latex_math(r"a \text{ if } x > 0");
+    assert!(render_math_to_html(&spaced_text, false).contains(" if "));
+
+    // 中缀 \choose / \over / \atop
+    assert!(matches!(
+        parse_latex_math(r"{n \choose k}"),
+        MathNode::Delimited { ref left, ref right, ref body }
+            if left == "(" && right == ")"
+            && matches!(body.as_ref(), MathNode::Frac { has_bar: false, .. })
+    ));
+    assert!(matches!(
+        parse_latex_math(r"{a + b \over c}"),
+        MathNode::Frac { has_bar: true, .. }
+    ));
+
+    // \bmod 输出 "mod" 而非 "bmod"
+    assert!(matches!(
+        parse_latex_math(r"\bmod"),
+        MathNode::Text { ref text, style: MathTextStyle::UprightOp } if text == "mod"
+    ));
+
+    // 二元 \oplus/\otimes 与大算子 \bigoplus/\bigotimes 严格区分
+    assert!(matches!(
+        parse_latex_math(r"\oplus"),
+        MathNode::Text { ref text, style: MathTextStyle::BinaryOp } if text == "⊕"
+    ));
+    assert!(matches!(
+        parse_latex_math(r"\bigoplus"),
+        MathNode::Text { ref text, style: MathTextStyle::Symbol } if text == "⨁"
+    ));
+
+    // 小写希腊字母斜体、\bm/\boldsymbol 加粗斜体、\mathbf{\nabla} 加粗、\mathbb{E}\mathbb{1}
+    assert!(matches!(
+        parse_latex_math(r"\alpha"),
+        MathNode::Text { ref text, style: MathTextStyle::ItalicVar } if text == "α"
+    ));
+    assert!(matches!(
+        parse_latex_math(r"\bm{\alpha}"),
+        MathNode::Text { ref text, style: MathTextStyle::BoldItalic } if text == "α"
+    ));
+    assert!(matches!(
+        parse_latex_math(r"\mathbf{\nabla}"),
+        MathNode::Text { ref text, style: MathTextStyle::Bold } if text == "∇"
+    ));
+    assert!(matches!(
+        parse_latex_math(r"\mathbb{EF1}"),
+        MathNode::Text { ref text, style: MathTextStyle::Blackboard } if text == "𝔼𝔽𝟙"
+    ));
+
+    // 多余未配对 `}` 不截断后续公式
+    let stray_html = render_math_to_html(&parse_latex_math("a + } b = c"), false);
+    assert!(stray_html.contains('b') && stray_html.contains('c'));
+}

@@ -191,6 +191,7 @@ enum BoxContent {
         height: Pixels,
     },
     Radical {
+        left_extra: Pixels,
         rad_w: Pixels,
         top_y: Pixels,
         bot_y: Pixels,
@@ -373,7 +374,7 @@ fn math_axis_offset(font_size: f32) -> Pixels {
 fn is_big_operator_glyph(s: &str) -> bool {
     matches!(
         s,
-        "∫" | "∬" | "∭" | "∮" | "∑" | "∏" | "∐" | "⋃" | "⋂" | "⋁" | "⋀" | "⊕" | "⊗"
+        "∫" | "∬" | "∭" | "∮" | "∑" | "∏" | "∐" | "⋃" | "⋂" | "⋁" | "⋀" | "⨁" | "⨂"
     )
 }
 
@@ -505,6 +506,7 @@ fn layout_node(
                 ascent: -top_y + stroke_w,
                 descent: bot_y + stroke_w * 0.5,
                 content: BoxContent::Radical {
+                    left_extra,
                     rad_w,
                     top_y,
                     bot_y,
@@ -695,7 +697,7 @@ fn layout_text_node(
         };
     }
 
-    if is_big_operator_glyph(text) {
+    if style != MathTextStyle::BinaryOp && is_big_operator_glyph(text) {
         let scale = if is_integral_glyph(text) {
             if display { 1.72 } else { 1.28 }
         } else if display {
@@ -743,6 +745,12 @@ fn layout_text_node(
             if style == MathTextStyle::Bold {
                 f.weight = FontWeight::BOLD;
             }
+            f
+        }
+        MathTextStyle::BoldItalic => {
+            let mut f = fonts.serif.clone();
+            f.weight = FontWeight::BOLD;
+            f.style = FontStyle::Italic;
             f
         }
         MathTextStyle::Calligraphic => {
@@ -902,7 +910,7 @@ fn layout_scripts(
     let sub_box = sub.map(|s| layout_node(s, script_fs, false, fonts, window));
     let sup_box = sup.map(|s| layout_node(s, script_fs, false, fonts, window));
 
-    if limits {
+    if limits && display {
         let mut total_w = base_box.width;
         if let Some(sb) = &sub_box {
             total_w = total_w.max(sb.width);
@@ -1329,6 +1337,7 @@ fn paint_content(
             ));
         }
         BoxContent::Radical {
+            left_extra,
             rad_w,
             top_y,
             bot_y,
@@ -1341,11 +1350,12 @@ fn paint_content(
             let mut pb = PathBuilder::stroke(*stroke_w);
             let y_top = baseline_y + *top_y + *stroke_w * 0.5;
             let y_bot = baseline_y + *bot_y;
-            let x0 = x + px(1.0);
+            let rx = x + *left_extra;
+            let x0 = rx + px(1.0);
             pb.move_to(point(x0, baseline_y + *top_y + h * 0.58));
             pb.line_to(point(x0 + *rad_w * 0.22, baseline_y + *top_y + h * 0.50));
             pb.line_to(point(x0 + *rad_w * 0.48, y_bot));
-            pb.line_to(point(x + *rad_w, y_top));
+            pb.line_to(point(rx + *rad_w, y_top));
             pb.line_to(point(x + *total_w, y_top));
             if let Ok(path) = pb.build() {
                 window.paint_path(path, color);
@@ -1433,6 +1443,60 @@ fn paint_content(
                     pb.curve_to(point(xm, ym + px(4.0)), point(xm, ym));
                     pb.line_to(point(xm, yb - (yb - ym) * 0.28));
                     pb.curve_to(point(xl, yb), point(xm, yb));
+                }
+                "⟨" | "<" => {
+                    let xr = x + *width * 0.86;
+                    let xl = x + *width * 0.16;
+                    pb.move_to(point(xr, yt));
+                    pb.line_to(point(xl, ym));
+                    pb.line_to(point(xr, yb));
+                }
+                "⟩" | ">" => {
+                    let xl = x + *width * 0.14;
+                    let xr = x + *width * 0.84;
+                    pb.move_to(point(xl, yt));
+                    pb.line_to(point(xr, ym));
+                    pb.line_to(point(xl, yb));
+                }
+                "⌊" => {
+                    let xl = x + *width * 0.28;
+                    let xr = x + *width * 0.85;
+                    pb.move_to(point(xl, yt));
+                    pb.line_to(point(xl, yb));
+                    pb.line_to(point(xr, yb));
+                }
+                "⌋" => {
+                    let xl = x + *width * 0.15;
+                    let xr = x + *width * 0.72;
+                    pb.move_to(point(xr, yt));
+                    pb.line_to(point(xr, yb));
+                    pb.line_to(point(xl, yb));
+                }
+                "⌈" => {
+                    let xl = x + *width * 0.28;
+                    let xr = x + *width * 0.85;
+                    pb.move_to(point(xr, yt));
+                    pb.line_to(point(xl, yt));
+                    pb.line_to(point(xl, yb));
+                }
+                "⌉" => {
+                    let xl = x + *width * 0.15;
+                    let xr = x + *width * 0.72;
+                    pb.move_to(point(xl, yt));
+                    pb.line_to(point(xr, yt));
+                    pb.line_to(point(xr, yb));
+                }
+                "/" => {
+                    let xl = x + *width * 0.18;
+                    let xr = x + *width * 0.82;
+                    pb.move_to(point(xr, yt));
+                    pb.line_to(point(xl, yb));
+                }
+                "\\" => {
+                    let xl = x + *width * 0.18;
+                    let xr = x + *width * 0.82;
+                    pb.move_to(point(xl, yt));
+                    pb.line_to(point(xr, yb));
                 }
                 "‖" => {
                     let x1 = x + *width * 0.34;

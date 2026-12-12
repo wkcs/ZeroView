@@ -675,8 +675,10 @@ pub fn rewrite_image_zoom_markdown(raw: &str, zoom_percent: Option<u16>) -> Opti
     }
 
     // 2. 单张 HTML `<img ...>` 标签
-    if trimmed.len() >= 4
-        && trimmed[..4].eq_ignore_ascii_case("<img")
+    if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"<img"))
         && let Some(close_rel) = crate::html::find_tag_close(trimmed)
         && close_rel + 1 == trimmed.len()
     {

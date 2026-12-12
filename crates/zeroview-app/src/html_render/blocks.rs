@@ -281,6 +281,7 @@ impl<'a> HtmlRenderer<'a> {
     }
 
     fn render_code_card(&mut self, lang: Option<&str>, code_lines: &[String]) -> AnyElement {
+        let mut mermaid_error: Option<std::sync::Arc<str>> = None;
         // ```mermaid 围栏直接渲染成图表（只读取缓存，未命中则交给后台线程计算）
         if lang.is_some_and(|l| l.trim().eq_ignore_ascii_case("mermaid")) {
             let source = code_lines.join("\n");
@@ -332,7 +333,11 @@ impl<'a> HtmlRenderer<'a> {
                         .child("正在渲染 Mermaid 图表...")
                         .into_any_element();
                 }
-                MermaidCacheState::Failed => {}
+                MermaidCacheState::Failed(reason) => {
+                    if !reason.is_empty() {
+                        mermaid_error = Some(reason);
+                    }
+                }
             }
         }
         let code_refs: Vec<&str> = code_lines.iter().map(|s| s.as_str()).collect();
@@ -454,6 +459,22 @@ impl<'a> HtmlRenderer<'a> {
                     .text_xs()
                     .text_color(self.theme.colors.text_muted.gpui())
                     .child(l.to_string()),
+            );
+        }
+
+        if let Some(reason) = mermaid_error {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_1p5()
+                    .bg(self.theme.colors.danger.gpui_alpha(22))
+                    .border_b_1()
+                    .border_color(self.theme.colors.danger.gpui_alpha(84))
+                    .text_xs()
+                    .text_color(self.theme.colors.danger.gpui())
+                    .child(format!("Mermaid 渲染失败：{reason}")),
             );
         }
 
@@ -606,6 +627,7 @@ impl<'a> HtmlRenderer<'a> {
                             }
                             Some(
                                 gpui::img(render_img)
+                                    .id(("zv-html-badge-tex", el_id))
                                     .w(px(w.max(1.0)))
                                     .h(px(h.max(1.0)))
                                     .rounded(px(3.0))
