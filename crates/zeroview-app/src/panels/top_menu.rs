@@ -577,7 +577,7 @@ impl ZeroViewApp {
                 ))
                 .child(self.editor_menu_entry("tm-hr", None, "分割线", "", InsertHr, cx)),
             TopMenuKind::Format => self
-                .popup_menu_box("tm-fmt-box", 218.0)
+                .popup_menu_box("tm-fmt-box", 232.0)
                 .child(self.editor_menu_entry(
                     "tm-bold",
                     None,
@@ -626,6 +626,19 @@ impl ZeroViewApp {
                     shortcut_label(ShortcutHint::InsertLink),
                     InsertLink,
                     cx,
+                ))
+                .child(self.menu_sep())
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new(
+                        "tm-upload-images",
+                        Some(UiIcon::Cloud),
+                        "上传全部本地图片至图床",
+                        "",
+                    ),
+                    cx,
+                    |this, _, cx| {
+                        this.upload_all_local_images_in_active_tab(cx);
+                    },
                 )),
             TopMenuKind::View => self
                 .popup_menu_box("tm-view-box", 232.0)

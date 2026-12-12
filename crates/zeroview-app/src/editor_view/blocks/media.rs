@@ -19,6 +19,9 @@ use crate::image_fast::{
     format_approx_bytes, is_raw_svg_markup, resolve_cached_inline_svg, resolve_cached_local_image,
     resolve_cached_remote_or_data_image, retry_remote_image, summarize_data_uri,
 };
+use crate::image_upload::{
+    ImageUploadConfig, upload_all_local_images_in_markdown, upload_local_images,
+};
 use crate::image_window::{ImagePreviewColors, ImagePreviewRequest, open as open_image_window};
 use crate::math_render::MathElement;
 use crate::theme_ext::RgbaExt;
@@ -28,9 +31,12 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zeroview_core::{HtmlNode, InlineSpanKind, parse_html_nodes, parse_inline_spans_with_refs};
+use zeroview_core::{
+    CoalesceKind, HtmlNode, InlineSpanKind, extract_image_zoom_percent, parse_html_nodes,
+    parse_inline_spans_with_refs, rewrite_image_zoom_markdown,
+};
 use zeroview_export::{ImageSourceKind, classify_image_source};
 
 /// 正文行内图片预览带单图最大显示高度（px），超出时同步等比缩宽防止变形。
@@ -82,7 +88,196 @@ impl MarkdownEditor {
         })
     }
 
-    /// 为独立图片块或行内缩略图构造右上角纯图标悬浮操作条（弹出独立窗口 + 可选跳转源码）。
+    /// 将独立图片块（Markdown `![alt](url)` 或单张 HTML `<img ...>`）快捷缩放为目标百分比（单步可撤销）。
+    pub(in crate::editor_view) fn set_image_block_zoom(
+        &mut self,
+        block_range: Range<usize>,
+        zoom_percent: u16,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full || block_range.end > self.doc.buffer.len_bytes() {
+            return;
+        }
+        let raw = self.doc.buffer.slice_string(block_range.clone());
+        let Some(rewritten) = rewrite_image_zoom_markdown(&raw, Some(zoom_percent)) else {
+            return;
+        };
+        if rewritten == raw {
+            return;
+        }
+        self.commit_active_composition(false, cx);
+        let rev_before = self.doc.edit_revision;
+        self.doc
+            .replace_range(block_range, &rewritten, CoalesceKind::None);
+        if self.doc.edit_revision != rev_before {
+            cx.emit(EditorEvent::Notify(format!(
+                "图片缩放已设为 {zoom_percent}%"
+            )));
+            self.emit_changed(cx);
+        }
+    }
+
+    /// 异步上传单张本地图片并就地替换文档中的对应 URL 区间（编辑版本号变化时安全跳过防覆盖）。
+    pub(in crate::editor_view) fn upload_single_local_image_at(
+        &mut self,
+        url_range: Range<usize>,
+        local_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let cfg = ImageUploadConfig::from_app_config(&self.config);
+        if !cfg.is_configured() {
+            cx.emit(EditorEvent::Notify(
+                "请先在「偏好设置」中配置图床上传方式".into(),
+            ));
+            return;
+        }
+        let expected_rev = self.doc.edit_revision;
+        cx.emit(EditorEvent::Notify("正在上传图片至图床…".into()));
+        cx.spawn(async move |this, cx| {
+            let res =
+                crate::io_pool::run_blocking_io(move || upload_local_images(&[local_path], &cfg))
+                    .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(mut urls) if !urls.is_empty() => {
+                    let remote_url = urls.remove(0);
+                    if this.doc.edit_revision != expected_rev
+                        || url_range.end > this.doc.buffer.len_bytes()
+                    {
+                        cx.emit(EditorEvent::Notify(
+                            "图片已上传，但文档期间发生编辑，未自动替换".into(),
+                        ));
+                        return;
+                    }
+                    this.doc
+                        .replace_range(url_range, &remote_url, CoalesceKind::None);
+                    cx.emit(EditorEvent::Notify("图片已上传至图床".into()));
+                    this.emit_changed(cx);
+                }
+                Ok(_) => {
+                    cx.emit(EditorEvent::Notify("图床未返回有效图片 URL".into()));
+                }
+                Err(err) => {
+                    cx.emit(EditorEvent::Notify(format!("图片上传失败：{err}")));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 批量上传当前文档内所有本地图片（自动去重），完成后单步可撤销写回文档。
+    pub fn upload_all_local_images(&mut self, cx: &mut Context<Self>) {
+        if self.doc.is_loading_full {
+            cx.emit(EditorEvent::Notify("文档加载中，请稍候再试".into()));
+            return;
+        }
+        let cfg = ImageUploadConfig::from_app_config(&self.config);
+        if !cfg.is_configured() {
+            cx.emit(EditorEvent::Notify(
+                "请先在「偏好设置」中配置图床上传（PicGo/PicList 或自定义 CLI）".into(),
+            ));
+            return;
+        }
+        let markdown = self.doc.buffer.text();
+        let doc_path = self.doc.path.clone();
+        let expected_rev = self.doc.edit_revision;
+        cx.emit(EditorEvent::Notify("正在扫描并上传本地图片至图床…".into()));
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::io_pool::run_blocking_io(move || {
+                upload_all_local_images_in_markdown(&markdown, doc_path.as_deref(), &cfg)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(outcome) => {
+                    if outcome.replaced_refs == 0 {
+                        let msg = if outcome.skipped_missing > 0 {
+                            format!(
+                                "未找到可上传的本地图片（跳过 {} 处缺失文件）",
+                                outcome.skipped_missing
+                            )
+                        } else {
+                            "当前文档没有待上传的本地图片".to_string()
+                        };
+                        cx.emit(EditorEvent::Notify(msg));
+                        return;
+                    }
+                    if this.doc.edit_revision != expected_rev {
+                        cx.emit(EditorEvent::Notify(
+                            "上传已完成，但文档期间已被修改，已取消自动覆写以防丢改动".into(),
+                        ));
+                        return;
+                    }
+                    let full_len = this.doc.buffer.len_bytes();
+                    this.doc.replace_range(
+                        0..full_len,
+                        &outcome.updated_markdown,
+                        CoalesceKind::None,
+                    );
+                    let mut msg = format!(
+                        "已上传 {} 张本地图片（替换 {} 处引用）",
+                        outcome.uploaded_count, outcome.replaced_refs
+                    );
+                    if outcome.skipped_missing > 0 {
+                        msg.push_str(&format!("，跳过 {} 处缺失文件", outcome.skipped_missing));
+                    }
+                    cx.emit(EditorEvent::Notify(msg));
+                    this.emit_changed(cx);
+                }
+                Err(err) => {
+                    cx.emit(EditorEvent::Notify(format!("批量上传图床失败：{err}")));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 构造独立图片/单图 HTML 的悬浮快捷缩放按钮条（`25% / 50% / 75% / 100%`）。
+    fn render_image_zoom_presets(
+        &self,
+        id_prefix: &'static str,
+        id_ix: usize,
+        block_range: Range<usize>,
+        active_zoom: Option<u16>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let pill_fg = self.theme.colors.text_secondary.gpui();
+        let accent = self.theme.colors.accent.gpui();
+        let accent_soft = self.theme.colors.accent_soft.gpui();
+        let pill_hover = self.theme.colors.accent_soft.gpui();
+        let mut row = div().flex().flex_row().items_center().gap(px(1.0));
+        for pct in [25u16, 50, 75, 100] {
+            let is_active = active_zoom.unwrap_or(100) == pct;
+            let r = block_range.clone();
+            let btn_id = ElementId::Name(format!("{id_prefix}-zm-{id_ix}-{pct}").into());
+            row = row.child(
+                div()
+                    .id(btn_id)
+                    .px(px(4.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(if is_active { accent } else { pill_fg })
+                    .when(is_active, |d| d.bg(accent_soft))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pill_hover).text_color(accent))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_image_block_zoom(r.clone(), pct, cx);
+                    }))
+                    .child(format!("{pct}%")),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// 为独立图片块或行内缩略图构造右上角悬浮操作条（可选快捷缩放 + 可选图床上传 + 弹出独立窗口 + 可选跳转源码）。
     #[allow(clippy::too_many_arguments)]
     fn render_image_hover_toolbar(
         &self,
@@ -94,6 +289,8 @@ impl MarkdownEditor {
         initial_image: Option<Arc<RenderImage>>,
         initial_size: Option<(f32, f32)>,
         jump_offset: Option<usize>,
+        zoom_range: Option<Range<usize>>,
+        upload_local: Option<(Range<usize>, PathBuf)>,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let pill_bg = self.theme.colors.popup_bg.with_alpha(232).gpui();
@@ -103,6 +300,8 @@ impl MarkdownEditor {
 
         let pop_id = ElementId::Name(format!("{id_prefix}-pop-{id_ix}").into());
         let src_id = ElementId::Name(format!("{id_prefix}-src-{id_ix}").into());
+        let up_id = ElementId::Name(format!("{id_prefix}-up-{id_ix}").into());
+        let upload_ready = ImageUploadConfig::from_app_config(&self.config).is_configured();
 
         div()
             .absolute()
@@ -120,6 +319,43 @@ impl MarkdownEditor {
             .opacity(0.0)
             .group_hover(group_name, |s| s.opacity(1.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(zoom_range, |d, zr| {
+                d.child(self.render_image_zoom_presets(id_prefix, id_ix, zr, Some(100), cx))
+                    .child(
+                        div().w(px(1.0)).h(px(12.0)).mx(px(2.0)).bg(self
+                            .theme
+                            .colors
+                            .border_subtle
+                            .gpui()),
+                    )
+            })
+            .when_some(
+                upload_local.filter(|_| upload_ready),
+                |d, (url_range, local_path)| {
+                    d.child(
+                        div()
+                            .id(up_id)
+                            .w(px(24.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pill_hover))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.upload_single_local_image_at(
+                                    url_range.clone(),
+                                    local_path.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(ui_icon(UiIcon::Cloud, 13.0, pill_fg)),
+                    )
+                },
+            )
             .child(
                 div()
                     .id(pop_id)
@@ -525,6 +761,8 @@ impl MarkdownEditor {
                         preview.initial_image,
                         preview.initial_size,
                         toolbar_jump,
+                        None,
+                        None,
                         cx,
                     )
                 });
@@ -825,6 +1063,13 @@ impl MarkdownEditor {
         );
         let html_has_text = html_nodes.iter().any(|n| !n.plain_text().trim().is_empty());
         let start_byte = ctx.block.range.start;
+        let single_html_img_zoomable = rewrite_image_zoom_markdown(raw, Some(50)).is_some();
+        let active_html_img_zoom = if single_html_img_zoomable {
+            extract_image_zoom_percent(raw)
+        } else {
+            None
+        };
+        let html_zoom_range = single_html_img_zoomable.then(|| ctx.block.range.clone());
         div()
             .group("html-block")
             .relative()
@@ -840,32 +1085,59 @@ impl MarkdownEditor {
                 !html_has_text,
             ))
             .child(
-                div().absolute().top(px(2.0)).right(px(2.0)).child(
-                    div()
-                        .id(("html-edit", block_ix))
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(self.theme.colors.code_bg.gpui())
-                        .border_1()
-                        .border_color(self.theme.colors.border_subtle.gpui())
-                        .text_xs()
-                        .text_color(self.theme.colors.text_muted.gpui())
-                        .opacity(0.0)
-                        .group_hover("html-block", |s| {
-                            s.opacity(1.0)
-                                .text_color(self.theme.colors.text_primary.gpui())
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.doc.set_cursor(start_byte, false);
-                            this.active_source_block = Some(block_ix);
-                            cx.notify();
-                        }))
-                        .child("HTML"),
-                ),
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(self.theme.colors.popup_bg.with_alpha(232).gpui())
+                    .border_1()
+                    .border_color(self.theme.colors.border_subtle.gpui())
+                    .opacity(0.0)
+                    .group_hover("html-block", |s| s.opacity(1.0))
+                    .when_some(html_zoom_range, |d, zr| {
+                        d.child(self.render_image_zoom_presets(
+                            "html-img",
+                            block_ix,
+                            zr,
+                            active_html_img_zoom,
+                            cx,
+                        ))
+                        .child(
+                            div().w(px(1.0)).h(px(12.0)).mx(px(2.0)).bg(self
+                                .theme
+                                .colors
+                                .border_subtle
+                                .gpui()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("html-edit", block_ix))
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .text_xs()
+                            .text_color(self.theme.colors.text_muted.gpui())
+                            .hover(|s| {
+                                s.bg(self.theme.colors.accent_soft.gpui())
+                                    .text_color(self.theme.colors.text_primary.gpui())
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                this.doc.set_cursor(start_byte, false);
+                                this.active_source_block = Some(block_ix);
+                                cx.notify();
+                            }))
+                            .child("HTML"),
+                    ),
             )
             .into_any_element()
     }
@@ -955,6 +1227,8 @@ impl MarkdownEditor {
                                 pop_title,
                                 pop_img,
                                 pop_sz,
+                                None,
+                                None,
                                 None,
                                 cx,
                             )),
@@ -1329,6 +1603,8 @@ impl MarkdownEditor {
                                 None,
                                 init_sz,
                                 None,
+                                None,
+                                None,
                                 cx,
                             )),
                     ),
@@ -1361,6 +1637,12 @@ impl MarkdownEditor {
                 // 图片按真实可用宽度适配，窗口收窄时不会溢出。
                 let max_w = ctx.max_content_w - 4.0;
                 let (img_w, img_h) = fitted_image_box(size, max_w, 460.0);
+                let upload_local = match &ctx.block.kind {
+                    zeroview_core::BlockKind::ImageBlock { url_range, .. } => {
+                        Some((url_range.clone(), local_path.clone()))
+                    }
+                    _ => None,
+                };
                 let mut img_el = fast_local_img(local_path).rounded(px(6.0));
                 if let Some(w) = img_w {
                     img_el = img_el.w(px(w));
@@ -1369,6 +1651,9 @@ impl MarkdownEditor {
                     img_el = img_el.h(px(h));
                 }
                 let group_name: SharedString = format!("img-local-grp-{block_ix}").into();
+                let zoom_range =
+                    matches!(ctx.block.kind, zeroview_core::BlockKind::ImageBlock { .. })
+                        .then(|| block_range.clone());
                 div()
                     .id(("img-block", block_ix))
                     .relative()
@@ -1405,6 +1690,8 @@ impl MarkdownEditor {
                                 None,
                                 init_sz,
                                 Some(jump_offset),
+                                zoom_range,
+                                upload_local,
                                 cx,
                             )),
                     )
@@ -1549,6 +1836,8 @@ impl MarkdownEditor {
                                 Some(render_img),
                                 init_sz,
                                 None,
+                                None,
+                                None,
                                 cx,
                             )),
                     ),
@@ -1571,6 +1860,9 @@ impl MarkdownEditor {
                 }
                 let init_sz = Some((sz.width, sz.height));
                 let group_name: SharedString = format!("img-remote-grp-{block_ix}").into();
+                let zoom_range =
+                    matches!(ctx.block.kind, zeroview_core::BlockKind::ImageBlock { .. })
+                        .then(|| block_range.clone());
                 div()
                     .id(("img-block-remote", block_ix))
                     .relative()
@@ -1607,6 +1899,8 @@ impl MarkdownEditor {
                                 Some(render_img),
                                 init_sz,
                                 Some(jump_offset),
+                                zoom_range,
+                                None,
                                 cx,
                             )),
                     )

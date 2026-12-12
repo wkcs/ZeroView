@@ -104,6 +104,7 @@ actions!(
         InsertMathBlock,
         InsertTable,
         InsertHr,
+        UploadLocalImages,
         // 视图与模式
         ToggleSidebar,
         ToggleSourceMode,
@@ -682,6 +683,8 @@ pub fn build_app_menus(
                 MenuItem::action("高亮", FormatHighlight),
                 MenuItem::separator(),
                 MenuItem::action("插入超链接", InsertLink),
+                MenuItem::separator(),
+                MenuItem::action("上传全部本地图片至图床", UploadLocalImages),
             ],
         },
         Menu {

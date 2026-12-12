@@ -11,6 +11,27 @@ pub enum SidebarTab {
     Search,
 }
 
+/// 图片图床上传后端模式（兼容 Typora 常用的 PicGo/PicList HTTP 服务与自定义 CLI 命令）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ImageUploadMode {
+    #[default]
+    None,
+    /// PicGo / PicList 内置 HTTP 服务（默认 `http://127.0.0.1:36677/upload`）。
+    PicGoServer,
+    /// 自定义 CLI 命令（支持 `{path}` 占位符，兼容 `picgo upload`、`piclist upload`、`uPic` 或自定义脚本）。
+    CustomCommand,
+}
+
+impl ImageUploadMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "关闭",
+            Self::PicGoServer => "PicGo / PicList 服务",
+            Self::CustomCommand => "自定义 CLI 命令",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -30,6 +51,10 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     pub image_save_folder: String,
     pub copy_image_on_drop: bool,
+    pub image_upload_mode: ImageUploadMode,
+    pub image_upload_endpoint: String,
+    pub image_upload_command: String,
+    pub auto_upload_images: bool,
     pub show_line_numbers_in_code: bool,
     pub spell_hint: bool,
     pub welcome_shown: bool,
@@ -57,6 +82,10 @@ impl Default for AppConfig {
             sidebar_width: 256.0,
             image_save_folder: "./assets".to_string(),
             copy_image_on_drop: true,
+            image_upload_mode: ImageUploadMode::None,
+            image_upload_endpoint: "http://127.0.0.1:36677/upload".to_string(),
+            image_upload_command: "picgo upload {path}".to_string(),
+            auto_upload_images: false,
             show_line_numbers_in_code: true,
             spell_hint: false,
             welcome_shown: false,

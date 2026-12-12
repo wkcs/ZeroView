@@ -164,6 +164,18 @@ impl ZeroViewApp {
             inp.set_text(config.image_save_folder.clone(), cx);
             inp
         });
+        let image_upload_endpoint_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("http://127.0.0.1:36677/upload", cx);
+            inp.apply_theme(&theme);
+            inp.set_text(config.image_upload_endpoint.clone(), cx);
+            inp
+        });
+        let image_upload_command_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("picgo upload {path}", cx);
+            inp.apply_theme(&theme);
+            inp.set_text(config.image_upload_command.clone(), cx);
+            inp
+        });
         // 系统字体枚举推迟到后台计算线程完成，避免启动首帧被数百种系统字体扫描拖慢。
         let text_system_bg = cx.text_system().clone();
         cx.spawn(async move |this, cx| {
@@ -250,6 +262,24 @@ impl ZeroViewApp {
                 }
             }
         });
+        let s10 = cx.subscribe(&image_upload_endpoint_input, |this, _, event, cx| {
+            if let SimpleInputEvent::Changed(text) = event {
+                let trimmed = text.trim().to_string();
+                if trimmed != this.config.image_upload_endpoint {
+                    this.config.image_upload_endpoint = trimmed;
+                    this.sync_config_to_tabs(cx);
+                }
+            }
+        });
+        let s11 = cx.subscribe(&image_upload_command_input, |this, _, event, cx| {
+            if let SimpleInputEvent::Changed(text) = event {
+                let trimmed = text.trim().to_string();
+                if trimmed != this.config.image_upload_command {
+                    this.config.image_upload_command = trimmed;
+                    this.sync_config_to_tabs(cx);
+                }
+            }
+        });
 
         // 纯路径形态启发式判断：若启动参数看起来只有 Markdown 文件而无目录，直接先按专注阅读隐藏侧栏，
         // 避免在启动主线程同步执行 is_file()/is_dir() syscall 阻塞网络盘。
@@ -319,10 +349,12 @@ impl ZeroViewApp {
             overlays: OverlayState::new(
                 font_filter_input,
                 image_folder_input,
+                image_upload_endpoint_input,
+                image_upload_command_input,
                 code_lang_input,
                 cx.focus_handle(),
             ),
-            _subs: vec![s1, s2, s3, s4, s5, s6, s7, s8, s9],
+            _subs: vec![s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11],
         };
 
         app.start_watcher_event_loop(watcher_ev_rx, cx);
@@ -746,6 +778,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::export_html_action))
             .on_action(cx.listener(Self::export_pdf_action))
             .on_action(cx.listener(Self::on_export_docx))
+            .on_action(cx.listener(Self::on_upload_local_images))
             .on_action(cx.listener(Self::on_toggle_about))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_find_next))

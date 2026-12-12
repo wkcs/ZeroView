@@ -6,6 +6,7 @@ use super::live_line::wrapped_lines_position_for_index;
 use super::state::{DocumentChangeMeta, EditorEvent};
 use super::table::try_clear_table_selection_safely;
 use crate::actions::{Copy, CopyAsHtml, CopyAsPlainText, Cut, Paste, PasteAsPlainText};
+use crate::image_upload::{ImageUploadConfig, upload_local_images};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, FocusHandle,
     Focusable, Pixels, Point, UTF16Selection, Window, point, px, size,
@@ -13,7 +14,8 @@ use gpui::{
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use zeroview_core::{
-    BlockKind, CoalesceKind, Document, html_to_markdown_if_rich, strip_markdown_to_plain_text,
+    BlockKind, CoalesceKind, Document, TableModel, html_to_markdown_if_rich,
+    parse_tsv_grid_for_document, strip_markdown_to_plain_text,
 };
 use zeroview_export::{markdown_to_html_fragment, save_rgba_png};
 
@@ -196,22 +198,43 @@ impl MarkdownEditor {
                         &self.config.image_save_folder,
                         doc_path.as_deref(),
                     );
+                    let upload_cfg = ImageUploadConfig::from_app_config(&self.config);
                     cx.spawn(async move |this, cx| {
-                        let saved = crate::io_pool::run_blocking_io(move || {
+                        let outcome = crate::io_pool::run_blocking_io(move || {
                             let decoded = image::load_from_memory(&raw_bytes).ok()?;
                             let rgba = decoded.to_rgba8();
                             let (w, h) = rgba.dimensions();
-                            save_rgba_png(doc_path.as_deref(), &folder, w, h, rgba.as_raw())
-                                .ok()
-                                .map(|(_, md_ref)| md_ref)
+                            let (saved_path, md_ref) =
+                                save_rgba_png(doc_path.as_deref(), &folder, w, h, rgba.as_raw())
+                                    .ok()?;
+                            if upload_cfg.should_auto_upload() {
+                                match upload_local_images(&[saved_path], &upload_cfg) {
+                                    Ok(mut urls) if !urls.is_empty() => {
+                                        let remote = urls.remove(0);
+                                        return Some((
+                                            format!("![]({remote})"),
+                                            "图片已自动上传至图床".to_string(),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        return Some((
+                                            md_ref,
+                                            format!("图床上传失败，已回退本地保存：{err}"),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let msg = format!("图片已保存：{md_ref}");
+                            Some((md_ref, msg))
                         })
                         .await;
-                        if let Some(md_ref) = saved {
+                        if let Some((md_ref, msg)) = outcome {
                             let _ = this.update(cx, |this, cx| {
                                 let rev = this.doc.edit_revision;
                                 this.doc.insert_text(&md_ref);
                                 if this.doc.edit_revision != rev {
-                                    cx.emit(EditorEvent::Notify(format!("图片已保存：{md_ref}")));
+                                    cx.emit(EditorEvent::Notify(msg));
                                     this.emit_changed(cx);
                                 }
                             });
@@ -269,19 +292,39 @@ impl MarkdownEditor {
             let doc_path = self.doc.path.clone();
             let folder =
                 expand_image_save_folder(&self.config.image_save_folder, doc_path.as_deref());
+            let upload_cfg = ImageUploadConfig::from_app_config(&self.config);
             cx.spawn(async move |this, cx| {
-                let saved = crate::io_pool::run_blocking_io(move || {
-                    save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes)
-                        .ok()
-                        .map(|(_, md_ref)| md_ref)
+                let outcome = crate::io_pool::run_blocking_io(move || {
+                    let (saved_path, md_ref) =
+                        save_rgba_png(doc_path.as_deref(), &folder, w, h, &rgba_bytes).ok()?;
+                    if upload_cfg.should_auto_upload() {
+                        match upload_local_images(&[saved_path], &upload_cfg) {
+                            Ok(mut urls) if !urls.is_empty() => {
+                                let remote = urls.remove(0);
+                                return Some((
+                                    format!("![]({remote})"),
+                                    "截图已自动上传至图床".to_string(),
+                                ));
+                            }
+                            Err(err) => {
+                                return Some((
+                                    md_ref,
+                                    format!("图床上传失败，已回退本地保存：{err}"),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let msg = format!("截图已保存：{md_ref}");
+                    Some((md_ref, msg))
                 })
                 .await;
-                if let Some(md_ref) = saved {
+                if let Some((md_ref, msg)) = outcome {
                     let _ = this.update(cx, |this, cx| {
                         let rev = this.doc.edit_revision;
                         this.doc.insert_text(&md_ref);
                         if this.doc.edit_revision != rev {
-                            cx.emit(EditorEvent::Notify(format!("截图已保存：{md_ref}")));
+                            cx.emit(EditorEvent::Notify(msg));
                             this.emit_changed(cx);
                         }
                     });
@@ -576,6 +619,13 @@ pub(in crate::editor_view) fn resolve_smart_paste_text(
         && !md.is_empty()
     {
         return Some(md);
+    }
+    if !in_code_block
+        && let Some(raw_plain) = plain
+        && let Some(grid) = parse_tsv_grid_for_document(raw_plain)
+        && let Some(model) = TableModel::from_tsv_grid(grid)
+    {
+        return Some(model.to_markdown());
     }
     plain.map(ToOwned::to_owned)
 }

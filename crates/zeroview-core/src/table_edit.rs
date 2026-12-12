@@ -145,6 +145,90 @@ impl TableModel {
         }
     }
 
+    /// 从二维 TSV/Excel 单元格矩阵构造新 GFM 表格（首行作为表头，其余行作为数据行）。
+    pub fn from_tsv_grid(mut grid: Vec<Vec<String>>) -> Option<Self> {
+        let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if cols < 2 || grid.len() < 2 {
+            return None;
+        }
+        for row in &mut grid {
+            row.resize(cols, String::new());
+        }
+        let headers = grid.remove(0);
+        let alignments = vec![TableAlign::None; cols];
+        Some(Self {
+            headers,
+            alignments,
+            rows: grid,
+        })
+    }
+
+    /// 从指定起始单元格向右下铺开写入二维矩阵，不足的列与数据行自动扩展；
+    /// 返回实际写入的 `(行数, 列数)`。
+    pub fn paste_grid_at(
+        &mut self,
+        start_is_header: bool,
+        start_row: usize,
+        start_col: usize,
+        grid: &[Vec<String>],
+    ) -> (usize, usize) {
+        let grid_rows = grid.len();
+        let grid_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if grid_rows == 0 || grid_cols == 0 {
+            return (0, 0);
+        }
+
+        // 1. 按需向右扩展列
+        let target_cols = start_col + grid_cols;
+        while self.col_count() < target_cols {
+            let next_ix = self.col_count();
+            self.headers.push(format!("Column {}", next_ix + 1));
+            self.alignments.push(TableAlign::None);
+            for row in &mut self.rows {
+                row.push(String::new());
+            }
+        }
+        let final_cols = self.col_count();
+        for row in &mut self.rows {
+            if row.len() < final_cols {
+                row.resize(final_cols, String::new());
+            }
+        }
+
+        // 2. 按需向下扩展数据行
+        let needed_body_rows = if start_is_header {
+            grid_rows.saturating_sub(1)
+        } else {
+            start_row + grid_rows
+        };
+        while self.rows.len() < needed_body_rows {
+            self.rows.push(vec![String::new(); self.col_count()]);
+        }
+
+        // 3. 逐格写入内容
+        for (dr, src_row) in grid.iter().enumerate() {
+            for (dc, cell_val) in src_row.iter().enumerate() {
+                let col = start_col + dc;
+                if start_is_header && dr == 0 {
+                    if let Some(slot) = self.headers.get_mut(col) {
+                        *slot = cell_val.clone();
+                    }
+                } else {
+                    let body_row = if start_is_header {
+                        dr - 1
+                    } else {
+                        start_row + dr
+                    };
+                    if let Some(slot) = self.rows.get_mut(body_row).and_then(|r| r.get_mut(col)) {
+                        *slot = cell_val.clone();
+                    }
+                }
+            }
+        }
+
+        (grid_rows, grid_cols)
+    }
+
     pub fn to_markdown(&self) -> String {
         let cols = self.col_count();
         let mut widths = vec![3usize; cols];
@@ -308,5 +392,166 @@ fn trimmed_slice_range(
     } else {
         let s = base_byte + seg_start + lead;
         s..(s + trimmed.len())
+    }
+}
+
+/// 清洗单个粘贴表格单元文本：将内部换行转为 `<br>` 并转义未转义的 `|`，防止破坏 GFM 表格列结构。
+fn sanitize_pasted_cell(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut prev_backslash = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '\n' => {
+                out.push_str("<br>");
+                prev_backslash = false;
+            }
+            '|' if !prev_backslash => {
+                out.push_str("\\|");
+                prev_backslash = false;
+            }
+            '\\' => {
+                out.push('\\');
+                prev_backslash = !prev_backslash;
+            }
+            other => {
+                out.push(other);
+                prev_backslash = false;
+            }
+        }
+    }
+    out
+}
+
+/// 按 RFC 4180 / Excel 剪贴板规则解析制表符分隔文本（支持双引号包裹的格内换行与 `""` 转义）。
+fn parse_raw_tsv_rows(text: &str) -> Vec<Vec<String>> {
+    let trimmed_end = text.trim_end_matches(['\r', '\n']);
+    if trimmed_end.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+    let mut in_quotes = false;
+    let mut at_cell_start = true;
+    let mut chars = trimmed_end.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur_cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur_cell.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_cell_start => {
+                in_quotes = true;
+                at_cell_start = false;
+            }
+            '\t' => {
+                cur_row.push(sanitize_pasted_cell(&cur_cell));
+                cur_cell.clear();
+                at_cell_start = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                cur_row.push(sanitize_pasted_cell(&cur_cell));
+                cur_cell.clear();
+                rows.push(std::mem::take(&mut cur_row));
+                at_cell_start = true;
+            }
+            '\n' => {
+                cur_row.push(sanitize_pasted_cell(&cur_cell));
+                cur_cell.clear();
+                rows.push(std::mem::take(&mut cur_row));
+                at_cell_start = true;
+            }
+            other => {
+                cur_cell.push(other);
+                at_cell_start = false;
+            }
+        }
+    }
+    cur_row.push(sanitize_pasted_cell(&cur_cell));
+    rows.push(cur_row);
+    rows
+}
+
+/// 解析粘贴进**表格单元格**的多格 Excel/TSV 数据（至少 2 列或至少 2 行），单格普通文本返回 `None`。
+pub fn parse_tsv_grid_for_cell(text: &str) -> Option<Vec<Vec<String>>> {
+    if !text.contains('\t') && !text.contains('\n') && !text.contains('\r') {
+        return None;
+    }
+    let rows = parse_raw_tsv_rows(text);
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || (rows.len() < 2 && max_cols < 2) {
+        return None;
+    }
+    Some(rows)
+}
+
+/// 解析粘贴进**文档正文**的 Excel/TSV 表格数据：
+/// 要求至少 2 行且至少 2 列，并至少有半数行包含制表符且首行非缩进代码，避免误伤普通缩进纯文本。
+pub fn parse_tsv_grid_for_document(text: &str) -> Option<Vec<Vec<String>>> {
+    if !text.contains('\t') || (!text.contains('\n') && !text.contains('\r')) {
+        return None;
+    }
+    // 排除前导 Tab 缩进代码片段（如 `\tlet x = 1;\n\tlet y = 2;`）
+    if text.lines().all(|l| l.is_empty() || l.starts_with('\t')) {
+        return None;
+    }
+    let rows = parse_raw_tsv_rows(text);
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.len() < 2 || max_cols < 2 {
+        return None;
+    }
+    let multi_col_rows = rows.iter().filter(|r| r.len() >= 2).count();
+    if multi_col_rows * 2 < rows.len() {
+        return None;
+    }
+    Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsv_grid_parsing_and_paste_grid_expand_cleanly() {
+        let excel = "指标\t数值\t备注\r\n延迟\t\"12ms\r\n(P99)\"\tA|B\r\n吞吐\t1000\t\"包含\"\"引号\"\"\"\r\n";
+        let grid = parse_tsv_grid_for_document(excel).expect("应解析为有效 TSV 网格");
+        assert_eq!(grid.len(), 3);
+        assert_eq!(grid[0], vec!["指标", "数值", "备注"]);
+        assert_eq!(grid[1], vec!["延迟", "12ms<br>(P99)", "A\\|B"]);
+        assert_eq!(grid[2], vec!["吞吐", "1000", "包含\"引号\""]);
+
+        let mut model = TableModel::empty(2, 1);
+        let (r_cnt, c_cnt) = model.paste_grid_at(false, 0, 1, &grid);
+        assert_eq!((r_cnt, c_cnt), (3, 3));
+        assert_eq!(model.col_count(), 4);
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.rows[0][1], "指标");
+        assert_eq!(model.rows[1][2], "12ms<br>(P99)");
+        assert_eq!(model.rows[2][3], "包含\"引号\"");
+
+        // 缩进代码不应误识别为文档级 TSV 表格
+        assert!(parse_tsv_grid_for_document("\tfoo();\n\tbar();").is_none());
+        // 单列多行可在单元格内纵向铺开
+        let col = parse_tsv_grid_for_cell("A\nB\nC").expect("单列多行应可在表格内铺开");
+        assert_eq!(col.len(), 3);
+        assert_eq!(col[2], vec!["C"]);
     }
 }

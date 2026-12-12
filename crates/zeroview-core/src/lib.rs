@@ -70,6 +70,12 @@ pub use search::{
     rank_quick_open_paths, replace_all_in_rope, replace_all_in_text, replace_all_with_options,
     validate_find_options,
 };
-pub use smart_edit::{strip_markdown_to_plain_text, visible_line_content_start};
+pub use smart_edit::{
+    extract_image_zoom_percent, rewrite_image_zoom_markdown, strip_markdown_to_plain_text,
+    visible_line_content_start,
+};
 pub use stats::{DocumentStats, compute_stats, compute_stats_rope};
-pub use table_edit::{TableAlign, TableModel, split_table_row_ranges};
+pub use table_edit::{
+    TableAlign, TableModel, parse_tsv_grid_for_cell, parse_tsv_grid_for_document,
+    split_table_row_ranges,
+};

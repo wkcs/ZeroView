@@ -3,7 +3,7 @@ pub mod file_tree;
 pub mod watcher;
 pub mod workspace_search;
 
-pub use config::{AppConfig, SidebarTab};
+pub use config::{AppConfig, ImageUploadMode, SidebarTab};
 #[cfg(windows)]
 pub use file_tree::is_cloud_offline_attributes;
 pub use file_tree::{
@@ -479,6 +479,7 @@ mod tests {
         assert!(polling_extra.is_empty());
 
         // VisibleDirsOnly：仅保留有效目录（root + 显式传入的可见目录），过滤非目录；记录软链接映射。
+        #[allow(unused_mut)]
         let mut visible_input = vec![sub.clone(), regular_file.clone(), missing_dir.clone()];
         #[cfg(unix)]
         visible_input.push(link_dir.clone());

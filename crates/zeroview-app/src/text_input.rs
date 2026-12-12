@@ -249,6 +249,8 @@ pub enum SimpleInputEvent {
     Changed(String),
     Submitted(String),
     ShiftSubmitted(String),
+    /// 当 `intercept_tabular_paste == true` 且剪贴板为多格 Excel/TSV 数据时上报宿主处理。
+    TabularPaste(String),
     MoveUp,
     MoveDown,
     Tab,
@@ -493,6 +495,8 @@ pub struct SimpleTextInput {
     pub allow_newlines: bool,
     /// 是否向宿主转发 `Up`/`Down`/`Tab`/`Shift+Tab`/`Shift+Enter` 导航事件（默认关闭）。
     pub emit_nav_keys: bool,
+    /// 是否拦截多格 TSV/Excel 剪贴板粘贴并通过 `SimpleInputEvent::TabularPaste` 交由表格宿主铺开填充。
+    pub intercept_tabular_paste: bool,
     last_layout: Option<ShapedLine>,
     last_wrapped: SmallVec<[WrappedLine; 1]>,
     last_line_height: Pixels,
@@ -518,6 +522,7 @@ impl SimpleTextInput {
             multiline_wrap: false,
             allow_newlines: false,
             emit_nav_keys: false,
+            intercept_tabular_paste: false,
             last_layout: None,
             last_wrapped: SmallVec::new(),
             last_line_height: px(20.0),
@@ -884,6 +889,13 @@ impl SimpleTextInput {
 
     fn paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if self.intercept_tabular_paste
+                && zeroview_core::parse_tsv_grid_for_cell(&text).is_some()
+            {
+                self.marked_range = None;
+                cx.emit(SimpleInputEvent::TabularPaste(text));
+                return;
+            }
             // 先清除组合态，避免 replace_text_in_range(None, ...) 优先覆写 marked_range 而非 selected_range
             self.marked_range = None;
             let normalized = normalize_pasted_text(&text, self.allow_newlines);

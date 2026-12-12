@@ -654,6 +654,8 @@ pub(crate) struct OverlayState {
     pub(crate) core: OverlayCore,
     pub(crate) font_filter_input: Entity<SimpleTextInput>,
     pub(crate) image_folder_input: Entity<SimpleTextInput>,
+    pub(crate) image_upload_endpoint_input: Entity<SimpleTextInput>,
+    pub(crate) image_upload_command_input: Entity<SimpleTextInput>,
     pub(crate) code_lang_input: Entity<SimpleTextInput>,
     pub(crate) code_lang_selected: usize,
     pub(crate) code_lang_scroll: UniformListScrollHandle,
@@ -667,6 +669,8 @@ impl OverlayState {
     pub(crate) fn new(
         font_filter_input: Entity<SimpleTextInput>,
         image_folder_input: Entity<SimpleTextInput>,
+        image_upload_endpoint_input: Entity<SimpleTextInput>,
+        image_upload_command_input: Entity<SimpleTextInput>,
         code_lang_input: Entity<SimpleTextInput>,
         heading_picker_focus: FocusHandle,
     ) -> Self {
@@ -674,6 +678,8 @@ impl OverlayState {
             core: OverlayCore::default(),
             font_filter_input,
             image_folder_input,
+            image_upload_endpoint_input,
+            image_upload_command_input,
             code_lang_input,
             code_lang_selected: 0,
             code_lang_scroll: UniformListScrollHandle::new(),

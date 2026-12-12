@@ -2431,3 +2431,27 @@ fn table_cell_caret_mapping_and_safe_multi_cell_clear_preserve_table_structure()
     doc.selection = Selection::new(col2_off, val_a_off + "数值A".len());
     assert!(!try_clear_table_selection_safely(&mut doc));
 }
+
+#[test]
+fn smart_paste_converts_tsv_outside_code_block_and_preserves_inside_code_block() {
+    use super::ime_clipboard::resolve_smart_paste_text;
+
+    let tsv = "姓名\t分数\nAlice\t98\nBob\t95";
+    // 正文粘贴多行多列 TSV 自动转为标准 GFM 表格
+    let converted = resolve_smart_paste_text(false, Some(tsv), None).expect("tsv converted");
+    assert_eq!(
+        converted,
+        "| 姓名  | 分数 |\n| ----- | ---- |\n| Alice | 98   |\n| Bob   | 95   |"
+    );
+
+    // 代码块内粘贴保留原始制表符，不误转表格
+    let in_code = resolve_smart_paste_text(true, Some(tsv), None).expect("tsv kept in code");
+    assert_eq!(in_code, tsv);
+
+    // 单行 TSV 不在正文误转为表格（仅在表格单元格内做多列粘贴）
+    let single_row = "A\tB\tC";
+    assert_eq!(
+        resolve_smart_paste_text(false, Some(single_row), None).as_deref(),
+        Some(single_row)
+    );
+}

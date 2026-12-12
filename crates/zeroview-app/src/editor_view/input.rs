@@ -2024,7 +2024,10 @@ impl MarkdownEditor {
             return;
         }
         let doc_path = self.doc.path.clone();
-        if !self.config.copy_image_on_drop {
+        let upload_cfg = crate::image_upload::ImageUploadConfig::from_app_config(&self.config);
+        let auto_upload = upload_cfg.should_auto_upload();
+        let copy_on_drop = self.config.copy_image_on_drop;
+        if !copy_on_drop && !auto_upload {
             let (refs, snippet) =
                 build_direct_drop_image_snippet(&image_paths, doc_path.as_deref());
             if refs.is_empty() {
@@ -2047,16 +2050,56 @@ impl MarkdownEditor {
 
         let folder = expand_image_save_folder(&self.config.image_save_folder, doc_path.as_deref());
         cx.spawn(async move |this, cx| {
-            let imported = crate::io_pool::run_blocking_io(move || {
-                let mut refs = Vec::new();
-                for p in image_paths {
-                    if let Ok((_saved, md_ref)) =
-                        import_image_file(&p, doc_path.as_deref(), &folder)
-                    {
-                        refs.push(md_ref);
+            let (imported, custom_msg) = crate::io_pool::run_blocking_io(move || {
+                let mut local_pairs: Vec<(PathBuf, String)> = Vec::new();
+                if copy_on_drop {
+                    for p in &image_paths {
+                        if let Ok((saved, md_ref)) =
+                            import_image_file(p, doc_path.as_deref(), &folder)
+                        {
+                            local_pairs.push((saved, md_ref));
+                        }
+                    }
+                } else {
+                    let (refs, _) =
+                        build_direct_drop_image_snippet(&image_paths, doc_path.as_deref());
+                    for (p, md_ref) in image_paths.into_iter().zip(refs) {
+                        local_pairs.push((p, md_ref));
                     }
                 }
-                refs
+                if auto_upload && !local_pairs.is_empty() {
+                    let paths_to_upload: Vec<PathBuf> =
+                        local_pairs.iter().map(|(p, _)| p.clone()).collect();
+                    match crate::image_upload::upload_local_images(&paths_to_upload, &upload_cfg) {
+                        Ok(urls) => {
+                            let md_refs: Vec<String> = urls
+                                .into_iter()
+                                .zip(local_pairs.iter())
+                                .map(|(u, (p, _))| {
+                                    let alt =
+                                        p.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                                    format!("![{alt}]({u})")
+                                })
+                                .collect();
+                            let msg = if md_refs.len() == 1 {
+                                "拖入图片已自动上传至图床".to_string()
+                            } else {
+                                format!("已自动上传 {} 张拖入图片至图床", md_refs.len())
+                            };
+                            return (md_refs, Some(msg));
+                        }
+                        Err(err) => {
+                            let fallback: Vec<String> =
+                                local_pairs.into_iter().map(|(_, r)| r).collect();
+                            return (
+                                fallback,
+                                Some(format!("图床上传失败，已回退本地引用：{err}")),
+                            );
+                        }
+                    }
+                }
+                let refs: Vec<String> = local_pairs.into_iter().map(|(_, r)| r).collect();
+                (refs, None)
             })
             .await;
             if imported.is_empty() {
@@ -2074,11 +2117,13 @@ impl MarkdownEditor {
                     snippet.push('\n');
                 }
                 this.doc.insert_text(&snippet);
-                let msg = if imported.len() == 1 {
-                    format!("已插入图片：{}", imported[0])
-                } else {
-                    format!("已插入 {} 张图片", imported.len())
-                };
+                let msg = custom_msg.unwrap_or_else(|| {
+                    if imported.len() == 1 {
+                        format!("已插入图片：{}", imported[0])
+                    } else {
+                        format!("已插入 {} 张图片", imported.len())
+                    }
+                });
                 cx.emit(EditorEvent::Notify(msg));
                 if this.doc.edit_revision != rev_before || was_composing {
                     this.emit_changed(cx);

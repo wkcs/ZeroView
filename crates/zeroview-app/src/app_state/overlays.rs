@@ -12,7 +12,7 @@ use crate::actions::{
     NewTab, NewWorkspaceDoc, NewWorkspaceFolder, OpenFile, OpenFolder, OpenReadme, OpenRecentFile,
     Quit, RenameActiveDocument, SaveAs, SaveFile, SelectTheme, ShowFilesTab, ShowOutlineTab,
     ShowSearchTab, ToggleAbout, ToggleFocusMode, TogglePreferences, ToggleSourceMode,
-    ToggleTypewriterMode, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    ToggleTypewriterMode, UploadLocalImages, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::editor_view::{CodeLangPickerRequest, HeadingLevelPickerRequest};
 use crate::io_pool::run_background_io;
@@ -174,6 +174,18 @@ impl ZeroViewApp {
             i.apply_theme(&theme);
             cx.notify();
         });
+        self.overlays
+            .image_upload_endpoint_input
+            .update(cx, |i, cx| {
+                i.apply_theme(&theme);
+                cx.notify();
+            });
+        self.overlays
+            .image_upload_command_input
+            .update(cx, |i, cx| {
+                i.apply_theme(&theme);
+                cx.notify();
+            });
         cx.notify();
     }
 
@@ -269,9 +281,17 @@ impl ZeroViewApp {
         }
         if is_prefs {
             let folder = self.config.image_save_folder.clone();
+            let endpoint = self.config.image_upload_endpoint.clone();
+            let command = self.config.image_upload_command.clone();
             self.overlays
                 .image_folder_input
                 .update(cx, |inp, cx| inp.set_text(folder, cx));
+            self.overlays
+                .image_upload_endpoint_input
+                .update(cx, |inp, cx| inp.set_text(endpoint, cx));
+            self.overlays
+                .image_upload_command_input
+                .update(cx, |inp, cx| inp.set_text(command, cx));
         }
         cx.notify();
     }
@@ -974,6 +994,26 @@ impl ZeroViewApp {
             return;
         }
         self.export_pandoc_format(PandocFormat::Docx, window, cx);
+    }
+
+    pub(crate) fn upload_all_local_images_in_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(ed) = self.active_editor() {
+            ed.update(cx, |ed, cx| ed.upload_all_local_images(cx));
+        } else {
+            self.notify_toast("当前没有打开的文档", cx);
+        }
+    }
+
+    pub(super) fn on_upload_local_images(
+        &mut self,
+        _: &UploadLocalImages,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
+        self.upload_all_local_images_in_active_tab(cx);
     }
 
     pub(super) fn on_toggle_prefs(

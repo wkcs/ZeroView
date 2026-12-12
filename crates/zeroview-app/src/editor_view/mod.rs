@@ -143,6 +143,7 @@ impl MarkdownEditor {
             let mut inp = SimpleTextInput::new("", cx);
             inp.set_multiline_wrap(true);
             inp.set_allow_newlines(true);
+            inp.intercept_tabular_paste = true;
             inp.apply_theme(&theme);
             inp
         });
@@ -152,6 +153,9 @@ impl MarkdownEditor {
             }
             SimpleInputEvent::Submitted(_) => {
                 this.advance_table_cell_row(cx);
+            }
+            SimpleInputEvent::TabularPaste(raw) => {
+                this.paste_tsv_into_active_table_cell(raw, cx);
             }
             _ => {}
         });

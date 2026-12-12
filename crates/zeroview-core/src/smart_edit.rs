@@ -611,6 +611,140 @@ pub fn strip_markdown_to_plain_text(md: &str) -> String {
     out_lines.join("\n")
 }
 
+/// 从单行 Markdown 图片或 HTML `<img>` 中提取当前生效的百分比缩放值（如 `style="zoom:50%"` → `Some(50)`）。
+pub fn extract_image_zoom_percent(raw: &str) -> Option<u16> {
+    let lower = raw.to_ascii_lowercase();
+    let pos = lower.find("zoom")?;
+    let after = lower[pos + 4..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let digits: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let val: f32 = digits.parse().ok()?;
+    let rest = after[digits.len()..].trim_start();
+    let pct = if rest.starts_with('%') {
+        val.round()
+    } else if val > 0.0 && val <= 4.0 {
+        (val * 100.0).round()
+    } else {
+        return None;
+    };
+    Some(pct.clamp(10.0, 400.0) as u16)
+}
+
+fn escape_html_attr_value(val: &str) -> String {
+    val.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 将独立图片行（Markdown `![alt](url)` 或单张 HTML `<img ...>`）改写为指定缩放百分比 `zoom_percent`：
+/// - `Some(pct)`（非 `100`）：转为或更新为 Typora 兼容的 `<img src="..." alt="..." style="zoom:{pct}%;" />`；
+/// - `None` 或 `Some(100)`：移除 `zoom`，若仅剩 `src`/`alt` 则还原为干净的 `![alt](url)`。
+pub fn rewrite_image_zoom_markdown(raw: &str, zoom_percent: Option<u16>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lead_len = raw.len() - raw.trim_start().len();
+    let lead = &raw[..lead_len];
+    let target_zoom = zoom_percent.filter(|&p| p != 100).map(|p| p.clamp(10, 400));
+
+    // 1. 独立 Markdown 图片 `![alt](url)`
+    if trimmed.starts_with("![") {
+        let spans = crate::markdown::parse_inline_spans(trimmed, 0);
+        if spans.len() == 1
+            && spans[0].kind == crate::markdown::InlineSpanKind::Image
+            && spans[0].full_range == (0..trimmed.len())
+            && let Some(url) = &spans[0].url
+        {
+            let pct = target_zoom?;
+            let alt = &trimmed[spans[0].content_range.clone()];
+            let src_esc = escape_html_attr_value(url);
+            let out = if alt.is_empty() {
+                format!("{lead}<img src=\"{src_esc}\" style=\"zoom:{pct}%;\" />")
+            } else {
+                let alt_esc = escape_html_attr_value(alt);
+                format!("{lead}<img src=\"{src_esc}\" alt=\"{alt_esc}\" style=\"zoom:{pct}%;\" />")
+            };
+            return Some(out);
+        }
+        return None;
+    }
+
+    // 2. 单张 HTML `<img ...>` 标签
+    if trimmed.len() >= 4
+        && trimmed[..4].eq_ignore_ascii_case("<img")
+        && let Some(close_rel) = crate::html::find_tag_close(trimmed)
+        && close_rel + 1 == trimmed.len()
+    {
+        let inner = trimmed[4..close_rel].trim().trim_end_matches('/').trim();
+        let attrs = crate::html::parse_tag_attrs(inner);
+        let src = attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("src"))
+            .map(|(_, v)| v.clone())?;
+        let alt = attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("alt"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+
+        // 过滤并更新 `style` 属性中的 `zoom` 声明，保留其余 CSS 属性与其他 HTML 属性
+        let mut other_attrs: Vec<(String, String)> = Vec::new();
+        let mut other_styles: Vec<String> = Vec::new();
+        for (k, v) in attrs {
+            if k.eq_ignore_ascii_case("src") || k.eq_ignore_ascii_case("alt") {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("style") {
+                for decl in v.split(';') {
+                    let d = decl.trim();
+                    if d.is_empty() {
+                        continue;
+                    }
+                    let prop = d.split(':').next().unwrap_or("").trim();
+                    if !prop.eq_ignore_ascii_case("zoom") {
+                        other_styles.push(d.to_string());
+                    }
+                }
+            } else {
+                other_attrs.push((k, v));
+            }
+        }
+
+        if let Some(pct) = target_zoom {
+            other_styles.push(format!("zoom:{pct}%"));
+        } else if other_attrs.is_empty() && other_styles.is_empty() && !src.contains('\n') {
+            // 还原为 100% 且无多余属性时恢复最清爽的 Markdown 图片语法
+            let dest = if src.chars().any(char::is_whitespace) {
+                format!("<{src}>")
+            } else {
+                src
+            };
+            return Some(format!("{lead}![{alt}]({dest})"));
+        }
+
+        let mut tag = format!("{lead}<img src=\"{}\"", escape_html_attr_value(&src));
+        if !alt.is_empty() {
+            tag.push_str(&format!(" alt=\"{}\"", escape_html_attr_value(&alt)));
+        }
+        for (k, v) in other_attrs {
+            tag.push_str(&format!(" {k}=\"{}\"", escape_html_attr_value(&v)));
+        }
+        if !other_styles.is_empty() {
+            let joined = other_styles.join("; ");
+            tag.push_str(&format!(" style=\"{};\"", escape_html_attr_value(&joined)));
+        }
+        tag.push_str(" />");
+        return (tag != raw).then_some(tag);
+    }
+
+    None
+}
+
 /// 尝试将折叠选区右侧或自身紧邻的闭合符做跳过或双标记升级处理。
 fn try_skip_or_upgrade_closing(
     doc: &mut Document,
@@ -2001,6 +2135,54 @@ let s = `keep_backticks`;
         assert_eq!(
             doc.smart_move_word_right_offset(true),
             doc.buffer.next_word(top_end)
+        );
+    }
+
+    #[test]
+    fn image_zoom_rewrite_roundtrips_markdown_and_preserves_extra_attrs() {
+        // 1. 纯 Markdown 图片 -> 50% 缩放 -> 75% 缩放 -> 100% 干净还原回 Markdown
+        let md = "![示例图](assets/pic.png)";
+        assert_eq!(extract_image_zoom_percent(md), None);
+
+        let z50 = rewrite_image_zoom_markdown(md, Some(50)).expect("50% zoom");
+        assert_eq!(
+            z50,
+            "<img src=\"assets/pic.png\" alt=\"示例图\" style=\"zoom:50%;\" />"
+        );
+        assert_eq!(extract_image_zoom_percent(&z50), Some(50));
+
+        let z75 = rewrite_image_zoom_markdown(&z50, Some(75)).expect("75% zoom");
+        assert_eq!(
+            z75,
+            "<img src=\"assets/pic.png\" alt=\"示例图\" style=\"zoom:75%;\" />"
+        );
+        assert_eq!(extract_image_zoom_percent(&z75), Some(75));
+
+        let back = rewrite_image_zoom_markdown(&z75, Some(100)).expect("revert to 100%");
+        assert_eq!(back, md);
+        // 已是 100% 纯 Markdown 时不再产生多余变更
+        assert_eq!(rewrite_image_zoom_markdown(md, Some(100)), None);
+
+        // 2. 含额外 HTML 属性与 CSS 声明时，还原 100% 应仅去掉 zoom 而保留其他属性
+        let styled = "<img src=\"a.png\" alt=\"logo\" width=\"320\" style=\"border-radius: 6px; zoom: 25%;\" />";
+        assert_eq!(extract_image_zoom_percent(styled), Some(25));
+        let reset = rewrite_image_zoom_markdown(styled, Some(100)).expect("keep extra attrs");
+        assert_eq!(
+            reset,
+            "<img src=\"a.png\" alt=\"logo\" width=\"320\" style=\"border-radius: 6px;\" />"
+        );
+        assert_eq!(extract_image_zoom_percent(&reset), None);
+
+        // 3. 含空格的路径使用尖括号包裹，防止破坏 Markdown 图片链接语法
+        let spaced = "![chart](<my dir/pic 1.png>)";
+        let spaced_50 = rewrite_image_zoom_markdown(spaced, Some(50)).expect("spaced 50%");
+        assert_eq!(
+            spaced_50,
+            "<img src=\"my dir/pic 1.png\" alt=\"chart\" style=\"zoom:50%;\" />"
+        );
+        assert_eq!(
+            rewrite_image_zoom_markdown(&spaced_50, Some(100)).as_deref(),
+            Some(spaced)
         );
     }
 }

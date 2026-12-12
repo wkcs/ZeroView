@@ -10,7 +10,7 @@ use crate::theme_ext::RgbaExt;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, div, prelude::*, px,
 };
-use zeroview_workspace::AppConfig;
+use zeroview_workspace::{AppConfig, ImageUploadMode};
 
 impl ZeroViewApp {
     pub(super) fn render_preferences_modal(
@@ -159,6 +159,7 @@ impl ZeroViewApp {
                         |this| this.config.copy_image_on_drop = !this.config.copy_image_on_drop,
                     ))
                     .child(self.pref_image_folder_row(cx))
+                    .child(self.pref_image_upload_section(cx))
                     .child(
                         div()
                             .text_xs()
@@ -1123,6 +1124,217 @@ impl ZeroViewApp {
                     .text_color(c.text_muted.gpui())
                     .child("支持相对路径与 ${filename}.assets 模板（留空默认 ./assets）"),
             )
+    }
+
+    /// 偏好设置：图床上传配置区块（PicGo / PicList HTTP Server 或自定义 CLI 命令）。
+    fn pref_image_upload_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let c = &self.theme.colors;
+        let mode = self.config.image_upload_mode;
+        let mode_btn = |id: &'static str, target: ImageUploadMode, label: &'static str| {
+            let active = mode == target;
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if active {
+                    c.accent.gpui()
+                } else {
+                    c.border.gpui()
+                })
+                .bg(if active {
+                    c.accent_soft.gpui()
+                } else {
+                    c.editor_bg.gpui()
+                })
+                .text_color(if active {
+                    c.accent.gpui()
+                } else {
+                    c.text_secondary.gpui()
+                })
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.config.image_upload_mode != target {
+                        this.config.image_upload_mode = target;
+                        this.sync_config_to_tabs(cx);
+                    }
+                }))
+                .child(label)
+        };
+
+        div()
+            .pt_2()
+            .mt_1()
+            .border_t_1()
+            .border_color(c.border_subtle.gpui())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(c.text_primary.gpui())
+                            .child(ui_icon(UiIcon::Cloud, 13.0, c.accent.gpui()))
+                            .child("图床上传方式"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(mode_btn("pref-upload-none", ImageUploadMode::None, "关闭"))
+                            .child(mode_btn(
+                                "pref-upload-picgo",
+                                ImageUploadMode::PicGoServer,
+                                "PicGo / PicList",
+                            ))
+                            .child(mode_btn(
+                                "pref-upload-cli",
+                                ImageUploadMode::CustomCommand,
+                                "自定义 CLI",
+                            )),
+                    ),
+            )
+            .when(mode == ImageUploadMode::PicGoServer, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(c.text_primary.gpui())
+                                        .child("上传接口 URL"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(236.0))
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(c.editor_bg.gpui())
+                                        .border_1()
+                                        .border_color(c.border.gpui())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(self.overlays.image_upload_endpoint_input.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(c.text_muted.gpui())
+                                .child("默认 http://127.0.0.1:36677/upload（需开启 PicGo / PicList HTTP Server）"),
+                        ),
+                )
+            })
+            .when(mode == ImageUploadMode::CustomCommand, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(c.text_primary.gpui())
+                                        .child("上传命令模板"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(236.0))
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(c.editor_bg.gpui())
+                                        .border_1()
+                                        .border_color(c.border.gpui())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(self.overlays.image_upload_command_input.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(c.text_muted.gpui())
+                                .child("支持 {path} 占位符（留空则自动追加文件路径），标准输出返回 https:// URL"),
+                        ),
+                )
+            })
+            .when(mode != ImageUploadMode::None, |d| {
+                d.child(self.pref_toggle(
+                    "pref-auto-upload-img",
+                    "粘贴 / 拖入图片时自动上传至图床",
+                    self.config.auto_upload_images,
+                    cx,
+                    |this| this.config.auto_upload_images = !this.config.auto_upload_images,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(c.text_secondary.gpui())
+                                .child("批量替换当前文档内所有本地图片"),
+                        )
+                        .child(
+                            div()
+                                .id("pref-upload-all-now")
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(c.accent.gpui())
+                                .text_color(gpui::white())
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.close_modal(Some(w), cx);
+                                    this.upload_all_local_images_in_active_tab(cx);
+                                }))
+                                .child("一键上传本地图片"),
+                        ),
+                )
+            })
     }
 }
 

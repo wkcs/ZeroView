@@ -823,6 +823,48 @@ impl MarkdownEditor {
         }
     }
 
+    /// 将 Excel / TSV 多行多列数据从当前聚焦的表格单元格起向右下自动铺开写入（不足行列自动扩展、单步可撤销）。
+    pub(in crate::editor_view) fn paste_tsv_into_active_table_cell(
+        &mut self,
+        raw_tsv: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.is_loading_full {
+            return;
+        }
+        let Some(cell) = self.table.active_cell else {
+            return;
+        };
+        let Some(grid) = zeroview_core::parse_tsv_grid_for_cell(raw_tsv) else {
+            return;
+        };
+        let Some(block) = self.doc.blocks.get(cell.block_ix).cloned() else {
+            return;
+        };
+        if let BlockKind::Table { mut model, .. } = block.kind {
+            let (rows_w, cols_w) =
+                model.paste_grid_at(cell.is_header, cell.row_ix, cell.col_ix, &grid);
+            if rows_w == 0 || cols_w == 0 {
+                return;
+            }
+            if !self.doc.update_table_block(cell.block_ix, &model) {
+                return;
+            }
+            let top_left = grid
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or_default();
+            self.table.cell_input.update(cx, |i, cx| {
+                i.set_text(table_cell_markdown_to_edit_text(&top_left), cx);
+            });
+            cx.emit(EditorEvent::Notify(format!(
+                "已粘贴 {rows_w}×{cols_w} 表格数据"
+            )));
+            self.emit_changed(cx);
+        }
+    }
+
     pub(in crate::editor_view) fn move_table_cell_tab(
         &mut self,
         forward: bool,
