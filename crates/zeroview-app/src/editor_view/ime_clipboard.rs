@@ -14,10 +14,15 @@ use gpui::{
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use zeroview_core::{
-    BlockKind, CoalesceKind, Document, TableModel, html_to_markdown_if_rich,
+    BlockKind, CoalesceKind, Document, TableModel, ViewMode, html_to_markdown_if_rich,
     parse_tsv_grid_for_document, strip_markdown_to_plain_text,
 };
-use zeroview_export::{markdown_to_html_fragment, save_rgba_png};
+use zeroview_export::{
+    ZEROVIEW_RICH_CLIPBOARD_MARKER, markdown_to_rich_clipboard_html, save_rgba_png,
+};
+
+/// 触发双格式富文本复制的最大选区字节数上限（512 KiB），避免超大文档复制阻塞剪贴板渲染。
+const MAX_RICH_CLIPBOARD_BYTES: usize = 512 * 1024;
 
 /// 提交当前活跃 IME 预编辑并同步刷新 `marked_range`；
 /// 仅当底层文档 `edit_revision` 确实推进时返回 `true`（避免空预编辑或原值回退误报变更）。
@@ -78,6 +83,25 @@ impl MarkdownEditor {
         }
     }
 
+    /// 按当前配置与光标上下文决定写入双格式（富文本 HTML + 无损 Markdown）或纯文本剪贴板。
+    fn write_editor_copy(&self, selected: String, cx: &mut Context<Self>) {
+        if should_copy_dual_format(
+            self.config.copy_rich_html,
+            self.doc.view_mode,
+            self.is_cursor_in_code_block(),
+            selected.len(),
+        ) {
+            let rich_html = markdown_to_rich_clipboard_html(&selected, &self.theme, true);
+            if matches!(
+                with_system_clipboard(|cb| cb.set_html(rich_html.as_str(), Some(selected.as_str()))),
+                Some(Ok(()))
+            ) {
+                return;
+            }
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+    }
+
     pub(in crate::editor_view) fn on_copy(
         &mut self,
         _: &Copy,
@@ -85,7 +109,7 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         if let Some(selected) = self.selected_markdown_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.write_editor_copy(selected, cx);
         }
     }
 
@@ -112,14 +136,14 @@ impl MarkdownEditor {
         let Some(selected) = self.selected_markdown_text() else {
             return;
         };
-        let fragment = markdown_to_html_fragment(&selected, &self.theme.colors.syntax_theme);
+        let rich_html = markdown_to_rich_clipboard_html(&selected, &self.theme, false);
         let plain = strip_markdown_to_plain_text(&selected);
-        match with_system_clipboard(|cb| cb.set_html(fragment.as_str(), Some(plain.as_str()))) {
+        match with_system_clipboard(|cb| cb.set_html(rich_html.as_str(), Some(plain.as_str()))) {
             Some(Ok(())) => {
-                cx.emit(EditorEvent::Notify("已复制为 HTML".into()));
+                cx.emit(EditorEvent::Notify("已复制为富文本 HTML".into()));
             }
             _ => {
-                cx.write_to_clipboard(ClipboardItem::new_string(fragment));
+                cx.write_to_clipboard(ClipboardItem::new_string(rich_html));
                 cx.emit(EditorEvent::Notify(
                     "已复制 HTML 源码（系统富文本剪贴板不可用）".into(),
                 ));
@@ -144,7 +168,7 @@ impl MarkdownEditor {
             .clamp_range_to_char_boundary(self.doc.selection.range());
         if !range.is_empty() {
             let selected = self.doc.buffer.slice_string(range.clone());
-            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.write_editor_copy(selected, cx);
             if !(self.table.active_source.is_none()
                 && self.active_source_block.is_none()
                 && try_clear_table_selection_safely(&mut self.doc))
@@ -601,17 +625,43 @@ fn with_system_clipboard<R>(
     Some(res)
 }
 
+/// 判断当前复制操作是否应同时写入富文本 HTML（`CF_HTML` / `text/html`）与无损 Markdown 纯文本。
+///
+/// 仅在开关开启、处于即时渲染模式、选区不在代码块内且体积不超过阈值时启用，
+/// 源码模式和代码块内保持纯净源码复制，避免粘贴进终端/IDE/聊天框带上冗余富文本样式。
+pub(in crate::editor_view) fn should_copy_dual_format(
+    copy_rich_html: bool,
+    view_mode: ViewMode,
+    in_code_block: bool,
+    selected_len: usize,
+) -> bool {
+    copy_rich_html
+        && view_mode == ViewMode::LivePreview
+        && !in_code_block
+        && selected_len > 0
+        && selected_len <= MAX_RICH_CLIPBOARD_BYTES
+}
+
+/// 判断剪贴板 HTML 是否源自 ZeroView 自身双格式复制。
+pub(in crate::editor_view) fn is_zeroview_rich_clipboard_html(html: &str) -> bool {
+    html.contains(ZEROVIEW_RICH_CLIPBOARD_MARKER)
+}
+
 /// 根据光标是否位于代码块内以及剪贴板纯文本/HTML 内容，决策智能粘贴应插入的最终文本。
 ///
-/// - 代码块内（`in_code_block == true`）：禁用 HTML→Markdown 转换，仅保留非空纯文本；
+/// - ZeroView 自身双格式复制来源（含 `data-zeroview-md="1"` 标记）：直接取无损 Markdown 纯文本；
+/// - 代码块内（`in_code_block == true`）：禁用 HTML→Markdown 与 TSV 表格转换，仅保留非空纯文本；
 /// - 正文区（`in_code_block == false`）：优先尝试将语义富文本 HTML 转为 Markdown，
-///   若 HTML 不存在、无语义（如 IDE 扁平着色纯代码 HTML）或转换结果为空，则回退非空纯文本。
+///   其次识别 Excel/Sheets 多行多列 TSV 并转为对齐 GFM 表格，否则回退非空纯文本。
 pub(in crate::editor_view) fn resolve_smart_paste_text(
     in_code_block: bool,
     plain: Option<&str>,
     html: Option<&str>,
 ) -> Option<String> {
     let plain = plain.filter(|s| !s.is_empty());
+    if plain.is_some() && html.is_some_and(is_zeroview_rich_clipboard_html) {
+        return plain.map(ToOwned::to_owned);
+    }
     if !in_code_block
         && let Some(md) = html
             .filter(|s| !s.is_empty())

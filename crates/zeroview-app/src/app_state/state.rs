@@ -455,6 +455,13 @@ pub(crate) struct QuickOpenState {
     pub(crate) scroll: UniformListScrollHandle,
 }
 
+/// 打开/切换文档后需要执行的待定跳转目标（全文搜索精确字节区间或跨文件 `#heading` 标题锚点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingJumpTarget {
+    ByteRange(Range<usize>),
+    HeadingAnchor(String),
+}
+
 /// 工作区全局搜索的无头核心状态机（同时为未来跨文件批量替换预留状态域边界）。
 #[derive(Debug, Default)]
 pub(crate) struct GlobalSearchCore {
@@ -465,8 +472,8 @@ pub(crate) struct GlobalSearchCore {
     pub(crate) generation: u64,
     pub(crate) cancel: Option<CancelToken>,
     pub(crate) collapsed_files: HashSet<PathBuf>,
-    pub(crate) pending_jump_by_path: HashMap<PathBuf, Range<usize>>,
-    pub(crate) pending_jump_by_doc_id: HashMap<u64, Range<usize>>,
+    pub(crate) pending_jump_by_path: HashMap<PathBuf, PendingJumpTarget>,
+    pub(crate) pending_jump_by_doc_id: HashMap<u64, PendingJumpTarget>,
 }
 
 impl GlobalSearchCore {

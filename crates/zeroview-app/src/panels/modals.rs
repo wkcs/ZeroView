@@ -152,6 +152,13 @@ impl ZeroViewApp {
                         },
                     ))
                     .child(self.pref_toggle(
+                        "pref-copy-rich-html",
+                        "复制时同时写入富文本 (Word / 飞书 / 公众号)",
+                        self.config.copy_rich_html,
+                        cx,
+                        |this| this.config.copy_rich_html = !this.config.copy_rich_html,
+                    ))
+                    .child(self.pref_toggle(
                         "pref-copyimg",
                         "拖入图片时复制到保存目录",
                         self.config.copy_image_on_drop,

@@ -201,6 +201,7 @@ pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> Str
                         processed.push(Event::Html(
                             format!("<span class=\"zv-math-inline\">{math_html}</span>").into(),
                         ));
+                        idx += 1;
                     }
                     Event::DisplayMath(latex) => {
                         let ast = parse_latex_math(latex.trim());
@@ -208,6 +209,7 @@ pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> Str
                         processed.push(Event::Html(
                             format!("<div class=\"zv-math-block\">{math_html}</div>\n").into(),
                         ));
+                        idx += 1;
                     }
                     Event::Text(t) => {
                         let replaced = expand_emoji_shortcodes_in_text(t);
@@ -303,6 +305,334 @@ pub fn markdown_to_html_fragment(markdown: &str, syntax_theme_name: &str) -> Str
     let mut body_html = String::new();
     html::push_html(&mut body_html, processed.into_iter());
     body_html
+}
+
+/// ZeroView 双格式富文本剪贴板标记属性。
+///
+/// 写入 `CF_HTML` / `text/html` 时附带于外层容器，外部富文本应用（Word、WPS、飞书、微信公众号、Notion 等）
+/// 会自动忽略该自定义属性并渲染完整内联样式，而 ZeroView 自身粘贴检测到该标记后会直接取无损 Markdown 纯文本。
+pub const ZEROVIEW_RICH_CLIPBOARD_MARKER: &str = "data-zeroview-md=\"1\"";
+
+struct ClipboardPalette {
+    text: String,
+    border: String,
+    border_subtle: String,
+    link: String,
+    code_inline_bg: String,
+    code_bg: String,
+    quote_border: String,
+    quote_text: String,
+    table_header_bg: String,
+    sans_font: String,
+    mono_font: String,
+    syntax_theme: String,
+}
+
+impl ClipboardPalette {
+    fn from_theme(theme: &Theme) -> Self {
+        let sans_font = format!(
+            "'{}', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif",
+            escape_html(&theme.sans_font)
+        );
+        let mono_font = format!(
+            "'{}', ui-monospace, SFMono-Regular, Consolas, monospace",
+            escape_html(&theme.mono_font)
+        );
+        if theme.is_dark {
+            // 暗色主题复制富文本时改用高对比浅色文档配色，避免贴进白底 Word / 飞书 / 公众号后出现白字隐身。
+            Self {
+                text: "#1f2328".into(),
+                border: "#d0d7de".into(),
+                border_subtle: "#e5e7eb".into(),
+                link: "#0969da".into(),
+                code_inline_bg: "#eff1f3".into(),
+                code_bg: "#f6f8fa".into(),
+                quote_border: "#d0d7de".into(),
+                quote_text: "#57606a".into(),
+                table_header_bg: "#f6f8fa".into(),
+                sans_font,
+                mono_font,
+                syntax_theme: "InspiredGitHub".into(),
+            }
+        } else {
+            let c = &theme.colors;
+            Self {
+                text: c.text_primary.to_css_color(),
+                border: c.border.to_css_color(),
+                border_subtle: c.border_subtle.to_css_color(),
+                link: c.link.to_css_color(),
+                code_inline_bg: c.code_inline_bg.to_css_color(),
+                code_bg: c.code_bg.to_css_color(),
+                quote_border: c.quote_border.to_css_color(),
+                quote_text: c.quote_text.to_css_color(),
+                table_header_bg: c.table_header_bg.to_css_color(),
+                sans_font,
+                mono_font,
+                syntax_theme: c.syntax_theme.clone(),
+            }
+        }
+    }
+}
+
+/// 将 Markdown 选区渲染为自带内联 CSS 样式的富文本 HTML，适配 Word / WPS / 飞书 / 公众号 / Notion 粘贴。
+pub fn markdown_to_rich_clipboard_html(
+    markdown: &str,
+    theme: &Theme,
+    include_zeroview_marker: bool,
+) -> String {
+    let palette = ClipboardPalette::from_theme(theme);
+    let fragment = markdown_to_html_fragment(markdown, &palette.syntax_theme);
+    let styled_body = inline_style_rich_clipboard_html(&fragment, &palette);
+    let marker = if include_zeroview_marker {
+        format!(" {ZEROVIEW_RICH_CLIPBOARD_MARKER}")
+    } else {
+        String::new()
+    };
+    format!(
+        "<div{marker} style=\"font-family:{sans};font-size:{font_size}px;line-height:{line_height};color:{text};\">{styled_body}</div>",
+        sans = palette.sans_font,
+        font_size = theme.base_font_size,
+        line_height = theme.line_height,
+        text = palette.text,
+    )
+}
+
+fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_class_attr(tag_inner: &str) -> Option<&str> {
+    let lower = tag_inner.to_ascii_lowercase();
+    let idx = lower.find("class=")?;
+    let rest = &tag_inner[idx + 6..];
+    if let Some(after_q) = rest.strip_prefix('"') {
+        after_q.split('"').next()
+    } else if let Some(after_q) = rest.strip_prefix('\'') {
+        after_q.split('\'').next()
+    } else {
+        rest.split_whitespace().next()
+    }
+}
+
+fn inject_inline_style(raw_tag: &str, extra_css: &str) -> String {
+    if extra_css.is_empty() {
+        return raw_tag.to_string();
+    }
+    let lower = raw_tag.to_ascii_lowercase();
+    if let Some(pos) = lower.find("style=\"") {
+        let val_start = pos + 7;
+        if let Some(rel_end) = raw_tag[val_start..].find('"') {
+            let val_end = val_start + rel_end;
+            let existing = raw_tag[val_start..val_end].trim();
+            let mut merged = String::with_capacity(raw_tag.len() + extra_css.len() + 2);
+            merged.push_str(&raw_tag[..val_start]);
+            merged.push_str(extra_css);
+            if !extra_css.ends_with(';') {
+                merged.push(';');
+            }
+            if !existing.is_empty() {
+                merged.push_str(existing);
+            }
+            merged.push_str(&raw_tag[val_end..]);
+            return merged;
+        }
+    }
+    let is_self_closing = raw_tag.ends_with("/>");
+    let insert_at = if is_self_closing {
+        raw_tag.len() - 2
+    } else {
+        raw_tag.len() - 1
+    };
+    let mut out = String::with_capacity(raw_tag.len() + extra_css.len() + 10);
+    out.push_str(&raw_tag[..insert_at]);
+    out.push_str(" style=\"");
+    out.push_str(extra_css);
+    out.push('"');
+    out.push_str(&raw_tag[insert_at..]);
+    out
+}
+
+fn callout_clipboard_colors(classes: &str) -> Option<(&'static str, &'static str)> {
+    if classes.contains("zv-callout-tip") {
+        Some(("#1a7f37", "#f0fdf4"))
+    } else if classes.contains("zv-callout-important") {
+        Some(("#8250df", "#f5f3ff"))
+    } else if classes.contains("zv-callout-warning") {
+        Some(("#9a6700", "#fefce8"))
+    } else if classes.contains("zv-callout-caution") {
+        Some(("#cf222e", "#fef2f2"))
+    } else if classes.contains("zv-callout-note") || classes.contains("zv-callout") {
+        Some(("#0969da", "#f0f7ff"))
+    } else {
+        None
+    }
+}
+
+fn inline_style_rich_clipboard_html(fragment: &str, p: &ClipboardPalette) -> String {
+    let mut out = String::with_capacity(fragment.len() + fragment.len() / 3);
+    let mut pos = 0usize;
+    let mut pre_depth = 0usize;
+    let mut active_callout_accent: Vec<&'static str> = Vec::new();
+    let mut div_is_callout: Vec<bool> = Vec::new();
+
+    while pos < fragment.len() {
+        let Some(rel_lt) = fragment[pos..].find('<') else {
+            out.push_str(&fragment[pos..]);
+            break;
+        };
+        let tag_start = pos + rel_lt;
+        out.push_str(&fragment[pos..tag_start]);
+
+        let Some(tag_end) = find_html_tag_end(fragment, tag_start) else {
+            out.push_str(&fragment[tag_start..]);
+            break;
+        };
+        let raw_tag = &fragment[tag_start..=tag_end];
+        let inner = raw_tag[1..raw_tag.len() - 1].trim();
+        pos = tag_end + 1;
+
+        if inner.starts_with('!') || inner.starts_with('?') {
+            out.push_str(raw_tag);
+            continue;
+        }
+        if let Some(closing) = inner.strip_prefix('/') {
+            let name = closing
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name == "pre" {
+                pre_depth = pre_depth.saturating_sub(1);
+            } else if name == "div" && div_is_callout.pop().unwrap_or(false) {
+                active_callout_accent.pop();
+            }
+            out.push_str(raw_tag);
+            continue;
+        }
+
+        let name = inner
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let classes = extract_class_attr(inner).unwrap_or("");
+
+        if pre_depth > 0 {
+            if name == "pre" {
+                pre_depth += 1;
+            }
+            out.push_str(raw_tag);
+            continue;
+        }
+
+        let css: Option<String> = match name.as_str() {
+            "h1" => Some(format!(
+                "font-size:1.85em;font-weight:700;line-height:1.3;margin:18px 0 10px 0;padding-bottom:6px;border-bottom:1px solid {};",
+                p.border
+            )),
+            "h2" => Some(format!(
+                "font-size:1.45em;font-weight:700;line-height:1.3;margin:16px 0 8px 0;padding-bottom:4px;border-bottom:1px solid {};",
+                p.border_subtle
+            )),
+            "h3" => Some(
+                "font-size:1.22em;font-weight:700;line-height:1.35;margin:14px 0 6px 0;".into(),
+            ),
+            "h4" | "h5" | "h6" => {
+                Some("font-size:1.05em;font-weight:700;line-height:1.4;margin:12px 0 6px 0;".into())
+            }
+            "p" => Some("margin:0 0 10px 0;".into()),
+            "table" => Some("border-collapse:collapse;margin:10px 0;width:auto;".into()),
+            "th" => Some(format!(
+                "border:1px solid {};padding:6px 12px;background:{};font-weight:600;text-align:left;",
+                p.border, p.table_header_bg
+            )),
+            "td" => Some(format!("border:1px solid {};padding:6px 12px;", p.border)),
+            "blockquote" => Some(format!(
+                "border-left:4px solid {};color:{};margin:10px 0;padding:4px 14px;",
+                p.quote_border, p.quote_text
+            )),
+            "pre" => {
+                pre_depth += 1;
+                Some(format!(
+                    "background:{};border:1px solid {};border-radius:6px;padding:12px 14px;margin:10px 0;overflow-x:auto;font-family:{};font-size:13px;line-height:1.5;",
+                    p.code_bg, p.border, p.mono_font
+                ))
+            }
+            "code" => Some(format!(
+                "font-family:{};background:{};padding:1px 5px;border-radius:4px;font-size:0.9em;",
+                p.mono_font, p.code_inline_bg
+            )),
+            "a" => Some(format!("color:{};text-decoration:none;", p.link)),
+            "hr" => Some(format!(
+                "border:none;border-top:1px solid {};margin:16px 0;",
+                p.border
+            )),
+            "div" => {
+                if classes.contains("zv-callout-title") {
+                    div_is_callout.push(false);
+                    let accent = active_callout_accent.last().copied().unwrap_or("#0969da");
+                    Some(format!(
+                        "font-weight:700;color:{accent};margin-bottom:4px;font-size:0.95em;"
+                    ))
+                } else if classes.contains("zv-callout") {
+                    let (accent, bg) =
+                        callout_clipboard_colors(classes).unwrap_or(("#0969da", "#f0f7ff"));
+                    div_is_callout.push(true);
+                    active_callout_accent.push(accent);
+                    Some(format!(
+                        "border-left:4px solid {accent};background:{bg};border-radius:6px;padding:10px 14px;margin:10px 0;"
+                    ))
+                } else if classes.contains("zv-code-block") {
+                    div_is_callout.push(false);
+                    Some("margin:10px 0;".into())
+                } else if classes.contains("zv-math-block") {
+                    div_is_callout.push(false);
+                    Some("text-align:center;margin:12px 0;font-family:'Cambria Math','Times New Roman',serif;font-size:1.08em;".into())
+                } else {
+                    div_is_callout.push(false);
+                    None
+                }
+            }
+            "span" => {
+                if classes.contains("zv-math-inline") {
+                    Some("font-family:'Cambria Math','Times New Roman',serif;".into())
+                } else if classes.contains("zv-math-frac") {
+                    Some("display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 2px;font-size:0.9em;".into())
+                } else if classes.contains("zv-math-num") {
+                    Some("display:block;border-bottom:1px solid currentColor;padding:0 3px;".into())
+                } else if classes.contains("zv-math-den") {
+                    Some("display:block;padding:0 3px;".into())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(extra) = css {
+            out.push_str(&inject_inline_style(raw_tag, &extra));
+        } else {
+            out.push_str(raw_tag);
+        }
+    }
+
+    out
 }
 
 /// 将 Markdown 源码导出为带 Typora 风格样式的独立 HTML5 文档。

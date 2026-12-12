@@ -2170,6 +2170,288 @@ pub(in crate::editor_view) fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 拆分 Markdown 链接目标为 `(路径部分, 可选 #锚点)`：
+/// 支持尖括号 `<path with space.md#sec>`、`?query` 剥离与 `%XX` 解码。
+pub(in crate::editor_view) fn parse_link_path_and_anchor(
+    raw_target: &str,
+) -> (String, Option<String>) {
+    let trimmed = raw_target
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(raw_target.trim())
+        .trim();
+    let (before_hash, raw_anchor) = match trimmed.split_once('#') {
+        Some((p, a)) => (p, Some(a)),
+        None => (trimmed, None),
+    };
+    let path_without_query = before_hash.split('?').next().unwrap_or(before_hash).trim();
+    let decoded_path = percent_decode(path_without_query);
+    let anchor = raw_anchor.and_then(|a| {
+        let decoded = percent_decode(a);
+        let clean = decoded.trim().trim_start_matches('#').trim();
+        (!clean.is_empty()).then(|| clean.to_string())
+    });
+    (decoded_path, anchor)
+}
+
+/// 解析 `file://` URL 为本地路径与可选 `#锚点`（兼容 `file:///C:/...` Windows 盘符与 `file://localhost/...`）。
+pub(in crate::editor_view) fn parse_file_url_to_path_and_anchor(
+    target: &str,
+) -> Option<(PathBuf, Option<String>)> {
+    let trimmed = target.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    let (raw_path, anchor) = parse_link_path_and_anchor(rest);
+    let mut path_str = raw_path.as_str();
+    if let Some(after_local) = path_str
+        .strip_prefix("localhost/")
+        .or_else(|| path_str.strip_prefix("LOCALHOST/"))
+    {
+        path_str = after_local;
+        if !path_str.starts_with('/')
+            && !(path_str.len() >= 2
+                && path_str.as_bytes()[0].is_ascii_alphabetic()
+                && path_str.as_bytes()[1] == b':')
+        {
+            return Some((
+                normalize_path_lexical(Path::new(&format!("/{path_str}"))),
+                anchor,
+            ));
+        }
+    }
+    // Windows 下 `file:///C:/a/b.md` 去掉 `file://` 后形如 `/C:/a/b.md`，需剥离前导 `/`
+    let bytes = path_str.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        path_str = &path_str[1..];
+    }
+    if path_str.is_empty() {
+        return None;
+    }
+    Some((normalize_path_lexical(Path::new(path_str)), anchor))
+}
+
+/// 纯词法路径规整：消除 `.` 与 `..` 段并统一平台分隔符，不触碰磁盘 I/O。
+///
+/// 避免 `../other.md` 与已打开的 `other.md` 因路径字符串不一致而重复打开同一标签页。
+pub(crate) fn normalize_path_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// 尝试将候选路径解析为存在的本地文档文件（依次检查原路径、自动补全 `.md/.markdown/.mdown` 以及目录下 `README.md/index.md`）。
+fn resolve_existing_doc_candidate(candidate: PathBuf) -> Option<PathBuf> {
+    let norm = normalize_path_lexical(&candidate);
+    if norm.is_file() {
+        return Some(norm);
+    }
+    if norm.extension().is_none() || !norm.exists() {
+        for ext in ["md", "markdown", "mdown"] {
+            let mut os = norm.as_os_str().to_os_string();
+            os.push(".");
+            os.push(ext);
+            let with_ext = PathBuf::from(os);
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+    }
+    if norm.is_dir() {
+        for index_name in ["README.md", "readme.md", "index.md"] {
+            let inside = norm.join(index_name);
+            if inside.is_file() {
+                return Some(inside);
+            }
+        }
+    }
+    None
+}
+
+/// 按当前文档目录与工作区根目录解析相对/根相对本地链接目标（仅在后台 I/O 池调用）。
+pub(crate) fn resolve_relative_doc_target(
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    raw_path: &str,
+) -> Option<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. 以单个 `/` 开头的仓库根相对路径（如 `/docs/guide.md`）：优先相对工作区根目录解析
+    if let Some(rel_from_root) = trimmed.strip_prefix('/')
+        && !rel_from_root.starts_with('/')
+    {
+        if let Some(ws) = workspace_root
+            && let Some(found) = resolve_existing_doc_candidate(ws.join(rel_from_root))
+        {
+            return Some(found);
+        }
+        // Unix 绝对路径兜底
+        let abs = Path::new(trimmed);
+        if abs.is_absolute()
+            && let Some(found) = resolve_existing_doc_candidate(abs.to_path_buf())
+        {
+            return Some(found);
+        }
+        return None;
+    }
+
+    // 2. 显式绝对路径（如 Windows `C:\docs\a.md` 或 UNC）
+    let as_path = Path::new(trimmed);
+    if as_path.is_absolute() {
+        return resolve_existing_doc_candidate(as_path.to_path_buf());
+    }
+
+    // 3. 相对当前文档所在目录解析
+    if let Some(base_dir) = doc_path.and_then(Path::parent)
+        && let Some(found) = resolve_existing_doc_candidate(base_dir.join(trimmed))
+    {
+        return Some(found);
+    }
+
+    // 4. 回退相对工作区根目录解析（兼容未保存文档或仓库根相对写法）
+    if let Some(ws) = workspace_root
+        && let Some(found) = resolve_existing_doc_candidate(ws.join(trimmed))
+    {
+        return Some(found);
+    }
+
+    None
+}
+
+/// 折叠连续连字符并去除首尾连字符的标题 slug（与 `zeroview-export` `[TOC]` 锚点规则一致）。
+fn collapsed_heading_slug(text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    let mut prev_dash = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                slug.push(lc);
+            }
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// 提取标题末尾的显式自定义锚点 `{#custom-id}`（若有），返回 `(剥离后缀后的标题, 自定义 id)`。
+fn split_explicit_heading_id(title: &str) -> (&str, Option<&str>) {
+    let trimmed = title.trim_end();
+    if let Some(open) = trimmed.rfind("{#")
+        && trimmed.ends_with('}')
+    {
+        let id = trimmed[open + 2..trimmed.len() - 1].trim();
+        if !id.is_empty() && !id.chars().any(char::is_whitespace) {
+            return (trimmed[..open].trim_end(), Some(id));
+        }
+    }
+    (title, None)
+}
+
+/// 在大纲列表中精准查找 `#heading` 锚点对应的字节偏移：
+///
+/// 1. 优先匹配显式 `{#custom-id}`；
+/// 2. 精确匹配 GitHub / Typora / `[TOC]` 重复标题去重后缀（`#overview`、`#overview-1`、`#overview-2`），
+///    自动剥离标题内联 Markdown 格式与 Emoji 短码；
+/// 3. 回退大小写不敏感原文本匹配与 `loose_slug` 宽松标点/空格匹配。
+pub(in crate::editor_view) fn find_outline_byte_for_anchor(
+    outline: &[zeroview_core::OutlineItem],
+    raw_anchor: &str,
+) -> Option<usize> {
+    let decoded = percent_decode(raw_anchor);
+    let anchor = decoded.trim().trim_start_matches('#').trim();
+    if anchor.is_empty() {
+        return None;
+    }
+
+    let wanted_gh = heading_slug(anchor);
+    let wanted_collapsed = collapsed_heading_slug(anchor);
+    let wanted_loose = loose_slug(anchor);
+
+    let mut gh_counts: HashMap<String, usize> = HashMap::new();
+    let mut collapsed_counts: HashMap<String, usize> = HashMap::new();
+    let mut loose_fallback: Option<usize> = None;
+
+    for item in outline {
+        let (title_body, explicit_id) = split_explicit_heading_id(&item.title);
+        if let Some(cid) = explicit_id
+            && cid.eq_ignore_ascii_case(anchor)
+        {
+            return Some(item.byte_offset);
+        }
+
+        let plain_title = zeroview_core::strip_markdown_to_plain_text(title_body);
+        let expanded_title = zeroview_core::expand_emoji_shortcodes_in_text(&plain_title);
+        let clean = expanded_title.trim();
+
+        let gh_base = heading_slug(clean);
+        let gh_idx = {
+            let c = gh_counts.entry(gh_base.clone()).or_insert(0);
+            let idx = *c;
+            *c += 1;
+            idx
+        };
+        let gh_dedup = if gh_idx == 0 {
+            gh_base.clone()
+        } else {
+            format!("{gh_base}-{gh_idx}")
+        };
+
+        let col_base = collapsed_heading_slug(clean);
+        let col_idx = {
+            let c = collapsed_counts.entry(col_base.clone()).or_insert(0);
+            let idx = *c;
+            *c += 1;
+            idx
+        };
+        let col_dedup = if col_idx == 0 {
+            col_base.clone()
+        } else {
+            format!("{col_base}-{col_idx}")
+        };
+
+        if (!wanted_gh.is_empty() && gh_dedup == wanted_gh)
+            || (!wanted_collapsed.is_empty() && col_dedup == wanted_collapsed)
+            || title_body.trim().eq_ignore_ascii_case(anchor)
+            || clean.eq_ignore_ascii_case(anchor)
+        {
+            return Some(item.byte_offset);
+        }
+
+        if loose_fallback.is_none()
+            && !wanted_loose.is_empty()
+            && (loose_slug(title_body) == wanted_loose || loose_slug(clean) == wanted_loose)
+        {
+            loose_fallback = Some(item.byte_offset);
+        }
+    }
+
+    loose_fallback
+}
+
 /// 按图片浮点原始宽高比适配到 `max_w` × `max_h` 的容器（供本地与远程/`data:` 图片复用，纯计算无 I/O）。
 pub(in crate::editor_view) fn fitted_image_box_f32(
     intrinsic: (f32, f32),

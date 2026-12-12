@@ -2,7 +2,8 @@
 
 use super::MarkdownEditor;
 use super::blocks::media::{
-    expand_image_save_folder, has_url_scheme, heading_slug, loose_slug, percent_decode,
+    expand_image_save_folder, find_outline_byte_for_anchor, has_url_scheme,
+    parse_file_url_to_path_and_anchor, parse_link_path_and_anchor, percent_decode,
 };
 use super::live_line::{
     locate_wrapped_segment, wrapped_lines_index_for_position_aligned,
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use zeroview_core::{
     BlockKind, Document, ProjectedLine, Selection, ViewMode, visible_line_content_start,
 };
-use zeroview_export::{format_image_ref, import_image_file, is_image_path, resolve_image_path};
+use zeroview_export::{format_image_ref, import_image_file, is_image_path};
 
 /// 将字节偏移钳位至合法 UTF-8 字符边界，并在 `LivePreview` 下避让标题/列表/引用的隐藏前缀区间
 /// `[line_start..content_start)`，防止光标落入 `# ` / `- ` / `> ` 内部造成“隐身”或输入错位；
@@ -255,18 +256,26 @@ impl MarkdownEditor {
             return;
         }
         if let Some(anchor) = target.strip_prefix('#') {
-            self.jump_to_anchor(anchor, cx);
+            if !self.jump_to_anchor_silent(anchor, cx) {
+                let decoded = percent_decode(anchor);
+                let label = decoded.trim();
+                if !label.is_empty() {
+                    cx.emit(EditorEvent::Notify(format!("未找到标题锚点 #{label}")));
+                }
+            }
             return;
         }
-        if let Some(rest) = target.strip_prefix("file://") {
-            let path = PathBuf::from(percent_decode(rest));
+        if let Some((path, anchor)) = parse_file_url_to_path_and_anchor(target) {
             let fallback_url = target.to_string();
             cx.spawn(async move |this, cx| {
                 let exists =
                     crate::io_pool::run_blocking_io(move || path.exists().then_some(path)).await;
                 let _ = this.update(cx, |_, cx| {
                     if let Some(existing) = exists {
-                        cx.emit(EditorEvent::OpenExternalFile(existing));
+                        cx.emit(EditorEvent::OpenExternalFile {
+                            path: existing,
+                            anchor,
+                        });
                     } else {
                         cx.open_url(&fallback_url);
                     }
@@ -279,29 +288,21 @@ impl MarkdownEditor {
             cx.open_url(target);
             return;
         }
-        // 相对/绝对路径：去掉 `#锚点` 后放后台 I/O 池相对当前文档目录解析，避免网络盘卡主线程。
-        let path_part = target.split('#').next().unwrap_or(target);
-        if !path_part.is_empty() {
-            let doc_path = self.doc.path.clone();
-            let path_part_owned = path_part.to_string();
-            let fallback_url = target.to_string();
-            cx.spawn(async move |this, cx| {
-                let resolved = crate::io_pool::run_blocking_io(move || {
-                    resolve_image_path(doc_path.as_deref(), &path_part_owned).filter(|p| p.exists())
-                })
-                .await;
-                let _ = this.update(cx, |_, cx| {
-                    if let Some(existing) = resolved {
-                        cx.emit(EditorEvent::OpenExternalFile(existing));
-                    } else {
-                        cx.open_url(&fallback_url);
-                    }
-                });
-            })
-            .detach();
+        // 相对路径 / 仓库根相对路径 + 可选 `#heading` 跨文件锚点跳转，交给宿主结合工作区根目录在后台 I/O 池解析。
+        let (path_part, anchor) = parse_link_path_and_anchor(target);
+        if path_part.is_empty() {
+            if let Some(anchor) = anchor
+                && !self.jump_to_anchor_silent(&anchor, cx)
+            {
+                cx.emit(EditorEvent::Notify(format!("未找到标题锚点 #{anchor}")));
+            }
             return;
         }
-        cx.open_url(target);
+        cx.emit(EditorEvent::OpenRelativeLink {
+            target_path: path_part,
+            doc_path: self.doc.path.clone(),
+            anchor,
+        });
     }
 
     /// 跳转到指定归一化标签的脚注定义处，并记录跳转前正文偏移供 `↩` 一键返回。
@@ -372,24 +373,11 @@ impl MarkdownEditor {
         false
     }
 
-    /// 按标题锚点跳到当前文档对应标题；找不到返回 false。
-    fn jump_to_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) -> bool {
-        let anchor = percent_decode(anchor);
-        let anchor = anchor.trim();
-        if anchor.is_empty() {
-            return false;
-        }
-        let wanted = heading_slug(anchor);
-        let loose = loose_slug(anchor);
-        let found = self.doc.outline.iter().find(|item| {
-            heading_slug(&item.title) == wanted
-                || item.title.eq_ignore_ascii_case(anchor)
-                || (!loose.is_empty() && loose_slug(&item.title) == loose)
-        });
-        let Some(item) = found else {
+    /// 按标题锚点跳到当前文档对应标题（支持重复标题 `-1/-2` 去重后缀、`{#id}` 与宽松标点匹配）；找不到返回 false 且不弹出提示。
+    pub fn jump_to_anchor_silent(&mut self, anchor: &str, cx: &mut Context<Self>) -> bool {
+        let Some(byte_offset) = find_outline_byte_for_anchor(&self.doc.outline, anchor) else {
             return false;
         };
-        let byte_offset = item.byte_offset;
         self.jump_to_byte(byte_offset, cx);
         true
     }
@@ -2016,7 +2004,10 @@ impl MarkdownEditor {
             if is_image_path(p) {
                 image_paths.push(p.clone());
             } else {
-                cx.emit(EditorEvent::OpenExternalFile(p.clone()));
+                cx.emit(EditorEvent::OpenExternalFile {
+                    path: p.clone(),
+                    anchor: None,
+                });
             }
         }
         // 大文件后台加载期间仍允许拖入打开其他文档，但禁止向只读缓冲插入图片。

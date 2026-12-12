@@ -55,6 +55,9 @@ pub struct AppConfig {
     pub image_upload_endpoint: String,
     pub image_upload_command: String,
     pub auto_upload_images: bool,
+    /// 在即时渲染模式复制正文时同步写入带内联样式的富文本 HTML（适配 Word / 飞书 / 公众号），
+    /// 同时保留无损 Markdown 纯文本，贴回 ZeroView 或代码编辑器零损还原。
+    pub copy_rich_html: bool,
     pub show_line_numbers_in_code: bool,
     pub spell_hint: bool,
     pub welcome_shown: bool,
@@ -86,6 +89,7 @@ impl Default for AppConfig {
             image_upload_endpoint: "http://127.0.0.1:36677/upload".to_string(),
             image_upload_command: "picgo upload {path}".to_string(),
             auto_upload_images: false,
+            copy_rich_html: true,
             show_line_numbers_in_code: true,
             spell_hint: false,
             welcome_shown: false,

@@ -3,23 +3,86 @@
 use super::ZeroViewApp;
 use super::search::should_refresh_find_on_doc_change;
 use super::state::{
-    ActiveModal, ActivePopover, CloseConfirm, CloseScope, PendingFocusTarget, ReloadConfirm,
+    ActiveModal, ActivePopover, CloseConfirm, CloseScope, PendingFocusTarget, PendingJumpTarget,
+    ReloadConfirm,
 };
 use crate::actions::ReloadFromDisk;
-use crate::editor_view::{DocumentChangeMeta, EditorEvent, MarkdownEditor};
+use crate::editor_view::{
+    DocumentChangeMeta, EditorEvent, MarkdownEditor, normalize_path_lexical,
+    resolve_relative_doc_target,
+};
 use crate::io_pool::{
     CancelToken, run_background_io, run_blocking_io, run_compute, run_interactive_io,
 };
 use gpui::{App, AppContext, Context, Entity, ScrollStrategy, Window};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use zeroview_core::{
     AsyncSavePayload, Document, StagedOpenResult, format_open_error, load_full_disk_snapshot,
     parse_disk_snapshot_bytes, read_disk_bytes_with_stamp, save_rope_to_disk,
 };
-use zeroview_workspace::{SidebarTab, is_remote_filesystem};
+use zeroview_workspace::{SidebarTab, is_markdown_file, is_remote_filesystem};
 
 pub(super) const BUILTIN_README_MD: &str = include_str!("../../../../README.md");
+
+/// 判断本地链接目标是否适合在 ZeroView 标签页中打开（Markdown 与常见纯文本/源码文件在编辑器打开，
+/// PDF / Office / 图片 / 压缩包等二进制文件交由系统默认程序打开）。
+fn should_open_link_in_editor(path: &Path) -> bool {
+    if is_markdown_file(path) {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "text"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "h"
+            | "hpp"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "bat"
+            | "sql"
+            | "ini"
+            | "cfg"
+            | "conf"
+    )
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if raw.starts_with('/') {
+        format!("file://{raw}")
+    } else {
+        format!("file:///{raw}")
+    }
+}
 
 /// 另存为成功后需要继续执行的收尾动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +124,21 @@ impl ZeroViewApp {
     }
 
     fn tab_index_by_path(&self, path: &Path, cx: &App) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|e| e.read(cx).doc.path.as_deref() == Some(path))
+        let target = normalize_path_lexical(path);
+        self.tabs.iter().position(|e| {
+            e.read(cx).doc.path.as_deref().is_some_and(|p| {
+                let norm = normalize_path_lexical(p);
+                #[cfg(target_os = "windows")]
+                {
+                    norm.to_string_lossy()
+                        .eq_ignore_ascii_case(&target.to_string_lossy())
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    norm == target
+                }
+            })
+        })
     }
 
     pub(super) fn doc_parent_or_workspace_dir(&self, doc: &Document) -> Option<PathBuf> {
@@ -129,8 +204,21 @@ impl ZeroViewApp {
             EditorEvent::DocumentChanged(meta) => {
                 this.on_editor_document_changed(&ed, *meta, cx);
             }
-            EditorEvent::OpenExternalFile(path) => {
-                this.open_path_no_window(path.clone(), cx);
+            EditorEvent::OpenExternalFile { path, anchor } => {
+                let jump = anchor.clone().map(PendingJumpTarget::HeadingAnchor);
+                this.open_path_with_jump(path.clone(), true, jump, cx);
+            }
+            EditorEvent::OpenRelativeLink {
+                target_path,
+                doc_path,
+                anchor,
+            } => {
+                this.open_relative_link_async(
+                    target_path.clone(),
+                    doc_path.clone(),
+                    anchor.clone(),
+                    cx,
+                );
             }
             EditorEvent::Notify(msg) => {
                 this.notify_toast(msg.clone(), cx);
@@ -209,15 +297,15 @@ impl ZeroViewApp {
         &mut self,
         existing: usize,
         focus_after: bool,
-        jump_range: Option<Range<usize>>,
+        jump_target: Option<PendingJumpTarget>,
         cx: &mut Context<Self>,
     ) {
         self.activate_tab_slot(existing, cx);
         if focus_after {
             self.request_focus(PendingFocusTarget::Editor);
         }
-        if let Some(range) = jump_range {
-            self.apply_or_queue_jump_on_tab(existing, range, cx);
+        if let Some(target) = jump_target {
+            self.apply_or_queue_jump_on_tab(existing, target, cx);
         }
         self.sync_find_and_outline_after_tab_change(cx);
         self.sync_watcher_targets(cx);
@@ -740,10 +828,6 @@ impl ZeroViewApp {
         self.focus_active_editor(window, cx);
     }
 
-    fn open_path_no_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.open_path_impl(path, false, cx);
-    }
-
     pub(super) fn open_path_impl(
         &mut self,
         path: PathBuf,
@@ -753,30 +837,88 @@ impl ZeroViewApp {
         self.open_path_with_jump(path, focus_after, None, cx);
     }
 
-    /// 针对目标标签页执行精确字节区间跳转；若大文件仍在二阶段加载且目标超出预览区，则暂存待二阶段完成后自动跳转。
+    /// 异步解析相对路径 / 工作区根相对路径并在目标文件内精准定位可选 `#heading` 锚点。
+    fn open_relative_link_async(
+        &mut self,
+        target_path: String,
+        doc_path: Option<PathBuf>,
+        anchor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_root = self.workspace.tree.root.clone();
+        let target_bg = target_path.clone();
+        cx.spawn(async move |this, cx| {
+            let resolved = run_blocking_io(move || {
+                resolve_relative_doc_target(
+                    doc_path.as_deref(),
+                    workspace_root.as_deref(),
+                    &target_bg,
+                )
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(existing) = resolved {
+                    if should_open_link_in_editor(&existing) {
+                        let jump = anchor.map(PendingJumpTarget::HeadingAnchor);
+                        this.open_path_with_jump(existing, true, jump, cx);
+                    } else {
+                        let url = path_to_file_url(&existing);
+                        cx.open_url(&url);
+                    }
+                } else {
+                    this.notify_toast(format!("未找到目标文件：{target_path}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 针对目标标签页执行精确字节区间或 `#heading` 锚点跳转；
+    /// 若大文件仍在二阶段加载且目标尚未出现在预览区，则暂存待二阶段完成后自动跳转。
     fn apply_or_queue_jump_on_tab(
         &mut self,
         tab_ix: usize,
-        range: Range<usize>,
+        target: PendingJumpTarget,
         cx: &mut Context<Self>,
     ) {
         let Some(ed) = self.tabs.get(tab_ix).cloned() else {
             return;
         };
-        let (doc_id, can_jump_now) = {
-            let doc = &ed.read(cx).doc;
-            (
-                doc.id,
-                !doc.is_loading_full || range.end <= doc.buffer.len_bytes(),
-            )
-        };
-        if can_jump_now {
-            self.global_search.clear_pending_jump_for_doc(doc_id);
-            ed.update(cx, |e, cx| e.jump_to_match_range(range, cx));
-        } else {
-            self.global_search
-                .pending_jump_by_doc_id
-                .insert(doc_id, range);
+        match target {
+            PendingJumpTarget::ByteRange(range) => {
+                let (doc_id, can_jump_now) = {
+                    let doc = &ed.read(cx).doc;
+                    (
+                        doc.id,
+                        !doc.is_loading_full || range.end <= doc.buffer.len_bytes(),
+                    )
+                };
+                if can_jump_now {
+                    self.global_search.clear_pending_jump_for_doc(doc_id);
+                    ed.update(cx, |e, cx| e.jump_to_match_range(range, cx));
+                } else {
+                    self.global_search
+                        .pending_jump_by_doc_id
+                        .insert(doc_id, PendingJumpTarget::ByteRange(range));
+                }
+            }
+            PendingJumpTarget::HeadingAnchor(anchor) => {
+                let (doc_id, is_loading_full) = {
+                    let doc = &ed.read(cx).doc;
+                    (doc.id, doc.is_loading_full)
+                };
+                let jumped = ed.update(cx, |e, cx| e.jump_to_anchor_silent(&anchor, cx));
+                if jumped {
+                    self.global_search.clear_pending_jump_for_doc(doc_id);
+                } else if is_loading_full {
+                    self.global_search
+                        .pending_jump_by_doc_id
+                        .insert(doc_id, PendingJumpTarget::HeadingAnchor(anchor));
+                } else {
+                    self.global_search.clear_pending_jump_for_doc(doc_id);
+                    self.notify_toast(format!("已打开文档，但未找到标题锚点 #{anchor}"), cx);
+                }
+            }
         }
     }
 
@@ -787,7 +929,7 @@ impl ZeroViewApp {
         path: &Path,
         is_remote: bool,
         focus_after: bool,
-        pending_range: Option<Range<usize>>,
+        pending_target: Option<PendingJumpTarget>,
         cx: &mut Context<Self>,
     ) {
         self.config.record_recent_file(path);
@@ -798,8 +940,8 @@ impl ZeroViewApp {
         if focus_after {
             self.request_editor_focus_if_idle(None, cx);
         }
-        if let Some(range) = pending_range {
-            self.apply_or_queue_jump_on_tab(self.active_tab, range, cx);
+        if let Some(target) = pending_target {
+            self.apply_or_queue_jump_on_tab(self.active_tab, target, cx);
         }
         self.sync_find_and_outline_after_tab_change(cx);
     }
@@ -808,24 +950,24 @@ impl ZeroViewApp {
         &mut self,
         path: PathBuf,
         focus_after: bool,
-        jump_range: Option<Range<usize>>,
+        jump_target: Option<PendingJumpTarget>,
         cx: &mut Context<Self>,
     ) {
-        let path = if path.is_relative() {
+        let path = normalize_path_lexical(&if path.is_relative() {
             std::env::current_dir()
                 .map(|cwd| cwd.join(&path))
                 .unwrap_or(path)
         } else {
             path
-        };
+        });
         if let Some(existing) = self.tab_index_by_path(&path, cx) {
-            self.switch_to_existing_tab_with_jump(existing, focus_after, jump_range, cx);
+            self.switch_to_existing_tab_with_jump(existing, focus_after, jump_target, cx);
             return;
         }
-        if let Some(range) = jump_range {
+        if let Some(target) = jump_target {
             self.global_search
                 .pending_jump_by_path
-                .insert(path.clone(), range);
+                .insert(path.clone(), target);
         } else {
             self.global_search.pending_jump_by_path.remove(&path);
         }
@@ -957,10 +1099,25 @@ impl ZeroViewApp {
                     return;
                 };
                 target_ed.update(cx, |ed, cx| ed.finish_staged_load(stamp, snapshot, cx));
-                if let Some(pending_range) =
+                if let Some(pending_target) =
                     this.global_search.pending_jump_by_doc_id.remove(&doc_id)
                 {
-                    target_ed.update(cx, |ed, cx| ed.jump_to_match_range(pending_range, cx));
+                    match pending_target {
+                        PendingJumpTarget::ByteRange(pending_range) => {
+                            target_ed
+                                .update(cx, |ed, cx| ed.jump_to_match_range(pending_range, cx));
+                        }
+                        PendingJumpTarget::HeadingAnchor(anchor) => {
+                            let jumped = target_ed
+                                .update(cx, |ed, cx| ed.jump_to_anchor_silent(&anchor, cx));
+                            if !jumped {
+                                this.notify_toast(
+                                    format!("已完整加载大文件，但未找到标题锚点 #{anchor}"),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                 }
                 if this.is_active_doc(doc_id, cx) {
                     this.sync_find_and_outline_after_tab_change(cx);

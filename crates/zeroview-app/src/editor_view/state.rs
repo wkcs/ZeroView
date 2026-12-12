@@ -83,7 +83,16 @@ pub struct HeadingLevelPickerRequest {
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     DocumentChanged(DocumentChangeMeta),
-    OpenExternalFile(PathBuf),
+    OpenExternalFile {
+        path: PathBuf,
+        anchor: Option<String>,
+    },
+    /// 点击相对路径或工作区根相对路径链接（支持可选 `#heading` 跨文件锚点跳转）。
+    OpenRelativeLink {
+        target_path: String,
+        doc_path: Option<PathBuf>,
+        anchor: Option<String>,
+    },
     Notify(String),
     /// 编辑器视口或光标对应的大纲标题索引变更（`None` 表示位于首个标题之前或文档无大纲）。
     OutlineFocusChanged(Option<usize>),

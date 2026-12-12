@@ -14,6 +14,7 @@ mod viewport;
 mod tests;
 
 pub use blocks::MermaidView;
+pub(crate) use blocks::media::{normalize_path_lexical, resolve_relative_doc_target};
 pub use state::{
     CodeLangPickerRequest, DocumentChangeMeta, EditorContextMenuRequest, EditorEvent,
     HeadingLevelPickerRequest,

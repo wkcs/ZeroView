@@ -2455,3 +2455,169 @@ fn smart_paste_converts_tsv_outside_code_block_and_preserves_inside_code_block()
         Some(single_row)
     );
 }
+
+#[test]
+fn dual_format_copy_policy_and_zeroview_roundtrip_paste_stay_lossless() {
+    use super::ime_clipboard::{
+        is_zeroview_rich_clipboard_html, resolve_smart_paste_text, should_copy_dual_format,
+    };
+    use zeroview_core::ViewMode;
+    use zeroview_export::markdown_to_rich_clipboard_html;
+    use zeroview_theme::builtin_themes;
+
+    // 1. 仅即时渲染模式 + 开关打开 + 非代码块 + 非空且不超限时启用双格式复制
+    assert!(should_copy_dual_format(
+        true,
+        ViewMode::LivePreview,
+        false,
+        128
+    ));
+    assert!(!should_copy_dual_format(
+        false,
+        ViewMode::LivePreview,
+        false,
+        128
+    ));
+    assert!(!should_copy_dual_format(true, ViewMode::Source, false, 128));
+    assert!(!should_copy_dual_format(
+        true,
+        ViewMode::LivePreview,
+        true,
+        128
+    ));
+    assert!(!should_copy_dual_format(
+        true,
+        ViewMode::LivePreview,
+        false,
+        0
+    ));
+    assert!(!should_copy_dual_format(
+        true,
+        ViewMode::LivePreview,
+        false,
+        1024 * 1024
+    ));
+
+    // 2. ZeroView 自身双格式复制贴回 ZeroView 时直接走无损 Markdown 纯文本，保留 Callout/LaTeX/脚注
+    let theme = &builtin_themes()[0];
+    let original_md = "> [!NOTE]\n> 公式 $\\frac{a}{b}$ 与脚注[^1]\n\n[^1]: 说明";
+    let rich_html = markdown_to_rich_clipboard_html(original_md, theme, true);
+    assert!(is_zeroview_rich_clipboard_html(&rich_html));
+    let pasted = resolve_smart_paste_text(false, Some(original_md), Some(&rich_html))
+        .expect("roundtrip paste");
+    assert_eq!(pasted, original_md);
+}
+
+#[test]
+fn link_anchor_parser_file_url_relative_resolver_and_dedup_outline_anchors() {
+    use super::blocks::media::{
+        find_outline_byte_for_anchor, normalize_path_lexical, parse_file_url_to_path_and_anchor,
+        parse_link_path_and_anchor, resolve_relative_doc_target,
+    };
+    use std::path::{Path, PathBuf};
+    use zeroview_core::Document;
+
+    // 1. 路径与 #锚点拆分（支持尖括号、?query 与 UTF-8 百分号解码）
+    assert_eq!(
+        parse_link_path_and_anchor("./docs/guide.md?plain=1#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"),
+        ("./docs/guide.md".to_string(), Some("快速开始".to_string()))
+    );
+    assert_eq!(
+        parse_link_path_and_anchor("<./my doc.md#Section 2>"),
+        ("./my doc.md".to_string(), Some("Section 2".to_string()))
+    );
+    assert_eq!(
+        parse_link_path_and_anchor("guide.md#"),
+        ("guide.md".to_string(), None)
+    );
+
+    // 2. file:// URL 兼容 Windows 盘符与 #锚点
+    let (win_path, win_anchor) =
+        parse_file_url_to_path_and_anchor("file:///C:/docs/a%20b.md#intro-1").unwrap();
+    assert_eq!(
+        win_path,
+        normalize_path_lexical(Path::new("C:/docs/a b.md"))
+    );
+    assert_eq!(win_anchor.as_deref(), Some("intro-1"));
+
+    // 3. 词法路径规整消除 `..` 与 `.`，保证 `../a.md` 与 `a.md` 命中同一标签页
+    assert_eq!(
+        normalize_path_lexical(Path::new("repo/docs/sub/.././guide.md")),
+        PathBuf::from("repo").join("docs").join("guide.md")
+    );
+
+    // 4. 相对路径、省略 .md 扩展名、目录 README.md 与工作区根相对路径解析
+    let root = std::env::temp_dir().join(format!("zv_rel_link_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let docs_dir = root.join("docs");
+    let sub_dir = docs_dir.join("sub");
+    let pkg_dir = root.join("pkg");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let current = sub_dir.join("page.md");
+    let guide = docs_dir.join("guide.md");
+    let pkg_readme = pkg_dir.join("README.md");
+    std::fs::write(&current, "# Page").unwrap();
+    std::fs::write(&guide, "# Guide").unwrap();
+    std::fs::write(&pkg_readme, "# Pkg").unwrap();
+
+    assert_eq!(
+        resolve_relative_doc_target(Some(&current), Some(&root), "../guide.md"),
+        Some(normalize_path_lexical(&guide))
+    );
+    assert_eq!(
+        resolve_relative_doc_target(Some(&current), Some(&root), "../guide"),
+        Some(normalize_path_lexical(&guide))
+    );
+    assert_eq!(
+        resolve_relative_doc_target(Some(&current), Some(&root), "/docs/guide"),
+        Some(normalize_path_lexical(&guide))
+    );
+    assert_eq!(
+        resolve_relative_doc_target(Some(&current), Some(&root), "/pkg"),
+        Some(normalize_path_lexical(&pkg_readme))
+    );
+    assert_eq!(
+        resolve_relative_doc_target(Some(&current), Some(&root), "./missing.md"),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 5. 大纲锚点解析：重复标题 `-1/-2` 去重、显式 `{#id}`、Emoji 与内联格式剥离
+    let md = "# Overview\n\n## **Quick** `Start` :rocket:\n\n## Overview\n\n## Overview\n\n## 安装指南 {#install}\n";
+    let doc = Document::new(1, md, None);
+    let first_ov = md.find("# Overview").unwrap();
+    let quick_off = md.find("## **Quick**").unwrap();
+    let second_ov = md[first_ov + 1..].find("## Overview").unwrap() + first_ov + 1;
+    let third_ov = md[second_ov + 1..].find("## Overview").unwrap() + second_ov + 1;
+    let install_off = md.find("## 安装指南").unwrap();
+
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "overview"),
+        Some(first_ov)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "overview-1"),
+        Some(second_ov)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "overview-2"),
+        Some(third_ov)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "quick-start"),
+        Some(quick_off)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "install"),
+        Some(install_off)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "%E5%AE%89%E8%A3%85%E6%8C%87%E5%8D%97"),
+        Some(install_off)
+    );
+    assert_eq!(
+        find_outline_byte_for_anchor(&doc.outline, "nonexistent"),
+        None
+    );
+}

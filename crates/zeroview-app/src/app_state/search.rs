@@ -593,11 +593,21 @@ impl ZeroViewApp {
             .iter()
             .position(|e| e.read(cx).doc.path.as_ref() == Some(&norm_path))
         {
-            self.switch_to_existing_tab_with_jump(existing, false, Some(range), cx);
+            self.switch_to_existing_tab_with_jump(
+                existing,
+                false,
+                Some(super::state::PendingJumpTarget::ByteRange(range)),
+                cx,
+            );
             self.focus_active_editor(window, cx);
             return;
         }
-        self.open_path_with_jump(norm_path, true, Some(range), cx);
+        self.open_path_with_jump(
+            norm_path,
+            true,
+            Some(super::state::PendingJumpTarget::ByteRange(range)),
+            cx,
+        );
     }
 
     pub fn on_global_search(

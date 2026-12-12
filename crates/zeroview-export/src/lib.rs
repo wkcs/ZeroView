@@ -9,7 +9,10 @@ pub use assets::{
     is_image_file as is_image_path, percent_decode_path, resolve_assets_dir, resolve_image_path,
     resolve_image_path_candidates, save_rgba_png,
 };
-pub use html::{export_html_file, export_html_string, markdown_to_html_fragment};
+pub use html::{
+    ZEROVIEW_RICH_CLIPBOARD_MARKER, export_html_file, export_html_string,
+    markdown_to_html_fragment, markdown_to_rich_clipboard_html,
+};
 pub use pandoc::{PandocFormat, export_with_pandoc, pandoc_available};
 pub use pdf::{PdfBackend, PdfExportResult, export_pdf_file};
 pub use syntax_bundle::{
@@ -116,6 +119,28 @@ mod tests {
         assert!(math_html.contains("zv-math-block"));
         assert!(math_html.contains("zv-math-matrix"));
         assert!(!math_html.contains("<em>"));
+    }
+
+    #[test]
+    fn rich_clipboard_html_inlines_styles_protects_dark_theme_and_handles_heading_math() {
+        let themes = builtin_themes();
+        let light = themes.iter().find(|t| !t.is_dark).expect("light theme");
+        let dark = themes.iter().find(|t| t.is_dark).expect("dark theme");
+
+        let md = "[TOC]\n\n# 标题 $x^2$\n\n> [!TIP]\n> 内联 `code` 与 **粗体**\n\n| 列A | 列B |\n|---|---:|\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```\n";
+        let with_marker = markdown_to_rich_clipboard_html(md, dark, true);
+        assert!(with_marker.contains(ZEROVIEW_RICH_CLIPBOARD_MARKER));
+        // 暗色主题复制富文本必须使用深色文字（#1f2328），防止贴入白底 Word / 飞书隐身
+        assert!(with_marker.contains("color:#1f2328"));
+        // 关键富文本元素均携带内联样式（兼容剥离 <style> 的编辑器）
+        assert!(with_marker.contains("<table style=\"border-collapse:collapse;"));
+        assert!(with_marker.contains("border:1px solid"));
+        assert!(with_marker.contains("zv-callout-tip"));
+        assert!(with_marker.contains("zv-math-inline"));
+
+        let without_marker = markdown_to_rich_clipboard_html(md, light, false);
+        assert!(!without_marker.contains(ZEROVIEW_RICH_CLIPBOARD_MARKER));
+        assert!(without_marker.contains("border-collapse:collapse"));
     }
 
     #[test]
