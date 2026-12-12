@@ -89,7 +89,7 @@ pub(in crate::editor_view) fn classify_block_for_context_menu(
 ) -> (Option<u8>, bool, bool, bool) {
     match kind {
         BlockKind::Heading { level, .. } => (Some(*level), false, false, false),
-        BlockKind::Blockquote { .. } => (None, true, false, false),
+        BlockKind::Blockquote { .. } | BlockKind::Callout { .. } => (None, true, false, false),
         BlockKind::ListItem { .. } => (None, false, true, false),
         BlockKind::Paragraph { .. } | BlockKind::BlankLine => (None, false, false, true),
         _ => (None, false, false, false),
@@ -119,6 +119,7 @@ pub(in crate::editor_view) fn block_morphs_on_active(kind: &BlockKind) -> bool {
             | BlockKind::MathBlock { .. }
             | BlockKind::ImageBlock { .. }
             | BlockKind::ThematicBreak
+            | BlockKind::Toc
             | BlockKind::LinkDef { .. }
             | BlockKind::Frontmatter { .. }
             | BlockKind::HtmlBlock { .. }
@@ -244,6 +245,15 @@ impl MarkdownEditor {
         // 链接点击已消费本次点击：单元格/文本不再进入编辑。
         self.links.click_consumed = true;
         self.table.active_cell = None;
+        if let Some(fn_label) = target.strip_prefix("zeroview-footnote:") {
+            let return_byte = self
+                .links
+                .press
+                .map(|(_, off)| off)
+                .unwrap_or_else(|| self.doc.cursor_byte());
+            self.jump_to_footnote_def(fn_label, return_byte, cx);
+            return;
+        }
         if let Some(anchor) = target.strip_prefix('#') {
             self.jump_to_anchor(anchor, cx);
             return;
@@ -292,6 +302,74 @@ impl MarkdownEditor {
             return;
         }
         cx.open_url(target);
+    }
+
+    /// 跳转到指定归一化标签的脚注定义处，并记录跳转前正文偏移供 `↩` 一键返回。
+    pub(in crate::editor_view) fn jump_to_footnote_def(
+        &mut self,
+        normalized_label: &str,
+        return_byte: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = zeroview_core::normalize_ref_label(normalized_label);
+        let Some(meta) = self.doc.footnote_defs.get(&key).cloned() else {
+            cx.emit(EditorEvent::Notify(format!(
+                "未找到脚注定义 [^{normalized_label}]"
+            )));
+            return false;
+        };
+        self.links.footnote_return = Some((key, return_byte));
+        self.jump_to_byte(meta.byte_offset, cx);
+        true
+    }
+
+    /// 从脚注定义处跳回正文对应 `[^label]` 引用点（优先返回上次点击来源偏移，否则定位文中首次引用）。
+    pub(in crate::editor_view) fn jump_back_to_footnote_ref(
+        &mut self,
+        normalized_label: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = zeroview_core::normalize_ref_label(normalized_label);
+        if let Some((saved_label, saved_byte)) = self.links.footnote_return.as_ref()
+            && saved_label == &key
+            && *saved_byte <= self.doc.buffer.len_bytes()
+        {
+            let target = self.doc.buffer.clamp_byte_to_char_boundary(*saved_byte);
+            self.jump_to_byte(target, cx);
+            return true;
+        }
+        // 在正文块中查找首个匹配的 `InlineSpanKind::FootnoteRef`
+        for block in &self.doc.blocks {
+            if matches!(
+                block.kind,
+                BlockKind::FootnoteDef { .. }
+                    | BlockKind::CodeBlock { .. }
+                    | BlockKind::MathBlock { .. }
+                    | BlockKind::Frontmatter { .. }
+                    | BlockKind::HtmlBlock { .. }
+            ) {
+                continue;
+            }
+            for line_idx in block.line_range.clone() {
+                let line_range = self.doc.buffer.line_byte_range(line_idx);
+                let line_text = self.doc.buffer.line_text(line_idx);
+                if !line_text.contains("[^") {
+                    continue;
+                }
+                for span in zeroview_core::parse_inline_spans(&line_text, line_range.start) {
+                    if span.kind == zeroview_core::InlineSpanKind::FootnoteRef
+                        && span.url.as_deref() == Some(key.as_str())
+                    {
+                        self.jump_to_byte(span.full_range.start, cx);
+                        return true;
+                    }
+                }
+            }
+        }
+        cx.emit(EditorEvent::Notify(format!(
+            "正文中未找到 [^{normalized_label}] 引用"
+        )));
+        false
     }
 
     /// 按标题锚点跳到当前文档对应标题；找不到返回 false。

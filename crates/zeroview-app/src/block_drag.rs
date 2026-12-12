@@ -497,6 +497,10 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
                 BLOCK_DRAG_SUMMARY_MAX_CHARS,
             )
         }
+        BlockKind::Callout { kind, title, .. } => {
+            let label = title.as_deref().unwrap_or_else(|| kind.default_title());
+            truncate_summary_chars(label, BLOCK_DRAG_SUMMARY_MAX_CHARS)
+        }
         BlockKind::CodeBlock { lang, .. } => {
             let lang_name = lang
                 .as_deref()
@@ -533,6 +537,9 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
         BlockKind::LinkDef { display_label, .. } => {
             truncate_summary_chars(&format!("[{display_label}]"), BLOCK_DRAG_SUMMARY_MAX_CHARS)
         }
+        BlockKind::FootnoteDef { display_label, .. } => {
+            truncate_summary_chars(&format!("[^{display_label}]"), BLOCK_DRAG_SUMMARY_MAX_CHARS)
+        }
         BlockKind::HtmlBlock { raw } => {
             let first = raw
                 .lines()
@@ -542,6 +549,7 @@ pub(crate) fn extract_block_drag_summary(buffer: &TextBuffer, block: &MarkdownBl
             truncate_summary_chars(first, BLOCK_DRAG_SUMMARY_MAX_CHARS)
         }
         BlockKind::ThematicBreak => "分割线".to_string(),
+        BlockKind::Toc => "目录 [TOC]".to_string(),
         BlockKind::Frontmatter { .. } | BlockKind::BlankLine => String::new(),
     }
 }
@@ -584,7 +592,9 @@ pub(crate) fn block_handle_layout(
         BlockKind::CodeBlock { .. }
         | BlockKind::MathBlock { .. }
         | BlockKind::HtmlBlock { .. }
-        | BlockKind::ImageBlock { .. } => BlockHandleLayout {
+        | BlockKind::ImageBlock { .. }
+        | BlockKind::Callout { .. }
+        | BlockKind::Toc => BlockHandleLayout {
             left: -34.0,
             top: 10.0,
             width: 18.0,
@@ -594,6 +604,7 @@ pub(crate) fn block_handle_layout(
         | BlockKind::Blockquote { .. }
         | BlockKind::ListItem { .. }
         | BlockKind::LinkDef { .. }
+        | BlockKind::FootnoteDef { .. }
         | BlockKind::ThematicBreak
         | BlockKind::Frontmatter { .. }
         | BlockKind::BlankLine => BlockHandleLayout {

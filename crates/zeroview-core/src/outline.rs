@@ -71,6 +71,14 @@ pub fn strip_inline_markdown(raw: &str) -> String {
                 if let Some(alt) = extract_html_img_alt(&cur[span.full_range.clone()]) {
                     out.push_str(&alt);
                 }
+            } else if span.kind == InlineSpanKind::Emoji {
+                if let Some(emoji) = &span.url {
+                    out.push_str(emoji);
+                }
+            } else if span.kind == InlineSpanKind::FootnoteRef {
+                out.push('[');
+                out.push_str(&cur[span.content_range.clone()]);
+                out.push(']');
             } else {
                 out.push_str(&cur[span.content_range.clone()]);
             }

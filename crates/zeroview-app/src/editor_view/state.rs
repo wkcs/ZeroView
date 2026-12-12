@@ -188,6 +188,8 @@ pub(in crate::editor_view) struct LinkState {
     pub(in crate::editor_view) press: Option<(Point<Pixels>, usize)>,
     /// 本次点击已被链接消费，单元格不再进入编辑。
     pub(in crate::editor_view) click_consumed: bool,
+    /// 点击行内脚注引用跳往文末定义时记录 `(归一化标签, 来源字节偏移)`，供脚注 `↩` 一键返回原文。
+    pub(in crate::editor_view) footnote_return: Option<(String, usize)>,
 }
 
 impl LinkState {
@@ -197,6 +199,7 @@ impl LinkState {
         self.pending_click = None;
         self.press = None;
         self.click_consumed = false;
+        self.footnote_return = None;
     }
 
     /// 清理尚未释放的链接按下挂起态。

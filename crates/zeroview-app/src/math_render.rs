@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use zeroview_core::{AccentKind, MathNode, MathTextStyle, parse_latex_math};
+use zeroview_core::{AccentKind, MathNode, MathTextStyle, MatrixAlign, parse_latex_math};
 
 const MATH_AST_CACHE_LIMIT: usize = 512;
 
@@ -94,6 +94,72 @@ pub fn math_symbol_font() -> Font {
     .clone()
 }
 
+/// 供 `LiveLineElement` 行内嵌入式数学排版复用的已布局公式盒模型。
+pub struct LaidOutInlineMath {
+    laid_out: MathBox,
+    color: Hsla,
+}
+
+impl LaidOutInlineMath {
+    #[inline]
+    pub fn width(&self) -> Pixels {
+        self.laid_out.width
+    }
+
+    #[inline]
+    pub fn ascent(&self) -> Pixels {
+        self.laid_out.ascent
+    }
+
+    #[inline]
+    pub fn descent(&self) -> Pixels {
+        self.laid_out.descent
+    }
+
+    /// 在目标水平起点 `x` 与基线 `baseline_y` 处绘制整棵公式盒树。
+    pub fn paint(&self, x: Pixels, baseline_y: Pixels, window: &mut Window, cx: &mut App) {
+        paint_content(
+            &self.laid_out.content,
+            x,
+            baseline_y,
+            self.color,
+            window,
+            cx,
+        );
+    }
+}
+
+/// 按紧凑行内 `\textstyle` 排版单条 LaTeX 数学公式；若超出可选 `max_width`，自动温和缩放一次以防溢出窄容器。
+pub fn layout_inline_math(
+    expr: &str,
+    font_size: f32,
+    max_width: Option<Pixels>,
+    color: Hsla,
+    text_font: &Font,
+    mono_font: &Font,
+    window: &mut Window,
+) -> LaidOutInlineMath {
+    let ast = cached_math_ast(expr.trim());
+    let fonts = LayoutFonts {
+        serif: math_serif_font(),
+        symbol: math_symbol_font(),
+        text: text_font.clone(),
+        mono: mono_font.clone(),
+        color,
+    };
+    let mut laid_out = layout_node(&ast, font_size, false, &fonts, window);
+    if let Some(limit) = max_width
+        && f32::from(limit) > 24.0
+        && laid_out.width > limit
+    {
+        let ratio = (f32::from(limit) / f32::from(laid_out.width)).clamp(0.58, 1.0);
+        if ratio < 0.98 {
+            laid_out = layout_node(&ast, (font_size * ratio).max(9.5), false, &fonts, window);
+        }
+    }
+    LaidOutInlineMath { laid_out, color }
+}
+
 struct LayoutFonts {
     serif: Font,
     symbol: Font,
@@ -145,6 +211,12 @@ enum BoxContent {
         body_w: Pixels,
         body_ascent: Pixels,
         body_descent: Pixels,
+        stroke_w: Pixels,
+    },
+    BoxFrame {
+        width: Pixels,
+        top_y: Pixels,
+        bot_y: Pixels,
         stroke_w: Pixels,
     },
 }
@@ -508,12 +580,12 @@ fn layout_node(
             left,
             right,
             rows,
-            align_left,
+            align,
         } => layout_matrix(
             MatrixDelims {
                 left,
                 right,
-                align_left: *align_left,
+                align: *align,
             },
             rows,
             min_fs,
@@ -568,6 +640,38 @@ fn layout_node(
                 width: w,
                 ascent: b_box.ascent,
                 descent: (u_baseline + u_box.descent).max(b_box.descent),
+                content: BoxContent::Group(children),
+            }
+        }
+        MathNode::Boxed(inner) => {
+            let inner_box = layout_node(inner, min_fs, display, fonts, window);
+            let pad_x = px((min_fs * 0.24).max(3.5));
+            let pad_y = px((min_fs * 0.18).max(2.5));
+            let stroke_w = px((min_fs * 0.055).clamp(1.0, 1.8));
+            let total_w = inner_box.width + pad_x * 2.0;
+            let top_y = -inner_box.ascent - pad_y;
+            let bot_y = inner_box.descent + pad_y;
+            let children = vec![
+                PositionedBox {
+                    x: pad_x,
+                    baseline_y: px(0.0),
+                    content: inner_box.content,
+                },
+                PositionedBox {
+                    x: px(0.0),
+                    baseline_y: px(0.0),
+                    content: BoxContent::BoxFrame {
+                        width: total_w,
+                        top_y,
+                        bot_y,
+                        stroke_w,
+                    },
+                },
+            ];
+            MathBox {
+                width: total_w,
+                ascent: -top_y + stroke_w,
+                descent: bot_y + stroke_w,
                 content: BoxContent::Group(children),
             }
         }
@@ -1029,7 +1133,7 @@ fn layout_delimited(
 struct MatrixDelims<'a> {
     left: &'a str,
     right: &'a str,
-    align_left: bool,
+    align: MatrixAlign,
 }
 
 fn layout_matrix(
@@ -1040,11 +1144,7 @@ fn layout_matrix(
     fonts: &LayoutFonts,
     window: &mut Window,
 ) -> MathBox {
-    let MatrixDelims {
-        left,
-        right,
-        align_left,
-    } = delims;
+    let MatrixDelims { left, right, align } = delims;
     let cell_fs = if display {
         (font_size * 0.92).max(11.0)
     } else {
@@ -1072,10 +1172,26 @@ fn layout_matrix(
         row_descents.push(rd);
     }
 
-    let col_gap = px(font_size * 0.75);
+    let gap_after_col = |c_ix: usize| -> Pixels {
+        match align {
+            MatrixAlign::AlignedPairs => {
+                if c_ix.is_multiple_of(2) {
+                    px(font_size * 0.14)
+                } else {
+                    px(font_size * 1.05)
+                }
+            }
+            _ => px(font_size * 0.75),
+        }
+    };
     let row_gap = px(font_size * 0.36);
-    let grid_w: Pixels = col_widths.iter().copied().fold(px(0.0), |a, b| a + b)
-        + col_gap * (num_cols.saturating_sub(1) as f32);
+    let mut grid_w = px(0.0);
+    for (c_ix, w) in col_widths.iter().copied().enumerate() {
+        grid_w += w;
+        if c_ix + 1 < num_cols {
+            grid_w += gap_after_col(c_ix);
+        }
+    }
     let mut total_h = px(0.0);
     for i in 0..row_boxes.len() {
         total_h += row_ascents[i] + row_descents[i];
@@ -1096,17 +1212,23 @@ fn layout_matrix(
         let row_baseline = cur_y + ra;
         let mut cx = px(0.0);
         for (c_ix, cb) in r_boxes.into_iter().enumerate() {
-            let cell_x = if align_left {
-                cx
-            } else {
-                cx + (col_widths[c_ix] - cb.width) * 0.5
+            let cell_x = match align {
+                MatrixAlign::Left => cx,
+                MatrixAlign::Center => cx + (col_widths[c_ix] - cb.width) * 0.5,
+                MatrixAlign::AlignedPairs => {
+                    if c_ix.is_multiple_of(2) {
+                        cx + (col_widths[c_ix] - cb.width)
+                    } else {
+                        cx
+                    }
+                }
             };
             grid_children.push(PositionedBox {
                 x: cell_x,
                 baseline_y: row_baseline,
                 content: cb.content,
             });
-            cx += col_widths[c_ix] + col_gap;
+            cx += col_widths[c_ix] + gap_after_col(c_ix);
         }
         cur_y += ra + rd + row_gap;
     }
@@ -1417,6 +1539,29 @@ fn paint_content(
                     ));
                 }
             }
+        }
+        BoxContent::BoxFrame {
+            width,
+            top_y,
+            bot_y,
+            stroke_w,
+        } => {
+            let yt = baseline_y + *top_y;
+            let yb = baseline_y + *bot_y;
+            let h = (yb - yt).max(*stroke_w);
+            window.paint_quad(fill(
+                Bounds::new(point(x, yt), size(*width, *stroke_w)),
+                color,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(x, yb - *stroke_w), size(*width, *stroke_w)),
+                color,
+            ));
+            window.paint_quad(fill(Bounds::new(point(x, yt), size(*stroke_w, h)), color));
+            window.paint_quad(fill(
+                Bounds::new(point(x + *width - *stroke_w, yt), size(*stroke_w, h)),
+                color,
+            ));
         }
     }
 }

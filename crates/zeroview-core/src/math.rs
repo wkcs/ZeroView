@@ -28,6 +28,14 @@ pub enum AccentKind {
     Ddot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixAlign {
+    Center,
+    Left,
+    /// LaTeX `align` / `aligned` / `split` 列对齐：奇数列右对齐、偶数列左对齐（`r l r l`）。
+    AlignedPairs,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MathNode {
     Row(Vec<MathNode>),
@@ -65,7 +73,7 @@ pub enum MathNode {
         left: String,
         right: String,
         rows: Vec<Vec<MathNode>>,
-        align_left: bool,
+        align: MatrixAlign,
     },
     Overset {
         over: Box<MathNode>,
@@ -75,6 +83,8 @@ pub enum MathNode {
         under: Box<MathNode>,
         base: Box<MathNode>,
     },
+    /// `\boxed{...}` 边框公式。
+    Boxed(Box<MathNode>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +148,72 @@ fn tokenize(input: &str) -> Vec<Token> {
 
 pub fn parse_latex_math(input: &str) -> MathNode {
     let tokens = tokenize(input);
+    // 顶层多行公式支持：`$$a = 1 \\ b = 2$$`（在 brace/env 深度 0 处按 `\\` 拆分为垂直堆叠行）
+    let mut top_rows: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut has_top_break = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::LBrace => {
+                brace_depth += 1;
+                cur.push(tokens[i].clone());
+            }
+            Token::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                cur.push(tokens[i].clone());
+            }
+            Token::Command(c) if c == "begin" => {
+                env_depth += 1;
+                cur.push(tokens[i].clone());
+            }
+            Token::Command(c) if c == "end" => {
+                env_depth = env_depth.saturating_sub(1);
+                cur.push(tokens[i].clone());
+            }
+            Token::Command(c) if c == "\\" && brace_depth == 0 && env_depth == 0 => {
+                has_top_break = true;
+                top_rows.push(std::mem::take(&mut cur));
+                // 跳过可选行距参数 `[4pt]`
+                if matches!(tokens.get(i + 1), Some(Token::LBracket)) {
+                    i += 1;
+                    while i < tokens.len() && !matches!(tokens[i], Token::RBracket) {
+                        i += 1;
+                    }
+                }
+            }
+            other => cur.push(other.clone()),
+        }
+        i += 1;
+    }
+    if has_top_break {
+        if !cur.is_empty() {
+            top_rows.push(cur);
+        }
+        let rows: Vec<Vec<MathNode>> = top_rows
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .map(|row_tokens| {
+                let mut p = Parser {
+                    tokens: &row_tokens,
+                    pos: 0,
+                    raw: input,
+                };
+                vec![p.parse_sequence(StopMode::End)]
+            })
+            .collect();
+        if rows.len() > 1 {
+            return MathNode::Matrix {
+                left: String::new(),
+                right: String::new(),
+                rows,
+                align: MatrixAlign::Center,
+            };
+        }
+    }
+
     let mut p = Parser {
         tokens: &tokens,
         pos: 0,
@@ -499,20 +575,33 @@ impl<'a> Parser<'a> {
             }
             "begin" => {
                 let env = self.parse_raw_group_text();
-                let (left, right, align_left) = match env.as_str() {
-                    "pmatrix" => ("(".into(), ")".into(), false),
-                    "bmatrix" => ("[".into(), "]".into(), false),
-                    "Bmatrix" => ("{".into(), "}".into(), false),
-                    "vmatrix" => ("|".into(), "|".into(), false),
-                    "Vmatrix" => ("‖".into(), "‖".into(), false),
-                    "cases" | "dcases" => ("{".into(), "".into(), true),
-                    "aligned" | "align" | "align*" | "split" | "gathered" | "gather"
-                    | "eqnarray" | "eqnarray*" => ("".into(), "".into(), true),
-                    "array" => {
-                        let _col_spec = self.parse_raw_group_text();
-                        ("".into(), "".into(), false)
+                let (left, right, align) = match env.as_str() {
+                    "pmatrix" => ("(".into(), ")".into(), MatrixAlign::Center),
+                    "bmatrix" => ("[".into(), "]".into(), MatrixAlign::Center),
+                    "Bmatrix" => ("{".into(), "}".into(), MatrixAlign::Center),
+                    "vmatrix" => ("|".into(), "|".into(), MatrixAlign::Center),
+                    "Vmatrix" => ("‖".into(), "‖".into(), MatrixAlign::Center),
+                    "cases" | "dcases" => ("{".into(), "".into(), MatrixAlign::Left),
+                    "rcases" => ("".into(), "}".into(), MatrixAlign::Left),
+                    "aligned" | "align" | "align*" | "split" | "eqnarray" | "eqnarray*" => {
+                        ("".into(), "".into(), MatrixAlign::AlignedPairs)
                     }
-                    _ => ("".into(), "".into(), false),
+                    "gathered" | "gather" | "gather*" | "multline" | "multline*" | "equation"
+                    | "equation*" | "smallmatrix" | "matrix" | "subarray" => {
+                        ("".into(), "".into(), MatrixAlign::Center)
+                    }
+                    "array" => {
+                        let col_spec = self.parse_raw_group_text();
+                        let align = if col_spec.chars().all(|c| matches!(c, 'l' | '|' | ' '))
+                            && col_spec.contains('l')
+                        {
+                            MatrixAlign::Left
+                        } else {
+                            MatrixAlign::Center
+                        };
+                        ("".into(), "".into(), align)
+                    }
+                    _ => ("".into(), "".into(), MatrixAlign::Center),
                 };
 
                 let mut rows: Vec<Vec<MathNode>> = Vec::new();
@@ -551,7 +640,7 @@ impl<'a> Parser<'a> {
                     left,
                     right,
                     rows,
-                    align_left,
+                    align,
                 })
             }
             "end" => {
@@ -584,6 +673,139 @@ impl<'a> Parser<'a> {
                     base: Box::new(base),
                 })
             }
+            "boxed" => {
+                let body = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(MathNode::Boxed(Box::new(body)))
+            }
+            "overbrace" => {
+                let body = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                let brace = MathNode::Text {
+                    text: "⏞".into(),
+                    style: MathTextStyle::Symbol,
+                };
+                Some(MathNode::Overset {
+                    over: Box::new(brace),
+                    base: Box::new(body),
+                })
+            }
+            "underbrace" => {
+                let body = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                let brace = MathNode::Text {
+                    text: "⏟".into(),
+                    style: MathTextStyle::Symbol,
+                };
+                Some(MathNode::Underset {
+                    under: Box::new(brace),
+                    base: Box::new(body),
+                })
+            }
+            "xrightarrow" | "xleftarrow" => {
+                let under = self.parse_optional_bracket();
+                let over = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                let arrow = MathNode::Text {
+                    text: if cmd == "xrightarrow" {
+                        "⟶".into()
+                    } else {
+                        "⟵".into()
+                    },
+                    style: MathTextStyle::Relation,
+                };
+                let mut node = if is_empty_node(&over) {
+                    arrow
+                } else {
+                    MathNode::Overset {
+                        over: Box::new(over),
+                        base: Box::new(arrow),
+                    }
+                };
+                if let Some(u) = under
+                    && !is_empty_node(&u)
+                {
+                    node = MathNode::Underset {
+                        under: Box::new(u),
+                        base: Box::new(node),
+                    };
+                }
+                Some(node)
+            }
+            "pmod" => {
+                let arg = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(MathNode::Row(vec![
+                    MathNode::Space(0.4),
+                    MathNode::Text {
+                        text: "(".into(),
+                        style: MathTextStyle::Punctuation,
+                    },
+                    MathNode::Text {
+                        text: "mod".into(),
+                        style: MathTextStyle::UprightOp,
+                    },
+                    MathNode::Space(0.22),
+                    arg,
+                    MathNode::Text {
+                        text: ")".into(),
+                        style: MathTextStyle::Punctuation,
+                    },
+                ]))
+            }
+            "not" => {
+                let negated = match self.peek().cloned() {
+                    Some(Token::Char('=')) => {
+                        self.pos += 1;
+                        Some("≠")
+                    }
+                    Some(Token::Command(c)) => match c.as_str() {
+                        "in" => {
+                            self.pos += 1;
+                            Some("∉")
+                        }
+                        "subset" => {
+                            self.pos += 1;
+                            Some("⊄")
+                        }
+                        "subseteq" => {
+                            self.pos += 1;
+                            Some("⊈")
+                        }
+                        "equiv" => {
+                            self.pos += 1;
+                            Some("≢")
+                        }
+                        "approx" => {
+                            self.pos += 1;
+                            Some("≉")
+                        }
+                        "sim" => {
+                            self.pos += 1;
+                            Some("≁")
+                        }
+                        "le" | "leq" => {
+                            self.pos += 1;
+                            Some("≰")
+                        }
+                        "ge" | "geq" => {
+                            self.pos += 1;
+                            Some("≱")
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                Some(MathNode::Text {
+                    text: negated.unwrap_or("¬").into(),
+                    style: MathTextStyle::Relation,
+                })
+            }
+            "tag" => {
+                let label = self.parse_raw_group_text();
+                Some(MathNode::Row(vec![
+                    MathNode::Space(1.2),
+                    MathNode::Text {
+                        text: format!("({label})"),
+                        style: MathTextStyle::Text,
+                    },
+                ]))
+            }
             "text" | "textrm" | "textup" | "mbox" => {
                 let s = extract_plain_text_preserves_spaces(self);
                 Some(MathNode::Text {
@@ -591,26 +813,29 @@ impl<'a> Parser<'a> {
                     style: MathTextStyle::Text,
                 })
             }
-            "mathrm" | "operatorname" | "mathsf" => {
+            "operatorname" => {
+                // 兼容 `\operatorname*{argmin}`（tokenizer 将 `*` 单独切分为 `Token::Char('*')`）
+                let is_star = matches!(self.peek(), Some(Token::Char('*')));
+                if is_star {
+                    self.pos += 1;
+                }
                 let s = self.parse_raw_group_text();
                 Some(MathNode::Text {
                     text: s,
                     style: MathTextStyle::UprightOp,
                 })
             }
+            "mathrm" | "mathsf" => {
+                let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(restyle_math_node(inner, MathTextStyle::UprightOp))
+            }
             "mathbf" | "textbf" | "boldsymbol" | "bm" => {
-                let s = self.parse_raw_group_text();
-                Some(MathNode::Text {
-                    text: s,
-                    style: MathTextStyle::Bold,
-                })
+                let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(restyle_math_node(inner, MathTextStyle::Bold))
             }
             "mathit" | "textit" => {
-                let s = self.parse_raw_group_text();
-                Some(MathNode::Text {
-                    text: s,
-                    style: MathTextStyle::ItalicVar,
-                })
+                let inner = self.parse_arg().unwrap_or(MathNode::Row(Vec::new()));
+                Some(restyle_math_node(inner, MathTextStyle::ItalicVar))
             }
             "mathtt" | "texttt" => {
                 let s = self.parse_raw_group_text();
@@ -635,7 +860,23 @@ impl<'a> Parser<'a> {
                     style: MathTextStyle::Calligraphic,
                 })
             }
+            "mathfrak" => {
+                let s = self.parse_raw_group_text();
+                let mapped: String = s.chars().map(to_fraktur_char).collect();
+                Some(MathNode::Text {
+                    text: mapped,
+                    style: MathTextStyle::Symbol,
+                })
+            }
             "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" => None,
+            "hspace" => {
+                let _ = self.parse_raw_group_text();
+                Some(MathNode::Space(0.5))
+            }
+            "phantom" => {
+                let _ = self.parse_arg();
+                Some(MathNode::Space(0.5))
+            }
             "color" | "textcolor" => {
                 let _color = self.parse_raw_group_text();
                 if cmd == "textcolor" {
@@ -643,13 +884,6 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 }
-            }
-            "operatorname*" => {
-                let s = self.parse_raw_group_text();
-                Some(MathNode::Text {
-                    text: s,
-                    style: MathTextStyle::UprightOp,
-                })
             }
             _ => {
                 if is_upright_function(cmd) {
@@ -1285,6 +1519,411 @@ fn render_node_unicode(node: &MathNode, out: &mut String) {
             render_node_unicode(base, out);
             out.push('_');
             render_node_unicode(under, out);
+        }
+        MathNode::Boxed(inner) => {
+            out.push('[');
+            render_node_unicode(inner, out);
+            out.push(']');
+        }
+    }
+}
+
+/// 递归将字体修饰（`\mathbf` / `\mathrm` / `\mathit`）应用到 AST 内层文本节点，完整保留嵌套上下标与重音结构。
+fn restyle_math_node(node: MathNode, target: MathTextStyle) -> MathNode {
+    match node {
+        MathNode::Text { text, style } => {
+            let next_style = match style {
+                MathTextStyle::ItalicVar
+                | MathTextStyle::Number
+                | MathTextStyle::UprightOp
+                | MathTextStyle::Text => target,
+                other => other,
+            };
+            MathNode::Text {
+                text,
+                style: next_style,
+            }
+        }
+        MathNode::Row(items) => MathNode::Row(
+            items
+                .into_iter()
+                .map(|n| restyle_math_node(n, target))
+                .collect(),
+        ),
+        MathNode::Scripts {
+            base,
+            sub,
+            sup,
+            limits,
+        } => MathNode::Scripts {
+            base: Box::new(restyle_math_node(*base, target)),
+            sub,
+            sup,
+            limits,
+        },
+        MathNode::Accent { kind, body } => MathNode::Accent {
+            kind,
+            body: Box::new(restyle_math_node(*body, target)),
+        },
+        other => other,
+    }
+}
+
+fn to_fraktur_char(c: char) -> char {
+    match c {
+        'A' => '𝔄',
+        'B' => '𝔅',
+        'C' => 'ℭ',
+        'D' => '𝔇',
+        'E' => '𝔈',
+        'F' => '𝔉',
+        'G' => '𝔊',
+        'H' => 'ℌ',
+        'I' => 'ℑ',
+        'J' => '𝔍',
+        'K' => '𝔎',
+        'L' => '𝔏',
+        'M' => '𝔐',
+        'N' => '𝔑',
+        'O' => '𝔒',
+        'P' => '𝔓',
+        'Q' => '𝔔',
+        'R' => 'ℜ',
+        'S' => '𝔖',
+        'T' => '𝔗',
+        'U' => '𝔘',
+        'V' => '𝔙',
+        'W' => '𝔚',
+        'X' => '𝔛',
+        'Y' => '𝔜',
+        'Z' => 'ℨ',
+        'a' => '𝔞',
+        'b' => '𝔟',
+        'c' => '𝔠',
+        'd' => '𝔡',
+        'e' => '𝔢',
+        'f' => '𝔣',
+        'g' => '𝔤',
+        'h' => '𝔥',
+        'i' => '𝔦',
+        'j' => '𝔧',
+        'k' => '𝔨',
+        'l' => '𝔩',
+        'm' => '𝔪',
+        'n' => '𝔫',
+        'o' => '𝔬',
+        'p' => '𝔭',
+        'q' => '𝔮',
+        'r' => '𝔯',
+        's' => '𝔰',
+        't' => '𝔱',
+        'u' => '𝔲',
+        'v' => '𝔳',
+        'w' => '𝔴',
+        'x' => '𝔵',
+        'y' => '𝔶',
+        'z' => '𝔷',
+        _ => c,
+    }
+}
+
+/// 判断行内 LaTeX 数学表达式是否需要二维原生盒模型排版（分式、根号、重音、矩阵、大型算符上下限、
+/// 同时上下标或含无法无损转为 Unicode 上下标的复杂脚标）。
+/// 简单线性表达式（如 `$x$`, `$\alpha + \beta$`, `$x^2 + y^2$`）返回 `false`，继续走零开销原生文本快路径。
+pub fn math_needs_box_layout(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ast = parse_latex_math(trimmed);
+    node_needs_box_layout(&ast)
+}
+
+fn node_needs_box_layout(node: &MathNode) -> bool {
+    match node {
+        MathNode::Row(items) => items.iter().any(node_needs_box_layout),
+        MathNode::Space(_) => false,
+        MathNode::Text { .. } => false,
+        MathNode::Frac { .. }
+        | MathNode::Sqrt { .. }
+        | MathNode::Delimited { .. }
+        | MathNode::Accent { .. }
+        | MathNode::Matrix { .. }
+        | MathNode::Overset { .. }
+        | MathNode::Underset { .. }
+        | MathNode::Boxed(_) => true,
+        MathNode::Scripts {
+            base,
+            sub,
+            sup,
+            limits,
+        } => {
+            if *limits || (sub.is_some() && sup.is_some()) || node_needs_box_layout(base) {
+                return true;
+            }
+            if let Some(sb) = sub {
+                if node_needs_box_layout(sb) {
+                    return true;
+                }
+                let mut s = String::new();
+                render_node_unicode(sb, &mut s);
+                let t = s.trim();
+                if t.is_empty() || !t.chars().all(|c| to_subscript_char(c).is_some()) {
+                    return true;
+                }
+            }
+            if let Some(sp) = sup {
+                if node_needs_box_layout(sp) {
+                    return true;
+                }
+                let mut s = String::new();
+                render_node_unicode(sp, &mut s);
+                let t = s.trim();
+                // 单引号求导 `f'` / `f''` 可平滑走纯文本，其余无法全转为 Unicode 上标（如 `e^{-x}`, `x^{\alpha}`）则走真盒模型
+                let all_primes = !t.is_empty() && t.chars().all(|c| c == '′');
+                if !all_primes
+                    && (t.is_empty() || !t.chars().all(|c| to_superscript_char(c).is_some()))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// 将解析后的 `MathNode` 渲染为纯离线 HTML + CSS 片段（零外部 CDN/JS 依赖，用于 HTML 导出与浏览器打印 PDF）。
+pub fn render_math_to_html(node: &MathNode, display_mode: bool) -> String {
+    let mut out = String::with_capacity(64);
+    push_math_html(node, display_mode, &mut out);
+    out
+}
+
+fn push_escaped_math_html(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_math_html(node: &MathNode, display_mode: bool, out: &mut String) {
+    match node {
+        MathNode::Row(items) => {
+            for item in items {
+                push_math_html(item, display_mode, out);
+            }
+        }
+        MathNode::Space(em) => {
+            if *em > 0.0 {
+                out.push_str(&format!(
+                    "<span class=\"zv-math-space\" style=\"width:{em:.2}em\"></span>"
+                ));
+            }
+        }
+        MathNode::Text { text, style } => match style {
+            MathTextStyle::ItalicVar => {
+                out.push_str("<var>");
+                push_escaped_math_html(text, out);
+                out.push_str("</var>");
+            }
+            MathTextStyle::Relation => {
+                out.push_str("<span class=\"zv-math-rel\">");
+                push_escaped_math_html(text, out);
+                out.push_str("</span>");
+            }
+            MathTextStyle::BinaryOp => {
+                out.push_str("<span class=\"zv-math-bin\">");
+                push_escaped_math_html(text, out);
+                out.push_str("</span>");
+            }
+            MathTextStyle::Bold => {
+                out.push_str("<strong class=\"zv-math-bf\">");
+                push_escaped_math_html(text, out);
+                out.push_str("</strong>");
+            }
+            MathTextStyle::Monospace => {
+                out.push_str("<code class=\"zv-math-tt\">");
+                push_escaped_math_html(text, out);
+                out.push_str("</code>");
+            }
+            MathTextStyle::UprightOp => {
+                out.push_str("<span class=\"zv-math-op\">");
+                push_escaped_math_html(text, out);
+                out.push_str("</span>");
+            }
+            _ => push_escaped_math_html(text, out),
+        },
+        MathNode::Frac { num, den, has_bar } => {
+            let cls = if *has_bar {
+                "zv-math-frac"
+            } else {
+                "zv-math-frac zv-math-binom"
+            };
+            out.push_str(&format!(
+                "<span class=\"{cls}\"><span class=\"zv-math-num\">"
+            ));
+            push_math_html(num, false, out);
+            out.push_str("</span><span class=\"zv-math-den\">");
+            push_math_html(den, false, out);
+            out.push_str("</span></span>");
+        }
+        MathNode::Sqrt { index, body } => {
+            out.push_str("<span class=\"zv-math-sqrt\">");
+            if let Some(idx) = index {
+                out.push_str("<sup class=\"zv-math-root\">");
+                push_math_html(idx, false, out);
+                out.push_str("</sup>");
+            }
+            out.push_str("<span class=\"zv-math-rad\">√</span><span class=\"zv-math-radicand\">");
+            push_math_html(body, false, out);
+            out.push_str("</span></span>");
+        }
+        MathNode::Scripts {
+            base,
+            sub,
+            sup,
+            limits,
+        } => {
+            if *limits && display_mode {
+                out.push_str("<span class=\"zv-math-limits\">");
+                if let Some(sp) = sup {
+                    out.push_str("<span class=\"zv-math-lim-sup\">");
+                    push_math_html(sp, false, out);
+                    out.push_str("</span>");
+                }
+                out.push_str("<span class=\"zv-math-lim-base\">");
+                push_math_html(base, display_mode, out);
+                out.push_str("</span>");
+                if let Some(sb) = sub {
+                    out.push_str("<span class=\"zv-math-lim-sub\">");
+                    push_math_html(sb, false, out);
+                    out.push_str("</span>");
+                }
+                out.push_str("</span>");
+            } else {
+                push_math_html(base, display_mode, out);
+                match (sub, sup) {
+                    (Some(sb), Some(sp)) => {
+                        out.push_str("<span class=\"zv-math-subsup\"><span class=\"zv-math-sup\">");
+                        push_math_html(sp, false, out);
+                        out.push_str("</span><span class=\"zv-math-sub\">");
+                        push_math_html(sb, false, out);
+                        out.push_str("</span></span>");
+                    }
+                    (Some(sb), None) => {
+                        out.push_str("<sub>");
+                        push_math_html(sb, false, out);
+                        out.push_str("</sub>");
+                    }
+                    (None, Some(sp)) => {
+                        out.push_str("<sup>");
+                        push_math_html(sp, false, out);
+                        out.push_str("</sup>");
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        MathNode::Delimited { left, right, body } => {
+            out.push_str("<span class=\"zv-math-delim\">");
+            if !left.is_empty() {
+                out.push_str("<span class=\"zv-math-fence\">");
+                push_escaped_math_html(left, out);
+                out.push_str("</span>");
+            }
+            push_math_html(body, display_mode, out);
+            if !right.is_empty() {
+                out.push_str("<span class=\"zv-math-fence\">");
+                push_escaped_math_html(right, out);
+                out.push_str("</span>");
+            }
+            out.push_str("</span>");
+        }
+        MathNode::Accent { kind, body } => {
+            let cls = match kind {
+                AccentKind::Bar | AccentKind::Overline => "zv-math-overline",
+                AccentKind::Underline => "zv-math-underline",
+                _ => "zv-math-accent",
+            };
+            let mark = match kind {
+                AccentKind::Hat | AccentKind::WideHat => Some("̂"),
+                AccentKind::VecArrow => Some("⃗"),
+                AccentKind::Tilde | AccentKind::WideTilde => Some("̃"),
+                AccentKind::Dot => Some("̇"),
+                AccentKind::Ddot => Some("̈"),
+                _ => None,
+            };
+            out.push_str(&format!("<span class=\"{cls}\">"));
+            push_math_html(body, false, out);
+            if let Some(m) = mark {
+                out.push_str(m);
+            }
+            out.push_str("</span>");
+        }
+        MathNode::Matrix {
+            left,
+            right,
+            rows,
+            align,
+        } => {
+            out.push_str("<span class=\"zv-math-matrix\">");
+            if !left.is_empty() {
+                out.push_str("<span class=\"zv-math-fence\">");
+                push_escaped_math_html(left, out);
+                out.push_str("</span>");
+            }
+            out.push_str("<span class=\"zv-math-grid\">");
+            for row in rows {
+                out.push_str("<span class=\"zv-math-row\">");
+                for (c_ix, cell) in row.iter().enumerate() {
+                    let align_cls = match align {
+                        MatrixAlign::Center => "zv-mc",
+                        MatrixAlign::Left => "zv-ml",
+                        MatrixAlign::AlignedPairs => {
+                            if c_ix % 2 == 0 {
+                                "zv-mr"
+                            } else {
+                                "zv-ml"
+                            }
+                        }
+                    };
+                    out.push_str(&format!("<span class=\"zv-math-cell {align_cls}\">"));
+                    push_math_html(cell, display_mode, out);
+                    out.push_str("</span>");
+                }
+                out.push_str("</span>");
+            }
+            out.push_str("</span>");
+            if !right.is_empty() {
+                out.push_str("<span class=\"zv-math-fence\">");
+                push_escaped_math_html(right, out);
+                out.push_str("</span>");
+            }
+            out.push_str("</span>");
+        }
+        MathNode::Overset { over, base } => {
+            out.push_str("<span class=\"zv-math-limits\"><span class=\"zv-math-lim-sup\">");
+            push_math_html(over, false, out);
+            out.push_str("</span><span class=\"zv-math-lim-base\">");
+            push_math_html(base, display_mode, out);
+            out.push_str("</span></span>");
+        }
+        MathNode::Underset { under, base } => {
+            out.push_str("<span class=\"zv-math-limits\"><span class=\"zv-math-lim-base\">");
+            push_math_html(base, display_mode, out);
+            out.push_str("</span><span class=\"zv-math-lim-sub\">");
+            push_math_html(under, false, out);
+            out.push_str("</span></span>");
+        }
+        MathNode::Boxed(inner) => {
+            out.push_str("<span class=\"zv-math-boxed\">");
+            push_math_html(inner, display_mode, out);
+            out.push_str("</span>");
         }
     }
 }

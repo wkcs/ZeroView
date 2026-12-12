@@ -1,7 +1,8 @@
 use crate::buffer::{CoalesceKind, Selection};
 use crate::document::{Document, ViewMode};
 use crate::markdown::{
-    BlockKind, MarkdownBlock, parse_atx_heading, parse_blockquote_prefix, parse_fence_open,
+    BlockKind, MarkdownBlock, parse_atx_heading, parse_blockquote_prefix, parse_callout_header,
+    parse_fence_open, parse_footnote_def_prefix,
 };
 use crate::outline::strip_inline_markdown;
 use std::ops::Range;
@@ -288,13 +289,26 @@ pub fn visible_line_content_start(doc: &Document, line_idx: usize) -> usize {
     if doc.view_mode != ViewMode::LivePreview {
         return line_range.start;
     }
-    match block_for_line(doc, line_idx).map(|b| &b.kind) {
-        Some(
+    match block_for_line(doc, line_idx) {
+        Some(block) => match &block.kind {
             BlockKind::Heading { content_range, .. }
             | BlockKind::ListItem { content_range, .. }
-            | BlockKind::Blockquote { content_range, .. },
-        ) => content_range.start.clamp(line_range.start, line_range.end),
-        _ => line_range.start,
+            | BlockKind::Blockquote { content_range, .. } => {
+                content_range.start.clamp(line_range.start, line_range.end)
+            }
+            BlockKind::Callout { .. } if line_idx > block.line_range.start => {
+                let line_text = doc.buffer.line_text(line_idx);
+                let prefix_len = parse_blockquote_prefix(&line_text)
+                    .map(|(_, len)| len)
+                    .unwrap_or(0);
+                (line_range.start + prefix_len).clamp(line_range.start, line_range.end)
+            }
+            BlockKind::FootnoteDef { content_range, .. } if line_idx == block.line_range.start => {
+                content_range.start.clamp(line_range.start, line_range.end)
+            }
+            _ => line_range.start,
+        },
+        None => line_range.start,
     }
 }
 
@@ -551,6 +565,29 @@ pub fn strip_markdown_to_plain_text(md: &str) -> String {
             continue;
         }
 
+        // `[TOC]` 占位符行在纯文本中直接忽略
+        if trimmed.eq_ignore_ascii_case("[toc]") {
+            continue;
+        }
+        // Callout 首行 `> [!NOTE] 自定义标题` 转为可读标题文本
+        if let Some((1, q_len)) = parse_blockquote_prefix(line)
+            && let Some((kind, custom_title, _)) = parse_callout_header(&line[q_len..])
+        {
+            let title = custom_title.unwrap_or_else(|| kind.default_title().to_string());
+            out_lines.push(strip_inline_markdown(&title));
+            continue;
+        }
+        // 脚注定义行 `[^1]: 正文` 转为 `[1] 正文`
+        if let Some(fn_def) = parse_footnote_def_prefix(line, 0) {
+            let body = strip_inline_markdown(&line[fn_def.content_start..]);
+            if body.is_empty() {
+                out_lines.push(format!("[{}]", fn_def.display_label));
+            } else {
+                out_lines.push(format!("[{}] {body}", fn_def.display_label));
+            }
+            continue;
+        }
+
         let stripped_block = strip_block_prefixes(line);
         if stripped_block.trim().is_empty() {
             out_lines.push(String::new());
@@ -737,7 +774,38 @@ pub(crate) fn smart_enter_impl(doc: &mut Document) {
                 doc.replace_range(head..head, &next_prefix, CoalesceKind::None);
                 return;
             }
-            // 4. 多级引用续行（修复 `> > ` 空格分隔）及空引用逐级退出
+            // 4. 多级引用与 Callout 续行（修复 `> > ` 空格分隔）及空引用逐级退出
+            BlockKind::Callout { .. } => {
+                if let Some((depth, prefix_len)) = parse_blockquote_prefix(&line_text) {
+                    let content_start = line_range.start + prefix_len;
+                    if head >= content_start {
+                        let is_header = line_idx == block.line_range.start;
+                        let body = &line_text[prefix_len..];
+                        let suffix = if head <= line_range.end {
+                            &line_text[(head - line_range.start)..]
+                        } else {
+                            ""
+                        };
+                        if !is_header && body.trim().is_empty() && suffix.trim().is_empty() {
+                            if depth > 1 {
+                                let reduced = "> ".repeat(depth as usize - 1);
+                                let next_caret = line_range.start + reduced.len();
+                                doc.replace_range_with_selection(
+                                    line_range,
+                                    &reduced,
+                                    Selection::collapsed(next_caret),
+                                );
+                            } else {
+                                doc.replace_range(line_range, "", CoalesceKind::None);
+                            }
+                            return;
+                        }
+                        let prefix = format!("\n{}", "> ".repeat(depth as usize));
+                        doc.replace_range(head..head, &prefix, CoalesceKind::None);
+                        return;
+                    }
+                }
+            }
             BlockKind::Blockquote {
                 depth,
                 content_range,
@@ -915,6 +983,31 @@ impl Document {
                 );
                 true
             }
+            BlockKind::Callout { .. } if line_idx > block.line_range.start => {
+                let line_text = self.buffer.line_text(line_idx);
+                if let Some((depth, prefix_len)) = parse_blockquote_prefix(&line_text) {
+                    let content_start = line_start + prefix_len;
+                    if head == content_start && line_start < content_start {
+                        if depth > 1 {
+                            let reduced = "> ".repeat(depth as usize - 1);
+                            let next_caret = line_start + reduced.len();
+                            self.replace_range_with_selection(
+                                line_start..content_start,
+                                &reduced,
+                                Selection::collapsed(next_caret),
+                            );
+                        } else {
+                            self.replace_range_with_selection(
+                                line_start..content_start,
+                                "",
+                                Selection::collapsed(line_start),
+                            );
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
             BlockKind::Blockquote {
                 depth,
                 content_range,
@@ -1007,6 +1100,13 @@ impl Document {
                     .saturating_sub(line_range.start)
                     .min(SOFT_BREAK_MAX_LIST_ALIGN);
                 format!("\n{}", " ".repeat(align_spaces))
+            }
+            Some(BlockKind::Callout { .. }) => {
+                let line_text = self.buffer.line_text(line_idx);
+                let depth = parse_blockquote_prefix(&line_text)
+                    .map(|(d, _)| d)
+                    .unwrap_or(1);
+                format!("\n{}", "> ".repeat(depth as usize))
             }
             Some(BlockKind::Blockquote {
                 depth,

@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod document;
+pub mod emoji;
 pub mod html;
 pub mod html_to_md;
 pub mod instant_render;
@@ -16,11 +17,15 @@ pub mod table_edit;
 pub use buffer::{CoalesceKind, CompositionSession, Selection, TextBuffer, utf16_offset_in_str};
 pub use document::{
     AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, FileEncoding,
-    FileFormat, LineEnding, ParsedDiskSnapshot, ReloadOutcome, STAGED_OPEN_PREVIEW_BYTES,
-    STAGED_OPEN_THRESHOLD_BYTES, STATS_ASYNC_THRESHOLD_BYTES, StagedOpenResult, ViewMode,
-    decode_markdown_bytes_with_format, extract_link_defs, format_open_error,
-    is_cloud_provider_error, load_full_disk_snapshot, parse_disk_snapshot_bytes,
-    probe_external_file_change, read_disk_bytes_with_stamp, save_rope_to_disk,
+    FileFormat, FootnoteDefMeta, LineEnding, ParsedDiskSnapshot, ReloadOutcome,
+    STAGED_OPEN_PREVIEW_BYTES, STAGED_OPEN_THRESHOLD_BYTES, STATS_ASYNC_THRESHOLD_BYTES,
+    StagedOpenResult, ViewMode, decode_markdown_bytes_with_format, extract_footnote_defs,
+    extract_link_defs, format_open_error, is_cloud_provider_error, load_full_disk_snapshot,
+    parse_disk_snapshot_bytes, probe_external_file_change, read_disk_bytes_with_stamp,
+    save_rope_to_disk,
+};
+pub use emoji::{
+    expand_emoji_shortcodes_in_text, lookup_emoji_shortcode, match_emoji_shortcode_at,
 };
 pub use html::{HtmlAlign, HtmlNode, parse_html_nodes};
 pub use html_to_md::{
@@ -33,11 +38,17 @@ pub use instant_render::{
 };
 pub use layout_index::VirtualHeightIndex;
 pub use markdown::{
-    BlockKind, EMBEDDED_MEDIA_LINE_MAX_BYTES, INLINE_PARSE_MAX_BYTES, InlineSpan, InlineSpanKind,
-    MarkdownBlock, normalize_ref_label, parse_blocks, parse_inline_spans,
-    parse_inline_spans_with_refs, parse_markdown_link_dest, parse_standalone_ref_image,
+    BlockKind, CalloutKind, EMBEDDED_MEDIA_LINE_MAX_BYTES, INLINE_PARSE_MAX_BYTES, InlineSpan,
+    InlineSpanKind, MarkdownBlock, ParsedFootnoteDefPrefix, ParsedListPrefix,
+    is_footnote_continuation_line, is_thematic_break, normalize_ref_label, parse_atx_heading,
+    parse_blockquote_prefix, parse_blocks, parse_callout_header, parse_footnote_def_prefix,
+    parse_inline_spans, parse_inline_spans_with_refs, parse_list_item_prefix,
+    parse_markdown_link_dest, parse_standalone_ref_image,
 };
-pub use math::{AccentKind, MathNode, MathTextStyle, format_inline_math_unicode, parse_latex_math};
+pub use math::{
+    AccentKind, MathNode, MathTextStyle, MatrixAlign, format_inline_math_unicode,
+    math_needs_box_layout, parse_latex_math, render_math_to_html,
+};
 pub use outline::{
     OutlineFilterRow, OutlineItem, active_outline_index, extract_outline, filter_outline_indices,
     remap_collapsed_offsets, shift_collapsed_offsets, strip_inline_markdown,

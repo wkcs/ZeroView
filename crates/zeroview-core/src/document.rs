@@ -98,6 +98,12 @@ fn shift_block_offsets(block: &mut MarkdownBlock, delta: isize) {
             *marker_range = shift_range(marker_range, delta);
             *content_range = shift_range(content_range, delta);
         }
+        BlockKind::Callout {
+            header_marker_range,
+            ..
+        } => {
+            *header_marker_range = shift_range(header_marker_range, delta);
+        }
         BlockKind::Paragraph { content_range } => {
             *content_range = shift_range(content_range, delta);
         }
@@ -149,9 +155,18 @@ fn shift_block_offsets(block: &mut MarkdownBlock, delta: isize) {
             *label_range = shift_range(label_range, delta);
             *url_range = shift_range(url_range, delta);
         }
+        BlockKind::FootnoteDef {
+            label_range,
+            content_range,
+            ..
+        } => {
+            *label_range = shift_range(label_range, delta);
+            *content_range = shift_range(content_range, delta);
+        }
         BlockKind::BlankLine
         | BlockKind::Table { .. }
         | BlockKind::ThematicBreak
+        | BlockKind::Toc
         | BlockKind::HtmlBlock { .. } => {}
     }
 }
@@ -197,6 +212,18 @@ pub struct FileFormat {
     pub line_ending: LineEnding,
 }
 
+/// 文档级脚注定义元信息（按文档中定义首次出现顺序编号）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootnoteDefMeta {
+    pub label: String,
+    pub display_label: String,
+    pub ordinal: usize,
+    pub block_ix: usize,
+    pub line_idx: usize,
+    pub byte_offset: usize,
+    pub preview: String,
+}
+
 /// 从解析后的块列表中提取文档级引用式链接/图片定义表（同标签按 CommonMark 规范首定义生效）。
 pub fn extract_link_defs(blocks: &[MarkdownBlock]) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -208,12 +235,62 @@ pub fn extract_link_defs(blocks: &[MarkdownBlock]) -> HashMap<String, String> {
     map
 }
 
+/// 从文档缓冲与块列表中提取脚注定义索引表与快速序号映射表（首定义生效）。
+pub fn extract_footnote_defs(
+    buffer: &TextBuffer,
+    blocks: &[MarkdownBlock],
+) -> (HashMap<String, FootnoteDefMeta>, HashMap<String, usize>) {
+    let mut defs = HashMap::new();
+    let mut ordinals = HashMap::new();
+    let mut next_ordinal = 1usize;
+    for (block_ix, block) in blocks.iter().enumerate() {
+        if let BlockKind::FootnoteDef {
+            label,
+            display_label,
+            content_range,
+            ..
+        } = &block.kind
+        {
+            if defs.contains_key(label) {
+                continue;
+            }
+            let ordinal = next_ordinal;
+            next_ordinal += 1;
+            let raw_preview = buffer.slice_string(content_range.clone());
+            let compact: String = raw_preview.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview = if compact.chars().count() > 140 {
+                let mut s: String = compact.chars().take(140).collect();
+                s.push('…');
+                s
+            } else {
+                compact
+            };
+            ordinals.insert(label.clone(), ordinal);
+            defs.insert(
+                label.clone(),
+                FootnoteDefMeta {
+                    label: label.clone(),
+                    display_label: display_label.clone(),
+                    ordinal,
+                    block_ix,
+                    line_idx: block.line_range.start,
+                    byte_offset: content_range.start,
+                    preview,
+                },
+            );
+        }
+    }
+    (defs, ordinals)
+}
+
 /// 后台线程预解析完成的磁盘内容快照，回主线程只需 O(1) 字段交换即可完成无卡顿重载。
 #[derive(Debug, Clone)]
 pub struct ParsedDiskSnapshot {
     pub buffer: TextBuffer,
     pub blocks: Vec<MarkdownBlock>,
     pub link_defs: HashMap<String, String>,
+    pub footnote_defs: HashMap<String, FootnoteDefMeta>,
+    pub footnote_ordinals: HashMap<String, usize>,
     pub outline: Vec<OutlineItem>,
     pub stats: DocumentStats,
     pub saved_len: usize,
@@ -241,6 +318,7 @@ pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
     let buffer = TextBuffer::from_text(&normalized);
     let blocks = parse_blocks(&buffer);
     let link_defs = extract_link_defs(&blocks);
+    let (footnote_defs, footnote_ordinals) = extract_footnote_defs(&buffer, &blocks);
     let outline = extract_outline(&blocks);
     let stats = compute_stats_buffer(&buffer);
     let saved_len = buffer.len_bytes();
@@ -253,6 +331,8 @@ pub fn parse_disk_snapshot_bytes(bytes: &[u8]) -> ParsedDiskSnapshot {
         buffer,
         blocks,
         link_defs,
+        footnote_defs,
+        footnote_ordinals,
         outline,
         stats,
         saved_len,
@@ -654,6 +734,10 @@ pub struct Document {
     pub blocks: Vec<MarkdownBlock>,
     /// 文档级引用式链接/图片定义映射（归一化小写标签 -> 目标 URL / `data:` URI）。
     pub link_defs: HashMap<String, String>,
+    /// 文档级脚注定义元信息（归一化小写标签 -> 位置与预览）。
+    pub footnote_defs: HashMap<String, FootnoteDefMeta>,
+    /// 脚注归一化标签 -> 1-based 显示序号映射（供行内投影 O(1) 零分配查询）。
+    pub footnote_ordinals: HashMap<String, usize>,
     pub outline: Vec<OutlineItem>,
     /// 大纲中当前处于折叠状态的标题起始字节偏移集合（随增量/全量解析自动维护）。
     pub outline_collapsed: HashSet<usize>,
@@ -667,6 +751,7 @@ impl Document {
         let buffer = TextBuffer::from_text(content);
         let blocks = parse_blocks(&buffer);
         let link_defs = extract_link_defs(&blocks);
+        let (footnote_defs, footnote_ordinals) = extract_footnote_defs(&buffer, &blocks);
         let outline = extract_outline(&blocks);
         let stats = compute_stats_buffer(&buffer);
         let saved_len = buffer.len_bytes();
@@ -699,6 +784,8 @@ impl Document {
             view_mode: ViewMode::LivePreview,
             blocks,
             link_defs,
+            footnote_defs,
+            footnote_ordinals,
             outline,
             outline_collapsed: HashSet::new(),
             stats,
@@ -933,6 +1020,8 @@ impl Document {
         self.selection_reversed = false;
         self.blocks = snapshot.blocks;
         self.link_defs = snapshot.link_defs;
+        self.footnote_defs = snapshot.footnote_defs;
+        self.footnote_ordinals = snapshot.footnote_ordinals;
         self.outline = snapshot.outline;
         self.outline_collapsed.clear();
         self.stats = snapshot.stats;
@@ -1051,6 +1140,9 @@ impl Document {
         let old_outline = std::mem::take(&mut self.outline);
         self.blocks = parse_blocks(&self.buffer);
         self.link_defs = extract_link_defs(&self.blocks);
+        let (fn_defs, fn_ordinals) = extract_footnote_defs(&self.buffer, &self.blocks);
+        self.footnote_defs = fn_defs;
+        self.footnote_ordinals = fn_ordinals;
         self.outline = extract_outline(&self.blocks);
         remap_collapsed_offsets(&mut self.outline_collapsed, &old_outline, &self.outline);
         self.last_block_edit = None;
@@ -1074,9 +1166,45 @@ impl Document {
             .blocks
             .partition_point(|b| b.line_range.end <= end_line);
         let mut first_block = first.saturating_sub(1).min(len - 1);
-        let last_block = last.saturating_add(1).min(len - 1);
+        let mut last_block = last.saturating_add(1).min(len - 1);
         if last_block < first_block {
             return None;
+        }
+        // Callout 跨连续 `>` 行消费，脚注定义跨缩进续行消费，列表内缩进围栏代码块依赖上方 ListItem 上下文：
+        // 遇到相邻引用/Callout/脚注/列表上下文时将重解析边界扩展至整个连续语义组，避免合并或拆分漏判。
+        while first_block > 0
+            && matches!(
+                self.blocks[first_block].kind,
+                BlockKind::Blockquote { .. } | BlockKind::Callout { .. }
+            )
+            && matches!(
+                self.blocks[first_block - 1].kind,
+                BlockKind::Blockquote { .. } | BlockKind::Callout { .. }
+            )
+        {
+            first_block -= 1;
+        }
+        while last_block + 1 < len
+            && matches!(
+                self.blocks[last_block].kind,
+                BlockKind::Blockquote { .. } | BlockKind::Callout { .. }
+            )
+            && matches!(
+                self.blocks[last_block + 1].kind,
+                BlockKind::Blockquote { .. } | BlockKind::Callout { .. }
+            )
+        {
+            last_block += 1;
+        }
+        // 列表项与紧随空行后的缩进代码块可能耦合，往前多看 1 块即可覆盖 `ListItem + BlankLine + CodeBlock`。
+        if first_block > 0
+            && matches!(self.blocks[first_block].kind, BlockKind::BlankLine)
+            && matches!(
+                self.blocks[first_block - 1].kind,
+                BlockKind::ListItem { .. }
+            )
+        {
+            first_block -= 1;
         }
         let scan_start_line = self.blocks[first_block].line_range.start;
         // HTML 块的边界靠向前探测 400 行（`detect_html_block_end_from_line`）来确定，
@@ -1162,6 +1290,12 @@ impl Document {
             || fresh
                 .iter()
                 .any(|b| matches!(b.kind, BlockKind::LinkDef { .. }));
+        let footnote_defs_touched = self.blocks[region.first_block..=region.last_block]
+            .iter()
+            .any(|b| matches!(b.kind, BlockKind::FootnoteDef { .. }))
+            || fresh
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::FootnoteDef { .. }));
 
         let tail_start = region.first_block + fresh_len;
         if fresh_len == old_span {
@@ -1196,6 +1330,21 @@ impl Document {
 
         if link_defs_touched {
             self.link_defs = extract_link_defs(&self.blocks);
+        }
+        if footnote_defs_touched {
+            let (fn_defs, fn_ordinals) = extract_footnote_defs(&self.buffer, &self.blocks);
+            self.footnote_defs = fn_defs;
+            self.footnote_ordinals = fn_ordinals;
+        } else if !self.footnote_defs.is_empty()
+            && (block_delta != 0 || line_delta != 0 || byte_delta != 0)
+        {
+            for meta in self.footnote_defs.values_mut() {
+                if meta.block_ix > region.last_block {
+                    meta.block_ix = (meta.block_ix as isize + block_delta).max(0) as usize;
+                    meta.line_idx = (meta.line_idx as isize + line_delta).max(0) as usize;
+                    meta.byte_offset = (meta.byte_offset as isize + byte_delta).max(0) as usize;
+                }
+            }
         }
 
         self.last_block_edit = Some(BlockEditDelta {

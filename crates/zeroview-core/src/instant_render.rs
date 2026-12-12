@@ -24,6 +24,8 @@ pub struct InlineStyle {
     /// 该 Run 的展示文本是否为非原样截取的替换内容（如折叠态行内公式、`<br>`、Unicode 上下标、空 alt 图片占位芯片），切分时必须保持整体。
     pub is_replaced: bool,
     pub link_url: Option<String>,
+    /// 当折叠态行内公式 `$...$` 需要二维盒模型排版（分式/根号/重音/矩阵/复杂上下标等）时保存原始 LaTeX 表达式。
+    pub math_latex: Option<String>,
 }
 
 /// 尝试将纯文本整体映射为 Unicode 标准上标字符；空串或含任一不可映射字符时返回 `None`。
@@ -186,6 +188,7 @@ struct TextReplacement {
     range: Range<usize>,
     display: String,
     math: bool,
+    math_latex: Option<String>,
     subscript: bool,
     superscript: bool,
     inline_image: bool,
@@ -302,6 +305,18 @@ impl ProjectedLine {
         opts: LineProjectionOpts,
         link_defs: Option<&HashMap<String, String>>,
     ) -> Self {
+        Self::project_with_context(line_text, line_start_byte, selection, opts, link_defs, None)
+    }
+
+    /// 按显式 [`LineProjectionOpts`]、可选文档级引用定义表 `link_defs` 与可选脚注序号映射表 `footnote_ordinals` 投影单行源码。
+    pub fn project_with_context(
+        line_text: &str,
+        line_start_byte: usize,
+        selection: &Selection,
+        opts: LineProjectionOpts,
+        link_defs: Option<&HashMap<String, String>>,
+        footnote_ordinals: Option<&HashMap<String, usize>>,
+    ) -> Self {
         let LineProjectionOpts {
             prefix_marker_len,
             hide_prefix_when_inactive,
@@ -387,6 +402,7 @@ impl ProjectedLine {
                         range: span.full_range.clone(),
                         display: "\n".to_string(),
                         math: false,
+                        math_latex: None,
                         subscript: false,
                         superscript: false,
                         inline_image: false,
@@ -418,6 +434,7 @@ impl ProjectedLine {
                             range: span.full_range.clone(),
                             display: label,
                             math: false,
+                            math_latex: None,
                             subscript: false,
                             superscript: false,
                             inline_image: true,
@@ -443,12 +460,22 @@ impl ProjectedLine {
                     let rs = span.content_range.start.saturating_sub(line_start_byte);
                     let re = span.content_range.end.saturating_sub(line_start_byte);
                     if rs <= re && re <= line_text.len() {
-                        let formatted = format_inline_math_unicode(&line_text[rs..re]);
-                        if !formatted.is_empty() {
+                        let raw_latex = &line_text[rs..re];
+                        let formatted = format_inline_math_unicode(raw_latex);
+                        let needs_box = crate::math::math_needs_box_layout(raw_latex);
+                        let display = if !formatted.is_empty() {
+                            formatted
+                        } else if needs_box {
+                            raw_latex.trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        if !display.is_empty() {
                             replacements.push(TextReplacement {
                                 range: span.content_range.clone(),
-                                display: formatted,
+                                display,
                                 math: true,
+                                math_latex: needs_box.then(|| raw_latex.trim().to_string()),
                                 subscript: false,
                                 superscript: false,
                                 inline_image: false,
@@ -481,6 +508,7 @@ impl ProjectedLine {
                                     range: span.content_range.clone(),
                                     display: unicode,
                                     math: false,
+                                    math_latex: None,
                                     subscript: span.kind == InlineSpanKind::Subscript,
                                     superscript: span.kind == InlineSpanKind::Superscript,
                                     inline_image: false,
@@ -488,6 +516,50 @@ impl ProjectedLine {
                                 });
                             }
                         }
+                    }
+                }
+                InlineSpanKind::FootnoteRef => {
+                    let norm_label = span.url.as_deref().unwrap_or("");
+                    let rs = span.content_range.start.saturating_sub(line_start_byte);
+                    let re = span.content_range.end.saturating_sub(line_start_byte);
+                    let raw_label = if rs < re && re <= line_text.len() {
+                        &line_text[rs..re]
+                    } else {
+                        norm_label
+                    };
+                    let display = if let Some(ord) =
+                        footnote_ordinals.and_then(|m| m.get(norm_label).copied())
+                    {
+                        let key = format!("({ord})");
+                        try_to_unicode_superscript(&key).unwrap_or_else(|| format!("[{ord}]"))
+                    } else {
+                        let key = format!("({raw_label})");
+                        try_to_unicode_superscript(&key)
+                            .unwrap_or_else(|| format!("[^{raw_label}]"))
+                    };
+                    replacements.push(TextReplacement {
+                        range: span.full_range.clone(),
+                        display,
+                        math: false,
+                        math_latex: None,
+                        subscript: false,
+                        superscript: true,
+                        inline_image: false,
+                        link_url: Some(format!("zeroview-footnote:{norm_label}")),
+                    });
+                }
+                InlineSpanKind::Emoji => {
+                    if let Some(emoji) = &span.url {
+                        replacements.push(TextReplacement {
+                            range: span.full_range.clone(),
+                            display: emoji.clone(),
+                            math: false,
+                            math_latex: None,
+                            subscript: false,
+                            superscript: false,
+                            inline_image: false,
+                            link_url: None,
+                        });
                     }
                 }
                 _ => {
@@ -639,6 +711,9 @@ impl ProjectedLine {
                 style.is_replaced = true;
                 if rep.math {
                     style.math = true;
+                }
+                if let Some(latex) = &rep.math_latex {
+                    style.math_latex = Some(latex.clone());
                 }
                 if rep.subscript {
                     style.subscript = true;
@@ -840,6 +915,121 @@ impl ProjectedLine {
             }
         }
         None
+    }
+
+    /// 用新的展示占位文本（如与二维行内公式等宽的不间断空格串）原位替换若干互不重叠的 `display_range`，
+    /// 并同步重算所有 `StyledRun` 与 `OffsetSegment` 的 `display_range`，保持 `buffer_range` 与双向映射严格单调一致。
+    ///
+    /// 返回与入参一一对应的替换后新 `display_range` 列表。
+    pub fn replace_display_ranges(
+        &mut self,
+        replacements: &[(Range<usize>, String)],
+    ) -> Vec<Range<usize>> {
+        if replacements.is_empty() {
+            return Vec::new();
+        }
+        let mut valid: Vec<(usize, Range<usize>, &str)> = replacements
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _))| {
+                r.start <= r.end
+                    && r.end <= self.display_text.len()
+                    && self.display_text.is_char_boundary(r.start)
+                    && self.display_text.is_char_boundary(r.end)
+            })
+            .map(|(i, (r, s))| (i, r.clone(), s.as_str()))
+            .collect();
+        valid.sort_by_key(|(_, r, _)| r.start);
+
+        let mut new_text = String::with_capacity(self.display_text.len() + 32);
+        // 记录 `(old_range, new_range)` 映射表，严格按 old_range.start 升序互不重叠
+        let mut mapped: Vec<(usize, Range<usize>, Range<usize>)> = Vec::with_capacity(valid.len());
+        let mut cursor = 0usize;
+        for (orig_idx, old_r, rep_s) in valid {
+            if old_r.start < cursor {
+                continue;
+            }
+            new_text.push_str(&self.display_text[cursor..old_r.start]);
+            let new_start = new_text.len();
+            new_text.push_str(rep_s);
+            let new_end = new_text.len();
+            mapped.push((orig_idx, old_r.clone(), new_start..new_end));
+            cursor = old_r.end;
+        }
+        new_text.push_str(&self.display_text[cursor..]);
+        self.display_text = new_text;
+
+        let remap_range = |r: Range<usize>| -> Range<usize> {
+            let mut delta: isize = 0;
+            for (_, old_r, new_r) in &mapped {
+                if r == *old_r {
+                    return new_r.clone();
+                }
+                let old_len = old_r.len() as isize;
+                let new_len = new_r.len() as isize;
+                if r.start <= old_r.start {
+                    let ns = (r.start as isize + delta).max(0) as usize;
+                    // 计算 r.end
+                    let mut end_delta = delta;
+                    for (_, o2, n2) in &mapped {
+                        if o2.start < old_r.start {
+                            continue;
+                        }
+                        if r.end <= o2.start {
+                            break;
+                        }
+                        if r.end >= o2.end {
+                            end_delta += n2.len() as isize - o2.len() as isize;
+                        } else {
+                            // 落在被替换区间内部：对齐新区间末端保证单调
+                            return ns..n2.end;
+                        }
+                    }
+                    let ne = (r.end as isize + end_delta).max(ns as isize) as usize;
+                    return ns..ne;
+                }
+                if r.start < old_r.end {
+                    let ns = new_r.start;
+                    let ne = if r.end <= old_r.end {
+                        new_r.end
+                    } else {
+                        let mut end_delta = delta + (new_len - old_len);
+                        for (_, o2, n2) in &mapped {
+                            if o2.start <= old_r.start {
+                                continue;
+                            }
+                            if r.end <= o2.start {
+                                break;
+                            }
+                            if r.end >= o2.end {
+                                end_delta += n2.len() as isize - o2.len() as isize;
+                            } else {
+                                return ns..n2.end;
+                            }
+                        }
+                        (r.end as isize + end_delta).max(new_r.end as isize) as usize
+                    };
+                    return ns..ne;
+                }
+                delta += new_len - old_len;
+            }
+            let ns = (r.start as isize + delta).max(0) as usize;
+            let ne = (r.end as isize + delta).max(ns as isize) as usize;
+            ns..ne
+        };
+
+        for seg in &mut self.segments {
+            seg.display_range = remap_range(seg.display_range.clone());
+        }
+        for run in &mut self.runs {
+            run.display_range = remap_range(run.display_range.clone());
+        }
+
+        let mut out = vec![0..0; replacements.len()];
+        for (orig_idx, _, new_r) in mapped {
+            out[orig_idx] = new_r;
+        }
+        out
     }
 }
 
@@ -1204,6 +1394,13 @@ fn compute_style_for_slice(
                         style.link_url = Some(url.clone());
                     }
                 }
+                InlineSpanKind::FootnoteRef => {
+                    style.superscript = true;
+                    if let Some(label) = &sp.url {
+                        style.link_url = Some(format!("zeroview-footnote:{label}"));
+                    }
+                }
+                InlineSpanKind::Emoji => {}
             }
         }
     }

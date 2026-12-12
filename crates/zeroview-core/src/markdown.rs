@@ -17,6 +17,54 @@ pub struct MarkdownBlock {
     pub kind: BlockKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    /// 解析 GitHub Alerts / Obsidian Callout 类型标识（ASCII 大小写不敏感）。
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        if tag.eq_ignore_ascii_case("NOTE") {
+            Some(Self::Note)
+        } else if tag.eq_ignore_ascii_case("TIP") {
+            Some(Self::Tip)
+        } else if tag.eq_ignore_ascii_case("IMPORTANT") {
+            Some(Self::Important)
+        } else if tag.eq_ignore_ascii_case("WARNING") {
+            Some(Self::Warning)
+        } else if tag.eq_ignore_ascii_case("CAUTION") {
+            Some(Self::Caution)
+        } else {
+            None
+        }
+    }
+
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
+
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Tip => "tip",
+            Self::Important => "important",
+            Self::Warning => "warning",
+            Self::Caution => "caution",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Frontmatter {
@@ -36,6 +84,12 @@ pub enum BlockKind {
         depth: u8,
         marker_range: Range<usize>,
         content_range: Range<usize>,
+    },
+    /// GitHub Alerts / Callouts（`> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）。
+    Callout {
+        kind: CalloutKind,
+        title: Option<String>,
+        header_marker_range: Range<usize>,
     },
     ListItem {
         ordered: bool,
@@ -66,6 +120,8 @@ pub enum BlockKind {
         alignments: Vec<TableAlign>,
     },
     ThematicBreak,
+    /// 文内目录占位块（`[TOC]` / `[toc]`）。
+    Toc,
     ImageBlock {
         alt: String,
         url: String,
@@ -80,6 +136,13 @@ pub enum BlockKind {
         title: Option<String>,
         label_range: Range<usize>,
         url_range: Range<usize>,
+    },
+    /// Markdown 脚注定义块（如 `[^1]: 脚注正文`，支持缩进续行）。
+    FootnoteDef {
+        label: String,
+        display_label: String,
+        label_range: Range<usize>,
+        content_range: Range<usize>,
     },
     HtmlBlock {
         raw: String,
@@ -105,6 +168,10 @@ pub enum InlineSpanKind {
     HtmlHidden,
     Link,
     Image,
+    /// 脚注行内引用（`[^1]` / `[^note]`）
+    FootnoteRef,
+    /// Emoji 短码（`:rocket:` / `:white_check_mark:`）
+    Emoji,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,9 +347,17 @@ pub fn parse_blocks_range(
 
         let first_byte = trimmed.as_bytes()[0];
 
-        // Fenced Code Block (``` or ~~~)
+        // Fenced Code Block (``` or ~~~) — 列表项下方允许最多 8 空格缩进的嵌套围栏代码块
+        let in_list_context = blocks
+            .iter()
+            .rev()
+            .take(2)
+            .find(|b| !matches!(b.kind, BlockKind::BlankLine))
+            .is_some_and(|b| matches!(b.kind, BlockKind::ListItem { .. }));
+        let fence_max_indent = if in_list_context { 8 } else { 3 };
         if matches!(first_byte, b'`' | b'~')
-            && let Some((fence_char, fence_len, info_offset, lang)) = parse_fence_open(line_text)
+            && let Some((fence_char, fence_len, info_offset, lang)) =
+                parse_fence_open_with_max_indent(line_text, fence_max_indent)
         {
             let start_line = line_idx;
             let fence_start_range = line_range.clone();
@@ -294,7 +369,12 @@ pub fn parse_blocks_range(
             let mut scan = line_idx + 1;
             while scan < limit {
                 let (r, _, candidate) = cursor.read_line(scan);
-                if is_fence_close(candidate.as_ref(), fence_char, fence_len) {
+                if is_fence_close_with_max_indent(
+                    candidate.as_ref(),
+                    fence_char,
+                    fence_len,
+                    fence_max_indent,
+                ) {
                     close_line = Some(scan);
                     close_range = r;
                     break;
@@ -522,10 +602,50 @@ pub fn parse_blocks_range(
             continue;
         }
 
-        // Blockquote (`> `)
+        // GitHub Alerts / Callouts (`> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`) & Blockquote (`> `)
         if first_byte == b'>'
             && let Some((depth, marker_len)) = parse_blockquote_prefix(line_text)
         {
+            if depth == 1
+                && let Some((callout_kind, custom_title, tag_end_rel)) =
+                    parse_callout_header(&line_text[marker_len..])
+            {
+                let start_line = line_idx;
+                let start_byte = line_range.start;
+                let header_marker_range =
+                    line_range.start..(line_range.start + marker_len + tag_end_rel);
+                let mut end_byte = line_range.end;
+                let mut scan = line_idx + 1;
+                while scan < limit {
+                    let (next_r, _, next_t) = cursor.read_line(scan);
+                    let next_trimmed = next_t.trim();
+                    if next_trimmed.is_empty()
+                        || !next_trimmed.starts_with('>')
+                        || parse_blockquote_prefix(next_t.as_ref()).is_none()
+                    {
+                        break;
+                    }
+                    end_byte = next_r.end;
+                    scan += 1;
+                }
+                if scan == limit && limit < total_lines {
+                    hit_limit = true;
+                }
+                blocks.push(MarkdownBlock {
+                    id: next_id,
+                    line_range: start_line..scan,
+                    range: start_byte..end_byte,
+                    kind: BlockKind::Callout {
+                        kind: callout_kind,
+                        title: custom_title,
+                        header_marker_range,
+                    },
+                });
+                next_id += 1;
+                line_idx = scan;
+                continue;
+            }
+
             let marker_range = line_range.start..(line_range.start + marker_len);
             let content_range = (line_range.start + marker_len)..line_range.end;
             blocks.push(MarkdownBlock {
@@ -589,6 +709,55 @@ pub fn parse_blocks_range(
             });
             next_id += 1;
             line_idx += 1;
+            continue;
+        }
+
+        // 文内目录占位块 `[TOC]` / `[toc]`
+        if first_byte == b'[' && trimmed.eq_ignore_ascii_case("[toc]") {
+            blocks.push(MarkdownBlock {
+                id: next_id,
+                line_range: line_idx..(line_idx + 1),
+                range: line_range,
+                kind: BlockKind::Toc,
+            });
+            next_id += 1;
+            line_idx += 1;
+            continue;
+        }
+
+        // 脚注定义块（`[^label]: 正文`，支持 2 空格或制表符缩进续行）
+        if first_byte == b'['
+            && let Some(fn_def) = parse_footnote_def_prefix(line_text, line_range.start)
+        {
+            let start_line = line_idx;
+            let start_byte = line_range.start;
+            let mut end_byte = line_range.end;
+            let mut scan = line_idx + 1;
+            while scan < limit {
+                let (next_r, _, next_t) = cursor.read_line(scan);
+                if !is_footnote_continuation_line(next_t.as_ref()) {
+                    break;
+                }
+                end_byte = next_r.end;
+                scan += 1;
+            }
+            if scan == limit && limit < total_lines {
+                hit_limit = true;
+            }
+            let content_range = fn_def.content_start..end_byte.max(fn_def.content_start);
+            blocks.push(MarkdownBlock {
+                id: next_id,
+                line_range: start_line..scan,
+                range: start_byte..end_byte,
+                kind: BlockKind::FootnoteDef {
+                    label: fn_def.label,
+                    display_label: fn_def.display_label,
+                    label_range: fn_def.label_range,
+                    content_range,
+                },
+            });
+            next_id += 1;
+            line_idx = scan;
             continue;
         }
 
@@ -678,9 +847,16 @@ pub fn parse_blocks_range(
 }
 
 pub fn parse_fence_open(line: &str) -> Option<(char, usize, usize, Option<String>)> {
+    parse_fence_open_with_max_indent(line, 3)
+}
+
+fn parse_fence_open_with_max_indent(
+    line: &str,
+    max_indent: usize,
+) -> Option<(char, usize, usize, Option<String>)> {
     let trimmed_start = line.trim_start();
     let leading = line.len() - trimmed_start.len();
-    if leading > 3 {
+    if leading > max_indent {
         return None;
     }
     let first = trimmed_start.chars().next()?;
@@ -704,10 +880,15 @@ pub fn parse_fence_open(line: &str) -> Option<(char, usize, usize, Option<String
     Some((first, count, leading + count * first.len_utf8(), lang))
 }
 
-fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
+fn is_fence_close_with_max_indent(
+    line: &str,
+    fence_char: char,
+    min_len: usize,
+    max_indent: usize,
+) -> bool {
     let trimmed_start = line.trim_start();
     let leading = line.len() - trimmed_start.len();
-    if leading > 3 {
+    if leading > max_indent {
         return false;
     }
     let count = trimmed_start
@@ -718,6 +899,89 @@ fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
         && trimmed_start[count * fence_char.len_utf8()..]
             .trim()
             .is_empty()
+}
+
+/// 解析引用首行（去掉 `> ` 前缀后）是否为 GitHub Alert / Callout 头：`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`，可选自定义标题。
+/// 返回 `(CalloutKind, 可选自定义标题, 标记结束在入参中的字节偏移)`。
+pub fn parse_callout_header(after_quote: &str) -> Option<(CalloutKind, Option<String>, usize)> {
+    let trimmed_start = after_quote.trim_start();
+    let lead = after_quote.len() - trimmed_start.len();
+    if !trimmed_start.starts_with("[!") {
+        return None;
+    }
+    let close = trimmed_start.find(']')?;
+    let tag = &trimmed_start[2..close];
+    let kind = CalloutKind::from_tag(tag)?;
+    let rest = &trimmed_start[close + 1..];
+    // 闭合 `]` 后必须为空或空白，避免把 `[!NOTE](url)` 之类链接误判为 Callout
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let custom_title = rest.trim();
+    let title = if custom_title.is_empty() {
+        None
+    } else {
+        Some(custom_title.to_string())
+    };
+    Some((kind, title, lead + close + 1))
+}
+
+/// 解析后的脚注定义首行前缀。
+pub struct ParsedFootnoteDefPrefix {
+    pub label: String,
+    pub display_label: String,
+    pub label_range: Range<usize>,
+    pub content_start: usize,
+}
+
+/// 解析单行脚注定义前缀（`[^label]: content`），要求前导空格不超过 3、标签非空且不含空白/括号。
+pub fn parse_footnote_def_prefix(
+    line: &str,
+    base_offset: usize,
+) -> Option<ParsedFootnoteDefPrefix> {
+    let trimmed_start = line.trim_start_matches(' ');
+    let leading = line.len() - trimmed_start.len();
+    if leading > 3 || !trimmed_start.starts_with("[^") {
+        return None;
+    }
+    let close_bracket = scan_matching_bracket(trimmed_start, 0)?;
+    if trimmed_start.as_bytes().get(close_bracket + 1) != Some(&b':') {
+        return None;
+    }
+    let raw_label = &trimmed_start[2..close_bracket];
+    if raw_label.is_empty()
+        || raw_label
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '^'))
+    {
+        return None;
+    }
+    let normalized = normalize_ref_label(raw_label);
+    if normalized.is_empty() {
+        return None;
+    }
+    let label_range = (base_offset + leading + 2)..(base_offset + leading + close_bracket);
+    let mut content_rel = leading + close_bracket + 2;
+    if line.as_bytes().get(content_rel) == Some(&b' ')
+        || line.as_bytes().get(content_rel) == Some(&b'\t')
+    {
+        content_rel += 1;
+    }
+    Some(ParsedFootnoteDefPrefix {
+        label: normalized,
+        display_label: raw_label.to_string(),
+        label_range,
+        content_start: base_offset + content_rel,
+    })
+}
+
+/// 判断该行是否为脚注定义的缩进续行（非空、至少 2 空格或 Tab 缩进、且非新脚注定义）。
+pub fn is_footnote_continuation_line(line: &str) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
+    let has_indent = line.starts_with("  ") || line.starts_with('\t');
+    has_indent && parse_footnote_def_prefix(line, 0).is_none()
 }
 
 pub fn parse_atx_heading(line: &str) -> Option<(u8, usize)> {
@@ -740,7 +1004,7 @@ pub fn parse_atx_heading(line: &str) -> Option<(u8, usize)> {
     None
 }
 
-fn is_thematic_break(trimmed: &str) -> bool {
+pub fn is_thematic_break(trimmed: &str) -> bool {
     let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
     let Some(first) = chars.next() else {
         return false;
@@ -778,18 +1042,22 @@ pub fn parse_blockquote_prefix(line: &str) -> Option<(u8, usize)> {
     Some((depth, idx))
 }
 
-struct ParsedList {
-    ordered: bool,
-    number: Option<u64>,
-    indent: usize,
-    task: Option<bool>,
-    marker_start: usize,
-    marker_end: usize,
-    checkbox_rel: Option<Range<usize>>,
-    content_start: usize,
+pub struct ParsedListPrefix {
+    pub ordered: bool,
+    pub number: Option<u64>,
+    pub indent: usize,
+    pub task: Option<bool>,
+    pub marker_start: usize,
+    pub marker_end: usize,
+    pub checkbox_rel: Option<Range<usize>>,
+    pub content_start: usize,
 }
 
-fn parse_list_prefix(line: &str) -> Option<ParsedList> {
+pub fn parse_list_item_prefix(line: &str) -> Option<ParsedListPrefix> {
+    parse_list_prefix(line)
+}
+
+fn parse_list_prefix(line: &str) -> Option<ParsedListPrefix> {
     let mut indent_spaces = 0usize;
     let mut idx = 0usize;
     for (pos, ch) in line.char_indices() {
@@ -858,7 +1126,7 @@ fn parse_list_prefix(line: &str) -> Option<ParsedList> {
         (None, None, marker_end)
     };
 
-    Some(ParsedList {
+    Some(ParsedListPrefix {
         ordered,
         number,
         indent: indent_spaces / 2,
@@ -1573,7 +1841,7 @@ fn has_inline_syntax_byte(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| {
         matches!(
             b,
-            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^'
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^' | b':'
         )
     })
 }
@@ -1624,7 +1892,7 @@ fn parse_inline_spans_nested(
         // 非语法起始字节快速步进（无需解码完整 UTF-8 字符）
         if !matches!(
             b,
-            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^'
+            b'\\' | b'`' | b'!' | b'[' | b'<' | b'$' | b'*' | b'_' | b'~' | b'=' | b'^' | b':'
         ) {
             i += utf8_char_len(b);
             continue;
@@ -1669,28 +1937,72 @@ fn parse_inline_spans_nested(
             continue;
         }
 
-        // Link `[text](url)` 或引用式链接 `[text][ref]` / `[ref][]` / `[ref]`（遵守 CommonMark 禁止 link-in-link）
-        if b == b'['
-            && let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false)
-                .or_else(|| try_parse_ref_link_or_image(text, i, base_offset, false, link_defs))
-        {
-            let content_start = span.content_range.start - base_offset;
-            let content_end = span.content_range.end - base_offset;
-            spans.push(span);
-            if depth < 3 && content_start < content_end {
-                let nested = parse_inline_spans_nested(
-                    &text[content_start..content_end],
-                    base_offset + content_start,
-                    depth + 1,
-                    link_defs,
-                );
-                spans.extend(
-                    nested
-                        .into_iter()
-                        .filter(|s| s.kind != InlineSpanKind::Link),
-                );
+        // Link `[text](url)` / 脚注引用 `[^id]` / 引用式链接 `[text][ref]`（遵守 CommonMark 禁止 link-in-link）
+        if b == b'[' {
+            if let Some((span, next_i)) = try_parse_link_or_image(text, i, base_offset, false) {
+                let content_start = span.content_range.start - base_offset;
+                let content_end = span.content_range.end - base_offset;
+                spans.push(span);
+                if depth < 3 && content_start < content_end {
+                    let nested = parse_inline_spans_nested(
+                        &text[content_start..content_end],
+                        base_offset + content_start,
+                        depth + 1,
+                        link_defs,
+                    );
+                    spans.extend(
+                        nested
+                            .into_iter()
+                            .filter(|s| s.kind != InlineSpanKind::Link),
+                    );
+                }
+                i = next_i;
+                continue;
             }
-            i = next_i;
+            if bytes.get(i + 1) == Some(&b'^')
+                && let Some((span, next_i)) = try_parse_footnote_ref(text, i, base_offset)
+            {
+                spans.push(span);
+                i = next_i;
+                continue;
+            }
+            if let Some((span, next_i)) =
+                try_parse_ref_link_or_image(text, i, base_offset, false, link_defs)
+            {
+                let content_start = span.content_range.start - base_offset;
+                let content_end = span.content_range.end - base_offset;
+                spans.push(span);
+                if depth < 3 && content_start < content_end {
+                    let nested = parse_inline_spans_nested(
+                        &text[content_start..content_end],
+                        base_offset + content_start,
+                        depth + 1,
+                        link_defs,
+                    );
+                    spans.extend(
+                        nested
+                            .into_iter()
+                            .filter(|s| s.kind != InlineSpanKind::Link),
+                    );
+                }
+                i = next_i;
+                continue;
+            }
+        }
+
+        // Emoji 短码 `:rocket:` / `:white_check_mark:`
+        if b == b':'
+            && let Some((close_idx, emoji)) = crate::emoji::match_emoji_shortcode_at(text, i)
+        {
+            spans.push(InlineSpan {
+                kind: InlineSpanKind::Emoji,
+                full_range: (base_offset + i)..(base_offset + close_idx + 1),
+                open_marker: (base_offset + i)..(base_offset + i + 1),
+                content_range: (base_offset + i + 1)..(base_offset + close_idx),
+                close_marker: (base_offset + close_idx)..(base_offset + close_idx + 1),
+                url: Some(emoji.to_string()),
+            });
+            i = close_idx + 1;
             continue;
         }
 
@@ -1961,6 +2273,47 @@ fn push_nested_spans(
         depth + 1,
         link_defs,
     ));
+}
+
+/// 解析行内脚注引用 `[^id]`（排除行首脚注定义 `[^id]: ...` 及含空白/括号的无效标签）。
+fn try_parse_footnote_ref(
+    text: &str,
+    start: usize,
+    base_offset: usize,
+) -> Option<(InlineSpan, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'[') || bytes.get(start + 1) != Some(&b'^') {
+        return None;
+    }
+    let close = scan_matching_bracket(text, start)?;
+    // 排除位于行首的脚注定义前缀 `[^id]: ...`
+    if bytes.get(close + 1) == Some(&b':') && text[..start].trim().is_empty() {
+        return None;
+    }
+    let raw_label = &text[start + 2..close];
+    if raw_label.is_empty()
+        || raw_label
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '^'))
+    {
+        return None;
+    }
+    let normalized = normalize_ref_label(raw_label);
+    if normalized.is_empty() {
+        return None;
+    }
+    let full_end = close + 1;
+    Some((
+        InlineSpan {
+            kind: InlineSpanKind::FootnoteRef,
+            full_range: (base_offset + start)..(base_offset + full_end),
+            open_marker: (base_offset + start)..(base_offset + start + 2),
+            content_range: (base_offset + start + 2)..(base_offset + close),
+            close_marker: (base_offset + close)..(base_offset + full_end),
+            url: Some(normalized),
+        },
+        full_end,
+    ))
 }
 
 fn find_closing_ticks(haystack: &str, tick_count: usize) -> Option<usize> {

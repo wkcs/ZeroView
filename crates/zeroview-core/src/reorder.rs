@@ -694,14 +694,18 @@ fn block_drag_kind(kind: &BlockKind) -> Option<EditorDragKind> {
         BlockKind::Frontmatter { .. } | BlockKind::BlankLine => None,
         BlockKind::Heading { level, .. } => Some(EditorDragKind::Heading(*level)),
         BlockKind::Paragraph { .. } => Some(EditorDragKind::Paragraph),
-        BlockKind::Blockquote { .. } => Some(EditorDragKind::Blockquote),
+        BlockKind::Blockquote { .. } | BlockKind::Callout { .. } => {
+            Some(EditorDragKind::Blockquote)
+        }
         BlockKind::ListItem { .. } => Some(EditorDragKind::ListItem),
         BlockKind::CodeBlock { .. } => Some(EditorDragKind::CodeBlock),
         BlockKind::MathBlock { .. } => Some(EditorDragKind::MathBlock),
         BlockKind::Table { .. } => Some(EditorDragKind::Table),
-        BlockKind::ThematicBreak => Some(EditorDragKind::ThematicBreak),
+        BlockKind::ThematicBreak | BlockKind::Toc => Some(EditorDragKind::ThematicBreak),
         BlockKind::ImageBlock { .. } => Some(EditorDragKind::ImageBlock),
-        BlockKind::LinkDef { .. } => Some(EditorDragKind::Paragraph),
+        BlockKind::LinkDef { .. } | BlockKind::FootnoteDef { .. } => {
+            Some(EditorDragKind::Paragraph)
+        }
         BlockKind::HtmlBlock { .. } => Some(EditorDragKind::HtmlBlock),
     }
 }

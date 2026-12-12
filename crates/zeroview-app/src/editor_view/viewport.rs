@@ -291,14 +291,17 @@ pub(in crate::editor_view) fn block_sig(block: &MarkdownBlock) -> BlockSig {
         BlockKind::Paragraph { .. } => 2,
         BlockKind::BlankLine => 3,
         BlockKind::Blockquote { .. } => 4,
+        BlockKind::Callout { .. } => 13,
         BlockKind::ListItem { .. } => 5,
         BlockKind::CodeBlock { .. } => 6,
         BlockKind::MathBlock { .. } => 7,
         BlockKind::Table { .. } => 8,
         BlockKind::ThematicBreak => 9,
+        BlockKind::Toc => 14,
         BlockKind::ImageBlock { .. } => 10,
         BlockKind::HtmlBlock { .. } => 11,
         BlockKind::LinkDef { .. } => 12,
+        BlockKind::FootnoteDef { .. } => 15,
     };
     (
         kind,
@@ -395,8 +398,9 @@ pub(in crate::editor_view) fn estimate_block_height(
             let prefix_len = marker_range.len();
             let inline_img = has_inline_img(prefix_len);
             let eff_bytes = text_bytes_for_rows(prefix_len, inline_img);
-            rows(eff_bytes, line_count, body_cpr) * lh + 14.0 + if inline_img { 120.0 } else { 0.0 }
+            rows(eff_bytes, line_count, body_cpr) * lh + 8.0 + if inline_img { 120.0 } else { 0.0 }
         }
+        BlockKind::Callout { .. } => rows(block.range.len(), line_count, body_cpr) * lh + 32.0,
         BlockKind::ListItem { content_range, .. } => {
             let prefix_len = content_range.start.saturating_sub(block.range.start);
             let inline_img = has_inline_img(prefix_len);
@@ -421,8 +425,12 @@ pub(in crate::editor_view) fn estimate_block_height(
         BlockKind::MathBlock { .. } => lines * lh * 1.35 + 48.0,
         BlockKind::Table { model, .. } => (model.rows.len() + 1) as f32 * 34.0 + 20.0,
         BlockKind::ThematicBreak => 26.0,
+        BlockKind::Toc => 120.0,
         BlockKind::ImageBlock { .. } => 220.0,
         BlockKind::LinkDef { .. } => 40.0,
+        BlockKind::FootnoteDef { .. } => {
+            rows(block.range.len(), line_count, body_cpr) * lh * 0.9 + 14.0
+        }
         BlockKind::HtmlBlock { raw } => {
             // `<details>` 默认折叠渲染，高度只取决于摘要行，与内部正文长度无关。
             // 若按行数估算，内嵌大段 JSON 的折叠块会被严重高估，导致虚拟窗口与真实布局

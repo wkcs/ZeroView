@@ -201,6 +201,37 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
                 }
                 y -= 6.0;
             }
+            BlockKind::Callout { kind, title, .. } => {
+                let header = title.as_deref().unwrap_or_else(|| kind.default_title());
+                ensure_space(18.0, &mut pages, &mut y);
+                pages.last_mut().unwrap().push_str(&pdf_text_line(
+                    "F2",
+                    11.0,
+                    MARGIN_X + 12.0,
+                    y,
+                    header,
+                ));
+                y -= 16.0;
+                for li in (block.line_range.start + 1)..block.line_range.end {
+                    let lt = doc.buffer.line_text(li);
+                    let prefix_len = zeroview_core::parse_blockquote_prefix(&lt)
+                        .map(|(_, len)| len)
+                        .unwrap_or(0);
+                    let body = &lt[prefix_len.min(lt.len())..];
+                    for line in wrap_ascii_words(body, 72) {
+                        ensure_space(16.0, &mut pages, &mut y);
+                        pages.last_mut().unwrap().push_str(&pdf_text_line(
+                            "F1",
+                            10.5,
+                            MARGIN_X + 12.0,
+                            y,
+                            &line,
+                        ));
+                        y -= 15.0;
+                    }
+                }
+                y -= 6.0;
+            }
             BlockKind::ListItem {
                 ordered,
                 number,
@@ -284,7 +315,24 @@ pub fn render_pure_rust_pdf(doc: &Document) -> Vec<u8> {
                     .push_str(&pdf_text_line("F1", 10.0, MARGIN_X, y, &label));
                 y -= 16.0;
             }
-            BlockKind::LinkDef { .. } => {}
+            BlockKind::LinkDef { .. } | BlockKind::Toc => {}
+            BlockKind::FootnoteDef {
+                display_label,
+                content_range,
+                ..
+            } => {
+                let text = doc.buffer.slice_string(content_range.clone());
+                let full = format!("[{display_label}] {}", text.trim());
+                for line in wrap_ascii_words(&full, 76) {
+                    ensure_space(14.0, &mut pages, &mut y);
+                    pages
+                        .last_mut()
+                        .unwrap()
+                        .push_str(&pdf_text_line("F1", 9.5, MARGIN_X, y, &line));
+                    y -= 14.0;
+                }
+                y -= 4.0;
+            }
             BlockKind::Frontmatter { .. } => {}
             BlockKind::HtmlBlock { raw } => {
                 let nodes = zeroview_core::parse_html_nodes(raw);

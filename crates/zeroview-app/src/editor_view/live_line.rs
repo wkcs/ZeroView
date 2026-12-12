@@ -2,7 +2,7 @@
 
 use super::MarkdownEditor;
 use super::viewport::LineLayoutRecord;
-use crate::math_render::math_serif_font;
+use crate::math_render::{LaidOutInlineMath, layout_inline_math, math_serif_font};
 use crate::theme_ext::RgbaExt;
 use gpui::{
     App, AvailableSpace, BorderStyle, Bounds, Context, Element, ElementId, ElementInputHandler,
@@ -454,6 +454,34 @@ pub(crate) fn wrapped_line_row_metrics(
     (x_offset, line_width)
 }
 
+/// 计算对齐感知下某段不间断展位区间（如行内二维数学公式 NBSP 占位串）在多段 `WrappedLine` 中的
+/// `(local_x, local_row_top_y, slot_width)`，自动处理折行边界与左/中/右对齐。
+fn wrapped_lines_span_box_aligned(
+    wrapped: &[WrappedLine],
+    disp_range: Range<usize>,
+    lh: Pixels,
+    text_align: TextAlign,
+    align_width: Pixels,
+) -> Option<(Pixels, Pixels, Pixels)> {
+    if wrapped.is_empty() || disp_range.start >= disp_range.end {
+        return None;
+    }
+    let segs = wrapped_segment_metrics(wrapped, lh);
+    let (seg_ix, local_s, seg_y) = locate_wrapped_segment(&segs, disp_range.start);
+    let wl = wrapped.get(seg_ix)?;
+    let local_e = (local_s + disp_range.len()).min(wl.len());
+    let p_start = wl.position_for_index(local_s, lh)?;
+    let p_end = wl.position_for_index(local_e, lh).unwrap_or(p_start);
+    let (raw_x, row_y, slot_w) = if (p_end.y - p_start.y).abs() > px(1.0) {
+        (px(0.0), p_end.y, p_end.x.max(px(0.0)))
+    } else {
+        (p_start.x, p_start.y, (p_end.x - p_start.x).max(px(0.0)))
+    };
+    let row_ix = (f32::from(row_y) / f32::from(lh).max(1.0)).round().max(0.0) as usize;
+    let x_off = wrapped_line_row_x_offset(wl, row_ix, text_align, align_width);
+    Some((raw_x + x_off, px(seg_y) + row_y, slot_w))
+}
+
 /// 计算 `WrappedLine` 第 `row_ix` 个折行在给定对齐方式与容器宽度下的水平起点偏移。
 pub(crate) fn wrapped_line_row_x_offset(
     wl: &WrappedLine,
@@ -727,14 +755,14 @@ pub(in crate::editor_view) fn build_projected_line_runs(
         let st: &InlineStyle = &prun.style;
         let mut font = if st.code {
             style.mono_font.clone()
-        } else if st.math {
+        } else if st.math && st.math_latex.is_none() {
             let mut mf = math_serif_font();
             mf.style = FontStyle::Italic;
             mf
         } else {
             style.font.clone()
         };
-        if st.bold {
+        if st.bold && st.math_latex.is_none() {
             font.weight = FontWeight::BOLD;
         }
         if st.italic && !st.code && !st.math {
@@ -742,7 +770,7 @@ pub(in crate::editor_view) fn build_projected_line_runs(
             if st.bold {
                 font.weight = FontWeight::BOLD;
             }
-        } else if st.italic {
+        } else if st.italic && st.math_latex.is_none() {
             font.style = FontStyle::Italic;
         }
         // Unicode 缺字降级态（如中文 `<sup>注</sup>`、`<sub>说明</sub>`、含 `q`）：
@@ -797,13 +825,17 @@ pub(in crate::editor_view) fn build_projected_line_runs(
             && clamped_marked.as_ref().is_some_and(|mr| {
                 prun.buffer_range.start >= mr.start && prun.buffer_range.end <= mr.end
             });
+        let is_footnote_link = st
+            .link_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("zeroview-footnote:"));
         let underline = if is_marked {
             Some(UnderlineStyle {
                 thickness: px(1.5),
                 color: Some(style.caret_color),
                 wavy: false,
             })
-        } else if st.link_url.is_some() {
+        } else if st.link_url.is_some() && !is_footnote_link {
             Some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(style.link_color),
@@ -993,15 +1025,29 @@ pub(in crate::editor_view) struct LiveLineElement {
     shape_cache: Rc<RefCell<FifoMap<LiveShapeKey, CachedShapedLine>>>,
 }
 
+struct InlineMathBoxEntry {
+    display_range: Range<usize>,
+    math_box: LaidOutInlineMath,
+}
+
+struct PlacedInlineMath {
+    x: Pixels,
+    baseline_y: Pixels,
+    math_box: LaidOutInlineMath,
+}
+
 pub(in crate::editor_view) struct LiveLineLayoutState {
     shared: Rc<RefCell<LiveLineShared>>,
     is_placeholder: bool,
+    inline_math_boxes: Vec<InlineMathBoxEntry>,
+    baseline_in_row: Pixels,
 }
 
 pub(in crate::editor_view) struct LiveLinePrepaintState {
     wrapped_lines: SmallVec<[WrappedLine; 1]>,
     selection_quads: Vec<PaintQuad>,
     caret_quad: Option<PaintQuad>,
+    placed_inline_math: Vec<PlacedInlineMath>,
 }
 
 impl IntoElement for LiveLineElement {
@@ -1108,6 +1154,99 @@ impl Element for LiveLineElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.min_size.width = relative(0.).into();
+
+        // 若本行存在需要二维盒模型排版的折叠态行内公式 `$...$`，先用 `math_render::layout_inline_math`
+        // 精确度量各公式尺寸，并以等宽不间断空格 `\u{00A0}` 占位替换 `projected` 展示文本，
+        // 保证折行不撕裂公式、选区高亮与光标命中与公式盒像素级对齐。
+        let mut inline_math_boxes = Vec::new();
+        let mut baseline_in_row = self.line_height * 0.5 + self.font_size * 0.30;
+        let has_inline_math = self.code_syntax_highlights.is_none()
+            && self
+                .projected
+                .runs
+                .iter()
+                .any(|r| r.style.math_latex.is_some());
+        if has_inline_math {
+            let ref_run = TextRun {
+                len: "\u{00A0}".len(),
+                font: self.font.clone(),
+                color: self.base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let ref_line = window.text_system().shape_line(
+                SharedString::from("\u{00A0}"),
+                self.font_size,
+                &[ref_run],
+                None,
+            );
+            let nbsp_w = f32::from(ref_line.width)
+                .max(f32::from(self.font_size) * 0.25)
+                .max(2.0);
+            let ref_ascent = if f32::from(ref_line.ascent) > 1.0 {
+                ref_line.ascent
+            } else {
+                self.font_size * 0.80
+            };
+            let ref_descent = if f32::from(ref_line.descent) > 0.5 {
+                ref_line.descent
+            } else {
+                self.font_size * 0.22
+            };
+
+            let mut math_items: Vec<(Range<usize>, String)> = Vec::new();
+            for run in &self.projected.runs {
+                if let Some(latex) = &run.style.math_latex
+                    && !run.display_range.is_empty()
+                {
+                    math_items.push((run.display_range.clone(), latex.clone()));
+                }
+            }
+
+            if !math_items.is_empty() {
+                let math_fs = (f32::from(self.font_size) * 0.96).max(10.0);
+                let mut laid_boxes = Vec::with_capacity(math_items.len());
+                let mut replacements = Vec::with_capacity(math_items.len());
+                let mut max_ascent = ref_ascent;
+                let mut max_descent = ref_descent;
+
+                for (old_range, latex) in math_items {
+                    let mb = layout_inline_math(
+                        &latex,
+                        math_fs,
+                        None,
+                        self.base_color,
+                        &self.font,
+                        &self.mono_font,
+                        window,
+                    );
+                    let slot_w = f32::from(mb.width()) + 6.0;
+                    let nbsp_count = (slot_w / nbsp_w).ceil().clamp(1.0, 240.0) as usize;
+                    max_ascent = max_ascent.max(mb.ascent());
+                    max_descent = max_descent.max(mb.descent());
+                    replacements.push((old_range, "\u{00A0}".repeat(nbsp_count)));
+                    laid_boxes.push(mb);
+                }
+
+                let new_ranges = self.projected.replace_display_ranges(&replacements);
+                for (new_r, math_box) in new_ranges.into_iter().zip(laid_boxes) {
+                    inline_math_boxes.push(InlineMathBoxEntry {
+                        display_range: new_r,
+                        math_box,
+                    });
+                }
+
+                // 按公式上下伸展高度按需温和抬高本行 `line_height`，保证分式/根号上下不裁切且与正文基线对齐。
+                let text_box_h = ref_ascent + ref_descent;
+                let need_top = (max_ascent + px(2.5) - ref_ascent).max(px(0.0)) * 2.0 + text_box_h;
+                let need_bot =
+                    (max_descent + px(2.5) - ref_descent).max(px(0.0)) * 2.0 + text_box_h;
+                let max_lh = self.line_height * 2.6;
+                self.line_height = self.line_height.max(need_top).max(need_bot).min(max_lh);
+                baseline_in_row = (self.line_height - text_box_h) * 0.5 + ref_ascent;
+            }
+        }
 
         let (text, runs, is_placeholder) = if self.projected.display_text.is_empty() {
             if let Some(ph) = &self.placeholder {
@@ -1237,6 +1376,8 @@ impl Element for LiveLineElement {
             LiveLineLayoutState {
                 shared,
                 is_placeholder,
+                inline_math_boxes,
+                baseline_in_row,
             },
         )
     }
@@ -1337,10 +1478,32 @@ impl Element for LiveLineElement {
             None
         };
 
+        let mut placed_inline_math = Vec::with_capacity(layout_state.inline_math_boxes.len());
+        if !layout_state.inline_math_boxes.is_empty() && !layout_state.is_placeholder {
+            let align_width = bounds.size.width;
+            for entry in layout_state.inline_math_boxes.drain(..) {
+                if let Some((local_x, local_row_y, slot_w)) = wrapped_lines_span_box_aligned(
+                    &wrapped_lines,
+                    entry.display_range,
+                    self.line_height,
+                    self.text_align,
+                    align_width,
+                ) {
+                    let center_pad = ((slot_w - entry.math_box.width()) * 0.5).max(px(0.0));
+                    placed_inline_math.push(PlacedInlineMath {
+                        x: bounds.left() + local_x + center_pad,
+                        baseline_y: bounds.top() + local_row_y + layout_state.baseline_in_row,
+                        math_box: entry.math_box,
+                    });
+                }
+            }
+        }
+
         LiveLinePrepaintState {
             wrapped_lines,
             selection_quads,
             caret_quad,
+            placed_inline_math,
         }
     }
 
@@ -1394,6 +1557,13 @@ impl Element for LiveLineElement {
             origin.y += wl.size(self.line_height).height;
         }
 
+        // 在正文与选区高亮之上绘制嵌入式二维行内公式，使选区半透明底色自然透出。
+        for placed in &prepaint.placed_inline_math {
+            placed
+                .math_box
+                .paint(placed.x, placed.baseline_y, window, cx);
+        }
+
         if let Some(caret) = prepaint.caret_quad.take() {
             window.paint_quad(caret);
         }
@@ -1410,7 +1580,7 @@ impl MarkdownEditor {
         let line_range = self.doc.buffer.line_byte_range(spec.line_index);
         let line_text = self.doc.buffer.line_text(spec.line_index);
         let source_mode = spec.force_source || self.doc.view_mode == ViewMode::Source;
-        let projected = ProjectedLine::project_with_refs(
+        let projected = ProjectedLine::project_with_context(
             &line_text,
             line_range.start,
             &self.doc.selection,
@@ -1423,6 +1593,7 @@ impl MarkdownEditor {
                 reveal_inline_on_cursor: spec.reveal_inline_on_cursor,
             },
             (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
+            (!self.doc.footnote_ordinals.is_empty()).then_some(&self.doc.footnote_ordinals),
         );
         let caret_offset = self.doc.cursor_byte();
         let is_caret_line = self.doc.cursor_line() == spec.line_index;
@@ -1520,7 +1691,7 @@ impl MarkdownEditor {
             .clamp_byte_to_char_boundary(cell_range.end.max(clamped_s));
         let slice_range = clamped_s..clamped_e;
         let cell_text = self.doc.buffer.slice_string(slice_range.clone());
-        let projected = ProjectedLine::project_with_refs(
+        let projected = ProjectedLine::project_with_context(
             &cell_text,
             slice_range.start,
             &self.doc.selection,
@@ -1533,6 +1704,7 @@ impl MarkdownEditor {
                 reveal_inline_on_cursor: false,
             },
             (!self.doc.link_defs.is_empty()).then_some(&self.doc.link_defs),
+            (!self.doc.footnote_ordinals.is_empty()).then_some(&self.doc.footnote_ordinals),
         );
         let clamp_match_to_cell = |range: &Range<usize>| -> Option<Range<usize>> {
             let s = self

@@ -910,3 +910,222 @@ fn map_html_display_to_projected_line_tracks_tags_entities_and_br_monotonically(
     let zh_buf = p2.display_to_buffer(zh_disp);
     assert!(raw[zh_buf - base..].starts_with("中文"));
 }
+
+#[test]
+fn callout_parsing_incremental_reparse_smart_enter_and_plain_text() {
+    let md = "> [!NOTE]\n> 第一行 **加粗**\n> 第二行\n\n> [!WARNING] 注意事项\n> 切勿误删\n";
+    let mut doc = Document::new(1, md, None);
+    assert!(matches!(
+        doc.blocks[0].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Note,
+            title: None,
+            ..
+        }
+    ));
+    assert_eq!(doc.blocks[0].line_range, 0..3);
+    assert!(matches!(
+        doc.blocks[2].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Warning,
+            title: Some(ref t),
+            ..
+        } if t == "注意事项"
+    ));
+
+    // 在 Callout 标题行末尾回车自动续写 `> `
+    let header_end = doc.buffer.line_byte_range(0).end;
+    doc.set_cursor(header_end, false);
+    doc.smart_enter();
+    assert!(doc.buffer.text().starts_with("> [!NOTE]\n> \n> 第一行"));
+    assert_eq!(doc.blocks[0].line_range, 0..4);
+
+    // 把普通引用首行改成 `> [!TIP]`，增量重解析应合并整组连续引用为单个 Callout
+    let mut inc = Document::new(2, "> 原文1\n> 原文2", None);
+    assert_eq!(inc.blocks.len(), 2);
+    inc.replace_range(2..2, "[!TIP] ", CoalesceKind::None);
+    assert_eq!(inc.blocks.len(), 1);
+    assert_eq!(inc.blocks[0].line_range, 0..2);
+    assert!(matches!(
+        inc.blocks[0].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Tip,
+            ..
+        }
+    ));
+
+    // 纯文本复制应输出可读标题与去标记正文
+    let plain = strip_markdown_to_plain_text(md);
+    assert!(plain.contains("Note\n第一行 加粗\n第二行"));
+    assert!(plain.contains("注意事项\n切勿误删"));
+}
+
+#[test]
+fn footnotes_toc_emoji_and_indented_list_code_blocks_work_end_to_end() {
+    let md = "[TOC]\n\n# 发布说明 :rocket:\n\n正文引用[^note]与第二个[^2]，还有 :white_check_mark:。\n\n- 步骤一：\n    ```rust\n    fn main() {}\n    ```\n\n[^note]: 第一条脚注\n  续行说明\n[^2]: 第二条脚注\n";
+    let mut doc = Document::new(1, md, None);
+
+    assert!(matches!(doc.blocks[0].kind, BlockKind::Toc));
+    // 大纲标题中的 Emoji 短码应自动展开
+    assert_eq!(doc.outline.len(), 1);
+    assert_eq!(doc.outline[0].title, "发布说明 🚀");
+
+    // 列表下 4 空格缩进围栏代码块应解析为 CodeBlock
+    assert!(doc.blocks.iter().any(|b| matches!(
+        &b.kind,
+        BlockKind::CodeBlock {
+            lang: Some(lang),
+            closed: true,
+            ..
+        } if lang == "rust"
+    )));
+
+    // 脚注定义索引与序号映射
+    assert_eq!(doc.footnote_defs.len(), 2);
+    assert_eq!(doc.footnote_ordinals.get("note"), Some(&1));
+    assert_eq!(doc.footnote_ordinals.get("2"), Some(&2));
+    assert!(doc.footnote_defs["note"].preview.contains("续行说明"));
+
+    // 行内投影：脚注引用折叠为上标带 `zeroview-footnote:` 目标，Emoji 短码折叠为真实 Emoji
+    let body_line_idx = 4;
+    let body_range = doc.buffer.line_byte_range(body_line_idx);
+    let body_text = doc.buffer.line_text(body_line_idx);
+    let proj = ProjectedLine::project_with_context(
+        &body_text,
+        body_range.start,
+        &Selection::collapsed(0),
+        LineProjectionOpts::default(),
+        Some(&doc.link_defs),
+        Some(&doc.footnote_ordinals),
+    );
+    assert!(proj.display_text.contains("⁽¹⁾"));
+    assert!(proj.display_text.contains("⁽²⁾"));
+    assert!(proj.display_text.contains("✅"));
+    assert!(proj.runs.iter().any(|r| r.style.link_url.as_deref()
+        == Some("zeroview-footnote:note")
+        && r.style.superscript));
+
+    // 光标进入 `:white_check_mark:` 时展开原短码
+    let emoji_pos = body_range.start + body_text.find("white_check_mark").unwrap() + 2;
+    let proj_revealed = ProjectedLine::project_with_context(
+        &body_text,
+        body_range.start,
+        &Selection::collapsed(emoji_pos),
+        LineProjectionOpts {
+            reveal_inline_on_cursor: true,
+            ..LineProjectionOpts::default()
+        },
+        Some(&doc.link_defs),
+        Some(&doc.footnote_ordinals),
+    );
+    assert!(proj_revealed.display_text.contains(":white_check_mark:"));
+
+    // 增量编辑正文上方不会让脚注定义索引失步
+    let old_fn_off = doc.footnote_defs["note"].byte_offset;
+    doc.replace_range(0..0, "前置\n", CoalesceKind::None);
+    assert_eq!(
+        doc.footnote_defs["note"].byte_offset,
+        old_fn_off + "前置\n".len()
+    );
+}
+
+#[test]
+fn inline_math_box_classification_placeholder_remapping_and_html_render() {
+    use zeroview_core::{
+        MathNode, MatrixAlign, math_needs_box_layout, parse_latex_math, render_math_to_html,
+    };
+
+    // 1. 简单线性公式走原生文本快路径，复杂二维公式（分式/根号/上下限/同时上下标/重音/矩阵）走盒模型排版
+    assert!(!math_needs_box_layout("x"));
+    assert!(!math_needs_box_layout("a + b = c"));
+    assert!(!math_needs_box_layout(r"\alpha + \beta \le \gamma"));
+    assert!(!math_needs_box_layout("x^2 + y^2 = r^2"));
+    assert!(!math_needs_box_layout("a_1"));
+
+    assert!(math_needs_box_layout(r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"));
+    assert!(math_needs_box_layout(r"\sqrt{x+1}"));
+    assert!(math_needs_box_layout(r"\sum_{i=1}^n i"));
+    assert!(math_needs_box_layout("x_i^2"));
+    assert!(math_needs_box_layout("A_{i,j}"));
+    assert!(math_needs_box_layout(r"\vec{v}"));
+    assert!(math_needs_box_layout(r"\boxed{E = mc^2}"));
+
+    // 2. `aligned` 环境使用成对右/左对齐；顶层 `\\` 自动拆分为多行堆叠
+    let aligned_ast = parse_latex_math(r"\begin{aligned} a + b &= c \\ x &= y + z \end{aligned}");
+    assert!(matches!(
+        aligned_ast,
+        MathNode::Matrix {
+            align: MatrixAlign::AlignedPairs,
+            ref rows,
+            ..
+        } if rows.len() == 2 && rows[0].len() == 2
+    ));
+    let multiline_ast = parse_latex_math(r"a = 1 \\ b = 2");
+    assert!(matches!(
+        multiline_ast,
+        MathNode::Matrix { ref rows, .. } if rows.len() == 2
+    ));
+
+    // 3. 行内投影设置 `math_latex`，且 `replace_display_ranges` 替换占位空格后双向映射严格单调合法
+    let line = r"求解 $\frac{a}{b}$ 与 $x$ 以及 $\sqrt{x+1}$ 结束";
+    let mut proj = ProjectedLine::project_with_options(
+        line,
+        10,
+        &Selection::collapsed(0),
+        LineProjectionOpts::default(),
+    );
+    let math_runs: Vec<(std::ops::Range<usize>, String)> = proj
+        .runs
+        .iter()
+        .filter_map(|r| {
+            r.style
+                .math_latex
+                .as_ref()
+                .map(|lx| (r.display_range.clone(), lx.clone()))
+        })
+        .collect();
+    assert_eq!(math_runs.len(), 2, "仅两个复杂公式应启用二维盒模型");
+    assert_eq!(math_runs[0].1, r"\frac{a}{b}");
+    assert_eq!(math_runs[1].1, r"\sqrt{x+1}");
+
+    let reps = vec![
+        (math_runs[0].0.clone(), "\u{00A0}".repeat(8)),
+        (math_runs[1].0.clone(), "\u{00A0}".repeat(10)),
+    ];
+    let new_ranges = proj.replace_display_ranges(&reps);
+    assert_eq!(new_ranges.len(), 2);
+    assert_eq!(
+        &proj.display_text[new_ranges[0].clone()],
+        "\u{00A0}".repeat(8)
+    );
+    assert_eq!(
+        &proj.display_text[new_ranges[1].clone()],
+        "\u{00A0}".repeat(10)
+    );
+    assert!(proj.display_text.starts_with("求解 "));
+    assert!(proj.display_text.ends_with(" 结束"));
+
+    let mut prev_disp = 0usize;
+    for rel in 0..=line.len() {
+        if line.is_char_boundary(rel) {
+            let d = proj.buffer_to_display(10 + rel);
+            assert!(proj.display_text.is_char_boundary(d));
+            assert!(d >= prev_disp);
+            prev_disp = d;
+        }
+    }
+    let mut prev_buf = 10usize;
+    for d in 0..=proj.display_text.len() {
+        if proj.display_text.is_char_boundary(d) {
+            let b = proj.display_to_buffer(d);
+            assert!(line.is_char_boundary(b - 10));
+            assert!(b >= prev_buf);
+            prev_buf = b;
+        }
+    }
+
+    // 4. 离线 HTML 数学渲染生成分式与根号 DOM
+    let html = render_math_to_html(&parse_latex_math(r"\frac{a}{b} + \sqrt{x}"), false);
+    assert!(html.contains("zv-math-frac"));
+    assert!(html.contains("zv-math-sqrt"));
+}

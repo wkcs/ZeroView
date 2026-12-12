@@ -94,6 +94,31 @@ mod tests {
     }
 
     #[test]
+    fn html_and_pdf_export_support_callouts_toc_footnotes_and_emoji() {
+        let md = "[TOC]\n\n# 概览 :rocket:\n\n> [!WARNING]\n> 小心操作[^1]\n\n[^1]: 详见手册\n";
+        let theme = &builtin_themes()[0];
+        let html = export_html_string("Spec", md, theme);
+        assert!(html.contains("<nav class=\"zv-toc\">"));
+        assert!(html.contains("🚀"));
+        assert!(html.contains("zv-callout-warning"));
+        assert!(html.contains("footnote-definition"));
+
+        let doc = Document::new(1, md, None);
+        let pdf_bytes = pdf::render_pure_rust_pdf(&doc);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n") || pdf_bytes.ends_with(b"%%EOF\r\n"));
+
+        // 行内与块级 LaTeX 公式应走离线 CSS 数学渲染且不把 `_` 误转为 `<em>`
+        let math_md = "求 $x_1 + \\frac{a_2}{b_3}$ 满足：\n\n$$\n\\begin{aligned}\na &= b_1 \\\\\nc &= d_2\n\\end{aligned}\n$$\n";
+        let math_html = export_html_string("Math", math_md, theme);
+        assert!(math_html.contains("zv-math-inline"));
+        assert!(math_html.contains("zv-math-frac"));
+        assert!(math_html.contains("zv-math-block"));
+        assert!(math_html.contains("zv-math-matrix"));
+        assert!(!math_html.contains("<em>"));
+    }
+
+    #[test]
     fn two_face_shared_syntax_set_supports_modern_languages_and_aliases() {
         let ss = shared_syntax_set();
         let plain = ss.find_syntax_plain_text();
