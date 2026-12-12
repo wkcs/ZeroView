@@ -25,7 +25,8 @@ mod ui_scale;
 use actions::{HideApp, HideOthers, NewWindow, Quit, ShowAll, bind_keymaps};
 use app_state::ZeroViewApp;
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
+    prelude::*, px, size,
 };
 use icons::ZeroViewAssets;
 use std::ffi::OsString;
@@ -40,7 +41,7 @@ enum CliAction {
 }
 
 /// 解析命令行参数（不含程序自身路径）。
-/// 遇到 `--` 之前的 `--version` / `-V` 时立即输出版本信息；`--` 之后的参数全部视为文件路径。
+/// 遇到 `--` 之前的 `--version` / `-V` 时立即输出版本信息；忽略 macOS LaunchServices 注入的 `-psn_*` 进程号参数；`--` 之后的参数全部视为文件路径。
 fn parse_cli_args<I, S>(args: I) -> CliAction
 where
     I: IntoIterator<Item = S>,
@@ -58,10 +59,164 @@ where
             if arg == "--version" || arg == "-V" {
                 return CliAction::PrintVersion;
             }
+            if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+                continue;
+            }
         }
         paths.push(PathBuf::from(arg));
     }
     CliAction::OpenPaths(paths)
+}
+
+/// 忽略 ASCII 大小写剥离前缀。
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 将 URL 路径片段中的 `%HH` 百分号编码解码为原始字节流（保持 `+` 字面不变，非法转义原样保留）。
+fn percent_decode_url_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_windows_drive_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn bytes_to_path_buf(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// 将系统打开事件（如 macOS `application:openURLs:`）传入的 `file://` URL 解析为本地路径。
+///
+/// 兼容标准 Unix/macOS 路径、`localhost` 主机段、UTF-8 与特殊字符百分号编码（`%23`/`%3F`/`%25`/`%20`）、
+/// Windows 盘符与 UNC 共享路径；非 `file://` URL 返回 `None`。
+fn parse_open_url_to_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let rest = strip_ascii_prefix_ignore_case(trimmed, "file://")?;
+    // 在百分号解码之前剥离原始 `?query` / `#fragment`，保证文件名中编码后的 `%23`/`%3F` 完整保留。
+    let before_frag = rest.split('#').next().unwrap_or(rest);
+    let raw_part = before_frag.split('?').next().unwrap_or(before_frag);
+    if raw_part.is_empty() {
+        return None;
+    }
+
+    let mut decoded = if raw_part.starts_with('/') {
+        percent_decode_url_bytes(raw_part)
+    } else if let Some(after_local) = strip_ascii_prefix_ignore_case(raw_part, "localhost/") {
+        let mut v = Vec::with_capacity(after_local.len() + 1);
+        v.push(b'/');
+        v.extend_from_slice(&percent_decode_url_bytes(after_local));
+        v
+    } else if raw_part.eq_ignore_ascii_case("localhost") {
+        return None;
+    } else {
+        let d = percent_decode_url_bytes(raw_part);
+        if is_windows_drive_bytes(&d) {
+            d
+        } else {
+            let mut unc = Vec::with_capacity(d.len() + 2);
+            unc.extend_from_slice(b"//");
+            unc.extend_from_slice(&d);
+            unc
+        }
+    };
+
+    // `file:///C:/...` 或 `file:///C%3A/...` 剥离盘符前导 `/`
+    if decoded.starts_with(b"/") && is_windows_drive_bytes(&decoded[1..]) {
+        decoded.remove(0);
+    }
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(bytes_to_path_buf(decoded))
+}
+
+fn parse_open_urls_to_paths<I, S>(urls: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    urls.into_iter()
+        .filter_map(|u| parse_open_url_to_path(u.as_ref()))
+        .collect()
+}
+
+/// 查找优先接收外部打开文件的 `ZeroViewApp` 主窗口：当前焦点窗口 → Z 序最前窗口 → 任意主窗口（含最小化）。
+fn find_target_main_window(cx: &App) -> Option<WindowHandle<ZeroViewApp>> {
+    if let Some(active) = cx
+        .active_window()
+        .and_then(|handle| handle.downcast::<ZeroViewApp>())
+    {
+        return Some(active);
+    }
+    if let Some(stack) = cx.window_stack()
+        && let Some(top) = stack
+            .into_iter()
+            .find_map(|handle| handle.downcast::<ZeroViewApp>())
+    {
+        return Some(top);
+    }
+    cx.windows()
+        .into_iter()
+        .find_map(|handle| handle.downcast::<ZeroViewApp>())
+}
+
+/// 将系统传入的外部路径路由到现有主窗口打开；若当前无主窗口则新建主窗口承载。
+fn open_external_paths_in_app(paths: Vec<PathBuf>, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(zv_win) = find_target_main_window(cx) {
+        let _ = zv_win.update(cx, |app, window, cx| {
+            app.open_external_paths_async(paths, window, cx);
+            window.activate_window();
+            cx.activate(true);
+        });
+    } else {
+        open_main_window(paths, cx);
+    }
 }
 
 /// 打开一个新的 ZeroView 主窗口（首屏启动、新建窗口、Dock 重开共用）。
@@ -110,7 +265,7 @@ pub(crate) fn dispatch_safe_quit(cx: &mut App) {
 }
 
 fn main() {
-    let initial_paths = match parse_cli_args(std::env::args_os().skip(1)) {
+    let mut initial_paths = match parse_cli_args(std::env::args_os().skip(1)) {
         CliAction::PrintVersion => {
             println!("ZeroView {}", env!("CARGO_PKG_VERSION"));
             return;
@@ -118,9 +273,16 @@ fn main() {
         CliAction::OpenPaths(paths) => paths,
     };
 
+    let (open_urls_tx, open_urls_rx) = smol::channel::unbounded::<Vec<String>>();
+
     let app = Application::new().with_assets(ZeroViewAssets);
+    app.on_open_urls(move |urls| {
+        if !urls.is_empty() {
+            let _ = open_urls_tx.try_send(urls);
+        }
+    });
     app.on_reopen(|cx| {
-        if cx.windows().is_empty() {
+        if find_target_main_window(cx).is_none() {
             open_main_window(Vec::new(), cx);
         }
     });
@@ -141,7 +303,29 @@ fn main() {
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
 
+        // 合并冷启动阶段在 did_finish_launching 之前到达的系统打开文件事件（macOS Finder 双击 / Open With）。
+        while let Ok(urls) = open_urls_rx.try_recv() {
+            initial_paths.extend(parse_open_urls_to_paths(urls));
+        }
+
         open_main_window(initial_paths, cx);
+
+        // 持续监听应用运行期间（以及 did_finish_launching 之后到达）的系统打开文件事件。
+        cx.spawn(async move |cx| {
+            while let Ok(first_batch) = open_urls_rx.recv().await {
+                let mut paths = parse_open_urls_to_paths(first_batch);
+                while let Ok(more) = open_urls_rx.try_recv() {
+                    paths.extend(parse_open_urls_to_paths(more));
+                }
+                if paths.is_empty() {
+                    continue;
+                }
+                let _ = cx.update(|cx| {
+                    open_external_paths_in_app(paths, cx);
+                });
+            }
+        })
+        .detach();
     });
 }
 
@@ -175,6 +359,94 @@ mod tests {
                 PathBuf::from("README.md"),
                 PathBuf::from("docs/guide.md"),
             ])
+        );
+    }
+
+    #[test]
+    fn cli_ignores_macos_psn_flag_before_double_dash() {
+        assert_eq!(
+            parse_cli_args(["-psn_0_123456"]),
+            CliAction::OpenPaths(Vec::new())
+        );
+        assert_eq!(
+            parse_cli_args(["-psn_0_123456", "notes.md"]),
+            CliAction::OpenPaths(vec![PathBuf::from("notes.md")])
+        );
+        assert_eq!(
+            parse_cli_args(["--", "-psn_0_123456"]),
+            CliAction::OpenPaths(vec![PathBuf::from("-psn_0_123456")])
+        );
+    }
+
+    #[test]
+    fn open_url_parses_macos_file_urls_with_unicode_spaces_and_special_chars() {
+        assert_eq!(
+            parse_open_url_to_path("file:///Users/nick/docs/README.md"),
+            Some(PathBuf::from("/Users/nick/docs/README.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path(
+                "file:///Users/nick/My%20Docs/%E4%B8%AD%E6%96%87%20%E7%AC%94%E8%AE%B0.md"
+            ),
+            Some(PathBuf::from("/Users/nick/My Docs/中文 笔记.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///Users/nick/C%23/100%25%3Fa+b.md"),
+            Some(PathBuf::from("/Users/nick/C#/100%?a+b.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///tmp/%20lead%20.md"),
+            Some(PathBuf::from("/tmp/ lead .md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///Users/nick/docs/"),
+            Some(PathBuf::from("/Users/nick/docs/"))
+        );
+    }
+
+    #[test]
+    fn open_url_handles_localhost_query_fragment_windows_and_unc() {
+        assert_eq!(
+            parse_open_url_to_path("FILE://LOCALHOST/Users/nick/doc.md?v=1#sec"),
+            Some(PathBuf::from("/Users/nick/doc.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///C:/docs/a%20b.md"),
+            Some(PathBuf::from("C:/docs/a b.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///C%3A/docs/a.md"),
+            Some(PathBuf::from("C:/docs/a.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file://server/share/my%20doc.md"),
+            Some(PathBuf::from("//server/share/my doc.md"))
+        );
+        assert_eq!(
+            parse_open_url_to_path("file:///tmp/100%_bad%ZZ.md"),
+            Some(PathBuf::from("/tmp/100%_bad%ZZ.md"))
+        );
+    }
+
+    #[test]
+    fn open_url_ignores_non_file_and_empty_urls() {
+        assert_eq!(parse_open_url_to_path(""), None);
+        assert_eq!(parse_open_url_to_path("file://"), None);
+        assert_eq!(parse_open_url_to_path("file://localhost"), None);
+        assert_eq!(parse_open_url_to_path("https://example.com/a.md"), None);
+        assert_eq!(parse_open_url_to_path("zeroview://open?file=a.md"), None);
+
+        assert_eq!(
+            parse_open_urls_to_paths([
+                "https://example.com/a.md",
+                "file:///Users/nick/first.md",
+                "file://localhost",
+                "file:///Users/nick/%E7%AC%AC%E4%BA%8C.md",
+            ]),
+            vec![
+                PathBuf::from("/Users/nick/first.md"),
+                PathBuf::from("/Users/nick/第二.md"),
+            ]
         );
     }
 }

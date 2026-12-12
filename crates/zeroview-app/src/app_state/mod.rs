@@ -13,8 +13,8 @@ pub use state::{
     FontPickTarget, ReloadConfirm, SidebarInlineEdit, ToastNotice,
 };
 use state::{
-    FindBarState, GlobalSearchState, OutlineDragState, OverlayState, QuickOpenState,
-    SidebarUiState, WorkspaceSyncState,
+    FindBarState, GlobalSearchState, ModalActionGuard, OutlineDragState, OverlayState,
+    QuickOpenState, SidebarUiState, WorkspaceSyncState,
 };
 pub(crate) use state::{OutlineDropTarget, PendingFocusTarget, step_cyclic_selection};
 use tabs::BUILTIN_README_MD;
@@ -361,7 +361,7 @@ impl ZeroViewApp {
         app.refresh_themes_async(cx);
 
         if has_initial_args {
-            app.handle_initial_paths_async(initial_paths, window, cx);
+            app.open_external_paths_async(initial_paths, window, cx);
         } else if let Some(root) = restore_workspace {
             app.restore_last_workspace_async(root, cx);
         }
@@ -425,18 +425,26 @@ impl ZeroViewApp {
         app
     }
 
-    /// 异步处理启动命令行路径，不在主线程执行 `is_dir`/`is_file` syscall。
-    fn handle_initial_paths_async(
-        &self,
-        initial_paths: Vec<PathBuf>,
+    /// 异步处理外部传入的文件/目录路径（命令行启动、macOS Finder 双击 / Open With 共用），
+    /// 不在主线程执行 `is_dir`/`is_file` syscall。
+    pub(crate) fn open_external_paths_async(
+        &mut self,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if paths.is_empty() {
+            return;
+        }
+        // 非确认类弹窗（偏好设置/关于/快速打开）在响应系统打开文件时自动收起；确认弹窗保持拦截以免误丢未保存内容。
+        if self.overlays.core.modal_action_guard() == ModalActionGuard::CloseNonConfirmAndProceed {
+            self.close_modal(Some(window), cx);
+        }
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let classified = run_blocking_io(move || {
-                    initial_paths
+                    paths
                         .into_iter()
                         .filter_map(|p| {
                             if p.is_dir() {
@@ -454,9 +462,12 @@ impl ZeroViewApp {
                 let _ = cx.update(|window, cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
+                            let has_confirm_modal = this.overlays.core.is_confirm_modal();
                             for (is_dir, p) in classified {
                                 if is_dir {
                                     this.set_workspace_root(p, cx);
+                                } else if has_confirm_modal {
+                                    this.open_path_impl(p, false, cx);
                                 } else {
                                     this.open_path(p, window, cx);
                                 }
