@@ -6,6 +6,7 @@ use super::{
     EditorEvent, MarkdownEditor, buffer_line_has_inline_image_hint,
     buffer_line_has_inline_image_hint_with_prefix, clamp_collapsed_cursor_after_mode_switch,
 };
+use crate::table_scroll::TableHScrollStore;
 use crate::theme_ext::RgbaExt;
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, Pixels,
@@ -921,6 +922,7 @@ pub(in crate::editor_view) struct ViewportPrepaintSync {
     blocks_total: usize,
     observe_heights: bool,
     ensure_visible_jumped_out: bool,
+    table_hscroll: Rc<RefCell<TableHScrollStore>>,
     editor: WeakEntity<MarkdownEditor>,
 }
 
@@ -1053,6 +1055,10 @@ impl ViewportPrepaintSync {
             };
         let new_metrics = ScrollbarGeometry::snapshot_of(&self.scroll_handle);
         let prev = self.rendered_scroll_metrics.get();
+        let table_hscroll_changed = self
+            .table_hscroll
+            .borrow_mut()
+            .sync_after_prepaint(f32::from(self.scroll_handle.offset().y));
         let changed = anchor_moved
             || heights_changed
             || typewriter_moved
@@ -1060,6 +1066,7 @@ impl ViewportPrepaintSync {
             || self.ensure_visible_jumped_out
             || cover_changed
             || snapped
+            || table_hscroll_changed
             || (new_metrics.0 - prev.0).abs() > 0.5
             || (new_metrics.1 - prev.1).abs() > 0.5
             || (new_metrics.2 - prev.2).abs() > 0.5;
@@ -1356,6 +1363,7 @@ impl MarkdownEditor {
             window.focus(&self.focus_handle);
         }
         self.table.active_source = None;
+        self.table.hscroll_drag = None;
         self.active_source_block = None;
         self.clear_block_drag_state();
         self.doc.toggle_view_mode();
@@ -1697,6 +1705,10 @@ impl MarkdownEditor {
     ) -> ViewportPrepaintSync {
         let cur_metrics = ScrollbarGeometry::snapshot_of(&self.viewport.scroll_handle);
         self.viewport.rendered_scroll_metrics.set(cur_metrics);
+        self.table
+            .hscroll
+            .borrow_mut()
+            .record_rendered_snapshots(f32::from(self.viewport.scroll_handle.offset().y));
         ViewportPrepaintSync {
             scroll_handle: self.viewport.scroll_handle.clone(),
             rendered_scroll_metrics: self.viewport.rendered_scroll_metrics.clone(),
@@ -1716,6 +1728,7 @@ impl MarkdownEditor {
             blocks_total: self.doc.blocks.len(),
             observe_heights,
             ensure_visible_jumped_out,
+            table_hscroll: self.table.hscroll.clone(),
             editor: cx.entity().downgrade(),
         }
     }

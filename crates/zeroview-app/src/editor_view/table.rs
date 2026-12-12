@@ -16,7 +16,11 @@ use crate::image_fast::{
     resolve_cached_inline_svg, resolve_cached_local_image, resolve_cached_remote_or_data_image,
     summarize_data_uri,
 };
-use crate::theme_ext::RgbaExt;
+use crate::table_scroll::{
+    HScrollbarVisual, HorizontalScrollbarGeometry, StickyTableBarPlacement, TableHScrollDrag,
+    TableScrollKey, render_table_hscrollbar_strip,
+};
+use crate::theme_ext::{RgbaExt, ScrollAxisExt};
 use gpui::{
     App, Bounds, BoxShadow, ClickEvent, Context, CursorStyle, Element, ElementId, Font, FontWeight,
     GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
@@ -1947,18 +1951,216 @@ impl MarkdownEditor {
         }
 
         // 容器画外框但不做纵向裁剪：行/列把手要叠到框外去。
-        // 只有超宽表格横向滚动时才裁剪（仅裁 x 轴，所以上方把手仍然可见）。
-        div()
+        // 只有超宽表格横向滚动时才裁剪（仅裁 x 轴，所以上方把手仍然可见），并绑定持久 ScrollHandle 与底部横条。
+        let hscroll_key = TableScrollKey::Gfm(block_ix);
+        let hscroll_handle = use_horizontal_scroll.then(|| {
+            self.table
+                .hscroll
+                .borrow_mut()
+                .register_and_get_handle(hscroll_key)
+        });
+        let hscroll_geom = hscroll_handle
+            .as_ref()
+            .and_then(HorizontalScrollbarGeometry::from_scroll_handle);
+
+        let table_box = div()
             .id(("table-scroll", block_ix))
             .w_full()
             .min_w_0()
             .flex_shrink_0()
             .border_1()
             .border_color(border)
-            .when(use_horizontal_scroll, |d| d.overflow_x_scroll())
+            .when_some(hscroll_handle.as_ref(), |d, handle| {
+                d.overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(handle)
+            })
             .when(drag.is_some(), |d| d.cursor(CursorStyle::ClosedHand))
-            .child(table_grid)
-            .into_any_element()
+            .child(table_grid);
+
+        if let (Some(handle), Some(geom)) = (hscroll_handle, hscroll_geom) {
+            let dragging_bar = self
+                .table
+                .hscroll_drag
+                .is_some_and(|d| d.key == hscroll_key);
+            let track_screen_left = f32::from(handle.bounds().left());
+            let track_view_w = f32::from(handle.bounds().size.width);
+            let inline_bar = render_table_hscrollbar_strip(
+                HScrollbarVisual {
+                    id_prefix: "tbl-hsb-inline",
+                    key: hscroll_key,
+                    geom,
+                    dragging: dragging_bar,
+                    sticky: false,
+                    rounded_bottom: false,
+                    theme: &self.theme,
+                },
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.begin_table_hscroll_drag(
+                        hscroll_key,
+                        ev.position.x,
+                        track_screen_left,
+                        track_view_w,
+                        cx,
+                    );
+                }),
+            );
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(table_box)
+                .child(inline_bar)
+                .into_any_element()
+        } else {
+            table_box.into_any_element()
+        }
+    }
+
+    /// 按下宽表横向滚动条轨道或滑块：立即定位或锁定抓手偏移，并开启拖拽会话。
+    pub(in crate::editor_view) fn begin_table_hscroll_drag(
+        &mut self,
+        key: TableScrollKey,
+        pointer_x: Pixels,
+        track_screen_left: f32,
+        track_view_w: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_block_drag_state();
+        let Some(handle) = self.table.hscroll.borrow().get_handle(key) else {
+            return;
+        };
+        let Some(base_geom) = HorizontalScrollbarGeometry::from_scroll_handle(&handle) else {
+            return;
+        };
+        let Some(geom) = base_geom.for_track_width(track_view_w) else {
+            return;
+        };
+        let local_x = f32::from(pointer_x) - track_screen_left - geom.track_pad_x;
+        let grab_offset = if geom.contains_thumb_x(local_x) {
+            local_x - geom.thumb_left
+        } else {
+            geom.thumb_w * 0.5
+        };
+        let new_x = geom.scroll_offset_for_pointer_x(local_x, grab_offset);
+        let cur_y = handle.offset().y;
+        handle.set_offset(point(px(new_x), cur_y));
+        self.table.hscroll_drag = Some(TableHScrollDrag {
+            key,
+            grab_offset_in_thumb: grab_offset,
+            track_screen_left,
+            track_view_w,
+        });
+        cx.notify();
+    }
+
+    /// 拖拽宽表横向滚动条滑块期间同步更新对应表格的水平滚动偏移。
+    pub fn handle_table_hscroll_drag_move(
+        &mut self,
+        pointer_x: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.table.hscroll_drag else {
+            return false;
+        };
+        let Some(handle) = self.table.hscroll.borrow().get_handle(drag.key) else {
+            return true;
+        };
+        if let Some(base_geom) = HorizontalScrollbarGeometry::from_scroll_handle(&handle)
+            && let Some(geom) = base_geom.for_track_width(drag.track_view_w)
+        {
+            let local_x = f32::from(pointer_x) - drag.track_screen_left - geom.track_pad_x;
+            let new_x = geom.scroll_offset_for_pointer_x(local_x, drag.grab_offset_in_thumb);
+            let cur_y = handle.offset().y;
+            handle.set_offset(point(px(new_x), cur_y));
+            cx.notify();
+        }
+        true
+    }
+
+    /// 结束当前宽表横向滚动条滑块拖拽会话。
+    pub fn end_table_hscroll_drag(&mut self, cx: &mut Context<Self>) {
+        if self.table.hscroll_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 渲染超长宽表的视口吸底悬浮横向滚动条：
+    /// 当宽表底端滚出编辑器视口下方且视口内仍有足够可见表格区域时，在可见表格底部边缘悬浮展示横条，
+    /// 滚回表格底端时无缝交还给表格自身底部内联横条。
+    pub(in crate::editor_view) fn render_sticky_table_scrollbar(
+        &self,
+        hide_for_drag: bool,
+        has_vertical_scrollbar: bool,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if hide_for_drag {
+            return None;
+        }
+        let vp = self.viewport.scroll_handle.bounds();
+        let vp_left = f32::from(vp.origin.x);
+        let vp_top = f32::from(vp.origin.y);
+        let vp_w = f32::from(vp.size.width);
+        let vp_h = f32::from(vp.size.height);
+        let cur_editor_y = f32::from(self.viewport.scroll_handle.offset().y);
+
+        let store = self.table.hscroll.borrow();
+        for &key in store.rendered_keys() {
+            let Some(handle) = store.get_handle(key) else {
+                continue;
+            };
+            let Some(base_geom) = HorizontalScrollbarGeometry::from_scroll_handle(&handle) else {
+                continue;
+            };
+            let b = handle.bounds();
+            let live_dy = store.live_editor_dy(key, cur_editor_y);
+            let Some(placement) = StickyTableBarPlacement::compute(
+                vp_left,
+                vp_top,
+                vp_w,
+                vp_h,
+                f32::from(b.origin.x),
+                f32::from(b.origin.y) + live_dy,
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+                has_vertical_scrollbar,
+            ) else {
+                continue;
+            };
+            let Some(bar_geom) = base_geom.for_track_width(placement.width) else {
+                continue;
+            };
+            let dragging = self.table.hscroll_drag.is_some_and(|d| d.key == key);
+            let screen_left = placement.screen_left;
+            let bar_w = placement.width;
+            let bar = render_table_hscrollbar_strip(
+                HScrollbarVisual {
+                    id_prefix: "tbl-hsb-sticky",
+                    key,
+                    geom: bar_geom,
+                    dragging,
+                    sticky: true,
+                    rounded_bottom: false,
+                    theme: &self.theme,
+                },
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.begin_table_hscroll_drag(key, ev.position.x, screen_left, bar_w, cx);
+                }),
+            );
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(placement.left))
+                    .top(px(placement.top))
+                    .w(px(placement.width))
+                    .h(px(placement.height))
+                    .child(bar)
+                    .into_any_element(),
+            );
+        }
+        None
     }
 
     pub(in crate::editor_view) fn render_table_source_card(

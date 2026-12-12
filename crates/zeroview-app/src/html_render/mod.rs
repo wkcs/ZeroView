@@ -59,6 +59,17 @@ pub type ImagePopOutHandler = std::rc::Rc<
 type DetailsToggleHandler = std::rc::Rc<dyn Fn(u64, &mut App) + 'static>;
 /// 宿主视图重绘回调（供远程图片加载失败卡片「重试」按钮使用）。
 type NotifyHandler = std::rc::Rc<dyn Fn(&mut App) + 'static>;
+/// HTML 宽表横向滚动条按下拖拽回调（传入表键、鼠标窗口 X、轨道左缘与轨道宽）。
+type HtmlTableHScrollDownHandler = std::rc::Rc<
+    dyn Fn(crate::table_scroll::TableScrollKey, gpui::Pixels, f32, f32, &mut App) + 'static,
+>;
+
+/// HTML 宽表横向滚动条宿主上下文（向编辑器共享持久句柄并转发横条拖拽事件）。
+pub(crate) struct HtmlTableHScrollContext {
+    pub store: std::rc::Rc<std::cell::RefCell<crate::table_scroll::TableHScrollStore>>,
+    pub active_drag_key: Option<crate::table_scroll::TableScrollKey>,
+    pub on_mouse_down: HtmlTableHScrollDownHandler,
+}
 
 pub struct HtmlRenderer<'a> {
     theme: &'a Theme,
@@ -74,6 +85,7 @@ pub struct HtmlRenderer<'a> {
     block_ix: usize,
     seq: usize,
     detail_seq: usize,
+    table_seq: usize,
     toggled_details: &'a HashSet<u64>,
     on_toggle_details: DetailsToggleHandler,
     /// 触发宿主视图重绘（供远程图片失败卡片「重试」按钮使用）。
@@ -84,6 +96,8 @@ pub struct HtmlRenderer<'a> {
     on_image_popout: Option<ImagePopOutHandler>,
     /// 宿主注入的 HTML 块选区上下文（`Some` 时渲染可选中文本并上报布局记录）。
     selection_ctx: Option<HtmlSelectionContext>,
+    /// 宿主注入的 HTML 宽表横向滚动上下文（与 GFM 宽表共用内联 + 吸底滚动条机制）。
+    table_hscroll: Option<HtmlTableHScrollContext>,
     /// 在 `selection_ctx.raw_source` 中按顺序追踪文本映射游标。
     source_cursor: usize,
     pending_probes: Vec<ImageProbeKey>,
@@ -112,6 +126,7 @@ impl<'a> HtmlRenderer<'a> {
         on_link: Option<LinkClickHandler>,
         on_image_popout: Option<ImagePopOutHandler>,
         selection_ctx: Option<HtmlSelectionContext>,
+        table_hscroll: Option<HtmlTableHScrollContext>,
     ) -> AnyElement {
         let entity = cx.entity().downgrade();
         let entity_notify = entity.clone();
@@ -143,12 +158,14 @@ impl<'a> HtmlRenderer<'a> {
             block_ix,
             seq: 0,
             detail_seq: 0,
+            table_seq: 0,
             toggled_details,
             on_toggle_details: toggle_rc,
             on_notify: notify_rc,
             on_link,
             on_image_popout,
             selection_ctx,
+            table_hscroll,
             source_cursor: 0,
             pending_probes: Vec::new(),
             pending_remote_images,

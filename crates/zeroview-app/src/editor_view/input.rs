@@ -1716,7 +1716,9 @@ impl MarkdownEditor {
         {
             cx.notify();
         }
-        if self.handle_scrollbar_drag_move(event.position.y, cx) {
+        if self.handle_scrollbar_drag_move(event.position.y, cx)
+            || self.handle_table_hscroll_drag_move(event.position.x, cx)
+        {
             if self.block_drag.hovered_unit_head.take().is_some() {
                 cx.notify();
             }
@@ -1946,6 +1948,7 @@ impl MarkdownEditor {
         self.finish_table_drag(window, cx);
         self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
+        self.end_table_hscroll_drag(cx);
         // 点一下就松开（未超过 4px 拖动阈值转换为选区），直接作为链接跳转；
         // 即便之前页面已有旧选区也能正常打开链接并清掉陈旧选区。
         if let Some(url) = pending_link {
@@ -1984,6 +1987,7 @@ impl MarkdownEditor {
         self.table.drag = None;
         self.mermaid.pan = None;
         self.end_scrollbar_drag(cx);
+        self.end_table_hscroll_drag(cx);
         if self.block_drag.drag.is_some() {
             // 若指针只是微移到编辑区边缘（如标签栏 48px 容差内），交由 finish_block_drag 按当前落点语义决定提交或取消。
             self.finish_block_drag(event.position, window, cx);

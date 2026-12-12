@@ -9,9 +9,9 @@ use super::super::{
 };
 use super::BlockRenderCtx;
 use crate::html_render::{
-    DimHint, HtmlRenderer, HtmlSelectionContext, HtmlTextLayoutReport, ImagePopOutHandler,
-    ImgStyleHints, ShieldsBadgeFallback, compute_html_img_display_size, parse_img_style_hints,
-    parse_shields_badge_fallback, render_shields_badge_pill,
+    DimHint, HtmlRenderer, HtmlSelectionContext, HtmlTableHScrollContext, HtmlTextLayoutReport,
+    ImagePopOutHandler, ImgStyleHints, ShieldsBadgeFallback, compute_html_img_display_size,
+    parse_img_style_hints, parse_shields_badge_fallback, render_shields_badge_pill,
 };
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
@@ -24,7 +24,7 @@ use crate::image_upload::{
 };
 use crate::image_window::{ImagePreviewColors, ImagePreviewRequest, open as open_image_window};
 use crate::math_render::MathElement;
-use crate::theme_ext::RgbaExt;
+use crate::theme_ext::{RgbaExt, ScrollAxisExt};
 use gpui::{
     Context, ElementId, IntoElement, MouseButton, RenderImage, SharedString, Window, div,
     prelude::*, px,
@@ -874,6 +874,7 @@ impl MarkdownEditor {
                         .border_t_1()
                         .border_color(self.theme.colors.border_subtle.gpui())
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -904,6 +905,7 @@ impl MarkdownEditor {
                 .rounded(px(6.0))
                 .hover(|s| s.bg(self.theme.colors.code_bg.gpui()))
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1047,6 +1049,19 @@ impl MarkdownEditor {
             }),
         };
 
+        let weak_ed = cx.entity().downgrade();
+        let table_hscroll_ctx = HtmlTableHScrollContext {
+            store: self.table.hscroll.clone(),
+            active_drag_key: self.table.hscroll_drag.map(|d| d.key),
+            on_mouse_down: std::rc::Rc::new(move |key, pointer_x, track_left, track_w, app| {
+                if let Some(ed) = weak_ed.upgrade() {
+                    ed.update(app, |this, cx| {
+                        this.begin_table_hscroll_drag(key, pointer_x, track_left, track_w, cx);
+                    });
+                }
+            }),
+        };
+
         let rendered = HtmlRenderer::render_block_nodes(
             &html_nodes,
             &self.theme,
@@ -1068,6 +1083,7 @@ impl MarkdownEditor {
             self.link_click_handler(cx),
             Some(self.image_popout_handler(cx)),
             Some(selection_ctx),
+            Some(table_hscroll_ctx),
         );
         let html_has_text = html_nodes.iter().any(|n| !n.plain_text().trim().is_empty());
         let start_byte = ctx.block.range.start;

@@ -14,7 +14,7 @@ use super::state::RenderPendingJobs;
 use super::table::ActiveTableSource;
 use crate::icons::{UiIcon, ui_icon};
 use crate::math_render::MathElement;
-use crate::theme_ext::RgbaExt;
+use crate::theme_ext::{RgbaExt, ScrollAxisExt};
 use gpui::{
     Context, Font, FontWeight, Hsla, IntoElement, MouseButton, SharedString, Window, div, point,
     prelude::*, px,
@@ -638,6 +638,7 @@ impl MarkdownEditor {
                         .flex_1()
                         .min_w_0()
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .flex()
                         .flex_row()
                         .items_center()

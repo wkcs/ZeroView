@@ -812,6 +812,7 @@ impl ZeroViewApp {
             ed.update(cx, |e, cx| {
                 e.clear_block_hover_if_outside(event.position, cx);
                 let _ = e.handle_scrollbar_drag_move(event.position.y, cx);
+                let _ = e.handle_table_hscroll_drag_move(event.position.x, cx);
             });
         }
     }
@@ -842,6 +843,7 @@ impl ZeroViewApp {
                 e.finish_block_drag(event.position, window, cx);
                 e.finish_selection_drag(cx);
                 e.end_scrollbar_drag(cx);
+                e.end_table_hscroll_drag(cx);
             });
         }
     }

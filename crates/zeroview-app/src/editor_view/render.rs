@@ -11,7 +11,7 @@ use crate::block_drag::{BlockGapAnim, render_block_drag_gap_slot};
 use crate::image_fast::{spawn_image_probes, spawn_remote_image_loads};
 use crate::mermaid::spawn_mermaid_renders;
 use crate::syntax::spawn_highlight_jobs;
-use crate::theme_ext::RgbaExt;
+use crate::theme_ext::{RgbaExt, ScrollAxisExt};
 use gpui::{
     Context, CursorStyle, ExternalPaths, Focusable, InteractiveElement, IntoElement, MouseButton,
     ScrollWheelEvent, SharedString, Timer, Window, div, prelude::*, px,
@@ -356,6 +356,7 @@ impl Render for MarkdownEditor {
             let mut btc = self.viewport.last_block_to_child.borrow_mut();
             btc.reset(win_first, win_last.saturating_sub(win_first));
         }
+        self.table.hscroll.borrow_mut().begin_frame();
         // 若文档已被查找替换等绕过 emit_document_changed 的路径改写或切换模式/加载态，渲染前先清理过期拖动，绝不按旧块下标绘制。
         self.clear_stale_block_drag();
         let block_drag_active = self.block_drag.is_dragging();
@@ -378,7 +379,8 @@ impl Render for MarkdownEditor {
             view_mode: self.doc.view_mode,
             is_loading_full: self.doc.is_loading_full,
             has_table_drag: self.table.drag.is_some(),
-            has_scrollbar_drag: self.viewport.scrollbar_drag.is_some(),
+            has_scrollbar_drag: self.viewport.scrollbar_drag.is_some()
+                || self.table.hscroll_drag.is_some(),
             is_selecting: self.is_selecting(),
             has_active_table_source: self.table.active_source.is_some(),
             mermaid_pan_active: self.mermaid.pan.is_some(),
@@ -525,6 +527,11 @@ impl Render for MarkdownEditor {
         );
         let rendered_gap_anim_ref = self.block_drag.rendered_gap_anim.clone();
         let scrollbar_el = self.render_vertical_scrollbar(cx);
+        let sticky_table_scrollbar_el = self.render_sticky_table_scrollbar(
+            block_drag_active || self.table.drag.is_some(),
+            scrollbar_el.is_some(),
+            cx,
+        );
 
         let loading_banner = if self.doc.is_loading_full {
             let size_mb = self
@@ -656,6 +663,7 @@ impl Render for MarkdownEditor {
                     .size_full()
                     .overflow_y_scroll()
                     .overflow_x_hidden()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.viewport.scroll_handle)
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
                         // 滚轮自由阅读时立即取消待执行的打字机居中，确保画面绝不回弹。
@@ -669,6 +677,7 @@ impl Render for MarkdownEditor {
                     .flex_col()
                     .children(scroll_children),
             )
+            .children(sticky_table_scrollbar_el)
             .children(scrollbar_el)
             .children(loading_banner)
     }

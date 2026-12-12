@@ -13,6 +13,7 @@ use crate::block_drag::{BlockDrag, BlockGapAnim, BlockSettle};
 use crate::image_fast::{ImageProbeKey, RemoteImageRequest};
 use crate::mermaid::MermaidRenderJob;
 use crate::syntax::HighlightJob;
+use crate::table_scroll::{TableHScrollDrag, TableHScrollStore};
 use crate::text_input::SimpleTextInput;
 use gpui::{Entity, Font, Pixels, Point, ScrollHandle, TextSystem};
 use std::cell::{Cell, RefCell};
@@ -233,6 +234,10 @@ pub(in crate::editor_view) struct TableState {
     pub(in crate::editor_view) frame_pending: bool,
     /// 拖动刚结束，抑制随后的单元格点击进入编辑。
     pub(in crate::editor_view) suppress_cell_click: bool,
+    /// 宽表横向滚动句柄注册表与帧末 prepaint 同步状态（GFM / HTML 宽表共享）。
+    pub(in crate::editor_view) hscroll: Rc<RefCell<TableHScrollStore>>,
+    /// 正在拖拽的宽表横向滚动条滑块会话。
+    pub(in crate::editor_view) hscroll_drag: Option<TableHScrollDrag>,
 }
 
 impl TableState {
@@ -246,6 +251,8 @@ impl TableState {
             settle: None,
             frame_pending: false,
             suppress_cell_click: false,
+            hscroll: Rc::new(RefCell::new(TableHScrollStore::default())),
+            hscroll_drag: None,
         }
     }
 
@@ -254,6 +261,8 @@ impl TableState {
         self.clear_editing();
         self.clear_drag();
         self.layout.borrow_mut().clear();
+        self.hscroll.borrow_mut().clear();
+        self.hscroll_drag = None;
     }
 
     /// 仅清理行/列拖拽与松手滑回动画态。

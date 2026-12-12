@@ -17,6 +17,7 @@ mod mermaid_window;
 mod panels;
 mod sidebar;
 mod syntax;
+mod table_scroll;
 mod text_input;
 mod theme_ext;
 mod ui_scale;

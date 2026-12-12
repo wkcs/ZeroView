@@ -9,7 +9,10 @@ use crate::image_fast::{
     format_approx_bytes, resolve_cached_inline_svg, resolve_cached_local_image,
     resolve_cached_remote_or_data_image, retry_remote_image, summarize_data_uri,
 };
-use crate::theme_ext::RgbaExt;
+use crate::table_scroll::{
+    HScrollbarVisual, HorizontalScrollbarGeometry, TableScrollKey, render_table_hscrollbar_strip,
+};
+use crate::theme_ext::{RgbaExt, ScrollAxisExt};
 use gpui::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, RenderImage,
     SharedString, div, prelude::*, px,
@@ -756,12 +759,16 @@ impl<'a> HtmlRenderer<'a> {
             }
         }
         let total_est: f32 = col_widths.iter().sum::<f32>().max(1.0);
-        let wide_table = max_cols >= 7;
+        let wide_table = max_cols >= 7
+            || (!has_frac
+                && max_cols >= 6
+                && total_est > self.content_w
+                && (self.content_w / max_cols as f32) < 152.0);
 
         let mut table_box = div()
             .w_full()
-            .when(wide_table, |d| d.min_w(px(total_est)))
-            .min_w_0()
+            .when(wide_table, |d| d.min_w(px(total_est)).flex_shrink_0())
+            .when(!wide_table, |d| d.min_w_0())
             .flex()
             .flex_col();
         let mut row_idx = 0usize;
@@ -872,21 +879,80 @@ impl<'a> HtmlRenderer<'a> {
         }
 
         let scroll_id = self.next_id();
-        Some(
-            div()
-                .id(("html-table-scroll", scroll_id))
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .my_3()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(border)
-                .when(wide_table, |d| d.overflow_x_scroll())
-                .when(!wide_table, |d| d.overflow_hidden())
-                .child(table_box)
-                .into_any_element(),
-        )
+        let table_seq = self.table_seq;
+        self.table_seq += 1;
+        let hscroll_key = TableScrollKey::Html(self.block_ix, table_seq);
+        let hscroll_handle = if wide_table {
+            self.table_hscroll
+                .as_ref()
+                .map(|ctx| ctx.store.borrow_mut().register_and_get_handle(hscroll_key))
+        } else {
+            None
+        };
+        let hscroll_geom = hscroll_handle
+            .as_ref()
+            .and_then(HorizontalScrollbarGeometry::from_scroll_handle);
+        let has_inline_bar = hscroll_geom.is_some();
+
+        let scroll_box = div()
+            .id(("html-table-scroll", scroll_id))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .when(!has_inline_bar, |d| d.my_3().rounded(px(4.0)))
+            .when(has_inline_bar, |d| d.rounded_t(px(4.0)))
+            .border_1()
+            .border_color(border)
+            .when(wide_table, |d| {
+                d.overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .when_some(hscroll_handle.as_ref(), |d, handle| d.track_scroll(handle))
+            })
+            .when(!wide_table, |d| d.overflow_hidden())
+            .child(table_box);
+
+        if let (Some(handle), Some(geom), Some(ctx)) =
+            (hscroll_handle, hscroll_geom, self.table_hscroll.as_ref())
+        {
+            let dragging = ctx.active_drag_key == Some(hscroll_key);
+            let track_screen_left = f32::from(handle.bounds().left());
+            let track_view_w = f32::from(handle.bounds().size.width);
+            let on_down = ctx.on_mouse_down.clone();
+            let inline_bar = render_table_hscrollbar_strip(
+                HScrollbarVisual {
+                    id_prefix: "html-tbl-hsb-inline",
+                    key: hscroll_key,
+                    geom,
+                    dragging,
+                    sticky: false,
+                    rounded_bottom: true,
+                    theme: self.theme,
+                },
+                move |ev, _, cx| {
+                    on_down(
+                        hscroll_key,
+                        ev.position.x,
+                        track_screen_left,
+                        track_view_w,
+                        cx,
+                    );
+                },
+            );
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .my_3()
+                    .flex()
+                    .flex_col()
+                    .child(scroll_box)
+                    .child(inline_bar)
+                    .into_any_element(),
+            )
+        } else {
+            Some(scroll_box.into_any_element())
+        }
     }
 }
 
