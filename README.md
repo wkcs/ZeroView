@@ -133,7 +133,6 @@ bash scripts/version.sh notes
 
 ## 开源许可
 
-本项目采用 **MIT** 与 **Apache-2.0** 双重开源许可，你可以任选其一遵守：
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-- Apache License, Version 2.0（详见 [LICENSE-APACHE](LICENSE-APACHE)）
-- MIT License（详见 [LICENSE-MIT](LICENSE-MIT)）
+本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0`，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）** 许可协议：对除 Anthropic, PBC 及其关联方与旗下产品/模型（包括 Claude、Claude Code、ClaudeBot 等）以外的所有个人与组织授予标准 MIT 宽松使用权限。完整条款详见 [LICENSE](LICENSE)。

@@ -2,7 +2,7 @@
 name = "zeroview-export"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 zeroview-core = { path = "../zeroview-core" }

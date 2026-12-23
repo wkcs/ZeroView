@@ -62,7 +62,7 @@ BEGIN
             VALUE "FileDescription", "ZeroView"
             VALUE "FileVersion", "{pkg_version}"
             VALUE "InternalName", "zeroview"
-            VALUE "LegalCopyright", "Copyright (C) 2026 ZeroView Contributors (MIT OR Apache-2.0)"
+            VALUE "LegalCopyright", "Copyright (C) 2026 ZeroView Contributors (MITNC-1.0)"
             VALUE "OriginalFilename", "zeroview.exe"
             VALUE "ProductName", "ZeroView"
             VALUE "ProductVersion", "{pkg_version}"

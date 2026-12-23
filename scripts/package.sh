@@ -559,7 +559,7 @@ Name:           zeroview
 Version:        $rpm_version
 Release:        $rpm_release
 Summary:        Lightweight pure-Rust Markdown editor and reader
-License:        MIT OR Apache-2.0
+License:        LicenseRef-MITNC-1.0
 URL:            https://github.com/zeroview/ZeroView
 Requires:       fontconfig freetype libxkbcommon libxkbcommon-x11 wayland-libs-client libxcb vulkan-loader
 
