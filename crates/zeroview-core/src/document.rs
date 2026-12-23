@@ -1056,6 +1056,38 @@ impl Document {
         self.dirty = false;
     }
 
+    /// Hot Exit 恢复：把当前内容视为「相对磁盘原文尚未保存的草稿」。
+    ///
+    /// `disk_text` 为草稿对应的磁盘原文（读取失败或为未命名文档时传 `None`），
+    /// 用它重建保存基线，使得用户把草稿改回原文后脏标记能正确清除；
+    /// 无基线时保存点置为空文档，草稿必然显示为未保存。
+    pub fn restore_unsaved_draft(&mut self, disk_text: Option<&str>) {
+        let baseline = disk_text.map(TextBuffer::from_text);
+        match baseline {
+            Some(base) => {
+                self.saved_len = base.len_bytes();
+                self.saved_hash = if self.saved_len <= DIRTY_CHECK_MAX_BYTES {
+                    content_hash(&base)
+                } else {
+                    0
+                };
+            }
+            None => {
+                self.saved_len = usize::MAX;
+                self.saved_hash = 0;
+            }
+        }
+        self.composition_saved_dirty = None;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        // 草稿与基线完全相同则无需标脏。
+        let same = disk_text.is_some()
+            && self.saved_len == self.buffer.len_bytes()
+            && self.saved_len <= DIRTY_CHECK_MAX_BYTES
+            && content_hash(&self.buffer) == self.saved_hash;
+        self.local_dirty = !same;
+        self.dirty = self.local_dirty || self.disk_missing || self.external_conflict;
+    }
+
     /// 内容变化后刷新未保存标记。
     /// 长度先回到保存点的长度时再比对哈希，能识别「全部改回原样」的情形
     /// （逐字删回、撤销/重做回到保存点都不再算未保存）。
@@ -1072,6 +1104,11 @@ impl Document {
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
         self.path = Some(path);
         self.save()
+    }
+
+    /// 最近一次读写磁盘时记录的文件字节数（Hot Exit 草稿元信息使用）。
+    pub fn disk_len(&self) -> Option<u64> {
+        self.disk_stamp.map(|s| s.len)
     }
 
     pub fn title(&self) -> String {

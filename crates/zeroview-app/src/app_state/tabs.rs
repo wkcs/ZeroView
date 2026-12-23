@@ -123,7 +123,7 @@ impl ZeroViewApp {
             .is_some_and(|active| active.read(cx).doc.id == doc_id)
     }
 
-    fn tab_index_by_path(&self, path: &Path, cx: &App) -> Option<usize> {
+    pub(super) fn tab_index_by_path(&self, path: &Path, cx: &App) -> Option<usize> {
         let target = normalize_path_lexical(path);
         self.tabs.iter().position(|e| {
             e.read(cx).doc.path.as_deref().is_some_and(|p| {
@@ -161,7 +161,7 @@ impl ZeroViewApp {
         meta: DocumentChangeMeta,
         cx: &mut Context<Self>,
     ) {
-        let _ = ed;
+        self.schedule_draft_snapshot(ed, meta, cx);
         self.dismiss_doc_bound_picker_if_matches(Some(meta.doc_id), cx);
         if should_refresh_find_on_doc_change(
             self.find.core.visible,
@@ -177,14 +177,14 @@ impl ZeroViewApp {
     ///
     /// 未来 Hot Exit 将在此统一清理该文档对应的草稿快照文件并更新恢复索引基线。
     pub(super) fn on_document_saved(&mut self, doc_id: u64) {
-        let _ = doc_id;
+        self.discard_draft(doc_id);
     }
 
     /// 文档强制从磁盘全量重载成功生命周期单点钩子。
     ///
     /// 未来 Hot Exit 将在此统一丢弃被磁盘快照覆盖的未保存草稿缓存。
     pub(super) fn on_document_force_reloaded(&mut self, doc_id: u64) {
-        let _ = doc_id;
+        self.discard_draft(doc_id);
     }
 
     /// 标签页移除生命周期单点钩子（关闭标签页及删除文件关联关闭均经此路径）。
@@ -193,6 +193,7 @@ impl ZeroViewApp {
     pub(super) fn on_tab_removed(&mut self, doc_id: u64) {
         self.workspace.clear_doc_tracking(doc_id);
         self.global_search.clear_pending_jump_for_doc(doc_id);
+        self.discard_draft(doc_id);
     }
 
     pub(super) fn push_tab(&mut self, doc: Document, is_remote: bool, cx: &mut Context<Self>) {

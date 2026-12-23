@@ -602,3 +602,38 @@ fn gb18030_large_multibyte_crlf_handles_output_full_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn restore_unsaved_draft_marks_dirty_against_disk_baseline() {
+    // 草稿与磁盘原文不同：恢复后必须显示为未保存。
+    let mut doc = Document::new(1, "# Title\n\ndraft body\n", None);
+    let revision = doc.edit_revision;
+    doc.restore_unsaved_draft(Some("# Title\n\ndisk body\n"));
+    assert!(doc.dirty);
+    assert_ne!(doc.edit_revision, revision);
+
+    // 把草稿改回磁盘原文，脏标记应能正确清除。
+    doc.select_all();
+    doc.insert_text("# Title\n\ndisk body\n");
+    assert!(!doc.dirty);
+}
+
+#[test]
+fn restore_unsaved_draft_without_baseline_is_always_dirty() {
+    // 未命名文档或原文件已读不到：没有基线，草稿一律视为未保存。
+    let mut doc = Document::new(1, "hello", None);
+    doc.restore_unsaved_draft(None);
+    assert!(doc.dirty);
+
+    let mut empty = Document::new(2, "", None);
+    empty.restore_unsaved_draft(None);
+    assert!(empty.dirty);
+}
+
+#[test]
+fn restore_unsaved_draft_identical_to_disk_stays_clean() {
+    // 草稿恰好与磁盘原文一致（例如编辑后又改回再崩溃）：无需提示未保存。
+    let mut doc = Document::new(1, "same\n", None);
+    doc.restore_unsaved_draft(Some("same\n"));
+    assert!(!doc.dirty);
+}

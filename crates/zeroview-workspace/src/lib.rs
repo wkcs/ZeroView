@@ -1,4 +1,5 @@
 pub mod config;
+pub mod draft;
 pub mod file_tree;
 pub mod watcher;
 pub mod workspace_search;

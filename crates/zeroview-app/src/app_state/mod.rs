@@ -1,4 +1,5 @@
 mod export;
+mod hot_exit;
 mod outline_drag;
 mod overlays;
 mod search;
@@ -94,6 +95,8 @@ pub struct ZeroViewApp {
     pub(crate) global_search: GlobalSearchState,
     pub(crate) sidebar: SidebarUiState,
     pub(crate) overlays: OverlayState,
+    /// Hot Exit 草稿快照运行期状态（防抖代际与草稿键）。
+    pub(crate) hot_exit: hot_exit::HotExitState,
     _subs: Vec<Subscription>,
 }
 
@@ -354,11 +357,13 @@ impl ZeroViewApp {
                 code_lang_input,
                 cx.focus_handle(),
             ),
+            hot_exit: Default::default(),
             _subs: vec![s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11],
         };
 
         app.start_watcher_event_loop(watcher_ev_rx, cx);
         app.refresh_themes_async(cx);
+        app.restore_drafts_async(cx);
 
         if has_initial_args {
             app.open_external_paths_async(initial_paths, window, cx);
