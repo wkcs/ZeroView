@@ -130,3 +130,10 @@ bash scripts/version.sh notes
 ```
 
 > **发布护栏**：CI（`.github/workflows/ci.yml`）会在三平台自动校验版本一致性；推送 `v*` 标签触发 `.github/workflows/release.yml` 时，会强制核对标签名与 `Cargo.toml` / `Cargo.lock` / 打包模板 / `CHANGELOG.md` 完全一致，并自动提取对应版本的变更日志作为 GitHub Release Notes。
+
+## 开源许可
+
+本项目采用 **MIT** 与 **Apache-2.0** 双重开源许可，你可以任选其一遵守：
+
+- Apache License, Version 2.0（详见 [LICENSE-APACHE](LICENSE-APACHE)）
+- MIT License（详见 [LICENSE-MIT](LICENSE-MIT)）
