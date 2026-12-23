@@ -593,7 +593,7 @@ impl MarkdownEditor {
             return None;
         }
         let line_start = self.doc.buffer.line_byte_range(line_idx).start;
-        let rel = parse_start_rel.min(line_text.len());
+        let rel = zeroview_core::clamp_char_boundary(&line_text, parse_start_rel);
         let caret = self.doc.cursor_byte();
         let spans = parse_inline_spans(&line_text[rel..], line_start + rel);
         let active_span = spans.into_iter().find(|sp| {
@@ -603,7 +603,11 @@ impl MarkdownEditor {
         })?;
         let rs = active_span.content_range.start.saturating_sub(line_start);
         let re = active_span.content_range.end.saturating_sub(line_start);
-        if rs >= re || re > line_text.len() {
+        if rs >= re
+            || re > line_text.len()
+            || !line_text.is_char_boundary(rs)
+            || !line_text.is_char_boundary(re)
+        {
             return None;
         }
         let expr = line_text[rs..re].trim();
@@ -726,7 +730,7 @@ impl MarkdownEditor {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let line_text = self.doc.buffer.line_text(line_idx);
-        let safe_prefix = prefix_len.min(line_text.len());
+        let safe_prefix = zeroview_core::clamp_char_boundary(&line_text, prefix_len);
         let inner = &line_text[safe_prefix..];
         let inner_trimmed = inner.trim();
 

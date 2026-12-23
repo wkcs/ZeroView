@@ -1309,3 +1309,30 @@ fn p0_utf8_emoji_nested_inline_footnote_and_math_regressions() {
     let stray_html = render_math_to_html(&parse_latex_math("a + } b = c"), false);
     assert!(stray_html.contains('b') && stray_html.contains('c'));
 }
+
+#[test]
+fn projection_clamps_misaligned_prefix_and_parse_offsets_on_cjk_lines() {
+    use zeroview_core::{LineProjectionOpts, ProjectedLine, Selection, clamp_char_boundary};
+
+    let line = "中文**加粗**标题";
+    assert_eq!(clamp_char_boundary(line, 1), 0);
+    assert_eq!(clamp_char_boundary(line, 2), 0);
+    assert_eq!(clamp_char_boundary(line, 3), 3);
+    assert_eq!(clamp_char_boundary(line, 999), line.len());
+
+    // 即使调用方传入落在多字节中文内部或越界的 prefix/parse 偏移，投影也必须回退到合法字符边界且不 panic
+    for offset in [1usize, 2, 4, 5, 999] {
+        let proj = ProjectedLine::project_with_options(
+            line,
+            0,
+            &Selection::collapsed(0),
+            LineProjectionOpts {
+                prefix_marker_len: offset,
+                hide_prefix_when_inactive: true,
+                inline_parse_start_rel: offset,
+                ..LineProjectionOpts::default()
+            },
+        );
+        assert!(proj.display_text.is_char_boundary(proj.display_text.len()));
+    }
+}

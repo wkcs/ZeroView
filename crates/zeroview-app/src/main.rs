@@ -3,6 +3,7 @@
 mod actions;
 mod app_state;
 mod block_drag;
+mod crash_log;
 mod editor_view;
 mod fonts;
 mod html_render;
@@ -272,6 +273,8 @@ fn main() {
         }
         CliAction::OpenPaths(paths) => paths,
     };
+
+    crash_log::install_panic_hook();
 
     let (open_urls_tx, open_urls_rx) = smol::channel::unbounded::<Vec<String>>();
 

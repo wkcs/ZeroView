@@ -345,16 +345,12 @@ impl ProjectedLine {
             &(line_start_byte..line_end_byte),
         );
 
-        let parse_rel = inline_parse_start_rel.min(line_text.len());
-        let mut spans = if parse_rel <= line_text.len() {
-            parse_inline_spans_with_refs(
-                &line_text[parse_rel..],
-                line_start_byte + parse_rel,
-                link_defs,
-            )
-        } else {
-            Vec::new()
-        };
+        let parse_rel = crate::clamp_char_boundary(line_text, inline_parse_start_rel);
+        let mut spans = parse_inline_spans_with_refs(
+            &line_text[parse_rel..],
+            line_start_byte + parse_rel,
+            link_defs,
+        );
         // 仅当文档中确实存在对应脚注定义时才将 `[^label]` 视为脚注引用，
         // 防止正文里的正则字符类（如 `[^0-9]`、`[^a-z]`）被误劫持为可点上标脚注。
         spans.retain(|s| {
@@ -373,9 +369,10 @@ impl ProjectedLine {
         let mut replacements: Vec<TextReplacement> = Vec::new();
         let mut any_revealed = source_mode;
 
-        // Block prefix marker (e.g. `## `, `- `, `> `)
-        if prefix_marker_len > 0 && prefix_marker_len <= line_text.len() {
-            let prefix_range = line_start_byte..(line_start_byte + prefix_marker_len);
+        // Block prefix marker (e.g. `## `, `- `, `> `)，先对齐 UTF-8 字符边界防止切到多字节字符内部
+        let safe_prefix_len = crate::clamp_char_boundary(line_text, prefix_marker_len);
+        if safe_prefix_len > 0 {
+            let prefix_range = line_start_byte..(line_start_byte + safe_prefix_len);
             let show_prefix = source_mode
                 || !hide_prefix_when_inactive
                 || (reveal_prefix_on_cursor && cursor_on_line);

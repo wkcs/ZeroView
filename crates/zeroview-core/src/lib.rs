@@ -14,7 +14,10 @@ pub mod smart_edit;
 pub mod stats;
 pub mod table_edit;
 
-pub use buffer::{CoalesceKind, CompositionSession, Selection, TextBuffer, utf16_offset_in_str};
+pub use buffer::{
+    CoalesceKind, CompositionSession, Selection, TextBuffer, clamp_char_boundary,
+    utf16_offset_in_str,
+};
 pub use document::{
     AsyncSavePayload, BlockEditDelta, DiskProbeResult, DiskStamp, Document, FileEncoding,
     FileFormat, FootnoteDefMeta, LineEnding, ParsedDiskSnapshot, ReloadOutcome,

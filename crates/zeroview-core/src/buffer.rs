@@ -65,6 +65,16 @@ pub struct CompositionSession {
     pub before_selection: Selection,
 }
 
+/// 将字节偏移安全钳位至字符串合法的 UTF-8 字符边界（不越过 `text.len()`，落在多字节内部时回退到字符首字节）。
+#[inline]
+pub fn clamp_char_boundary(text: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// 将相对字符串 `text` 的 UTF-16 码元偏移换算为 UTF-8 字节偏移（超长安全钳位至末尾）。
 pub fn utf16_offset_in_str(text: &str, utf16_units: usize) -> usize {
     let mut acc = 0usize;

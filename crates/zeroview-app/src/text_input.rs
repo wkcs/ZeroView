@@ -121,11 +121,14 @@ pub fn bind_simple_input_keys(cx: &mut App) {
 
 /// 将字节偏移安全钳位至字符串合法的 UTF-8 字符边界。
 fn clamp_char_boundary(text: &str, byte_idx: usize) -> usize {
-    let mut idx = byte_idx.min(text.len());
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
+    zeroview_core::clamp_char_boundary(text, byte_idx)
+}
+
+/// 将字节区间安全规整为字符串内的合法 UTF-8 字符边界区间，并保证 `start <= end`。
+fn clamp_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let a = clamp_char_boundary(text, range.start);
+    let b = clamp_char_boundary(text, range.end);
+    a.min(b)..a.max(b)
 }
 
 /// 计算单行输入框双击 `byte_idx` 命中的词区间（复用 UAX#29 分词并合并标识符内的 `_`）。
@@ -222,6 +225,7 @@ fn resolve_replacement_range(
 }
 
 /// 解析替换区间并拼接新文本，同时重置光标至替换末端并退出反向选区与 IME 组合态。
+/// 切片前会对目标区间执行长度与 UTF-8 字符边界钳位，防止组合区间失步时越界 panic。
 fn apply_text_replacement(
     content: &str,
     explicit_range: Option<Range<usize>>,
@@ -230,7 +234,8 @@ fn apply_text_replacement(
     selection_reversed: &mut bool,
     new_text: &str,
 ) -> String {
-    let range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let raw_range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let range = clamp_byte_range(content, raw_range);
     let updated = format!(
         "{}{}{}",
         &content[..range.start],
@@ -241,6 +246,38 @@ fn apply_text_replacement(
     *selected_range = caret..caret;
     *selection_reversed = false;
     *marked_range = None;
+    updated
+}
+
+/// 解析 IME 预编辑替换区间并拼接组合文本，同步更新 `marked_range` 与组合内选区。
+/// 切片前会对目标区间执行长度与 UTF-8 字符边界钳位，防止越界或落到多字节字符中间触发 panic。
+fn apply_marked_text_replacement(
+    content: &str,
+    explicit_range: Option<Range<usize>>,
+    marked_range: &mut Option<Range<usize>>,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> String {
+    let raw_range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let range = clamp_byte_range(content, raw_range);
+    let updated = format!(
+        "{}{}{}",
+        &content[..range.start],
+        new_text,
+        &content[range.end..]
+    );
+    if !new_text.is_empty() {
+        *marked_range = Some(range.start..range.start + new_text.len());
+    } else {
+        *marked_range = None;
+    }
+    // `new_selected_range_utf16` 是相对 `new_text` 的 UTF-16 偏移，需局部换算再加 `range.start`
+    let (sel, reversed) =
+        resolve_ime_selection_range(range.start, new_text, new_selected_range_utf16);
+    *selected_range = sel;
+    *selection_reversed = reversed;
     updated
 }
 
@@ -593,10 +630,7 @@ impl SimpleTextInput {
         cx: &mut Context<Self>,
     ) {
         let s: SharedString = text.into();
-        let mut pos = cursor_byte.min(s.len());
-        while pos > 0 && !s.is_char_boundary(pos) {
-            pos -= 1;
-        }
+        let pos = clamp_char_boundary(&s, cursor_byte);
         self.content = s;
         self.selected_range = pos..pos;
         self.selection_reversed = false;
@@ -613,10 +647,7 @@ impl SimpleTextInput {
         cx: &mut Context<Self>,
     ) {
         let s: SharedString = text.into();
-        let mut end = select_end.unwrap_or(s.len()).min(s.len());
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = clamp_char_boundary(&s, select_end.unwrap_or(s.len()));
         self.content = s;
         self.selected_range = 0..end;
         self.selection_reversed = false;
@@ -633,16 +664,19 @@ impl SimpleTextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        self.selected_range = offset..offset;
+        let pos = clamp_char_boundary(&self.content, offset);
+        self.selected_range = pos..pos;
         self.selection_reversed = false;
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let pos = clamp_char_boundary(&self.content, offset);
+        self.selected_range = clamp_byte_range(&self.content, self.selected_range.clone());
         if self.selection_reversed {
-            self.selected_range.start = offset;
+            self.selected_range.start = pos;
         } else {
-            self.selected_range.end = offset;
+            self.selected_range.end = pos;
         }
         if self.selected_range.end < self.selected_range.start {
             self.selection_reversed = !self.selection_reversed;
@@ -904,17 +938,19 @@ impl SimpleTextInput {
     }
 
     fn copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = clamp_byte_range(&self.content, self.selected_range.clone());
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
         }
     }
 
     fn cut(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = clamp_byte_range(&self.content, self.selected_range.clone());
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
             // 先清除组合态，确保剪切删除的文本与写入剪贴板的 selected_range 一致
             self.marked_range = None;
@@ -1067,7 +1103,7 @@ impl EntityInputHandler for SimpleTextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = clamp_byte_range(&self.content, self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -1122,28 +1158,16 @@ impl EntityInputHandler for SimpleTextInput {
         cx: &mut Context<Self>,
     ) {
         let explicit_range = range_utf16.as_ref().map(|r| self.range_from_utf16(r));
-        let range = resolve_replacement_range(
+        let updated = apply_marked_text_replacement(
+            &self.content,
             explicit_range,
-            self.marked_range.as_ref(),
-            &self.selected_range,
-        );
-        let updated = format!(
-            "{}{}{}",
-            &self.content[..range.start],
+            &mut self.marked_range,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
             new_text,
-            &self.content[range.end..]
+            new_selected_range_utf16,
         );
         self.content = updated.clone().into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
-            self.marked_range = None;
-        }
-        // `new_selected_range_utf16` 是相对 `new_text` 的 UTF-16 偏移，需局部换算再加 `range.start`
-        let (sel, reversed) =
-            resolve_ime_selection_range(range.start, new_text, new_selected_range_utf16);
-        self.selected_range = sel;
-        self.selection_reversed = reversed;
         cx.emit(SimpleInputEvent::Changed(updated));
         cx.notify();
     }
@@ -1976,5 +2000,59 @@ mod tests {
         // 非法多字节中间偏移不会 panic
         assert_eq!(line_start_at(s, line2_start + 1), line2_start);
         assert_eq!(line_end_at(s, 999), s.len());
+    }
+
+    #[test]
+    fn text_and_ime_replacements_clamp_stale_out_of_bounds_and_mid_utf8_ranges() {
+        // 1. 残留 marked_range 越界且落在中文字符中间字节时，apply_text_replacement 不 panic
+        let content = "中文测试";
+        let mut marked_range = Some(1..99);
+        let mut selected_range = 0..0;
+        let mut selection_reversed = true;
+        let updated = apply_text_replacement(
+            content,
+            None,
+            &mut marked_range,
+            &mut selected_range,
+            &mut selection_reversed,
+            "新",
+        );
+        assert_eq!(updated, "新");
+        assert_eq!(marked_range, None);
+        assert_eq!(selected_range, "新".len().."新".len());
+        assert!(!selection_reversed);
+
+        // 2. 反向或落在多字节中间的显式区间，在预编辑更新时也安全钳位（含 Windows GCS_CURSORPOS 失败的 usize::MAX）
+        let mut marked2 = None;
+        let mut selected2 = 0..0;
+        let mut rev2 = false;
+        let updated2 = apply_marked_text_replacement(
+            "你好世界",
+            Some(std::ops::Range { start: 8, end: 2 }),
+            &mut marked2,
+            &mut selected2,
+            &mut rev2,
+            "nihao",
+            Some(usize::MAX..usize::MAX),
+        );
+        // 2 回退到 0，8 回退到 6（"你好" 末尾），替换 "你好" 为 "nihao"
+        assert_eq!(updated2, "nihao世界");
+        assert_eq!(marked2, Some(0..5));
+        assert_eq!(selected2, 5..5);
+        assert!(!rev2);
+
+        // 3. 预编辑清空时退出组合态且不越界
+        let updated3 = apply_marked_text_replacement(
+            &updated2,
+            None,
+            &mut marked2,
+            &mut selected2,
+            &mut rev2,
+            "",
+            None,
+        );
+        assert_eq!(updated3, "世界");
+        assert_eq!(marked2, None);
+        assert_eq!(selected2, 0..0);
     }
 }
