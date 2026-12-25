@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-25
+
+### 修复
+
+- **Windows 非内嵌中文输入法退格同时删除工作区正文**：
+  - 针对 GPUI 0.2.2 Windows 后端在 `marked_text_range()` 为 `None` 时通过 `ImmGetVirtualKey` 将输入法已消费的 `VK_PROCESSKEY (0xE5)` 还原为 `VK_BACK` 派发给应用层的问题，新增基于 Win32 `SetWindowSubclass` 的主窗口 IME 按键护盾（`win_ime`），统一覆盖主编辑区及所有内嵌输入框。
+  - 拦截已被 Windows TSF/IMM32 输入法接管的 `VK_PROCESSKEY` 按键并仅执行 `TranslateMessage` 返回 `0`，彻底消除百度、QQ、讯飞、搜狗、微信、小狼毫（非内嵌模式）等中文输入法按退格删拼音时同时多删正文的现象，同时保持正常退格、快捷键、候选窗定位与文本上屏行为不变。
+
+### 变更
+
+- **许可协议更新**：切换为 MIT + NO CLAUDE (`MITNC-1.0`) 单一许可协议。
+
 ## [0.5.3] - 2026-12-23
 
 ### 新增
