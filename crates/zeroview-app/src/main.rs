@@ -22,6 +22,7 @@ mod table_scroll;
 mod text_input;
 mod theme_ext;
 mod ui_scale;
+mod win_ime;
 
 use actions::{HideApp, HideOthers, NewWindow, Quit, ShowAll, bind_keymaps};
 use app_state::ZeroViewApp;
@@ -239,6 +240,8 @@ pub(crate) fn open_main_window(initial_paths: Vec<PathBuf>, cx: &mut App) {
         .expect("failed to open ZeroView window");
 
     let _ = window.update(cx, |app, window, cx| {
+        // Windows 下安装 IME 按键护盾，拦截已被输入法消费的 VK_PROCESSKEY，避免非内嵌拼音输入法退格时多删正文。
+        win_ime::install_window_ime_guard(window);
         // 自绘 UI 的标签尺寸基于 rem，macOS 上按系统字号整体放大。
         window.set_rem_size(ui_scale::rem_size());
         app.focus_active_editor(window, cx);
