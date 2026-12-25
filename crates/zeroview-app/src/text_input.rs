@@ -234,7 +234,8 @@ fn apply_text_replacement(
     selection_reversed: &mut bool,
     new_text: &str,
 ) -> String {
-    let raw_range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let raw_range =
+        resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
     let range = clamp_byte_range(content, raw_range);
     let updated = format!(
         "{}{}{}",
@@ -260,7 +261,8 @@ fn apply_marked_text_replacement(
     new_text: &str,
     new_selected_range_utf16: Option<Range<usize>>,
 ) -> String {
-    let raw_range = resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
+    let raw_range =
+        resolve_replacement_range(explicit_range, marked_range.as_ref(), selected_range);
     let range = clamp_byte_range(content, raw_range);
     let updated = format!(
         "{}{}{}",
@@ -940,18 +942,14 @@ impl SimpleTextInput {
     fn copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
         let range = clamp_byte_range(&self.content, self.selected_range.clone());
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[range].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
         }
     }
 
     fn cut(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
         let range = clamp_byte_range(&self.content, self.selected_range.clone());
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[range].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
             // 先清除组合态，确保剪切删除的文本与写入剪贴板的 selected_range 一致
             self.marked_range = None;
             self.replace_text_in_range(None, "", window, cx);
