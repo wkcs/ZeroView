@@ -160,6 +160,11 @@ fn tokenize(input: &str) -> Vec<SpannedToken> {
     tokens
 }
 
+/// LaTeX 解析最大嵌套深度：超过后改为迭代跳过，
+/// 防止畸形或恶意深层嵌套输入（如数万层花括号、`\sqrt` 链）递归展开导致栈溢出。
+/// 取值需兼顾调试构建下较宽的递归栈帧，32 层已覆盖正常排版公式的嵌套层级。
+pub const MAX_MATH_PARSE_DEPTH: usize = 32;
+
 pub fn parse_latex_math(input: &str) -> MathNode {
     let tokens = tokenize(input);
     // 顶层多行公式支持：`$$a = 1 \\ b = 2$$`（在 brace/env 深度 0 处按 `\\` 拆分为垂直堆叠行）
@@ -214,6 +219,7 @@ pub fn parse_latex_math(input: &str) -> MathNode {
                     tokens: &row_tokens,
                     pos: 0,
                     raw: input,
+                    depth: 0,
                 };
                 vec![p.parse_sequence(StopMode::End)]
             })
@@ -232,6 +238,7 @@ pub fn parse_latex_math(input: &str) -> MathNode {
         tokens: &tokens,
         pos: 0,
         raw: input,
+        depth: 0,
     };
     p.parse_sequence(StopMode::End)
 }
@@ -248,6 +255,7 @@ struct Parser<'a> {
     tokens: &'a [SpannedToken],
     pos: usize,
     raw: &'a str,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -263,7 +271,56 @@ impl<'a> Parser<'a> {
         t
     }
 
+    /// 超过嵌套深度上限时，迭代消费当前分组剩余 token（不再递归展开）。
+    fn skip_to_stop(&mut self, stop: StopMode) {
+        let mut brace_nesting = 0usize;
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                Token::LBrace => {
+                    brace_nesting += 1;
+                    self.pos += 1;
+                }
+                Token::RBrace => {
+                    self.pos += 1;
+                    if stop == StopMode::RBrace {
+                        if brace_nesting == 0 {
+                            break;
+                        }
+                        brace_nesting -= 1;
+                    }
+                }
+                Token::Command(ref c)
+                    if brace_nesting == 0
+                        && ((c == "right" && stop == StopMode::RightDelim)
+                            || (c == "end" && stop == StopMode::EndEnv)) =>
+                {
+                    break;
+                }
+                Token::Ampersand if brace_nesting == 0 && stop == StopMode::EndEnv => {
+                    break;
+                }
+                Token::Command(ref c)
+                    if brace_nesting == 0 && stop == StopMode::EndEnv && c == "\\" =>
+                {
+                    break;
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
     fn parse_sequence(&mut self, stop: StopMode) -> MathNode {
+        if self.depth >= MAX_MATH_PARSE_DEPTH {
+            self.skip_to_stop(stop);
+            return MathNode::Row(Vec::new());
+        }
+        self.depth += 1;
+        let node = self.parse_sequence_inner(stop);
+        self.depth -= 1;
+        node
+    }
+
+    fn parse_sequence_inner(&mut self, stop: StopMode) -> MathNode {
         let mut items: Vec<MathNode> = Vec::new();
         while let Some(tok) = self.peek().cloned() {
             match tok {
@@ -507,6 +564,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Option<MathNode> {
+        if self.depth >= MAX_MATH_PARSE_DEPTH {
+            // 超限后消费当前 token 并返回占位节点，由上层循环继续推进，避免无限递归。
+            let _ = self.next();
+            return Some(MathNode::Text {
+                text: "…".into(),
+                style: MathTextStyle::Punctuation,
+            });
+        }
+        self.depth += 1;
+        let node = self.parse_atom_inner();
+        self.depth -= 1;
+        node
+    }
+
+    fn parse_atom_inner(&mut self) -> Option<MathNode> {
         let tok = self.next()?;
         match tok {
             Token::LBrace => Some(self.parse_sequence(StopMode::RBrace)),

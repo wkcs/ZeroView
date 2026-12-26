@@ -35,7 +35,11 @@ pub(crate) fn install_panic_hook() {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let log_path = crash_log_path();
-        let report = build_panic_report(info);
+        let mut report = build_panic_report(info);
+        // 附带本次会话最近日志面包屑，帮助还原崩溃前的运行轨迹。
+        report.push_str(&format_breadcrumbs_section(
+            &crate::app_log::recent_breadcrumbs(),
+        ));
         if append_crash_report(&log_path, &report, MAX_CRASH_LOG_BYTES).is_ok() {
             let _ = writeln!(
                 io::stderr(),
@@ -47,15 +51,34 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
-/// 从 `PanicHookInfo` 提取可读错误消息。
-fn extract_panic_message(info: &PanicHookInfo<'_>) -> String {
-    if let Some(msg) = info.payload().downcast_ref::<&str>() {
+/// 从任意 panic payload 中提取可读错误消息（供 panic 钩子与 `catch_unwind` 调用方共用）。
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
         (*msg).to_string()
-    } else if let Some(msg) = info.payload().downcast_ref::<String>() {
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
         msg.clone()
     } else {
         "<non-string panic payload>".to_string()
     }
+}
+
+/// 将最近日志面包屑列表格式化为可附加在崩溃报告末尾的文本块。
+fn format_breadcrumbs_section(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Recent breadcrumbs (oldest -> newest):\n");
+    for entry in entries {
+        out.push_str("  ");
+        out.push_str(entry);
+        out.push('\n');
+    }
+    out
+}
+
+/// 从 `PanicHookInfo` 提取可读错误消息。
+fn extract_panic_message(info: &PanicHookInfo<'_>) -> String {
+    panic_payload_message(info.payload())
 }
 
 /// 根据 `PanicHookInfo` 组装单条崩溃报告文本（包含强制捕获的堆栈）。
@@ -77,6 +100,7 @@ fn build_panic_report(info: &PanicHookInfo<'_>) -> String {
     format_crash_report(
         now_secs,
         env!("CARGO_PKG_VERSION"),
+        crate::app_log::session_id(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::process::id(),
@@ -93,6 +117,7 @@ fn build_panic_report(info: &PanicHookInfo<'_>) -> String {
 fn format_crash_report(
     unix_secs: u64,
     version: &str,
+    session_id: &str,
     os: &str,
     arch: &str,
     pid: u32,
@@ -107,6 +132,7 @@ fn format_crash_report(
         "============================================================\n\
          Time: {utc} (unix={unix_secs})\n\
          App: ZeroView {version} ({os}/{arch}) pid={pid}\n\
+         Session: {session_id}\n\
          Thread: {thread_name} ({thread_id})\n\
          Location: {location}\n\
          Message: {message}\n\
@@ -116,7 +142,7 @@ fn format_crash_report(
 }
 
 /// 将 Unix 秒级时间戳格式化为 ISO-8601 UTC 字符串（`YYYY-MM-DDTHH:MM:SSZ`），不引入额外日期依赖。
-fn format_utc_timestamp(unix_secs: u64) -> String {
+pub(crate) fn format_utc_timestamp(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let hour = secs_of_day / 3_600;
@@ -193,6 +219,7 @@ mod tests {
         let report = format_crash_report(
             1_709_210_096,
             "0.5.2",
+            "abc-123",
             "windows",
             "x86_64",
             4321,
@@ -204,10 +231,37 @@ mod tests {
         );
         assert!(report.contains("2024-02-29T12:34:56Z (unix=1709210096)"));
         assert!(report.contains("ZeroView 0.5.2 (windows/x86_64) pid=4321"));
+        assert!(report.contains("Session: abc-123"));
         assert!(report.contains("Thread: main (ThreadId(1))"));
         assert!(report.contains("Location: crates/zeroview-app/src/text_input.rs:236:9"));
         assert!(report.contains("Message: byte index 1 is not a char boundary"));
         assert!(report.contains("0: zeroview::main"));
+    }
+
+    #[test]
+    fn breadcrumb_section_lists_entries_in_order_and_empty_when_absent() {
+        assert_eq!(format_breadcrumbs_section(&[]), "");
+        let section = format_breadcrumbs_section(&[
+            "2024-02-29T12:00:00Z INFO first".to_string(),
+            "2024-02-29T12:00:01Z WARN second".to_string(),
+        ]);
+        assert!(section.starts_with("Recent breadcrumbs (oldest -> newest):\n"));
+        assert!(section.contains("  2024-02-29T12:00:00Z INFO first\n"));
+        assert!(section.contains("  2024-02-29T12:00:01Z WARN second\n"));
+        assert!(section.find("first").unwrap() < section.find("second").unwrap());
+    }
+
+    #[test]
+    fn panic_payload_message_reads_static_and_owned_strings() {
+        let owned: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_payload_message(owned.as_ref()), "boom");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("动态消息"));
+        assert_eq!(panic_payload_message(owned.as_ref()), "动态消息");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(
+            panic_payload_message(owned.as_ref()),
+            "<non-string panic payload>"
+        );
     }
 
     #[test]

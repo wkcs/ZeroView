@@ -22,6 +22,7 @@ encoding_rs = "0.8"
 futures = "0.3"
 gpui = "0.2.2"
 image = "0.25"
+log = "0.4"
 mermaid-rs-renderer = { version = "0.3", default-features = false }
 notify = "8"
 pulldown-cmark = "0.13"
@@ -44,3 +45,11 @@ usvg = "0.45"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release]
+# 保留行号级调试信息，确保发布版崩溃堆栈可解析到源码位置。
+debug = "line-tables-only"
+# 保留整数溢出检查，将静默回绕转为可被 panic 钩子捕获的显式失败。
+overflow-checks = true
+# 显式保持 unwind，确保全局 panic 钩子与线程池 catch_unwind 隔离链生效。
+panic = "unwind"

@@ -1603,8 +1603,7 @@ impl Element for SimpleInputElement {
                 input.last_line_height = lh;
                 input.last_bounds = Some(bounds);
             });
-        } else {
-            let line = prepaint.line.take().unwrap();
+        } else if let Some(line) = prepaint.line.take() {
             let _ = line.paint(bounds.origin, prepaint.line_height, window, cx);
             if focus_handle.is_focused(window)
                 && let Some(cursor) = prepaint.cursor.take()
@@ -1617,6 +1616,17 @@ impl Element for SimpleInputElement {
                 input.last_line_height = prepaint.line_height;
                 input.last_bounds = Some(bounds);
             });
+        } else {
+            // 正常布局阶段必生成单行 TextLayout；极端情况下安全降级，避免绘制帧 panic 导致闪退。
+            log::warn!(
+                target: "text_input",
+                "单行输入框缺少 prepaint 布局，跳过本次文本绘制"
+            );
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
         }
     }
 }

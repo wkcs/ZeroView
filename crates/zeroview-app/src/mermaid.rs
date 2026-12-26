@@ -303,9 +303,17 @@ pub fn render_mermaid_result(
         return hit;
     }
 
-    let rendered = rasterize(source, dark, width, quant_density)
-        .map(Arc::new)
-        .map_err(Arc::<str>::from);
+    let rendered = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rasterize(source, dark, width, quant_density)
+    })) {
+        Ok(Ok(image)) => Ok(Arc::new(image)),
+        Ok(Err(err)) => Err(Arc::<str>::from(err)),
+        Err(payload) => {
+            let detail = crate::crash_log::panic_payload_message(payload.as_ref());
+            log::error!(target: "mermaid", "Mermaid 渲染任务发生 panic: {detail}");
+            Err(Arc::<str>::from("Mermaid 渲染发生内部异常"))
+        }
+    };
     if let Ok(mut cache) = CACHE.lock() {
         cache.insert(key, rendered.clone());
     }

@@ -82,7 +82,9 @@ impl ZeroViewApp {
             };
             run_background_io(move || {
                 let dir = default_drafts_dir();
-                let _ = write_draft(&dir, &meta, &rope.to_string());
+                if let Err(err) = write_draft(&dir, &meta, &rope.to_string()) {
+                    log::warn!(target: "hot_exit", "草稿快照写盘失败: {err}");
+                }
             })
             .await;
         })
@@ -99,7 +101,9 @@ impl ZeroViewApp {
         std::thread::Builder::new()
             .name("zv-draft-rm".into())
             .spawn(move || {
-                let _ = remove_draft(&default_drafts_dir(), &key);
+                if let Err(err) = remove_draft(&default_drafts_dir(), &key) {
+                    log::warn!(target: "hot_exit", "草稿清理失败: {err}");
+                }
             })
             .ok();
     }

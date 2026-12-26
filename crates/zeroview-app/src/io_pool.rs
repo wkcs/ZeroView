@@ -96,7 +96,16 @@ fn spawn_pool(prefix: &str, workers: usize) -> Sender<BlockingJob> {
             .name(format!("{prefix}-{ix}"))
             .spawn(move || {
                 while let Ok(job) = worker_rx.recv_blocking() {
-                    job();
+                    // 捕获单个任务 panic，保证常驻工作线程存活且线程池容量不衰减。
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    {
+                        let detail = crate::crash_log::panic_payload_message(payload.as_ref());
+                        log::error!(
+                            target: "io_pool",
+                            "后台任务发生 panic（线程继续运行）: {detail}"
+                        );
+                    }
                 }
             });
     }
@@ -125,10 +134,15 @@ fn dispatch_to_pool<T: Send + 'static>(
         std::thread::spawn(job);
     }
     async move {
-        res_rx
-            .recv()
-            .await
-            .expect("worker pool dropped before returning result")
+        match res_rx.recv().await {
+            Ok(val) => val,
+            Err(_) => {
+                // 任务 panic 后结果发送端被提前析构：记录日志并保持挂起，
+                // 避免在 UI 异步任务内二次 panic 导致整个应用闪退。
+                log::error!(target: "io_pool", "后台任务异常终止，结果不可用");
+                std::future::pending::<T>().await
+            }
+        }
     }
 }
 
@@ -263,9 +277,27 @@ pub fn spawn_watcher_service() -> (Sender<WatcherCmd>, Receiver<WatcherEvent>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CancelToken, run_background_io, run_compute, run_interactive_io};
+    use super::{CancelToken, run_background_io, run_compute, run_interactive_io, spawn_pool};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn panicking_job_does_not_kill_worker_thread() {
+        let tx = spawn_pool("zv-test-panic", 1);
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<u32>();
+        tx.try_send(Box::new(|| panic!("intentional worker panic")))
+            .expect("send panicking job");
+        tx.try_send(Box::new(move || {
+            let _ = res_tx.send(7);
+        }))
+        .expect("send follow-up job");
+        assert_eq!(
+            res_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker thread should survive job panic"),
+            7
+        );
+    }
 
     #[test]
     fn interactive_pool_is_isolated_from_saturated_background_pool_and_cancel_token_works() {

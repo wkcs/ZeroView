@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod app_log;
 mod app_state;
 mod block_drag;
 mod crash_log;
@@ -224,20 +225,26 @@ fn open_external_paths_in_app(paths: Vec<PathBuf>, cx: &mut App) {
 /// 打开一个新的 ZeroView 主窗口（首屏启动、新建窗口、Dock 重开共用）。
 pub(crate) fn open_main_window(initial_paths: Vec<PathBuf>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-    let window = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("ZeroView".into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("ZeroView".into()),
+                appears_transparent: true,
                 ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| ZeroViewApp::new(initial_paths, window, cx)),
-        )
-        .expect("failed to open ZeroView window");
+            }),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| ZeroViewApp::new(initial_paths, window, cx)),
+    );
+    let window = match window {
+        Ok(window) => window,
+        Err(err) => {
+            // 窗口创建失败不再 panic 闪退，写入日志供定位。
+            log::error!(target: "zeroview", "创建 ZeroView 主窗口失败: {err}");
+            return;
+        }
+    };
 
     let _ = window.update(cx, |app, window, cx| {
         // Windows 下安装 IME 按键护盾，拦截已被输入法消费的 VK_PROCESSKEY，避免非内嵌拼音输入法退格时多删正文。
@@ -278,6 +285,16 @@ fn main() {
     };
 
     crash_log::install_panic_hook();
+    app_log::init();
+    log::info!(
+        target: "zeroview",
+        "ZeroView {} 启动 ({}/{}, pid={}, session={})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id(),
+        app_log::session_id(),
+    );
 
     let (open_urls_tx, open_urls_rx) = smol::channel::unbounded::<Vec<String>>();
 

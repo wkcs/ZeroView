@@ -7772,6 +7772,7 @@ dependencies = [
  "futures",
  "gpui",
  "image",
+ "log",
  "mermaid-rs-renderer",
  "raw-window-handle",
  "resvg",

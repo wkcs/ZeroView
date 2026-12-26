@@ -280,7 +280,7 @@ package_macos() {
     fi
 
     chmod +x "$bin_out"
-    strip -x "$bin_out" 2>/dev/null || true
+    # 保留符号与 DWARF 行号表，供崩溃日志堆栈符号化定位（release 配置 debug = "line-tables-only"）。
 
     # Assemble ZeroView.app bundle
     local app_bundle="$stage_dir/ZeroView.app"
@@ -386,9 +386,7 @@ package_linux() {
     local bin_staged="$stage_dir/zeroview"
     cp "$bin_src" "$bin_staged"
     chmod 0755 "$bin_staged"
-    if command -v strip >/dev/null 2>&1; then
-        strip --strip-unneeded "$bin_staged" 2>/dev/null || true
-    fi
+    # 保留符号与调试行表，避免发布版崩溃堆栈退化为裸地址。
 
     # 1. Portable .tar.gz with desktop/mime/icons & install.sh
     if has_format "tar.gz"; then

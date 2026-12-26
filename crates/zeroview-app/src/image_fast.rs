@@ -862,7 +862,12 @@ fn remote_img_pool() -> &'static Arc<NetImgPoolQueue> {
                             }
                         };
                         // 捕获任务内部意外 panic，确保常驻工作线程持续可用。
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        {
+                            let detail = crate::crash_log::panic_payload_message(payload.as_ref());
+                            log::error!(target: "image_pool", "远程图片任务发生 panic: {detail}");
+                        }
                     }
                 });
         }
@@ -900,7 +905,11 @@ fn execute_remote_image_request(req: RemoteImageRequest) {
             pixels,
         },
         Ok(Err(msg)) => RemoteCacheEntry::Failed(msg),
-        Err(_) => RemoteCacheEntry::Failed("图片解码发生内部异常".to_string()),
+        Err(payload) => {
+            let detail = crate::crash_log::panic_payload_message(payload.as_ref());
+            log::error!(target: "image_pool", "远程图片加载发生 panic: {detail}");
+            RemoteCacheEntry::Failed("图片解码发生内部异常".to_string())
+        }
     };
     finish_remote_image_load(cache_key, entry);
 }

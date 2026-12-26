@@ -1336,3 +1336,64 @@ fn projection_clamps_misaligned_prefix_and_parse_offsets_on_cjk_lines() {
         assert!(proj.display_text.is_char_boundary(proj.display_text.len()));
     }
 }
+
+#[test]
+fn deeply_nested_latex_inputs_are_depth_bounded_without_stack_overflow() {
+    use zeroview_core::math::MAX_MATH_PARSE_DEPTH;
+    use zeroview_core::{MathNode, parse_latex_math, render_math_to_html};
+
+    fn node_depth(node: &MathNode) -> usize {
+        1 + match node {
+            MathNode::Row(items) => items.iter().map(node_depth).max().unwrap_or(0),
+            MathNode::Text { .. } | MathNode::Space(_) => 0,
+            MathNode::Frac { num, den, .. } => node_depth(num).max(node_depth(den)),
+            MathNode::Sqrt { index, body } => index
+                .as_deref()
+                .map_or(0, |idx| node_depth(idx).max(node_depth(body)))
+                .max(node_depth(body)),
+            MathNode::Scripts { base, sub, sup, .. } => node_depth(base)
+                .max(sub.as_deref().map_or(0, node_depth))
+                .max(sup.as_deref().map_or(0, node_depth)),
+            MathNode::Delimited { body, .. } => node_depth(body),
+            MathNode::Accent { body, .. } => node_depth(body),
+            MathNode::Matrix { rows, .. } => rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .map(node_depth)
+                .max()
+                .unwrap_or(0),
+            MathNode::Overset { over, base } | MathNode::Underset { under: over, base } => {
+                node_depth(over).max(node_depth(base))
+            }
+            MathNode::Boxed(inner) => node_depth(inner),
+        }
+    }
+
+    // 四类可导致递归无界展开的深嵌套输入，分别覆盖花括号、无花括号命令链、分式嵌套与中缀 \over
+    let cases = [
+        format!("{}x{}", "{".repeat(20_000), "}".repeat(20_000)),
+        format!("{}x", "\\sqrt ".repeat(20_000)),
+        format!("{}x{}", "\\frac{1}{".repeat(5_000), "}".repeat(5_000)),
+        "a \\over ".repeat(5_000),
+    ];
+
+    // 使用 2 MiB 线程栈：无深度上限时数万层嵌套必然在此溢出，加上上限后应稳定通过
+    std::thread::Builder::new()
+        .name("math-depth-regression".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for input in cases {
+                let ast = parse_latex_math(&input);
+                let depth = node_depth(&ast);
+                assert!(
+                    depth <= MAX_MATH_PARSE_DEPTH * 2 + 8,
+                    "深层嵌套 LaTeX 解析结果深度失控: {depth}"
+                );
+                // 深度超限时部分输入会被整体跳过，渲染结果允许为空，但不得栈溢出或 panic
+                drop(render_math_to_html(&ast, false));
+            }
+        })
+        .expect("spawn math depth regression thread")
+        .join()
+        .expect("深层嵌套 LaTeX 解析/渲染不得栈溢出或 panic");
+}
