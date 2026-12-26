@@ -6,6 +6,8 @@ mod document_io;
 mod editing_ime;
 #[path = "core/instant_render.rs"]
 mod instant_render;
+#[path = "core/properties.rs"]
+mod properties;
 #[path = "core/reorder_table.rs"]
 mod reorder_table;
 #[path = "core/search_replace.rs"]

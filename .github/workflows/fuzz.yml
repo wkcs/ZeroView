@@ -1,0 +1,68 @@
+name: ZeroView Nightly Fuzz & Soak
+
+on:
+  schedule:
+    # 每日 UTC 18:30（北京时间 02:30）运行夜间稳定性任务
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "每个 fuzz target 的最大运行秒数"
+        required: false
+        default: "300"
+      soak_seconds:
+        description: "soak 压力测试运行秒数"
+        required: false
+        default: "120"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [markdown, html, math, document]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '300' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          cargo fuzz run ${{ matrix.target }} -- \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -rss_limit_mb=2048 \
+            -timeout=25
+
+      - name: List crash artifacts on failure
+        if: failure()
+        run: |
+          ls -l "fuzz/artifacts/${{ matrix.target }}" || true
+
+  soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run core soak stress test
+        env:
+          SOAK_SECONDS: ${{ inputs.soak_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          ZEROVIEW_SOAK_SECONDS="${SOAK_SECONDS}" \
+            cargo test -p zeroview-core --test soak --release -- --ignored --nocapture
+
+      - name: Run core property tests with extended case count
+        env:
+          PROPTEST_CASES: "1024"
+        run: cargo test -p zeroview-core --test core_integration properties::

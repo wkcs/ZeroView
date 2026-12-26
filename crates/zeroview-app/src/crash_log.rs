@@ -108,8 +108,76 @@ fn build_panic_report(info: &PanicHookInfo<'_>) -> String {
         &thread_id,
         &location,
         &message,
+        current_image_base(),
         &backtrace.to_string(),
     )
+}
+
+/// 返回当前主程序加载基址（用于把崩溃堆栈绝对地址换算为模块相对地址 / RVA）。
+fn current_image_base() -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        let module =
+            unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
+        let base = module.0 as usize;
+        (base != 0).then_some(base)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_image_base()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn _dyld_get_image_header(image_index: u32) -> *const std::ffi::c_void;
+        }
+        let base = unsafe { _dyld_get_image_header(0) } as usize;
+        (base != 0).then_some(base)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Linux 下从 `/proc/self/maps` 的首个映射段（start - offset）推导 PIE 加载基址。
+#[cfg(target_os = "linux")]
+fn linux_image_base() -> Option<usize> {
+    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    let exe = exe.to_str()?;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(_perms), Some(offset), Some(_dev), Some(_inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        if path != exe {
+            continue;
+        }
+        let Some((start_hex, _end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let Ok(start) = usize::from_str_radix(start_hex, 16) else {
+            continue;
+        };
+        let Ok(offset) = usize::from_str_radix(offset, 16) else {
+            continue;
+        };
+        let base = start.checked_sub(offset)?;
+        if base != 0 {
+            return Some(base);
+        }
+    }
+    None
 }
 
 /// 将结构化崩溃元信息格式化为可读文本块（纯函数，便于单测验证）。
@@ -125,9 +193,14 @@ fn format_crash_report(
     thread_id: &str,
     location: &str,
     message: &str,
+    image_base: Option<usize>,
     backtrace: &str,
 ) -> String {
     let utc = format_utc_timestamp(unix_secs);
+    let image_base_line = match image_base {
+        Some(base) => format!("0x{base:x}"),
+        None => "unknown".to_string(),
+    };
     format!(
         "============================================================\n\
          Time: {utc} (unix={unix_secs})\n\
@@ -136,6 +209,7 @@ fn format_crash_report(
          Thread: {thread_name} ({thread_id})\n\
          Location: {location}\n\
          Message: {message}\n\
+         ImageBase: {image_base_line}\n\
          Backtrace:\n\
          {backtrace}\n"
     )
@@ -227,6 +301,7 @@ mod tests {
             "ThreadId(1)",
             "crates/zeroview-app/src/text_input.rs:236:9",
             "byte index 1 is not a char boundary",
+            Some(0x1_4000_0000),
             "   0: zeroview::main",
         );
         assert!(report.contains("2024-02-29T12:34:56Z (unix=1709210096)"));
@@ -235,7 +310,27 @@ mod tests {
         assert!(report.contains("Thread: main (ThreadId(1))"));
         assert!(report.contains("Location: crates/zeroview-app/src/text_input.rs:236:9"));
         assert!(report.contains("Message: byte index 1 is not a char boundary"));
+        assert!(report.contains("ImageBase: 0x140000000"));
         assert!(report.contains("0: zeroview::main"));
+    }
+
+    #[test]
+    fn crash_report_marks_unknown_image_base() {
+        let report = format_crash_report(
+            0,
+            "0.5.2",
+            "s",
+            "linux",
+            "x86_64",
+            1,
+            "main",
+            "ThreadId(1)",
+            "<unknown>",
+            "boom",
+            None,
+            "   0: ??",
+        );
+        assert!(report.contains("ImageBase: unknown"));
     }
 
     #[test]

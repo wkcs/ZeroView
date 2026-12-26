@@ -58,6 +58,15 @@ fn app_log_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".zeroview").join("logs").join("app.log"))
 }
 
+/// 返回日志目录（`app.log` 与默认 `crash.log` 所在目录），供帮助菜单打开日志目录使用。
+pub(crate) fn log_dir() -> PathBuf {
+    let path = app_log_path();
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// 解析 `ZEROVIEW_LOG` 指定的日志级别，未设置或非法值回退 `info`。
 fn resolve_level() -> LevelFilter {
     let raw = std::env::var("ZEROVIEW_LOG").unwrap_or_default();

@@ -959,4 +959,416 @@ mod tests {
         // frame_pending 必须由 schedule_outline_drag_frames 独占管理，防止并发帧重入
         assert!(od.frame_pending && !od.suppress_click && od.drag.is_none() && od.settle.is_none());
     }
+
+    use proptest::prelude::*;
+
+    fn sample_modal(ix: usize) -> ActiveModal {
+        match ix % 7 {
+            0 => ActiveModal::ReloadConfirm(ReloadConfirm {
+                doc_id: 7,
+                title: "doc.md".into(),
+                path: PathBuf::from("doc.md"),
+            }),
+            1 => ActiveModal::CloseConfirm(CloseConfirm {
+                scope: CloseScope::Tab(0),
+                titles: vec!["doc.md".into()],
+            }),
+            2 => ActiveModal::DeleteConfirm(DeleteConfirm {
+                path: PathBuf::from("doc.md"),
+                name: "doc.md".into(),
+                is_dir: false,
+                has_dirty_tab: true,
+                mode: DeleteConfirmMode::Trash,
+            }),
+            3 => ActiveModal::About,
+            4 => ActiveModal::Preferences { font_picker: None },
+            5 => ActiveModal::Preferences {
+                font_picker: Some(FontPickTarget::Body),
+            },
+            _ => ActiveModal::QuickOpen,
+        }
+    }
+
+    fn modal_tag(modal: Option<&ActiveModal>) -> Option<u8> {
+        match modal? {
+            ActiveModal::ReloadConfirm(_) => Some(0),
+            ActiveModal::CloseConfirm(_) => Some(1),
+            ActiveModal::DeleteConfirm(_) => Some(2),
+            ActiveModal::About => Some(3),
+            ActiveModal::Preferences { font_picker: None } => Some(4),
+            ActiveModal::Preferences {
+                font_picker: Some(_),
+            } => Some(5),
+            ActiveModal::QuickOpen => Some(6),
+        }
+    }
+
+    fn sample_focus_target(ix: usize) -> PendingFocusTarget {
+        match ix % 6 {
+            0 => PendingFocusTarget::WindowBody,
+            1 => PendingFocusTarget::Editor,
+            2 => PendingFocusTarget::Find,
+            3 => PendingFocusTarget::Replace,
+            4 => PendingFocusTarget::CodeLangPicker,
+            _ => PendingFocusTarget::HeadingLevelPicker,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn escape_action_matches_priority_model(
+            has_outline_drag: bool,
+            has_editor_block_drag: bool,
+            modal_kind in prop::option::of(prop_oneof![
+                Just(ModalEscapeKind::PreferencesWithFontPicker),
+                Just(ModalEscapeKind::QuickOpen),
+                Just(ModalEscapeKind::OtherModal),
+            ]),
+            has_popover: bool,
+            has_sidebar_inline_edit: bool,
+            find_bar_visible: bool,
+            sidebar_input_focused: bool,
+        ) {
+            let ctx = EscapeContext {
+                has_outline_drag,
+                has_editor_block_drag,
+                modal_kind,
+                has_popover,
+                has_sidebar_inline_edit,
+                find_bar_visible,
+                sidebar_input_focused,
+            };
+            let expected = if has_outline_drag {
+                EscapeAction::CancelOutlineDrag
+            } else if has_editor_block_drag {
+                EscapeAction::CancelEditorBlockDrag
+            } else {
+                match modal_kind {
+                    Some(ModalEscapeKind::PreferencesWithFontPicker) => {
+                        EscapeAction::CloseFontPicker
+                    }
+                    Some(ModalEscapeKind::QuickOpen) => EscapeAction::CloseQuickOpen,
+                    Some(ModalEscapeKind::OtherModal) => EscapeAction::CloseModal,
+                    None if has_popover => EscapeAction::DismissPopover,
+                    None if has_sidebar_inline_edit => EscapeAction::CancelSidebarInlineEdit,
+                    None if find_bar_visible => EscapeAction::CloseFindBar,
+                    None if sidebar_input_focused => {
+                        EscapeAction::FocusEditorFromSidebarInput
+                    }
+                    None => EscapeAction::ClearEditorActiveModes,
+                }
+            };
+            prop_assert_eq!(decide_escape_action(ctx), expected);
+        }
+
+        #[test]
+        fn cyclic_selection_model_matches_and_roundtrips(
+            len in 0usize..48,
+            current in 0usize..64,
+            forward in any::<bool>(),
+        ) {
+            let got = step_cyclic_selection(current, len, forward);
+            if len == 0 {
+                prop_assert_eq!(got, None);
+            } else {
+                let cur = current.min(len - 1);
+                let (expected_idx, expected_wrap) = if forward {
+                    if cur + 1 >= len {
+                        (0, true)
+                    } else {
+                        (cur + 1, false)
+                    }
+                } else if cur == 0 {
+                    (len - 1, true)
+                } else {
+                    (cur - 1, false)
+                };
+                prop_assert_eq!(got, Some((expected_idx, expected_wrap)));
+
+                let forward_step = step_cyclic_selection(cur, len, true).unwrap();
+                prop_assert_eq!(forward_step.1, cur + 1 >= len);
+                let backward_step = step_cyclic_selection(forward_step.0, len, false).unwrap();
+                prop_assert_eq!(backward_step.0, cur);
+
+                // 连续前进 len 次恰好回绕一次并回到起点
+                let mut idx = cur;
+                let mut wraps = 0usize;
+                for _ in 0..len {
+                    let (next, wrapped) = step_cyclic_selection(idx, len, true).unwrap();
+                    idx = next;
+                    if wrapped {
+                        wraps += 1;
+                    }
+                }
+                prop_assert_eq!(idx, cur);
+                prop_assert_eq!(wraps, 1);
+            }
+        }
+
+        #[test]
+        fn overlay_core_model_invariants_hold_under_command_sequences(
+            ops in prop::collection::vec(any::<u8>(), 0..80),
+        ) {
+            let mut core = OverlayCore::default();
+            for &op in &ops {
+                match op % 14 {
+                    0..=6 => {
+                        let new_modal = sample_modal(op as usize % 7);
+                        let prev = core.modal.clone();
+                        let returned = core.open_modal(new_modal.clone());
+                        prop_assert_eq!(modal_tag(returned.as_ref()), modal_tag(prev.as_ref()));
+                        prop_assert_eq!(
+                            modal_tag(core.modal.as_ref()),
+                            modal_tag(Some(&new_modal))
+                        );
+                        prop_assert!(core.popover.is_none());
+                        let keeps_focus = matches!(
+                            new_modal,
+                            ActiveModal::QuickOpen
+                                | ActiveModal::Preferences {
+                                    font_picker: Some(_)
+                                }
+                        );
+                        prop_assert_eq!(
+                            core.pending_focus,
+                            (!keeps_focus).then_some(PendingFocusTarget::WindowBody)
+                        );
+                    }
+                    7 => {
+                        let prev = core.modal.clone();
+                        let closed = core.close_modal();
+                        prop_assert_eq!(modal_tag(closed.as_ref()), modal_tag(prev.as_ref()));
+                        prop_assert!(core.modal.is_none());
+                        prop_assert_ne!(core.pending_focus, Some(PendingFocusTarget::WindowBody));
+                    }
+                    8 => {
+                        let target = sample_focus_target(op as usize);
+                        core.request_focus(target);
+                        prop_assert_eq!(core.pending_focus, Some(target));
+                    }
+                    9 => {
+                        let before = core.pending_focus;
+                        let taken = core.take_pending_focus();
+                        prop_assert_eq!(taken, before);
+                        prop_assert!(core.pending_focus.is_none());
+                    }
+                    10 => {
+                        let target = sample_focus_target((op as usize) >> 1);
+                        let before = core.pending_focus;
+                        core.clear_focus_if(target);
+                        prop_assert_eq!(
+                            core.pending_focus,
+                            if before == Some(target) { None } else { before }
+                        );
+                    }
+                    11 => {
+                        let find_visible = op & 1 == 0;
+                        let before = core.pending_focus;
+                        let expected = !core.has_active() && !find_visible;
+                        let got = core.request_editor_focus_if_idle(find_visible);
+                        prop_assert_eq!(got, expected);
+                        if expected {
+                            prop_assert_eq!(core.pending_focus, Some(PendingFocusTarget::Editor));
+                        } else {
+                            prop_assert_eq!(core.pending_focus, before);
+                        }
+                    }
+                    12 => {
+                        core.popover = if op & 1 == 0 {
+                            Some(ActivePopover::WordCount)
+                        } else {
+                            None
+                        };
+                    }
+                    _ => {
+                        let target = if op & 1 == 0 {
+                            None
+                        } else {
+                            Some(FontPickTarget::Code)
+                        };
+                        let was_prefs = matches!(core.modal, Some(ActiveModal::Preferences { .. }));
+                        core.set_font_picker(target);
+                        if was_prefs {
+                            prop_assert_eq!(core.font_picker(), target);
+                        } else {
+                            prop_assert_eq!(core.font_picker(), None);
+                        }
+                    }
+                }
+
+                prop_assert_eq!(
+                    core.has_active(),
+                    core.modal.is_some() || core.popover.is_some()
+                );
+                let is_confirm_model = matches!(
+                    core.modal,
+                    Some(
+                        ActiveModal::ReloadConfirm(_)
+                            | ActiveModal::CloseConfirm(_)
+                            | ActiveModal::DeleteConfirm(_)
+                    )
+                );
+                prop_assert_eq!(core.is_confirm_modal(), is_confirm_model);
+                let guard_model = match &core.modal {
+                    None => ModalActionGuard::Proceed,
+                    Some(m) if m.is_confirm() => ModalActionGuard::BlockConfirmModal,
+                    Some(_) => ModalActionGuard::CloseNonConfirmAndProceed,
+                };
+                prop_assert_eq!(core.modal_action_guard(), guard_model);
+                let escape_model = match &core.modal {
+                    None => None,
+                    Some(ActiveModal::Preferences {
+                        font_picker: Some(_),
+                    }) => Some(ModalEscapeKind::PreferencesWithFontPicker),
+                    Some(ActiveModal::QuickOpen) => Some(ModalEscapeKind::QuickOpen),
+                    Some(_) => Some(ModalEscapeKind::OtherModal),
+                };
+                prop_assert_eq!(core.modal_escape_kind(), escape_model);
+                let font_model = match &core.modal {
+                    Some(ActiveModal::Preferences { font_picker }) => *font_picker,
+                    _ => None,
+                };
+                prop_assert_eq!(core.font_picker(), font_model);
+            }
+        }
+
+        #[test]
+        fn find_bar_core_close_clears_transient_state_and_preserves_layout(
+            visible: bool,
+            show_replace_row: bool,
+            generation in any::<u64>(),
+            with_error in any::<bool>(),
+            with_meta in any::<bool>(),
+        ) {
+            let mut fb = FindBarCore {
+                visible,
+                show_replace_row,
+                options: FindOptions {
+                    query: "q".into(),
+                    ..Default::default()
+                },
+                matches: vec![FindMatch { range: 0..1 }, FindMatch { range: 2..3 }],
+                current_idx: Some(1),
+                error: with_error.then(|| "bad".to_string()),
+                generation,
+                suppress_refresh_change: with_meta.then_some(DocumentChangeMeta {
+                    doc_id: 3,
+                    edit_revision: 9,
+                    dirty: true,
+                }),
+            };
+            fb.close();
+            prop_assert!(!fb.visible);
+            prop_assert!(fb.matches.is_empty());
+            prop_assert_eq!(fb.current_idx, None);
+            prop_assert!(fb.error.is_none());
+            prop_assert!(fb.suppress_refresh_change.is_none());
+            prop_assert_eq!(fb.show_replace_row, show_replace_row);
+            prop_assert_eq!(fb.options.query.as_str(), "q");
+            prop_assert_eq!(fb.generation, generation);
+            prop_assert_eq!(fb.bump_generation(), generation.wrapping_add(1));
+        }
+
+        #[test]
+        fn quick_open_cancel_scan_resets_root_only_when_scan_in_flight(
+            indexing: bool,
+            has_cancel: bool,
+            generation in any::<u64>(),
+        ) {
+            let tok = CancelToken::new();
+            let mut qo = QuickOpenCore {
+                root: Some(PathBuf::from("/ws")),
+                files: vec![PathBuf::from("/ws/a.md")],
+                indexing,
+                generation,
+                cancel: has_cancel.then(|| tok.clone()),
+                ..Default::default()
+            };
+            let should_reset_root = indexing || has_cancel;
+            qo.cancel_scan();
+            prop_assert_eq!(qo.root.is_none(), should_reset_root);
+            prop_assert!(!qo.indexing);
+            prop_assert!(qo.cancel.is_none());
+            prop_assert_eq!(qo.generation, generation.wrapping_add(1));
+            prop_assert_eq!(tok.is_cancelled(), has_cancel);
+
+            let gen_after = qo.generation;
+            let root_after = qo.root.clone();
+            qo.cancel_scan();
+            prop_assert_eq!(qo.generation, gen_after.wrapping_add(1));
+            prop_assert_eq!(qo.root, root_after);
+            prop_assert!(!qo.indexing && qo.cancel.is_none());
+        }
+
+        #[test]
+        fn global_search_core_begin_and_cancel_keep_token_model(
+            ops in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut gs = GlobalSearchCore::default();
+            let mut model_gen = 0u64;
+            let mut model_cancel: Option<CancelToken> = None;
+            for &op in &ops {
+                match op % 3 {
+                    0 => {
+                        let (generation_now, tok) = gs.begin_search();
+                        if let Some(prev) = model_cancel.replace(tok) {
+                            prop_assert!(prev.is_cancelled());
+                        }
+                        model_gen = model_gen.wrapping_add(1);
+                        prop_assert_eq!(generation_now, model_gen);
+                        prop_assert!(gs.in_flight);
+                        prop_assert!(gs.cancel.is_some());
+                        prop_assert!(!gs.cancel.as_ref().unwrap().is_cancelled());
+                    }
+                    1 => {
+                        gs.cancel_search();
+                        if let Some(prev) = model_cancel.take() {
+                            prop_assert!(prev.is_cancelled());
+                        }
+                        model_gen = model_gen.wrapping_add(1);
+                        prop_assert!(!gs.in_flight);
+                        prop_assert!(gs.cancel.is_none());
+                    }
+                    _ => {
+                        gs.reset_results();
+                        if let Some(prev) = model_cancel.take() {
+                            prop_assert!(prev.is_cancelled());
+                        }
+                        model_gen = model_gen.wrapping_add(1);
+                        prop_assert!(!gs.in_flight);
+                        prop_assert!(gs.cancel.is_none());
+                        prop_assert!(gs.outcome.is_none());
+                        prop_assert!(gs.error.is_none());
+                        prop_assert!(gs.collapsed_files.is_empty());
+                    }
+                }
+                prop_assert_eq!(gs.generation, model_gen);
+            }
+        }
+
+        #[test]
+        fn outline_drag_clear_active_preserves_frame_pending_model(
+            frame_pending: bool,
+            suppress_click: bool,
+            has_settle in any::<bool>(),
+        ) {
+            let mut od = OutlineDragState {
+                frame_pending,
+                suppress_click,
+                drag: None,
+                settle: has_settle.then_some(OutlineSettle {
+                    doc_id: 1,
+                    outline_idx: 2,
+                    offset: 3.0,
+                }),
+            };
+            od.clear_active();
+            prop_assert_eq!(od.frame_pending, frame_pending);
+            prop_assert!(!od.suppress_click);
+            prop_assert!(od.drag.is_none());
+            prop_assert!(od.settle.is_none());
+        }
+    }
 }

@@ -36,15 +36,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use text_input::bind_simple_input_keys;
 
-/// 命令行启动意图：输出版本信息或打开指定文档/目录。
+/// 命令行启动意图：输出版本信息、模拟崩溃探针或打开指定文档/目录。
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     PrintVersion,
+    CrashProbe,
     OpenPaths(Vec<PathBuf>),
 }
 
 /// 解析命令行参数（不含程序自身路径）。
-/// 遇到 `--` 之前的 `--version` / `-V` 时立即输出版本信息；忽略 macOS LaunchServices 注入的 `-psn_*` 进程号参数；`--` 之后的参数全部视为文件路径。
+/// 遇到 `--` 之前的 `--version` / `-V` 时立即输出版本信息；`--crash-probe` 触发一次模拟 panic 用于校验崩溃日志链路；
+/// 忽略 macOS LaunchServices 注入的 `-psn_*` 进程号参数；`--` 之后的参数全部视为文件路径。
 fn parse_cli_args<I, S>(args: I) -> CliAction
 where
     I: IntoIterator<Item = S>,
@@ -61,6 +63,9 @@ where
             }
             if arg == "--version" || arg == "-V" {
                 return CliAction::PrintVersion;
+            }
+            if arg == "--crash-probe" {
+                return CliAction::CrashProbe;
             }
             if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
                 continue;
@@ -275,12 +280,31 @@ pub(crate) fn dispatch_safe_quit(cx: &mut App) {
     cx.quit();
 }
 
+/// 先安装崩溃钩子与日志器，再写入启动日志并触发模拟 panic，
+/// 供 CI 在 release 构建上校验 `crash.log` 与 `app.log` 的端到端落盘链路。
+fn run_crash_probe() -> ! {
+    crash_log::install_panic_hook();
+    app_log::init();
+    log::info!(
+        target: "zeroview",
+        "ZeroView {} 启动 (crash-probe, {}/{}, pid={}, session={})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id(),
+        app_log::session_id(),
+    );
+    log::info!(target: "zeroview", "crash-probe: 即将触发模拟 panic 以校验崩溃日志链路");
+    panic!("ZeroView crash probe: simulated fatal panic for smoke test");
+}
+
 fn main() {
     let mut initial_paths = match parse_cli_args(std::env::args_os().skip(1)) {
         CliAction::PrintVersion => {
             println!("ZeroView {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        CliAction::CrashProbe => run_crash_probe(),
         CliAction::OpenPaths(paths) => paths,
     };
 
@@ -371,6 +395,19 @@ mod tests {
         assert_eq!(
             parse_cli_args(["--", "--version", "-V"]),
             CliAction::OpenPaths(vec![PathBuf::from("--version"), PathBuf::from("-V")])
+        );
+        assert_eq!(
+            parse_cli_args(["--", "--crash-probe"]),
+            CliAction::OpenPaths(vec![PathBuf::from("--crash-probe")])
+        );
+    }
+
+    #[test]
+    fn cli_parses_crash_probe_flag_before_double_dash() {
+        assert_eq!(parse_cli_args(["--crash-probe"]), CliAction::CrashProbe);
+        assert_eq!(
+            parse_cli_args(["notes.md", "--crash-probe"]),
+            CliAction::CrashProbe
         );
     }
 

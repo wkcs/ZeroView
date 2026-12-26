@@ -9,13 +9,14 @@ use super::state::{
 };
 use crate::actions::{
     ClearRecentFiles, CloseTab, DeleteActiveDocument, Escape, ExportDocx, MinimizeWindow, NewFile,
-    NewTab, NewWorkspaceDoc, NewWorkspaceFolder, OpenFile, OpenFolder, OpenReadme, OpenRecentFile,
-    Quit, RenameActiveDocument, SaveAs, SaveFile, SelectTheme, ShowFilesTab, ShowOutlineTab,
-    ShowSearchTab, ToggleAbout, ToggleFocusMode, TogglePreferences, ToggleSourceMode,
-    ToggleTypewriterMode, UploadLocalImages, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    NewTab, NewWorkspaceDoc, NewWorkspaceFolder, OpenFile, OpenFolder, OpenLogsDirectory,
+    OpenReadme, OpenRecentFile, Quit, RenameActiveDocument, SaveAs, SaveFile, SelectTheme,
+    ShowFilesTab, ShowOutlineTab, ShowSearchTab, ToggleAbout, ToggleFocusMode, TogglePreferences,
+    ToggleSourceMode, ToggleTypewriterMode, UploadLocalImages, ZoomIn, ZoomOut, ZoomReset,
+    ZoomWindow,
 };
 use crate::editor_view::{CodeLangPickerRequest, HeadingLevelPickerRequest};
-use crate::io_pool::run_background_io;
+use crate::io_pool::{run_background_io, run_blocking_io};
 use crate::text_input::SimpleInputEvent;
 use gpui::{Action, App, Context, Pixels, Point, ScrollStrategy, Window};
 use std::path::PathBuf;
@@ -62,13 +63,23 @@ impl ZeroViewApp {
     }
 
     pub fn apply_theme_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        let theme = self
+        let matched = self
             .available_themes
             .iter()
             .find(|t| t.id.eq_ignore_ascii_case(id))
-            .cloned()
+            .cloned();
+        if matched.is_none() {
+            log::warn!(target: "theme", "未找到主题 {id}，回退到可用主题");
+        }
+        let theme = matched
             .or_else(|| self.available_themes.first().cloned())
             .unwrap_or_else(|| builtin_themes().into_iter().next().unwrap());
+        log::info!(
+            target: "theme",
+            "应用主题: {} (dark={})",
+            theme.id,
+            theme.is_dark
+        );
         self.theme = theme.clone();
         self.config.theme_id = theme.id.clone();
         self.sync_config_to_tabs(cx);
@@ -964,6 +975,46 @@ impl ZeroViewApp {
         }
         self.dismiss_active_popover(cx);
         self.open_builtin_readme(window, cx);
+    }
+
+    pub fn on_open_logs_directory(
+        &mut self,
+        _: &OpenLogsDirectory,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allow_action_closing_non_confirm_modal(cx) {
+            return;
+        }
+        self.dismiss_active_popover(cx);
+        let dir = crate::app_log::log_dir();
+        let dir_for_open = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking_io(move || {
+                std::fs::create_dir_all(&dir_for_open)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| {
+                        super::workspace_sync::reveal_path_in_file_manager(&dir_for_open)
+                            .map_err(|e| e.to_string())
+                    })
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    log::info!(target: "zeroview", "已打开日志目录: {}", dir.display());
+                    this.notify_toast(format!("日志目录: {}", dir.display()), cx);
+                }
+                Err(err) => {
+                    log::warn!(
+                        target: "zeroview",
+                        "打开日志目录失败: {}: {err}",
+                        dir.display()
+                    );
+                    this.notify_error_toast(format!("打开日志目录失败: {err}"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn on_minimize_window(

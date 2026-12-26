@@ -83,6 +83,12 @@ impl ZeroViewApp {
                         if let Some((epoch, mode)) = mode_update
                             && epoch == this.workspace.watcher_generation
                         {
+                            if this.workspace.watcher_mode != mode {
+                                log::info!(
+                                    target: "watcher",
+                                    "文件监听模式更新: {mode:?} (generation={epoch})"
+                                );
+                            }
                             this.workspace.watcher_mode = mode;
                         }
                         if need_tree_refresh
@@ -409,15 +415,24 @@ impl ZeroViewApp {
                 let (rev, saved_len, saved_hash, stamp_res) = res;
                 let _ = this.update(cx, |this, cx| {
                     this.workspace.saving_doc_ids.remove(&doc_id);
-                    if let Ok(stamp) = stamp_res
-                        && let Some(ed) = this.find_tab_by_doc_id(doc_id, cx)
-                    {
-                        ed.update(cx, |ed, _| {
-                            ed.doc
-                                .finish_async_save(rev, saved_len, saved_hash, Some(stamp));
-                        });
-                        this.on_document_saved(doc_id);
-                        cx.notify();
+                    match stamp_res {
+                        Ok(stamp) => {
+                            if let Some(ed) = this.find_tab_by_doc_id(doc_id, cx) {
+                                ed.update(cx, |ed, _| {
+                                    ed.doc.finish_async_save(
+                                        rev,
+                                        saved_len,
+                                        saved_hash,
+                                        Some(stamp),
+                                    );
+                                });
+                                this.on_document_saved(doc_id);
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(target: "autosave", "自动保存失败: doc_id={doc_id}: {err}");
+                        }
                     }
                 });
             })
@@ -476,6 +491,10 @@ impl ZeroViewApp {
                 });
                 match outcome {
                     ReloadOutcome::Reloaded => {
+                        log::info!(
+                            target: "watcher",
+                            "文档已被外部修改并自动同步: {title}"
+                        );
                         this.dismiss_doc_bound_picker_if_matches(Some(doc_id), cx);
                         if this.find.visible && this.is_active_doc(doc_id, cx) {
                             this.refresh_find_matches_only(cx);
@@ -483,12 +502,20 @@ impl ZeroViewApp {
                         this.notify_toast(format!("已同步「{title}」的磁盘内容"), cx);
                     }
                     ReloadOutcome::Conflict => {
+                        log::warn!(
+                            target: "watcher",
+                            "文档外部变更冲突，保留本地未保存版本: {title}"
+                        );
                         this.notify_error_toast(
                             format!("「{title}」已被外部修改，但有未保存的编辑，已保留本地版本"),
                             cx,
                         );
                     }
                     ReloadOutcome::Missing => {
+                        log::warn!(
+                            target: "watcher",
+                            "文档在磁盘上被删除或移走: {title}"
+                        );
                         this.notify_error_toast(
                             format!(
                                 "「{title}」已在磁盘上被删除或移走，已保留当前内容并标为未保存"
@@ -497,6 +524,7 @@ impl ZeroViewApp {
                         );
                     }
                     ReloadOutcome::Restored => {
+                        log::info!(target: "watcher", "文档已在磁盘恢复: {title}");
                         this.notify_toast(format!("「{title}」已在磁盘恢复"), cx);
                     }
                     ReloadOutcome::NoFile | ReloadOutcome::Unchanged => {}
@@ -570,6 +598,11 @@ impl ZeroViewApp {
         self.workspace.is_remote = is_remote;
         self.workspace.watcher_generation = self.workspace.watcher_generation.wrapping_add(1);
         self.workspace.watcher_mode = WatchMode::PollingOnly;
+        log::info!(
+            target: "workspace",
+            "切换工作区根目录: {} (remote={is_remote})",
+            root.display()
+        );
 
         if update_ui_state {
             self.config.record_recent_folder(&root);
@@ -1169,7 +1202,7 @@ impl ZeroViewApp {
 }
 
 /// 在系统文件管理器中打开目录，或在其中定位并选中文件。
-fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
+pub(super) fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1183,11 +1216,13 @@ fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
+        let mut cmd = std::process::Command::new("open");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg("-R").arg(path);
+        }
+        cmd.spawn().map(|_| ())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

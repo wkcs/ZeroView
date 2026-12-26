@@ -75,6 +75,13 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS-*.txt
 
+      - name: Upload Windows symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-windows-x86_64
+          path: dist/symbols/windows-x86_64/**
+          if-no-files-found: warn
+
   package-macos:
     needs: resolve-version
     runs-on: macos-latest
@@ -101,6 +108,13 @@ jobs:
             dist/*.dmg
             dist/*.zip
             dist/SHA256SUMS-*.txt
+
+      - name: Upload macOS symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-macos-universal
+          path: dist/symbols/macos-universal/**
+          if-no-files-found: warn
 
   package-linux:
     needs: resolve-version
@@ -146,6 +160,13 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS-*.txt
 
+      - name: Upload Linux symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-linux-x86_64
+          path: dist/symbols/linux-x86_64/**
+          if-no-files-found: warn
+
   release:
     needs: [resolve-version, package-windows, package-macos, package-linux]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -158,6 +179,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+          # 仅下载发布包 artifact；symbols-* 符号归档仅保留在 CI 产物中，不进入 GitHub Release 公开文件。
+          pattern: zeroview-*
           merge-multiple: true
 
       - name: Combine SHA256SUMS

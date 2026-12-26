@@ -933,6 +933,12 @@ impl ZeroViewApp {
         pending_target: Option<PendingJumpTarget>,
         cx: &mut Context<Self>,
     ) {
+        log::info!(
+            target: "zeroview",
+            "打开文档: {} ({} 字节, remote={is_remote})",
+            path.display(),
+            doc.buffer.len_bytes()
+        );
         self.config.record_recent_file(path);
         self.schedule_config_save(cx);
         self.sync_native_menus(cx);
@@ -1010,6 +1016,12 @@ impl ZeroViewApp {
                         );
                     }
                     Ok(StagedOpenResult::Preview { doc, total_bytes }) => {
+                        log::info!(
+                            target: "zeroview",
+                            "大文件预览打开: {} ({} 字节，后台加载全文)",
+                            path.display(),
+                            total_bytes
+                        );
                         let doc_id = doc.id;
                         this.finish_staged_open_tab(
                             doc,
@@ -1022,6 +1034,11 @@ impl ZeroViewApp {
                         this.spawn_staged_full_load(doc_id, path.clone(), total_bytes, cx);
                     }
                     Err(err) => {
+                        log::warn!(
+                            target: "zeroview",
+                            "打开文档失败: {}: {err}",
+                            path.display()
+                        );
                         this.notify_error_toast(format_open_error(&path, &err), cx);
                     }
                 }
@@ -1062,6 +1079,11 @@ impl ZeroViewApp {
                 Ok(Some(pair)) => pair,
                 Ok(None) => return,
                 Err(err) => {
+                    log::warn!(
+                        target: "zeroview",
+                        "大文件后台全文加载失败: {}: {err}",
+                        path.display()
+                    );
                     let _ = this.update(cx, |this, cx| {
                         this.workspace.staged_load_cancels.remove(&doc_id);
                         this.global_search.clear_pending_jump_for_doc(doc_id);
@@ -1124,6 +1146,10 @@ impl ZeroViewApp {
                     this.sync_find_and_outline_after_tab_change(cx);
                 }
                 this.sync_watcher_targets(cx);
+                log::info!(
+                    target: "zeroview",
+                    "大文件全文加载完成: doc_id={doc_id}, {total_bytes} 字节"
+                );
                 let mb = (total_bytes as f64) / (1024.0 * 1024.0);
                 this.notify_toast(format!("已完整加载大文件（{mb:.1} MB）"), cx);
                 cx.notify();
@@ -1274,6 +1300,7 @@ impl ZeroViewApp {
         if !self.workspace.saving_doc_ids.insert(doc_id) {
             return;
         }
+        let save_path = payload.path.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || {
                 let stamp = save_rope_to_disk(&payload.path, &payload.rope, payload.file_format);
@@ -1291,6 +1318,11 @@ impl ZeroViewApp {
                 this.workspace.saving_doc_ids.remove(&doc_id);
                 match stamp_res {
                     Ok(stamp) => {
+                        log::info!(
+                            target: "zeroview",
+                            "保存文档: {} ({saved_len} 字节)",
+                            save_path.display()
+                        );
                         if let Some(target_ed) = this.find_tab_by_doc_id(doc_id, cx) {
                             target_ed.update(cx, |e, _| {
                                 e.doc
@@ -1303,7 +1335,14 @@ impl ZeroViewApp {
                         }
                         this.notify_toast("Saved", cx);
                     }
-                    Err(err) => this.notify_error_toast(format!("Save failed: {err}"), cx),
+                    Err(err) => {
+                        log::warn!(
+                            target: "zeroview",
+                            "保存文档失败: {}: {err}",
+                            save_path.display()
+                        );
+                        this.notify_error_toast(format!("Save failed: {err}"), cx)
+                    }
                 }
                 cx.notify();
             });
@@ -1371,6 +1410,11 @@ impl ZeroViewApp {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| match stamp_res {
                             Ok(stamp) => {
+                                log::info!(
+                                    target: "zeroview",
+                                    "另存为: {} ({saved_len} 字节)",
+                                    dest.display()
+                                );
                                 ed.update(cx, |e, _| {
                                     e.doc.path = Some(dest.clone());
                                     e.doc.finish_async_save(rev, saved_len, 0, Some(stamp));
@@ -1386,6 +1430,11 @@ impl ZeroViewApp {
                                 this.run_save_after(ix, after, window, cx);
                             }
                             Err(err) => {
+                                log::warn!(
+                                    target: "zeroview",
+                                    "另存为失败: {}: {err}",
+                                    dest.display()
+                                );
                                 this.notify_error_toast(format!("Save failed: {err}"), cx);
                             }
                         });
@@ -1486,12 +1535,18 @@ impl ZeroViewApp {
         }
         self.workspace.cancel_staged_load(doc_id);
         self.global_search.clear_pending_jump_for_doc(doc_id);
+        let reload_path = path.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking_io(move || load_full_disk_snapshot(&path)).await;
             let _ = this.update(cx, |this, cx| {
                 this.workspace.reloading_doc_ids.remove(&doc_id);
                 match res {
                     Ok((stamp, snapshot)) => {
+                        log::info!(
+                            target: "zeroview",
+                            "从磁盘重新加载文档: {} ({title})",
+                            reload_path.display()
+                        );
                         if let Some(target) = this.find_tab_by_doc_id(doc_id, cx) {
                             target.update(cx, |ed, cx| {
                                 let _ = ed.commit_composition_before_save(cx);
@@ -1511,6 +1566,11 @@ impl ZeroViewApp {
                         }
                     }
                     Err(err) => {
+                        log::warn!(
+                            target: "zeroview",
+                            "从磁盘重新加载文档失败: {}: {err}",
+                            reload_path.display()
+                        );
                         this.request_editor_focus_if_idle(Some(doc_id), cx);
                         this.notify_error_toast(format!("重新加载失败: {err}"), cx);
                     }

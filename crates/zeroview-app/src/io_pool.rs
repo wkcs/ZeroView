@@ -3,9 +3,13 @@ use smol::channel::{self, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use zeroview_workspace::{WatchMode, WatchSignal, WorkspaceWatcher};
 
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// 单个后台任务耗时超过该阈值时记录 WARN 日志，便于定位拖慢 UI 的慢任务/网络盘卡顿。
+const SLOW_JOB_WARN_THRESHOLD: Duration = Duration::from_millis(1000);
 
 /// 轻量级无锁协作取消令牌：用于关闭 Quick Open、切换工作区或提前关闭预览标签页时
 /// 立即中止后台 I/O 扫描与大文件预解析，避免白占 Samba 带宽与线程池槽位。
@@ -92,10 +96,12 @@ fn spawn_pool(prefix: &str, workers: usize) -> Sender<BlockingJob> {
     let (tx, rx) = channel::unbounded::<BlockingJob>();
     for ix in 0..workers {
         let worker_rx = rx.clone();
+        let worker_name = format!("{prefix}-{ix}");
         let _ = std::thread::Builder::new()
-            .name(format!("{prefix}-{ix}"))
+            .name(worker_name.clone())
             .spawn(move || {
                 while let Ok(job) = worker_rx.recv_blocking() {
+                    let started = Instant::now();
                     // 捕获单个任务 panic，保证常驻工作线程存活且线程池容量不衰减。
                     if let Err(payload) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
@@ -104,6 +110,14 @@ fn spawn_pool(prefix: &str, workers: usize) -> Sender<BlockingJob> {
                         log::error!(
                             target: "io_pool",
                             "后台任务发生 panic（线程继续运行）: {detail}"
+                        );
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed >= SLOW_JOB_WARN_THRESHOLD {
+                        log::warn!(
+                            target: "io_pool",
+                            "{worker_name} 后台任务耗时 {}ms",
+                            elapsed.as_millis()
                         );
                     }
                 }

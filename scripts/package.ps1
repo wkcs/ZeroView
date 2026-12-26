@@ -40,6 +40,8 @@ param(
 
     [switch]$Offline,
 
+    [switch]$SkipSymbols,
+
     [switch]$Help
 )
 
@@ -78,6 +80,7 @@ if (-not $HostIsWindows) {
     if ($SkipBuild) { $BashArgs += "--skip-build" }
     if ($RunTests) { $BashArgs += "--run-tests" }
     if ($Offline) { $BashArgs += "--offline" }
+    if ($SkipSymbols) { $BashArgs += "--skip-symbols" }
     & bash @BashArgs
     exit $LASTEXITCODE
 }
@@ -414,6 +417,21 @@ try {
     }
 
     Sign-IfConfigured -FilePath $BinaryPath -SdkArch $SdkArch
+
+    # 归档调试符号到独立的 dist/symbols 目录（不进入安装包、便携包与 SHA256SUMS）。
+    if (-not $SkipSymbols) {
+        $SymbolsDir = Join-Path $OutDir "symbols\windows-$Arch"
+        if (Test-Path $SymbolsDir) { Remove-Item -Recurse -Force $SymbolsDir }
+        New-Item -ItemType Directory -Force -Path $SymbolsDir | Out-Null
+        Copy-Item -Force $BinaryPath (Join-Path $SymbolsDir "zeroview.exe")
+        $PdbPath = Join-Path (Split-Path -Parent $BinaryPath) "zeroview.pdb"
+        if (Test-Path $PdbPath) {
+            Copy-Item -Force $PdbPath (Join-Path $SymbolsDir "zeroview.pdb")
+            Write-Host "Archived Windows symbols: $SymbolsDir (zeroview.exe + zeroview.pdb)" -ForegroundColor DarkGray
+        } else {
+            Write-Warning "PDB not found at $PdbPath; archived only zeroview.exe (symbolication data missing)."
+        }
+    }
 
     # Stage portable directory
     $StageName = "ZeroView-$Version-windows-$Arch"

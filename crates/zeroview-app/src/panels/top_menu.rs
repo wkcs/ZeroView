@@ -870,6 +870,13 @@ impl ZeroViewApp {
                     },
                 ))
                 .child(self.render_menu_entry(
+                    MenuEntrySpec::new("tm-logs", Some(UiIcon::FolderOpen), "打开日志目录", ""),
+                    cx,
+                    |this, w, cx| {
+                        this.on_open_logs_directory(&crate::actions::OpenLogsDirectory, w, cx);
+                    },
+                ))
+                .child(self.render_menu_entry(
                     MenuEntrySpec::new(
                         "tm-about",
                         Some(UiIcon::Info),

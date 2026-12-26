@@ -7,6 +7,8 @@ members = [
     "crates/zeroview-export",
     "crates/zeroview-app",
 ]
+# fuzz 是独立的 cargo-fuzz 工程（需要 nightly 与 sanitizer），不参与主工作区构建。
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.5.4"
@@ -25,6 +27,7 @@ image = "0.25"
 log = "0.4"
 mermaid-rs-renderer = { version = "0.3", default-features = false }
 notify = "8"
+proptest = "1"
 pulldown-cmark = "0.13"
 regex = "1"
 resvg = "0.45"

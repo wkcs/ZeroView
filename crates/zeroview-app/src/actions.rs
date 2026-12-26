@@ -29,6 +29,7 @@ actions!(
         HideOthers,
         ShowAll,
         OpenReadme,
+        OpenLogsDirectory,
         ToggleAbout,
         Quit,
         // 编辑与导航
@@ -719,6 +720,7 @@ pub fn build_app_menus(
             name: "帮助".into(),
             items: vec![
                 MenuItem::action("打开内置说明文档 (README)", OpenReadme),
+                MenuItem::action("打开日志目录", OpenLogsDirectory),
                 MenuItem::action("快捷键与关于 ZeroView...", ToggleAbout),
             ],
         },
@@ -830,6 +832,13 @@ mod tests {
         assert!(recent_sub.items.iter().any(|i| matches!(
             i,
             MenuItem::Action { name, .. } if name.as_ref() == "清空最近记录"
+        )));
+
+        // 帮助菜单应包含打开日志目录入口
+        let help_menu = menus.iter().find(|m| m.name.as_ref() == "帮助").unwrap();
+        assert!(help_menu.items.iter().any(|i| matches!(
+            i,
+            MenuItem::Action { name, .. } if name.as_ref() == "打开日志目录"
         )));
     }
 

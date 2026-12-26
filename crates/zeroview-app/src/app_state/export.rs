@@ -99,19 +99,46 @@ impl ZeroViewApp {
                     ExportPayload::Html { rope, title } => {
                         let md = rope.to_string();
                         match export_html_file(&dest_bg, &title, &md, &theme) {
-                            Ok(()) => format!("Exported HTML: {}", dest_bg.display()),
-                            Err(err) => format!("Export error: {err}"),
+                            Ok(()) => {
+                                log::info!(target: "zeroview", "导出 HTML: {}", dest_bg.display());
+                                format!("Exported HTML: {}", dest_bg.display())
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "zeroview",
+                                    "导出 HTML 失败: {}: {err}",
+                                    dest_bg.display()
+                                );
+                                format!("Export error: {err}")
+                            }
                         }
                     }
                     ExportPayload::Pdf(doc) => match export_pdf_file(&dest_bg, &doc, &theme) {
-                        Ok(info) => format!(
-                            "Exported PDF ({:?}, {} bytes)",
-                            info.backend, info.bytes_written
-                        ),
-                        Err(err) => format!("PDF export failed: {err}"),
+                        Ok(info) => {
+                            log::info!(
+                                target: "zeroview",
+                                "导出 PDF: {} ({:?}, {} 字节)",
+                                dest_bg.display(),
+                                info.backend,
+                                info.bytes_written
+                            );
+                            format!(
+                                "Exported PDF ({:?}, {} bytes)",
+                                info.backend, info.bytes_written
+                            )
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                target: "zeroview",
+                                "导出 PDF 失败: {}: {err}",
+                                dest_bg.display()
+                            );
+                            format!("PDF export failed: {err}")
+                        }
                     },
                     ExportPayload::Pandoc { fmt, rope } => {
                         let md = rope.to_string();
+                        let ext = fmt.extension();
                         let tmp_md = std::env::temp_dir()
                             .join(format!("zeroview_pandoc_{}.md", std::process::id()));
                         let res = std::fs::write(&tmp_md, md)
@@ -119,8 +146,22 @@ impl ZeroViewApp {
                             .and_then(|_| export_with_pandoc(&tmp_md, &dest_bg, fmt));
                         let _ = std::fs::remove_file(&tmp_md);
                         match res {
-                            Ok(()) => format!("Exported {}", dest_bg.display()),
-                            Err(err) => format!("Pandoc error: {err}"),
+                            Ok(()) => {
+                                log::info!(
+                                    target: "zeroview",
+                                    "Pandoc 导出({ext}): {}",
+                                    dest_bg.display()
+                                );
+                                format!("Exported {}", dest_bg.display())
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "zeroview",
+                                    "Pandoc 导出失败({ext}): {}: {err}",
+                                    dest_bg.display()
+                                );
+                                format!("Pandoc error: {err}")
+                            }
                         }
                     }
                 })
@@ -162,6 +203,7 @@ impl ZeroViewApp {
             return;
         }
         if !pandoc_available() {
+            log::warn!(target: "zeroview", "Pandoc 不可用，取消导出: {fmt:?}");
             self.notify_toast("Pandoc is not installed in PATH", cx);
             return;
         }

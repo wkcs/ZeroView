@@ -12,6 +12,7 @@ OUT_DIR=""
 SKIP_BUILD=0
 RUN_TESTS=0
 OFFLINE=0
+SKIP_SYMBOLS=0
 
 usage() {
     cat <<'EOF'
@@ -32,6 +33,7 @@ Options:
   --skip-build                              Package existing release binary without rebuilding
   --run-tests                               Run headless workspace unit tests before packaging
   --offline                                 Pass --offline to cargo
+  --skip-symbols                            Skip archiving debug symbols under <out-dir>/symbols
   -h, --help                                Show this help message
 EOF
 }
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --offline)
             OFFLINE=1
+            shift
+            ;;
+        --skip-symbols)
+            SKIP_SYMBOLS=1
             shift
             ;;
         -h|--help)
@@ -121,6 +127,7 @@ if [[ "$HOST_OS" == "windows" ]]; then
     [[ "$SKIP_BUILD" -eq 1 ]] && PS_ARGS+=(-SkipBuild)
     [[ "$RUN_TESTS" -eq 1 ]] && PS_ARGS+=(-RunTests)
     [[ "$OFFLINE" -eq 1 ]] && PS_ARGS+=(-Offline)
+    [[ "$SKIP_SYMBOLS" -eq 1 ]] && PS_ARGS+=(-SkipSymbols)
     exec "$PS_EXE" "${PS_ARGS[@]}"
 fi
 
@@ -282,6 +289,19 @@ package_macos() {
     chmod +x "$bin_out"
     # 保留符号与 DWARF 行号表，供崩溃日志堆栈符号化定位（release 配置 debug = "line-tables-only"）。
 
+    # 归档调试符号到独立的 dist/symbols 目录（不进入安装包、压缩包与 SHA256SUMS）。
+    if [[ "$SKIP_SYMBOLS" -eq 0 ]]; then
+        local macos_symbols_dir="$OUT_DIR/symbols/macos-$ARCH"
+        rm -rf "$macos_symbols_dir"
+        mkdir -p "$macos_symbols_dir"
+        cp "$bin_out" "$macos_symbols_dir/zeroview"
+        if command -v dsymutil >/dev/null 2>&1 && dsymutil "$bin_out" -o "$macos_symbols_dir/ZeroView.dSYM" >/dev/null 2>&1; then
+            echo "Archived macOS symbols: $macos_symbols_dir (zeroview + ZeroView.dSYM)"
+        else
+            echo "Note: dsymutil unavailable or failed; archived unstripped binary at $macos_symbols_dir/zeroview."
+        fi
+    fi
+
     # Assemble ZeroView.app bundle
     local app_bundle="$stage_dir/ZeroView.app"
     mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
@@ -387,6 +407,19 @@ package_linux() {
     cp "$bin_src" "$bin_staged"
     chmod 0755 "$bin_staged"
     # 保留符号与调试行表，避免发布版崩溃堆栈退化为裸地址。
+
+    # 归档调试符号到独立的 dist/symbols 目录（不进入安装包、压缩包与 SHA256SUMS）。
+    if [[ "$SKIP_SYMBOLS" -eq 0 ]]; then
+        local linux_symbols_dir="$OUT_DIR/symbols/linux-$ARCH"
+        rm -rf "$linux_symbols_dir"
+        mkdir -p "$linux_symbols_dir"
+        cp "$bin_src" "$linux_symbols_dir/zeroview"
+        if command -v objcopy >/dev/null 2>&1 && objcopy --only-keep-debug "$bin_src" "$linux_symbols_dir/zeroview.debug" >/dev/null 2>&1; then
+            echo "Archived Linux symbols: $linux_symbols_dir (zeroview + zeroview.debug)"
+        else
+            echo "Note: objcopy unavailable or failed; archived unstripped binary at $linux_symbols_dir/zeroview."
+        fi
+    fi
 
     # 1. Portable .tar.gz with desktop/mime/icons & install.sh
     if has_format "tar.gz"; then

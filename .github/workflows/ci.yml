@@ -49,3 +49,64 @@ jobs:
 
       - name: Run full workspace unit tests
         run: cargo test --workspace
+
+      - name: Configure Windows SDK shader/resource tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = "C:\Program Files (x86)\Windows Kits\10\bin"
+          if (Test-Path $root) {
+            $ver = Get-ChildItem $root -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            $fxc = Join-Path $ver.FullName "x64\fxc.exe"
+            $rc = Join-Path $ver.FullName "x64\rc.exe"
+            if (Test-Path $fxc) { "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+            if (Test-Path $rc) { "RC=$rc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+      - name: Build release binary
+        run: cargo build --release -p zeroview-app
+
+      - name: Release crash-probe smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -u
+          probe_dir="$(mktemp -d)"
+          export ZEROVIEW_CRASH_LOG="$probe_dir/crash.log"
+          status=0
+          "target/release/zeroview" --crash-probe >"$probe_dir/stdout.log" 2>"$probe_dir/stderr.log" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "::error::crash-probe unexpectedly exited with 0"
+            exit 1
+          fi
+          test -s "$probe_dir/crash.log" || { echo "::error::crash.log missing"; exit 1; }
+          grep -q "ZeroView crash probe" "$probe_dir/crash.log" || { echo "::error::crash.log missing probe message"; exit 1; }
+          grep -q "Session:" "$probe_dir/crash.log" || { echo "::error::crash.log missing session"; exit 1; }
+          grep -q "Backtrace:" "$probe_dir/crash.log" || { echo "::error::crash.log missing backtrace"; exit 1; }
+          test -s "$probe_dir/app.log" || { echo "::error::app.log missing"; exit 1; }
+          grep -q "crash-probe" "$probe_dir/app.log" || { echo "::error::app.log missing probe breadcrumb"; exit 1; }
+          echo "crash-probe smoke passed (exit=$status)"
+
+      - name: Release crash-probe smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probeDir = Join-Path $env:RUNNER_TEMP "zeroview-crash-probe"
+          Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          $crashLog = Join-Path $probeDir "crash.log"
+          $appLog = Join-Path $probeDir "app.log"
+          $env:ZEROVIEW_CRASH_LOG = $crashLog
+          $exe = Join-Path (Get-Location) "target\release\zeroview.exe"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--crash-probe" -PassThru -Wait -NoNewWindow
+          if ($proc.ExitCode -eq 0) { throw "crash-probe unexpectedly exited with 0" }
+          if (-not (Test-Path $crashLog)) { throw "crash.log missing" }
+          $crash = Get-Content -Raw $crashLog
+          if ($crash -notmatch "ZeroView crash probe") { throw "crash.log missing probe message" }
+          if ($crash -notmatch "Session:") { throw "crash.log missing session" }
+          if ($crash -notmatch "Backtrace:") { throw "crash.log missing backtrace" }
+          if (-not (Test-Path $appLog)) { throw "app.log missing" }
+          $app = Get-Content -Raw $appLog
+          if ($app -notmatch "crash-probe") { throw "app.log missing probe breadcrumb" }
+          Write-Host "crash-probe smoke passed (exit=$($proc.ExitCode))"

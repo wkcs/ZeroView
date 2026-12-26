@@ -113,6 +113,14 @@ impl ZeroViewApp {
         .detach();
 
         let config = AppConfig::load();
+        log::info!(
+            target: "config",
+            "加载配置: theme={}, auto_save={}, recent_files={}, last_workspace={:?}",
+            config.theme_id,
+            config.auto_save,
+            config.recent_files.len(),
+            config.last_workspace
+        );
         // 启动首帧先零磁盘 I/O 使用内置主题，避免自定义主题目录扫描阻塞首屏；随后后台异步合并自定义主题。
         let available_themes = builtin_themes();
         let theme = available_themes
@@ -594,7 +602,9 @@ impl ZeroViewApp {
                 return;
             };
             run_background_io(move || {
-                let _ = cfg.save();
+                if let Err(err) = cfg.save() {
+                    log::warn!(target: "config", "配置保存失败: {err}");
+                }
             })
             .await;
         })
@@ -789,6 +799,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::on_open_recent_file))
             .on_action(cx.listener(Self::on_clear_recent_files))
             .on_action(cx.listener(Self::on_open_readme))
+            .on_action(cx.listener(Self::on_open_logs_directory))
             .on_action(cx.listener(Self::on_minimize_window))
             .on_action(cx.listener(Self::on_zoom_window))
             .on_action(cx.listener(Self::export_html_action))
