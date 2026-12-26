@@ -1465,8 +1465,13 @@ impl Document {
         if self.is_composing() {
             self.commit_current_preedit();
         }
-        let normalized = if new_text.contains('\r') {
-            Cow::Owned(new_text.replace("\r\n", "\n"))
+        let normalized = if new_text.contains("\r\n") {
+            // 循环替换以消除 `\r\r\n` 这类嵌套 CRLF 残留，保证进入 buffer 的文本不含 CRLF。
+            let mut text = new_text.replace("\r\n", "\n");
+            while text.contains("\r\n") {
+                text = text.replace("\r\n", "\n");
+            }
+            Cow::Owned(text)
         } else {
             Cow::Borrowed(new_text)
         };

@@ -444,9 +444,13 @@ fn exercise(input: &str, rng: &mut Rng, iteration: u64) {
         let start = clamp_char_boundary(&expected, start_raw);
         let end = clamp_char_boundary(&expected, end_raw).max(start);
         let raw_insert = EDIT_SNIPPETS[rng.below(EDIT_SNIPPETS.len())];
-        // 与 `Document::replace_range` 的 CRLF 规范化保持一致。
-        let insert = if raw_insert.contains('\r') {
-            raw_insert.replace("\r\n", "\n")
+        // 与 `Document::replace_range` 的 CRLF 规范化保持一致（循环消除嵌套 CRLF）。
+        let insert = if raw_insert.contains("\r\n") {
+            let mut text = raw_insert.replace("\r\n", "\n");
+            while text.contains("\r\n") {
+                text = text.replace("\r\n", "\n");
+            }
+            text
         } else {
             raw_insert.to_string()
         };

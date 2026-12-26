@@ -230,6 +230,26 @@ function Format-HexAddress {
     return ("0x{0:x}" -f $Value)
 }
 
+function Invoke-Symbolizer {
+    param(
+        [string]$Path,
+        [string]$ExePath,
+        [string]$Hex
+    )
+    # 外部符号化器可能向 stderr 输出警告；在 Stop 模式下会变成终止性 NativeCommandError，
+    # 这里局部降级为 Continue 并丢弃 stderr，只保留 stdout 的有效解析结果。
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = @(& $Path "--obj=$ExePath" "--demangle" "--inlines" $Hex 2>$null)
+    } catch {
+        $lines = @()
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return ,$lines
+}
+
 $crashPath = Resolve-CrashLogPath -Requested $CrashLog
 $exePath = Resolve-ExePath -Requested $Exe
 if (-not $Pdb) {
@@ -351,7 +371,7 @@ foreach ($block in $blocks) {
     foreach ($mode in $modes) {
         $probeValue = Get-CandidateAddress -Address $probeAddr -Base $baseValue -PreferredBase $preferred -Mode $mode
         $probeHex = Format-HexAddress $probeValue
-        $out = @(& $symbolizerPath "--obj=$exePath" "--demangle" "--inlines" $probeHex 2>$null)
+        $out = @(Invoke-Symbolizer -Path $symbolizerPath -ExePath $exePath -Hex $probeHex)
         if (Test-SymbolizedOutput -Lines $out) {
             $chosenMode = $mode
             $probeOutput = $out
@@ -363,7 +383,7 @@ foreach ($block in $blocks) {
         $probeFailed = $true
         if ($baseValue -ne [uint64]0) { $chosenMode = "rva" } else { $chosenMode = "raw" }
         $probeValue = Get-CandidateAddress -Address $probeAddr -Base $baseValue -PreferredBase $preferred -Mode $chosenMode
-        $probeOutput = @(& $symbolizerPath "--obj=$exePath" "--demangle" "--inlines" (Format-HexAddress $probeValue) 2>$null)
+        $probeOutput = @(Invoke-Symbolizer -Path $symbolizerPath -ExePath $exePath -Hex (Format-HexAddress $probeValue))
     }
 
     $index = 0
@@ -380,7 +400,7 @@ foreach ($block in $blocks) {
         if ($index -eq 1 -and $probeOutput.Count -gt 0) {
             $out = $probeOutput
         } else {
-            $out = @(& $symbolizerPath "--obj=$exePath" "--demangle" "--inlines" $hex 2>$null)
+            $out = @(Invoke-Symbolizer -Path $symbolizerPath -ExePath $exePath -Hex $hex)
         }
         if ($out.Count -eq 0) {
             Write-Host "      <无输出>"

@@ -304,8 +304,11 @@ proptest! {
         let b = snap_boundary(&text, text.len() * b_pct as usize / 255);
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
 
-        // Document 会在编辑入口把 CRLF 规范化为 LF，模型必须保持一致。
-        let normalized_insert = insert.replace("\r\n", "\n");
+        // Document 会在编辑入口把 CRLF 规范化为 LF（循环直至无残留 CRLF），模型必须保持一致。
+        let mut normalized_insert = insert.replace("\r\n", "\n");
+        while normalized_insert.contains("\r\n") {
+            normalized_insert = normalized_insert.replace("\r\n", "\n");
+        }
         let mut expected = String::with_capacity(text.len() + normalized_insert.len());
         expected.push_str(&text[..start]);
         expected.push_str(&normalized_insert);
