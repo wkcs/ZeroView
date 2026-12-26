@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-26
+
+### 新增
+
+- **崩溃可观测性与本地离线符号化体系**：
+  - 新增 `--crash-probe` 命令行冒烟探针并在 release CI 中校验 `crash.log` 落盘；`crash.log` 新增 `ImageBase` 字段，便于将运行时地址换算为 RVA。
+  - 新增本地离线符号化脚本 `scripts/symbolicate.ps1`（Windows）与 `scripts/symbolicate.sh`（Linux / macOS）：读取崩溃日志中的 `ImageBase` 与裸地址，调用本机 `llvm-symbolizer` / `atos` 还原函数名与源码位置，支持地址去重与地址约定自动探测，全程不联网、不上传日志或符号文件。
+  - 打包归档符号至 `dist/symbols`，Release 不上传公开符号；帮助菜单新增打开日志目录入口。
+- **形式化验证、Fuzz 与 Soak 测试体系**：
+  - 新增 `proptest` 核心不变量与应用状态机模型测试（解析区间、UTF-8 字符边界、统计与全量重解析一致性等）。
+  - 新增 `cargo-fuzz` 工程（`markdown` / `html` / `math` / `document` 四个 target）与夜间 fuzz / soak workflow；`zeroview-core` 新增对抗性语料 soak 压力测试（release 下可按需运行）。
+  - 打开、保存、导出、主题切换与 `io_pool` 慢任务 watcher 等关键路径补齐日志埋点。
+
+### 修复
+
+- **CRLF 规范化幂等性缺陷**：`Document::replace_range` 对 `\r\r\n` 等嵌套 CRLF 只替换一次会残留 `\r\n`，改为循环规范化直至无残留，并同步修正测试模型（由 proptest 1024 cases 暴露）。
+- **符号化脚本容错**：`symbolicate.ps1` 在外部符号化器向 stderr 输出警告时不再因 `ErrorActionPreference=Stop` 触发 `NativeCommandError` 中断。
+
+### 变更
+
+- **崩溃信息与调试符号加固**：release profile 保留行号级调试信息、开启溢出检查并显式保持 unwind，打包脚本不 strip 符号，确保发布版崩溃堆栈可解析到源码位置。
+- 新增 `app_log` 文件日志模块：日志轮转、会话 ID、面包屑并接管 GPUI log 输出；`crash_log` 报告附带会话 ID 与最近面包屑。
+- `io_pool` 增加任务级 `catch_unwind` 与 worker 自愈，移除 UI 侧二次 panic 的 `expect`；Mermaid / 远程图片任务 panic 改为记录日志并降级告警。
+- LaTeX 解析增加嵌套深度上限（32），避免异常输入导致递归过深，并补充深层嵌套回归测试。
+
 ## [0.5.4] - 2026-12-25
 
 ### 修复
