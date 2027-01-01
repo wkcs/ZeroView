@@ -5,6 +5,7 @@ mod app_log;
 mod app_state;
 mod block_drag;
 mod crash_log;
+mod design_tokens;
 mod editor_view;
 mod fonts;
 mod html_render;

@@ -1,24 +1,61 @@
 //! Mermaid 图表的独立预览窗口。
 //!
-//! 卡片头部的「弹出」按钮把图表连同源码交给新窗口：窗口尺寸按图表自然大小
-//! 留边，滚轮缩放、按住拖动平移；放大停下后按最终倍数重栅格化，避免发糊。
+//! 交互与视觉体系对齐 `ImagePreview` 独立窗口：
+//! - 滚轮缩放、左键拖动画布平移、双击复位 100%；
+//! - 底部居中悬浮控制条提供缩小、缩放比（点击回 100%）、放大与适配复位；
+//! - 快捷键 `+`/`-`/`0`/`1`/`Esc` 快速控制；
+//! - 缩放停手 180ms 后后台按目标倍数重栅格化，始终保持矢量锐度。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, Render, ScrollDelta, ScrollWheelEvent, Timer, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, px, size,
+    App, Bounds, BoxShadow, Context, CursorStyle, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, Timer, TitlebarOptions, Window, WindowBounds, WindowOptions, div, hsla,
+    point, px, size,
 };
+use zeroview_theme::Theme;
 
+use crate::design_tokens::{icon, radius, surface_hover};
+use crate::icons::{UiIcon, ui_icon};
 use crate::mermaid::{MermaidImage, RASTER_SCALE, render_mermaid};
+use crate::theme_ext::RgbaExt;
 
-/// 预览窗口用到的主题色。
+/// 预览窗口用到的主题配色（与 `ImagePreviewColors` 同源）。
 #[derive(Clone, Copy)]
 pub struct PreviewColors {
     pub bg: Hsla,
+    pub toolbar_bg: Hsla,
+    pub toolbar_border: Hsla,
+    pub fg: Hsla,
+    pub fg_muted: Hsla,
+    pub hover_bg: Hsla,
+    pub is_dark: bool,
+}
+
+impl PreviewColors {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            bg: theme.colors.editor_bg.gpui(),
+            toolbar_bg: theme.colors.popup_bg.with_alpha(244).gpui(),
+            toolbar_border: theme.colors.border.gpui(),
+            fg: theme.colors.text_primary.gpui(),
+            fg_muted: theme.colors.text_muted.gpui(),
+            hover_bg: surface_hover(theme),
+            is_dark: theme.is_dark,
+        }
+    }
+
+    fn shadow(self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, if self.is_dark { 0.42 } else { 0.10 }),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }]
+    }
 }
 
 /// 独立窗口里展示的一张图表。
@@ -36,6 +73,13 @@ pub struct MermaidPreview {
     pan: (f32, f32),
     drag: Option<(Point<Pixels>, (f32, f32))>,
     colors: PreviewColors,
+    focus_handle: FocusHandle,
+}
+
+impl Focusable for MermaidPreview {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl MermaidPreview {
@@ -79,6 +123,134 @@ impl MermaidPreview {
         })
         .detach();
     }
+
+    fn set_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
+        self.zoom = next.clamp(0.2, 8.0);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.schedule_sharpen(cx);
+        cx.notify();
+    }
+
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.drag = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.schedule_sharpen(cx);
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors;
+        let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as i32);
+
+        div()
+            .id("mermaid-preview-toolbar")
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(6.0))
+            .rounded(px(radius::POPOVER))
+            .bg(colors.toolbar_bg)
+            .border_1()
+            .border_color(colors.toolbar_border)
+            .shadow(colors.shadow())
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("mermaid-preview-zoom-out")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(colors.hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_zoom(this.zoom / 1.25, cx);
+                    }))
+                    .child(ui_icon(UiIcon::ZoomOut, icon::MD, colors.fg)),
+            )
+            .child(
+                div()
+                    .id("mermaid-preview-zoom-100")
+                    .h(px(28.0))
+                    .min_w(px(48.0))
+                    .px(px(6.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg)
+                    .hover(move |s| s.bg(colors.hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_view(cx);
+                    }))
+                    .child(zoom_pct),
+            )
+            .child(
+                div()
+                    .id("mermaid-preview-zoom-in")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(colors.hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_zoom(this.zoom * 1.25, cx);
+                    }))
+                    .child(ui_icon(UiIcon::ZoomIn, icon::MD, colors.fg)),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .bg(colors.toolbar_border),
+            )
+            .child(
+                div()
+                    .id("mermaid-preview-reset")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(colors.fg)
+                    .hover(move |s| s.bg(colors.hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_view(cx);
+                    }))
+                    .child(ui_icon(UiIcon::Reset, icon::MD, colors.fg))
+                    .child("复位"),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .bg(colors.toolbar_border),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .text_xs()
+                    .text_color(colors.fg_muted)
+                    .child("Mermaid 矢量图"),
+            )
+    }
 }
 
 impl Render for MermaidPreview {
@@ -88,6 +260,7 @@ impl Render for MermaidPreview {
         let dragging = self.drag.is_some();
         div()
             .id("mermaid-preview")
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .overflow_hidden()
@@ -97,17 +270,33 @@ impl Render for MermaidPreview {
             } else {
                 CursorStyle::OpenHand
             })
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        window.remove_window();
+                    }
+                    "+" | "=" => {
+                        cx.stop_propagation();
+                        this.set_zoom(this.zoom * 1.25, cx);
+                    }
+                    "-" | "_" => {
+                        cx.stop_propagation();
+                        this.set_zoom(this.zoom / 1.25, cx);
+                    }
+                    "0" | "1" => {
+                        cx.stop_propagation();
+                        this.reset_view(cx);
+                    }
+                    _ => {}
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    // 双击回到 1:1 并居中；若当前位图密度与 1.0 不一致则同步触发重栅格化，避免缩小后复位发糊。
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle);
                     if event.click_count >= 2 {
-                        this.zoom = 1.0;
-                        this.pan = (0.0, 0.0);
-                        this.drag = None;
-                        this.epoch = this.epoch.wrapping_add(1);
-                        this.schedule_sharpen(cx);
-                        cx.notify();
+                        this.reset_view(cx);
                         return;
                     }
                     this.drag = Some((event.position, this.pan));
@@ -132,7 +321,6 @@ impl Render for MermaidPreview {
                     }
                 }),
             )
-            // 松手时指针已离开窗口也要复位，否则光标会一直停在“抓住”。
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -150,11 +338,7 @@ impl Render for MermaidPreview {
                 if delta.abs() < 0.01 {
                     return;
                 }
-                // 与编辑器里一致：向上滚放大、向下滚缩小；重栅格化交给防抖。
-                this.zoom = (this.zoom * (1.0 + delta * 0.0015)).clamp(0.2, 8.0);
-                this.epoch = this.epoch.wrapping_add(1);
-                this.schedule_sharpen(cx);
-                cx.notify();
+                this.set_zoom(this.zoom * (1.0 + delta * 0.0015), cx);
             }))
             .child(
                 div()
@@ -178,6 +362,16 @@ impl Render for MermaidPreview {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(self.render_toolbar(cx)),
+            )
     }
 }
 
@@ -193,10 +387,10 @@ pub fn open(
     colors: PreviewColors,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    let window_w = (initial.width + 96.0).clamp(420.0, 1400.0);
-    let window_h = (initial.height + 96.0).clamp(320.0, 1000.0);
+    let window_w = (initial.width + 96.0).clamp(480.0, 1400.0);
+    let window_h = (initial.height + 128.0).clamp(360.0, 1000.0);
     let bounds = Bounds::centered(None, size(px(window_w), px(window_h)), cx);
-    cx.open_window(
+    let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -206,8 +400,9 @@ pub fn open(
             }),
             ..Default::default()
         },
-        move |_window, cx| {
-            cx.new(move |_| MermaidPreview {
+        move |window, cx| {
+            window.set_rem_size(crate::ui_scale::rem_size());
+            cx.new(move |cx| MermaidPreview {
                 source,
                 dark,
                 max_width,
@@ -218,8 +413,12 @@ pub fn open(
                 pan: (0.0, 0.0),
                 drag: None,
                 colors,
+                focus_handle: cx.focus_handle(),
             })
         },
     )?;
+    let _ = handle.update(cx, |view, window, cx| {
+        window.focus(&view.focus_handle(cx));
+    });
     Ok(())
 }

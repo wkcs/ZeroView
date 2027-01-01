@@ -1,6 +1,7 @@
 //! 侧边栏「搜索」页签：工作区全文检索结果扁平化、状态摘要格式化与虚拟列表渲染。
 
-use crate::app_state::ZeroViewApp;
+use crate::app_state::{FontPickTarget, ZeroViewApp};
+use crate::design_tokens::{chrome, icon, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::panels::build_highlighted_styled_text;
 use crate::theme_ext::RgbaExt;
@@ -143,21 +144,20 @@ impl ZeroViewApp {
             None
         };
 
+        let hover_bg = surface_hover(&self.theme);
         let header_controls = div()
             .w_full()
-            .px_2()
-            .py_2()
-            .border_b_1()
-            .border_color(c.border_subtle.gpui())
+            .px_1()
+            .pb(px(6.0))
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_2()
             .child(
                 div()
                     .w_full()
-                    .px_1p5()
-                    .py(px(3.0))
-                    .rounded(px(4.0))
+                    .h(ui_scale::metric(28.0))
+                    .px_2()
+                    .rounded(px(radius::CONTROL))
                     .bg(c.editor_bg.gpui())
                     .border_1()
                     .border_color(if has_error {
@@ -168,8 +168,8 @@ impl ZeroViewApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
-                    .child(ui_icon(UiIcon::Search, 12.0, c.text_muted.gpui()))
+                    .gap(px(6.0))
+                    .child(ui_icon(UiIcon::Search, icon::SM, c.text_muted.gpui()))
                     .child(
                         div()
                             .flex_1()
@@ -180,15 +180,15 @@ impl ZeroViewApp {
                         d.child(
                             div()
                                 .id("sb-search-clear")
-                                .w(ui_scale::metric(14.0))
-                                .h(ui_scale::metric(14.0))
+                                .w(ui_scale::metric(16.0))
+                                .h(ui_scale::metric(16.0))
                                 .flex_shrink_0()
-                                .rounded(px(3.0))
+                                .rounded(px(radius::KEYCAP))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .tooltip(self.build_tooltip("清空搜索"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.global_search
@@ -196,7 +196,7 @@ impl ZeroViewApp {
                                         .update(cx, |inp, cx| inp.set_text("", cx));
                                     this.trigger_global_search(true, cx);
                                 }))
-                                .child(ui_icon(UiIcon::Close, 10.0, c.text_muted.gpui())),
+                                .child(ui_icon(UiIcon::Close, icon::SM, c.text_muted.gpui())),
                         )
                     }),
             )
@@ -278,12 +278,13 @@ impl ZeroViewApp {
                     };
                     let c = &this.theme.colors;
                     let base_font = window.text_style().font();
-                    let row_h = ui_scale::metric(25.0);
+                    let mono_font = this.current_font_family(FontPickTarget::Code);
+                    let row_h = ui_scale::metric(chrome::SIDEBAR_ROW_H);
                     let accent = c.accent.gpui();
                     let text_primary = c.text_primary.gpui();
                     let text_secondary = c.text_secondary.gpui();
                     let text_muted = c.text_muted.gpui();
-                    let border_subtle = c.border_subtle.gpui();
+                    let hover_bg = surface_hover(&this.theme);
 
                     let mut items: Vec<AnyElement> =
                         Vec::with_capacity(range.end.saturating_sub(range.start));
@@ -309,22 +310,22 @@ impl ZeroViewApp {
                                     div()
                                         .w_full()
                                         .h(row_h)
-                                        .px_1()
-                                        .py(px(0.5))
+                                        .px_2()
+                                        .py(px(1.0))
                                         .child(
                                             div()
                                                 .id(("sb-search-file", file_ix))
                                                 .w_full()
                                                 .h_full()
-                                                .px_1p5()
-                                                .rounded(px(4.0))
+                                                .px_2()
+                                                .rounded(px(radius::CONTROL))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1()
+                                                .gap(px(6.0))
                                                 .text_xs()
                                                 .cursor_pointer()
-                                                .hover(move |s| s.bg(border_subtle))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .tooltip(this.build_tooltip(rel_path_tip))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
@@ -345,10 +346,14 @@ impl ZeroViewApp {
                                                     } else {
                                                         UiIcon::ChevronDown
                                                     },
-                                                    11.0,
+                                                    icon::SM,
                                                     text_muted,
                                                 ))
-                                                .child(ui_icon(UiIcon::FileText, 12.5, accent))
+                                                .child(ui_icon(
+                                                    UiIcon::FileText,
+                                                    icon::MD,
+                                                    text_secondary,
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -383,12 +388,9 @@ impl ZeroViewApp {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .px_1p5()
-                                                        .py(px(0.5))
-                                                        .rounded_full()
-                                                        .bg(border_subtle)
+                                                        .font_family(mono_font.clone())
                                                         .text_xs()
-                                                        .text_color(text_secondary)
+                                                        .text_color(text_muted)
                                                         .child(count_label),
                                                 ),
                                         )
@@ -422,23 +424,23 @@ impl ZeroViewApp {
                                     div()
                                         .w_full()
                                         .h(row_h)
-                                        .px_1()
-                                        .py(px(0.5))
+                                        .px_2()
+                                        .py(px(1.0))
                                         .child(
                                             div()
                                                 .id(("sb-search-hit", row_ix))
                                                 .w_full()
                                                 .h_full()
-                                                .pl(px(22.0))
-                                                .pr_1p5()
-                                                .rounded(px(4.0))
+                                                .pl(px(24.0))
+                                                .pr_2()
+                                                .rounded(px(radius::CONTROL))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1p5()
+                                                .gap(px(8.0))
                                                 .text_xs()
                                                 .cursor_pointer()
-                                                .hover(move |s| s.bg(border_subtle))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         cx.stop_propagation();
@@ -453,8 +455,9 @@ impl ZeroViewApp {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .min_w(px(22.0))
+                                                        .min_w(px(24.0))
                                                         .text_right()
+                                                        .font_family(mono_font.clone())
                                                         .text_color(text_muted)
                                                         .child(line_label),
                                                 )

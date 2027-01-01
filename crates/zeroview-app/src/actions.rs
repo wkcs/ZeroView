@@ -30,6 +30,7 @@ actions!(
         ShowAll,
         OpenReadme,
         OpenLogsDirectory,
+        ToggleShortcuts,
         ToggleAbout,
         Quit,
         // 编辑与导航
@@ -719,9 +720,11 @@ pub fn build_app_menus(
         Menu {
             name: "帮助".into(),
             items: vec![
-                MenuItem::action("打开内置说明文档 (README)", OpenReadme),
+                MenuItem::action("打开说明文档", OpenReadme),
+                MenuItem::action("快捷键...", ToggleShortcuts),
                 MenuItem::action("打开日志目录", OpenLogsDirectory),
-                MenuItem::action("快捷键与关于 ZeroView...", ToggleAbout),
+                MenuItem::separator(),
+                MenuItem::action("关于 ZeroView...", ToggleAbout),
             ],
         },
     ]

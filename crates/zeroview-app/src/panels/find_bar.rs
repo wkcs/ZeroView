@@ -1,31 +1,30 @@
 //! 编辑器内查找与替换浮层渲染。
 
 use crate::actions::{ShortcutHint, shortcut_label};
-use crate::app_state::{PendingFocusTarget, ZeroViewApp};
+use crate::app_state::{FontPickTarget, PendingFocusTarget, ZeroViewApp};
+use crate::design_tokens::{icon, popover_shadow, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use gpui::{
-    Context, Div, InteractiveElement, IntoElement, MouseButton, Stateful, Window, div, prelude::*,
-    px,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, Stateful, Window, div,
+    prelude::*, px,
 };
 
-/// 查找条在编辑区相对定位容器内的顶部与右侧内边距（容器已位于标题栏、标签栏与冲突横幅之下）。
-pub(super) const FIND_BAR_TOP_INSET_PX: f32 = 8.0;
+/// 查找条在编辑区相对定位容器内的顶部与右侧内边距（严格对齐 4px 网格）。
+pub(super) const FIND_BAR_TOP_INSET_PX: f32 = 12.0;
 pub(super) const FIND_BAR_RIGHT_INSET_PX: f32 = 24.0;
 
 impl ZeroViewApp {
     pub fn render_find_bar(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         let has_error = self.find.error.is_some();
         let match_label = if self.find.matches.is_empty() {
-            if self.find.find_input.read(cx).text().is_empty() {
-                "0 / 0".to_string()
-            } else {
-                "0".to_string()
-            }
+            "0 / 0".to_string()
         } else {
             format!(
-                "{}/{}",
+                "{} / {}",
                 self.find.current_idx.map(|i| i + 1).unwrap_or(0),
                 self.find.matches.len()
             )
@@ -42,35 +41,35 @@ impl ZeroViewApp {
             .absolute()
             .top(px(FIND_BAR_TOP_INSET_PX))
             .right(px(FIND_BAR_RIGHT_INSET_PX))
-            .w(px(420.0))
+            .w(px(456.0))
             .p_2()
-            .rounded(px(6.0))
+            .rounded(px(radius::POPOVER))
             .bg(c.popup_bg.gpui())
             .border_1()
             .border_color(c.border.gpui())
-            .shadow_md()
+            .shadow(popover_shadow(&self.theme))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .id("f-rep-toggle")
-                            .w(px(20.0))
-                            .h(px(24.0))
+                            .w(px(24.0))
+                            .h(px(28.0))
                             .flex_shrink_0()
-                            .rounded(px(4.0))
+                            .rounded(px(radius::CONTROL))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(c.accent_soft.gpui()))
+                            .hover(move |s| s.bg(hover_bg))
                             .cursor_pointer()
                             .tooltip(self.build_tooltip(rep_toggle_tip))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -83,16 +82,16 @@ impl ZeroViewApp {
                                 } else {
                                     UiIcon::ChevronRight
                                 },
-                                12.0,
+                                icon::SM,
                                 c.text_secondary.gpui(),
                             )),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .h(px(28.0))
                             .px_2()
-                            .py(px(3.0))
-                            .rounded(px(4.0))
+                            .rounded(px(radius::CONTROL))
                             .bg(c.editor_bg.gpui())
                             .border_1()
                             .border_color(if has_error {
@@ -103,8 +102,8 @@ impl ZeroViewApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
-                            .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
+                            .gap(px(6.0))
+                            .child(ui_icon(UiIcon::Search, icon::SM, c.text_muted.gpui()))
                             .child(div().flex_1().min_w_0().child(self.find.find_input.clone())),
                     )
                     .child(
@@ -127,13 +126,16 @@ impl ZeroViewApp {
                     )
                     .child(
                         div()
+                            .min_w(px(44.0))
+                            .text_right()
+                            .font_family(mono_font)
                             .text_xs()
                             .text_color(c.text_muted.gpui())
-                            .px_1()
+                            .px(px(4.0))
                             .child(match_label),
                     )
                     .child(
-                        self.icon_btn("f-prev", UiIcon::ArrowUp, 12.5, cx, |this, cx| {
+                        self.find_icon_btn("f-prev", UiIcon::ArrowUp, cx, |this, cx| {
                             this.find_prev(cx);
                         })
                         .tooltip(self.build_tooltip(format!(
@@ -142,7 +144,7 @@ impl ZeroViewApp {
                         ))),
                     )
                     .child(
-                        self.icon_btn("f-next", UiIcon::ArrowDown, 12.5, cx, |this, cx| {
+                        self.find_icon_btn("f-next", UiIcon::ArrowDown, cx, |this, cx| {
                             this.find_next(cx);
                         })
                         .tooltip(self.build_tooltip(format!(
@@ -151,7 +153,7 @@ impl ZeroViewApp {
                         ))),
                     )
                     .child(
-                        self.icon_btn("f-close", UiIcon::Close, 11.5, cx, |this, cx| {
+                        self.find_icon_btn("f-close", UiIcon::Close, cx, |this, cx| {
                             this.find.close();
                             this.request_focus(PendingFocusTarget::Editor);
                             this.clear_find_highlights(cx);
@@ -163,7 +165,7 @@ impl ZeroViewApp {
                 d.child(
                     div()
                         .w_full()
-                        .pl(px(24.0))
+                        .pl(px(28.0))
                         .pr_1()
                         .truncate()
                         .text_xs()
@@ -177,18 +179,25 @@ impl ZeroViewApp {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .child(div().w(px(20.0)).flex_shrink_0())
+                        .gap(px(4.0))
+                        .child(div().w(px(24.0)).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
+                                .h(px(28.0))
                                 .px_2()
-                                .py(px(3.0))
-                                .rounded(px(4.0))
+                                .rounded(px(radius::CONTROL))
                                 .bg(c.editor_bg.gpui())
                                 .border_1()
                                 .border_color(c.border.gpui())
-                                .child(self.find.replace_input.clone()),
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.find.replace_input.clone()),
+                                ),
                         )
                         .child(
                             self.small_btn("f-rep1", "替换", cx, |this, cx| {
@@ -197,13 +206,37 @@ impl ZeroViewApp {
                             .tooltip(self.build_tooltip("替换当前匹配 (Enter)")),
                         )
                         .child(
-                            self.small_btn("f-repall", "全部", cx, |this, cx| {
+                            self.small_btn("f-repall", "全部替换", cx, |this, cx| {
                                 this.replace_all(cx);
                             })
                             .tooltip(self.build_tooltip("替换全部匹配")),
                         ),
                 )
             })
+    }
+
+    fn find_icon_btn(
+        &self,
+        id: &'static str,
+        ic: UiIcon,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
+        div()
+            .id(id)
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .rounded(px(radius::CONTROL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+            .child(ui_icon(ic, icon::SM, c.text_secondary.gpui()))
     }
 
     fn small_btn(
@@ -214,16 +247,21 @@ impl ZeroViewApp {
         handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
         div()
             .id(id)
-            .px_2()
-            .py(px(3.0))
-            .rounded(px(4.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(radius::CONTROL))
             .border_1()
             .border_color(c.border.gpui())
+            .bg(c.editor_bg.gpui())
+            .flex()
+            .items_center()
             .text_xs()
+            .font_weight(FontWeight::MEDIUM)
             .text_color(c.text_primary.gpui())
-            .hover(|s| s.bg(c.accent_soft.gpui()))
+            .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
             .child(label)
@@ -238,16 +276,20 @@ impl ZeroViewApp {
         mutate: impl Fn(&mut zeroview_core::FindOptions) + 'static,
     ) -> Stateful<Div> {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
         div()
             .id(id)
-            .px_2()
-            .py(px(3.0))
-            .rounded(px(4.0))
+            .h(px(24.0))
+            .px(px(6.0))
+            .rounded(px(radius::KEYCAP))
+            .flex()
+            .items_center()
+            .justify_center()
             .text_xs()
             .bg(if active {
                 c.accent_soft.gpui()
             } else {
-                c.editor_bg.gpui()
+                gpui::transparent_black()
             })
             .text_color(if active {
                 c.accent.gpui()
@@ -258,7 +300,10 @@ impl ZeroViewApp {
             .border_color(if active {
                 c.accent.gpui()
             } else {
-                c.border.gpui()
+                c.border_subtle.gpui()
+            })
+            .when(!active, |d| {
+                d.hover(move |s| s.bg(hover_bg).text_color(c.text_primary.gpui()))
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {

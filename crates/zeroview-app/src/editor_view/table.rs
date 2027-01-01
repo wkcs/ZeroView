@@ -9,6 +9,7 @@ use super::{
     DocumentChangeMeta, EditorEvent, MarkdownEditor, compute_inner_row_window,
     line_has_inline_image_hint,
 };
+use crate::design_tokens::{icon, radius};
 use crate::html_render::{render_inline_markup_text_with_refs, split_table_cell_br_lines};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
@@ -1037,16 +1038,20 @@ impl MarkdownEditor {
         cx: &Context<Self>,
         action: impl Fn(&mut Self, usize) + 'static,
     ) -> impl IntoElement {
+        let hover_bg = crate::design_tokens::surface_hover(&self.theme);
         div()
             .id((id_prefix, block_ix))
+            .h(px(24.0))
             .px_2()
-            .py(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(crate::design_tokens::radius::CONTROL))
             .border_1()
             .border_color(self.theme.colors.border.gpui())
             .bg(self.theme.colors.editor_bg.gpui())
+            .flex()
+            .items_center()
+            .text_color(self.theme.colors.text_secondary.gpui())
             .cursor_pointer()
-            .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+            .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 action(this, block_ix);
@@ -2203,7 +2208,7 @@ impl MarkdownEditor {
                 }))
                 .child(ui_icon(
                     UiIcon::ArrowLeft,
-                    11.5,
+                    icon::SM,
                     self.theme.colors.accent.gpui(),
                 ))
                 .child("表格视图")
@@ -2214,7 +2219,7 @@ impl MarkdownEditor {
             .min_w_0()
             .my_2()
             .p_3()
-            .rounded(px(6.0))
+            .rounded(px(radius::BUTTON))
             .bg(self.theme.colors.code_bg.gpui())
             .border_1()
             .border_color(self.theme.colors.border.gpui())

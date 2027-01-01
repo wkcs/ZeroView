@@ -12,6 +12,7 @@ use super::blank_line_height_px;
 use super::live_line::LiveLineSpec;
 use super::state::RenderPendingJobs;
 use super::table::ActiveTableSource;
+use crate::design_tokens::{accent_on_color, callout_accent, icon, radius, surface_hover, text_size};
 use crate::icons::{UiIcon, ui_icon};
 use crate::math_render::MathElement;
 use crate::theme_ext::{RgbaExt, ScrollAxisExt};
@@ -24,7 +25,6 @@ use zeroview_core::{
     expand_emoji_shortcodes_in_text, is_thematic_break, parse_atx_heading, parse_blockquote_prefix,
     parse_inline_spans, parse_list_item_prefix, parse_standalone_ref_image,
 };
-use zeroview_theme::RgbaColor;
 
 /// 单个 Markdown 块渲染帧的不可变共享上下文。
 pub(in crate::editor_view) struct BlockRenderCtx<'a> {
@@ -212,7 +212,7 @@ impl MarkdownEditor {
         let mut container = div().flex().flex_col().w_full();
         for line_idx in block.line_range.clone() {
             let placeholder = if is_empty_doc && line_idx == 0 {
-                Some(SharedString::from("Start writing Markdown..."))
+                Some(SharedString::from("开始书写 Markdown…"))
             } else {
                 None
             };
@@ -389,11 +389,11 @@ impl MarkdownEditor {
         heading_font.weight = FontWeight::BOLD;
         let show_border = level <= 2;
         let top_pad_px = if level == 1 {
-            18.0
+            24.0
         } else if level == 2 {
-            14.0
+            20.0
         } else {
-            10.0
+            16.0
         };
         let is_live_preview = self.doc.view_mode == ViewMode::LivePreview;
         let is_cursor_line = self.doc.cursor_line() == line_idx;
@@ -403,7 +403,7 @@ impl MarkdownEditor {
         let row_group = SharedString::from(format!("heading-row-{line_idx}"));
         // 左侧外挂 H1–H6 徽标垂直居中对齐标题首行，不占正文宽度、不触发水平位移。
         let badge_top =
-            top_pad_px + ((base_sz * scale * self.config.line_height) - 18.0).max(0.0) * 0.5;
+            top_pad_px + ((base_sz * scale * self.config.line_height) - 20.0).max(0.0) * 0.5;
         let badge_text_color = if is_picker_open {
             self.theme.colors.accent.gpui()
         } else {
@@ -412,7 +412,7 @@ impl MarkdownEditor {
         let badge_bg_color = if is_picker_open {
             self.theme.colors.accent_soft.gpui()
         } else {
-            self.theme.colors.code_inline_bg.gpui().opacity(0.65)
+            self.theme.colors.code_inline_bg.gpui().opacity(0.75)
         };
         let badge_hover_bg = self.theme.colors.accent_soft.gpui();
         let badge_hover_fg = self.theme.colors.accent.gpui();
@@ -429,8 +429,8 @@ impl MarkdownEditor {
             .flex()
             .flex_col()
             .pt(px(top_pad_px))
-            .pb(px(if show_border { 4.0 } else { 2.0 }))
-            .mb(px(6.0))
+            .pb(px(if show_border { 8.0 } else { 4.0 }))
+            .mb(px(8.0))
             .when(show_border, |d| {
                 d.border_b_1()
                     .border_color(self.theme.colors.border_subtle.gpui())
@@ -440,11 +440,11 @@ impl MarkdownEditor {
                     div()
                         .id(("heading-badge", line_idx))
                         .absolute()
-                        .left(px(-30.0))
+                        .left(px(-36.0))
                         .top(px(badge_top))
-                        .w(px(24.0))
-                        .h(px(18.0))
-                        .rounded(px(4.0))
+                        .w(px(28.0))
+                        .h(px(20.0))
+                        .rounded(px(radius::KEYCAP))
                         .bg(badge_bg_color)
                         .border_1()
                         .border_color(badge_border)
@@ -452,7 +452,8 @@ impl MarkdownEditor {
                         .items_center()
                         .justify_center()
                         .font(ctx.mono_font.clone())
-                        .text_size(px(10.5))
+                        .text_size(px(text_size::MICRO))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(badge_text_color)
                         .when(!always_visible, |b| {
                             b.opacity(0.0)
@@ -533,7 +534,7 @@ impl MarkdownEditor {
             }
         }
         let placeholder = if ctx.is_empty_doc && line_idx == 0 {
-            Some(SharedString::from("开始书写 Markdown..."))
+            Some(SharedString::from("开始书写 Markdown…"))
         } else {
             None
         };
@@ -812,13 +813,14 @@ impl MarkdownEditor {
             };
             let marker: gpui::AnyElement = if let Some(is_checked) = parsed.task {
                 let accent = self.theme.colors.accent.gpui();
+                let check_fg = accent_on_color(self.theme.colors.accent);
                 let border = self.theme.colors.border.gpui();
                 div()
-                    .w(px(13.0))
-                    .h(px(13.0))
-                    .mt(px(5.0))
-                    .mr(px(7.0))
-                    .rounded(px(3.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .mt(px(4.0))
+                    .mr(px(8.0))
+                    .rounded(px(radius::KEYCAP))
                     .border_1()
                     .border_color(if is_checked { accent } else { border })
                     .when(is_checked, |d| d.bg(accent))
@@ -826,7 +828,7 @@ impl MarkdownEditor {
                     .items_center()
                     .justify_center()
                     .when(is_checked, |d| {
-                        d.child(ui_icon(UiIcon::Check, 9.5, gpui::white()))
+                        d.child(ui_icon(UiIcon::Check, icon::SM, check_fg))
                     })
                     .into_any_element()
             } else if parsed.ordered {
@@ -984,54 +986,16 @@ impl MarkdownEditor {
             .into_any_element()
     }
 
-    /// 返回 GitHub Alert / Callout 的语义图标与主题自适应强调色。
+    /// 返回 GitHub Alert / Callout 的语义图标与调和后的主题自适应强调色。
     fn callout_visual(&self, kind: CalloutKind) -> (UiIcon, Hsla) {
-        let dark = self.theme.is_dark;
-        let hex = match kind {
-            CalloutKind::Note => {
-                if dark {
-                    0x58A6FF
-                } else {
-                    0x0969DA
-                }
-            }
-            CalloutKind::Tip => {
-                if dark {
-                    0x3FB950
-                } else {
-                    0x1A7F37
-                }
-            }
-            CalloutKind::Important => {
-                if dark {
-                    0xA371F7
-                } else {
-                    0x8250DF
-                }
-            }
-            CalloutKind::Warning => {
-                if dark {
-                    0xD29922
-                } else {
-                    0x9A6700
-                }
-            }
-            CalloutKind::Caution => {
-                if dark {
-                    0xF85149
-                } else {
-                    0xCF222E
-                }
-            }
-        };
-        let icon = match kind {
+        let ic = match kind {
             CalloutKind::Note => UiIcon::Info,
             CalloutKind::Tip => UiIcon::Tip,
             CalloutKind::Important => UiIcon::Important,
             CalloutKind::Warning => UiIcon::Warning,
             CalloutKind::Caution => UiIcon::Caution,
         };
-        (icon, RgbaColor::hex(hex).gpui())
+        (ic, callout_accent(&self.theme, kind))
     }
 
     /// 渲染 GitHub Alert / Callout 语义卡片（标题行点哪改哪 + 零盲区选区探针，正文每行全实时编辑与拖选）。
@@ -1061,7 +1025,7 @@ impl MarkdownEditor {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(ui_icon(icon, 15.0, accent))
+                .child(ui_icon(icon, icon::LG, accent))
                 .child(div().flex_1().min_w_0().child(self.make_live_line(
                     LiveLineSpec::plain(first_line, header_font, ctx.base_sz * 0.95, accent),
                     cx,
@@ -1090,7 +1054,7 @@ impl MarkdownEditor {
                     this.doc.set_cursor(jump_offset, false);
                     cx.notify();
                 }))
-                .child(ui_icon(icon, 15.0, accent))
+                .child(ui_icon(icon, icon::LG, accent))
                 .child(
                     div()
                         .font(header_font)
@@ -1106,25 +1070,25 @@ impl MarkdownEditor {
             .relative()
             .w_full()
             .min_w_0()
-            .my_2()
-            .pl(px(18.0))
+            .my_3()
+            .pl(px(16.0))
             .pr_4()
-            .py_2p5()
-            .rounded(px(6.0))
+            .py_3()
+            .rounded(px(radius::BUTTON))
             .overflow_hidden()
-            .bg(accent.opacity(if dark { 0.11 } else { 0.06 }))
+            .bg(accent.opacity(if dark { 0.09 } else { 0.05 }))
             .border_1()
-            .border_color(accent.opacity(if dark { 0.28 } else { 0.20 }))
+            .border_color(accent.opacity(if dark { 0.24 } else { 0.16 }))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(6.0))
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .top_0()
                     .bottom_0()
-                    .w(px(4.0))
+                    .w(px(3.0))
                     .bg(accent),
             )
             .child(header_el);
@@ -1222,7 +1186,7 @@ impl MarkdownEditor {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_muted)
-                            .child(ui_icon(UiIcon::Outline, 13.0, text_muted))
+                            .child(ui_icon(UiIcon::Outline, icon::MD, text_muted))
                             .child("目录"),
                     )
                     .child(
@@ -1449,14 +1413,15 @@ impl MarkdownEditor {
 
         let marker_widget: gpui::AnyElement = if let Some(is_checked) = item.task {
             let accent = self.theme.colors.accent.gpui();
+            let check_fg = accent_on_color(self.theme.colors.accent);
             let border = self.theme.colors.border.gpui();
             div()
                 .id(("task-cb", block_ix))
-                .w(px(14.0))
-                .h(px(14.0))
-                .mt(px(5.0))
+                .w(px(16.0))
+                .h(px(16.0))
+                .mt(px(4.0))
                 .mr(px(8.0))
-                .rounded(px(3.0))
+                .rounded(px(radius::KEYCAP))
                 .border_1()
                 .border_color(if is_checked { accent } else { border })
                 .when(is_checked, |d| d.bg(accent))
@@ -1473,7 +1438,7 @@ impl MarkdownEditor {
                     }
                 }))
                 .when(is_checked, |d| {
-                    d.child(ui_icon(UiIcon::Check, 10.5, gpui::white()))
+                    d.child(ui_icon(UiIcon::Check, icon::SM, check_fg))
                 })
                 .into_any_element()
         } else if item.ordered {
@@ -1593,13 +1558,14 @@ impl MarkdownEditor {
             .flex_col()
             .gap_1p5()
             .when(show_toolbar, |d| {
+                let hover_bg = surface_hover(&self.theme);
                 d.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .px_2()
-                        .py_1()
-                        .rounded(px(5.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::BUTTON))
                         .bg(self.theme.colors.code_bg.gpui())
                         .border_1()
                         .border_color(self.theme.colors.border_subtle.gpui())
@@ -1608,7 +1574,7 @@ impl MarkdownEditor {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_1()
+                        .gap(px(4.0))
                         .text_xs()
                         .text_color(self.theme.colors.text_muted.gpui())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1620,7 +1586,7 @@ impl MarkdownEditor {
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_1()
+                                .gap(px(4.0))
                                 .child(self.table_btn(
                                     "tbl-add-row",
                                     block_ix,
@@ -1717,16 +1683,18 @@ impl MarkdownEditor {
                         .child(
                             div()
                                 .id(("tbl-src", block_ix))
+                                .h(px(24.0))
                                 .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .rounded(px(radius::CONTROL))
                                 .border_1()
                                 .border_color(self.theme.colors.border.gpui())
                                 .bg(self.theme.colors.editor_bg.gpui())
+                                .flex()
+                                .items_center()
+                                .text_color(self.theme.colors.text_secondary.gpui())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(self.theme.colors.accent_soft.gpui()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_mouse_down(MouseButton::Left, |ev, _, cx| {
-                                    // Shift+点击放行给编辑区做选区扩展。
                                     if !ev.modifiers.shift {
                                         cx.stop_propagation();
                                     }

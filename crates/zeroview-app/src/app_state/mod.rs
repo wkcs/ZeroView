@@ -11,7 +11,7 @@ mod workspace_sync;
 pub use state::TopMenuKind;
 pub use state::{
     ActiveModal, ActivePopover, CloseConfirm, CloseScope, DeleteConfirm, DeleteConfirmMode,
-    FontPickTarget, ReloadConfirm, SidebarInlineEdit, ToastNotice,
+    FontPickTarget, PrefsTab, ReloadConfirm, SidebarInlineEdit, ToastNotice,
 };
 use state::{
     FindBarState, GlobalSearchState, ModalActionGuard, OutlineDragState, OverlayState,
@@ -58,8 +58,8 @@ impl gpui::Render for AppTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_2()
-            .py_1()
-            .rounded(px(4.0))
+            .py(px(4.0))
+            .rounded(px(crate::design_tokens::radius::CONTROL))
             .bg(self.bg)
             .border_1()
             .border_color(self.border)
@@ -130,42 +130,42 @@ impl ZeroViewApp {
             .unwrap_or_else(|| available_themes[0].clone());
 
         let find_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("在当前文档中查找...", cx).with_nav_keys(true);
+            let mut inp = SimpleTextInput::new("查找", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let replace_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("替换为...", cx).with_nav_keys(true);
+            let mut inp = SimpleTextInput::new("替换为", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let quick_open_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("输入文件名快速打开...", cx).with_nav_keys(true);
+            let mut inp = SimpleTextInput::new("搜索文件名", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let sidebar_inline_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("输入名称...", cx);
+            let mut inp = SimpleTextInput::new("输入名称", cx);
             inp.apply_theme(&theme);
             inp
         });
         let font_filter_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("搜索字体...", cx);
+            let mut inp = SimpleTextInput::new("搜索字体", cx);
             inp.apply_theme(&theme);
             inp
         });
         let global_search_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("在工作区文档中搜索...", cx).with_nav_keys(true);
+            let mut inp = SimpleTextInput::new("搜索工作区文档", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
         let outline_filter_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("筛选标题...", cx);
+            let mut inp = SimpleTextInput::new("筛选标题", cx);
             inp.apply_theme(&theme);
             inp
         });
         let code_lang_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("搜索或输入语言…", cx).with_nav_keys(true);
+            let mut inp = SimpleTextInput::new("搜索或输入语言", cx).with_nav_keys(true);
             inp.apply_theme(&theme);
             inp
         });
@@ -656,6 +656,8 @@ impl Render for ZeroViewApp {
         let full_sb_w = self.sidebar_width_clamped(window);
         let visible_sb_w = full_sb_w * sb_progress;
 
+        let tabbar = self.render_tabbar(window, cx).into_any_element();
+        let c = &self.theme.colors;
         let editor_area = if let Some(ed) = self.active_editor() {
             let conflict_banner = self.render_conflict_banner(&ed, cx);
             div()
@@ -663,9 +665,15 @@ impl Render for ZeroViewApp {
                 .h_full()
                 .min_w_0()
                 .min_h_0()
+                .rounded(px(10.0))
+                .bg(c.editor_bg.gpui())
+                .border_1()
+                .border_color(c.border_subtle.gpui())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                // 标签栏内嵌在圆角工作区卡片顶部，与侧边栏解耦，消除满宽十字分割线。
+                .child(tabbar)
                 .when_some(conflict_banner, |d, banner| d.child(banner))
                 .child(
                     // 查找栏挂载于冲突横幅之下的独立相对定位容器内，天然避让标题栏、标签栏与冲突横幅。
@@ -675,6 +683,8 @@ impl Render for ZeroViewApp {
                         .w_full()
                         .min_w_0()
                         .min_h_0()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
                         .child(ed)
                         .when(self.find.visible, |d| {
@@ -683,32 +693,49 @@ impl Render for ZeroViewApp {
                 )
         } else {
             div()
-                .relative()
                 .flex_1()
                 .h_full()
                 .min_w_0()
                 .min_h_0()
+                .rounded(px(10.0))
+                .bg(c.editor_bg.gpui())
+                .border_1()
+                .border_color(c.border_subtle.gpui())
                 .overflow_hidden()
-                .child(self.render_empty_state(cx))
-                .when(self.find.visible, |d| {
-                    d.child(self.render_find_bar(window, cx))
-                })
+                .flex()
+                .flex_col()
+                .child(tabbar)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(self.render_empty_state(cx))
+                        .when(self.find.visible, |d| {
+                            d.child(self.render_find_bar(window, cx))
+                        }),
+                )
         };
 
         let splitter_el = if sb_progress > 0.01 {
             let c = &self.theme.colors;
             let resizing = self.sidebar.is_resizing;
             let start_w = full_sb_w;
-            let line_bg = if resizing {
+            let pill_bg = if resizing {
                 c.accent.gpui()
             } else {
-                c.border_subtle.gpui()
+                gpui::transparent_black()
             };
             let hover_bg = c.accent.gpui();
             Some(
                 div()
                     .id("sidebar-splitter")
-                    .w(px(6.0))
+                    .w(px(8.0))
                     .h_full()
                     .flex_shrink_0()
                     .opacity(sb_progress)
@@ -734,12 +761,14 @@ impl Render for ZeroViewApp {
                             }
                         }),
                     )
+                    // 静息态无硬竖线，悬停或拖拽时以圆角细胶囊提示可调宽。
                     .child(
                         div()
-                            .w(px(if resizing { 2.0 } else { 1.0 }))
-                            .h_full()
-                            .bg(line_bg)
-                            .group_hover("sb-split", move |s| s.w(px(2.0)).bg(hover_bg)),
+                            .w(px(3.0))
+                            .h(px(if resizing { 72.0 } else { 44.0 }))
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .group_hover("sb-split", move |s| s.h(px(64.0)).bg(hover_bg)),
                     ),
             )
         } else {
@@ -753,7 +782,7 @@ impl Render for ZeroViewApp {
         div()
             .id("zeroview-app")
             .size_full()
-            .bg(self.theme.colors.window_bg.gpui())
+            .bg(self.theme.colors.sidebar_bg.gpui())
             .text_color(self.theme.colors.text_primary.gpui())
             .flex()
             .flex_col()
@@ -806,6 +835,7 @@ impl Render for ZeroViewApp {
             .on_action(cx.listener(Self::export_pdf_action))
             .on_action(cx.listener(Self::on_export_docx))
             .on_action(cx.listener(Self::on_upload_local_images))
+            .on_action(cx.listener(Self::on_toggle_shortcuts))
             .on_action(cx.listener(Self::on_toggle_about))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_find_next))
@@ -873,13 +903,12 @@ impl Render for ZeroViewApp {
                     .flex()
                     .flex_col()
                     .relative()
-                    // 标签行常驻显示，即使只打开一个文件也能看到路径提示与右键菜单。
-                    .child(self.render_tabbar(window, cx))
                     .child(
                         div()
                             .flex_1()
                             .w_full()
                             .min_h_0()
+                            .px(px(6.0))
                             .flex()
                             .flex_row()
                             .when(sb_progress > 0.001, |d| {

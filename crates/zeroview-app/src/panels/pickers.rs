@@ -2,6 +2,10 @@
 
 use crate::actions::{ShortcutHint, shortcut_label};
 use crate::app_state::{FontPickTarget, ZeroViewApp};
+use crate::design_tokens::{
+    chrome, icon, modal_backdrop, modal_shadow, popover_shadow, radius, render_menu_shortcut,
+    surface_hover, text_size,
+};
 use crate::editor_view::{CodeLangPickerRequest, HeadingLevelPickerRequest};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
@@ -35,24 +39,24 @@ impl ZeroViewApp {
             .min(item_count.saturating_sub(1));
         let position = req.position;
         let req_for_list = Rc::new(req);
-        const ROW_H: f32 = 28.0;
-        let list_h = ((item_count as f32) * ROW_H).clamp(ROW_H, 260.0);
+        const ROW_H: f32 = chrome::MENU_ROW_H;
+        let list_h = ((item_count as f32) * ROW_H).clamp(ROW_H, 280.0);
 
         let search_box = div()
+            .h(px(28.0))
             .px_2()
-            .py(px(4.0))
-            .mb_1()
-            .rounded(px(4.0))
+            .mb(px(4.0))
+            .rounded(px(radius::CONTROL))
             .bg(c.editor_bg.gpui())
             .border_1()
             .border_color(c.accent.gpui())
             .flex()
             .flex_row()
             .items_center()
-            .gap_1p5()
+            .gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(ui_icon(UiIcon::Search, 12.5, c.text_muted.gpui()))
+            .child(ui_icon(UiIcon::Search, icon::SM, c.text_muted.gpui()))
             .child(
                 div()
                     .flex_1()
@@ -61,7 +65,7 @@ impl ZeroViewApp {
             );
 
         let mut box_el = self
-            .popup_menu_box("code-lang-picker", 240.0)
+            .popup_menu_box("code-lang-picker", 248.0)
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(search_box);
 
@@ -90,7 +94,7 @@ impl ZeroViewApp {
                             let c = &this.theme.colors;
                             let accent = c.accent.gpui();
                             let accent_soft = c.accent_soft.gpui();
-                            let hover_bg = c.border_subtle.gpui();
+                            let hover_bg = surface_hover(&this.theme);
                             let border_subtle = c.border_subtle.gpui();
                             let text_primary = c.text_primary.gpui();
                             let text_muted = c.text_muted.gpui();
@@ -122,7 +126,7 @@ impl ZeroViewApp {
                                         .h(px(ROW_H))
                                         .flex_shrink_0()
                                         .px_2()
-                                        .rounded(px(4.0))
+                                        .rounded(px(radius::CONTROL))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -150,9 +154,9 @@ impl ZeroViewApp {
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1p5()
+                                                .gap(px(6.0))
                                                 .when(item.is_current, |d| {
-                                                    d.child(ui_icon(UiIcon::Check, 12.0, accent))
+                                                    d.child(ui_icon(UiIcon::Check, icon::SM, accent))
                                                 })
                                                 .child(
                                                     div()
@@ -161,7 +165,7 @@ impl ZeroViewApp {
                                                         .truncate()
                                                         .text_color(label_color)
                                                         .when(item.is_current || is_selected, |d| {
-                                                            d.font_weight(FontWeight::SEMIBOLD)
+                                                            d.font_weight(FontWeight::MEDIUM)
                                                         })
                                                         .child(item.label.clone()),
                                                 ),
@@ -171,7 +175,7 @@ impl ZeroViewApp {
                                                 div()
                                                     .flex_shrink_0()
                                                     .font_family(mono_font.clone())
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(text_size::MICRO))
                                                     .text_color(text_muted)
                                                     .child(item.lang_id.clone()),
                                             )
@@ -205,10 +209,10 @@ impl ZeroViewApp {
         let c = &self.theme.colors;
         let accent = c.accent.gpui();
         let accent_soft = c.accent_soft.gpui();
-        let hover_bg = c.border_subtle.gpui();
+        let hover_bg = surface_hover(&self.theme);
         let text_primary = c.text_primary.gpui();
         let text_muted = c.text_muted.gpui();
-        let badge_idle_bg = c.code_inline_bg.gpui().opacity(0.75);
+        let badge_idle_bg = c.code_inline_bg.gpui();
         let mono_font = self.current_font_family(FontPickTarget::Code);
         let item_count = HEADING_PICKER_ITEMS.len();
         let selected_ix = self
@@ -219,7 +223,7 @@ impl ZeroViewApp {
         let req_for_key = req.clone();
 
         let mut box_el = self
-            .popup_menu_box("heading-level-picker", 204.0)
+            .popup_menu_box("heading-level-picker", 224.0)
             .track_focus(&self.overlays.heading_picker_focus)
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -279,10 +283,10 @@ impl ZeroViewApp {
                 div()
                     .id(("heading-picker-row", ix))
                     .w_full()
-                    .h(px(28.0))
+                    .h(px(chrome::MENU_ROW_H))
                     .flex_shrink_0()
                     .px_2()
-                    .rounded(px(4.0))
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
                     .flex()
                     .flex_row()
@@ -308,9 +312,9 @@ impl ZeroViewApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(24.0))
-                                    .h(px(18.0))
-                                    .rounded(px(3.0))
+                                    .w(px(28.0))
+                                    .h(px(20.0))
+                                    .rounded(px(radius::KEYCAP))
                                     .bg(if is_current {
                                         accent_soft
                                     } else {
@@ -320,16 +324,16 @@ impl ZeroViewApp {
                                     .items_center()
                                     .justify_center()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(text_size::MICRO))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(if is_current { accent } else { text_muted })
                                     .child(item.badge),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_xs()
                                     .when(is_current, |d| {
-                                        d.font_weight(FontWeight::SEMIBOLD).text_color(accent)
+                                        d.font_weight(FontWeight::MEDIUM).text_color(accent)
                                     })
                                     .when(!is_current, |d| d.text_color(text_primary))
                                     .child(item.label),
@@ -340,16 +344,15 @@ impl ZeroViewApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(6.0))
                             .when(is_current, |d| {
-                                d.child(ui_icon(UiIcon::Check, 12.0, accent))
+                                d.child(ui_icon(UiIcon::Check, icon::SM, accent))
                             })
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(text_muted)
-                                    .child(shortcut_label(item.shortcut)),
-                            ),
+                            .child(render_menu_shortcut(
+                                shortcut_label(item.shortcut),
+                                &self.theme,
+                                &mono_font,
+                            )),
                     ),
             );
         }
@@ -365,21 +368,20 @@ impl ZeroViewApp {
 
     pub(super) fn render_quick_open_modal(&self, cx: &Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         let candidates_len = self.quick_open.candidates.len();
         let indexing_hint = self.quick_open.indexing && candidates_len == 0;
         let empty_hint = !self.quick_open.indexing && candidates_len == 0;
-        let row_h = ui_scale::metric(30.0);
-        let list_h = ((candidates_len as f32) * f32::from(row_h)).min(300.0);
+        let row_h = ui_scale::metric(chrome::PICKER_ROW_H);
+        let list_h = ((candidates_len as f32) * f32::from(row_h)).min(320.0);
 
         div()
             .id("quick-open-backdrop")
             .absolute()
             .inset_0()
-            // 阻断下层命中：弹窗上的滚轮不应传给后面的编辑器。
             .occlude()
-            // 冒泡由内向外：弹窗内部列表先滚动，再在这里截断，后面的文档不再跟随。
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(gpui::black().opacity(0.22))
+            .bg(modal_backdrop(&self.theme))
             .flex()
             .justify_center()
             .pt(px(72.0))
@@ -391,53 +393,54 @@ impl ZeroViewApp {
             )
             .child(
                 div()
-                    .w(px(520.0))
-                    .max_h(px(396.0))
+                    .w(px(540.0))
+                    .max_h(px(420.0))
                     .p_3()
-                    .rounded(px(8.0))
+                    .rounded(px(radius::MODAL))
                     .bg(c.popup_bg.gpui())
                     .border_1()
                     .border_color(c.border.gpui())
-                    .shadow_lg()
+                    .shadow(modal_shadow(&self.theme))
                     .flex()
                     .flex_col()
                     .gap_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(5.0))
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded(px(radius::CARD))
                             .bg(c.editor_bg.gpui())
                             .border_1()
                             .border_color(c.accent.gpui())
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
-                            .child(ui_icon(UiIcon::Search, 13.5, c.text_muted.gpui()))
+                            .gap_2()
+                            .child(ui_icon(UiIcon::Search, icon::MD, c.text_muted.gpui()))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .child(self.quick_open.input.clone()),
-                            ),
+                            )
+                            .child(render_menu_shortcut("Esc", &self.theme, &mono_font)),
                     )
                     .when(indexing_hint, |d| {
                         d.child(
                             div()
                                 .px_2()
-                                .py_3()
+                                .py_4()
                                 .text_xs()
                                 .text_color(c.text_muted.gpui())
-                                .child("正在后台索引工作区文件..."),
+                                .child("正在索引工作区文件…"),
                         )
                     })
                     .when(empty_hint, |d| {
                         d.child(
                             div()
                                 .px_2()
-                                .py_3()
+                                .py_4()
                                 .text_xs()
                                 .text_color(c.text_muted.gpui())
                                 .child("未找到匹配的文档"),
@@ -455,7 +458,7 @@ impl ZeroViewApp {
                                             let base_font = window.text_style().font();
                                             let accent = c.accent.gpui();
                                             let accent_soft = c.accent_soft.gpui();
-                                            let hover_bg = c.accent_soft.gpui().opacity(0.45);
+                                            let hover_bg = surface_hover(&this.theme);
                                             let text_primary = c.text_primary.gpui();
                                             let text_muted = c.text_muted.gpui();
 
@@ -493,22 +496,26 @@ impl ZeroViewApp {
                                                     div()
                                                         .w_full()
                                                         .h(row_h)
-                                                        .pb(px(2.0))
+                                                        .py(px(1.0))
                                                         .child(
                                                             div()
                                                                 .id(("qo-item", ix))
+                                                                .relative()
                                                                 .w_full()
                                                                 .h_full()
-                                                                .px_2()
-                                                                .rounded(px(4.0))
-                                                                .border_l_2()
-                                                                .border_color(if selected {
-                                                                    accent
-                                                                } else {
-                                                                    gpui::transparent_black()
-                                                                })
+                                                                .px_3()
+                                                                .rounded(px(radius::CONTROL))
                                                                 .when(selected, |d| {
-                                                                    d.bg(accent_soft)
+                                                                    d.bg(accent_soft).child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .left_0()
+                                                                            .top(px(5.0))
+                                                                            .bottom(px(5.0))
+                                                                            .w(px(2.0))
+                                                                            .rounded_full()
+                                                                            .bg(accent),
+                                                                    )
                                                                 })
                                                                 .when(!selected, |d| {
                                                                     d.hover(move |s| s.bg(hover_bg))
@@ -517,7 +524,7 @@ impl ZeroViewApp {
                                                                 .flex_row()
                                                                 .items_center()
                                                                 .justify_between()
-                                                                .gap_2()
+                                                                .gap_3()
                                                                 .text_xs()
                                                                 .cursor_pointer()
                                                                 .on_click(cx.listener(
@@ -542,10 +549,10 @@ impl ZeroViewApp {
                                                                         .flex()
                                                                         .flex_row()
                                                                         .items_center()
-                                                                        .gap_1p5()
+                                                                        .gap_2()
                                                                         .child(ui_icon(
                                                                             UiIcon::FileText,
-                                                                            13.0,
+                                                                            icon::MD,
                                                                             if selected {
                                                                                 accent
                                                                             } else {
@@ -590,7 +597,7 @@ impl ZeroViewApp {
                                 .px_2()
                                 .text_xs()
                                 .text_color(c.text_muted.gpui())
-                                .child("正在后台继续索引工作区文件..."),
+                                .child("正在后台继续索引工作区文件…"),
                         )
                     }),
             )
@@ -651,42 +658,48 @@ impl ZeroViewApp {
         }
 
         div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_1p5()
-            .rounded(px(4.0))
-            .bg(c.editor_bg.gpui())
+            .id(("font-picker-popover", target as usize))
+            .w(px(268.0))
+            .p(px(8.0))
+            .rounded(px(radius::POPOVER))
+            .bg(c.popup_bg.gpui())
             .border_1()
             .border_color(c.border.gpui())
-            // gpui 的嵌套滚动容器会同时处理同一个滚轮事件；
-            // 阻断其后命中框后，列表滚动不会再带着外层弹窗内容一起动。
+            .shadow(popover_shadow(&self.theme))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(c.text_muted.gpui())
-                    .child("选择系统已安装字体"),
-            )
-            .child(
-                div()
+                    .h(px(28.0))
                     .px_2()
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c.popup_bg.gpui())
+                    .rounded(px(radius::CONTROL))
+                    .bg(c.editor_bg.gpui())
                     .border_1()
                     .border_color(c.border.gpui())
-                    .child(self.overlays.font_filter_input.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui_icon(UiIcon::Search, icon::SM, c.text_muted.gpui()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.overlays.font_filter_input.clone()),
+                    ),
             )
             .child(
                 div()
                     .id(("font-picker-list", target as usize))
-                    .max_h(px(200.0))
+                    .max_h(px(204.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
+                    .gap(px(2.0))
                     .children(rows),
             )
             .when(truncated, |d| {
@@ -696,7 +709,7 @@ impl ZeroViewApp {
                         .text_xs()
                         .text_color(c.text_muted.gpui())
                         .child(format!(
-                            "仅列出前 {} 个匹配，输入关键字可缩小范围",
+                            "仅显示前 {} 项，可输入关键字筛选",
                             Self::FONT_PICKER_LIMIT
                         )),
                 )
@@ -714,13 +727,14 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
         let is_current = self.font_override(target) == value.as_deref();
         let click_value = value;
         div()
             .id(("font-choice", ix))
+            .h(px(chrome::MENU_ROW_H))
             .px_2()
-            .py(px(4.0))
-            .rounded(px(4.0))
+            .rounded(px(radius::CONTROL))
             .flex()
             .flex_row()
             .items_center()
@@ -731,10 +745,12 @@ impl ZeroViewApp {
             .when(is_current, |d| {
                 d.bg(c.accent_soft.gpui())
                     .text_color(c.accent.gpui())
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
             })
-            .when(!is_current, |d| d.text_color(c.text_primary.gpui()))
-            .hover(|s| s.bg(c.border_subtle.gpui()))
+            .when(!is_current, |d| {
+                d.text_color(c.text_primary.gpui())
+                    .hover(move |s| s.bg(hover_bg))
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_font_override(target, click_value.clone(), cx);
@@ -742,7 +758,7 @@ impl ZeroViewApp {
             }))
             .child(div().truncate().child(label))
             .when(is_current, |d| {
-                d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                d.child(ui_icon(UiIcon::Check, icon::SM, c.accent.gpui()))
             })
     }
 }

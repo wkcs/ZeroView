@@ -2,6 +2,7 @@
 
 use crate::actions::{ShortcutHint, shortcut_label};
 use crate::app_state::{SidebarDragEntry, SidebarInlineEdit, ZeroViewApp};
+use crate::design_tokens::{chrome, icon, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
@@ -39,9 +40,9 @@ struct DragEntryPreview {
 impl gpui::Render for DragEntryPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px_2p5()
-            .py_1()
-            .rounded(px(5.0))
+            .px_3()
+            .py(px(6.0))
+            .rounded(px(radius::BUTTON))
             .bg(self.bg)
             .border_1()
             .border_color(self.border)
@@ -49,8 +50,9 @@ impl gpui::Render for DragEntryPreview {
             .flex()
             .flex_row()
             .items_center()
-            .gap_1p5()
+            .gap(px(6.0))
             .text_xs()
+            .font_weight(FontWeight::MEDIUM)
             .text_color(self.fg)
             .child(ui_icon(
                 if self.is_dir {
@@ -58,7 +60,7 @@ impl gpui::Render for DragEntryPreview {
                 } else {
                     UiIcon::FileText
                 },
-                13.0,
+                icon::MD,
                 self.accent,
             ))
             .child(self.name.clone())
@@ -84,6 +86,7 @@ impl ZeroViewApp {
             _ => None,
         };
         if self.workspace.tree.root.is_none() {
+            let hover_bg = surface_hover(&self.theme);
             div()
                 .flex_1()
                 .p_5()
@@ -91,7 +94,7 @@ impl ZeroViewApp {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_2p5()
+                .gap(px(12.0))
                 .when_some(external_rename_is_dir, |d, is_dir| {
                     d.child(self.render_sidebar_inline_row(0, is_dir, "sb-inline-external", cx))
                 })
@@ -103,48 +106,66 @@ impl ZeroViewApp {
                 )
                 .child(
                     div()
-                        .id("sb-empty-open-folder")
                         .w_full()
-                        .py_1p5()
-                        .rounded(px(4.0))
-                        .bg(c.editor_bg.gpui())
-                        .border_1()
-                        .border_color(c.border.gpui())
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(c.text_primary.gpui())
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(c.accent.gpui()))
-                        .child(ui_icon(UiIcon::FolderOpen, 13.5, c.text_primary.gpui()))
-                        .child("打开文件夹...")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.prompt_open_folder(window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("sb-empty-open-file")
-                        .w_full()
-                        .py_1p5()
-                        .rounded(px(4.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(c.text_secondary.gpui())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c.border_subtle.gpui()))
-                        .child(ui_icon(UiIcon::FileOpen, 13.5, c.text_secondary.gpui()))
-                        .child("打开 Markdown 文件...")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.prompt_open_file(window, cx);
-                        })),
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("sb-empty-open-folder")
+                                .w_full()
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded(px(radius::BUTTON))
+                                .bg(c.editor_bg.gpui())
+                                .border_1()
+                                .border_color(c.border.gpui())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text_primary.gpui())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg).border_color(c.accent.gpui()))
+                                .child(ui_icon(
+                                    UiIcon::FolderOpen,
+                                    icon::MD,
+                                    c.text_secondary.gpui(),
+                                ))
+                                .child("打开文件夹")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.prompt_open_folder(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("sb-empty-open-file")
+                                .w_full()
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded(px(radius::BUTTON))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .text_xs()
+                                .text_color(c.text_secondary.gpui())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg).text_color(c.text_primary.gpui()))
+                                .child(ui_icon(
+                                    UiIcon::FileOpen,
+                                    icon::MD,
+                                    c.text_muted.gpui(),
+                                ))
+                                .child("打开文档")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.prompt_open_file(window, cx);
+                                })),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -241,7 +262,8 @@ impl ZeroViewApp {
                     let drag_fg = c.text_primary.gpui();
                     let drag_accent = c.accent.gpui();
                     let accent_soft = c.accent_soft.gpui();
-                    let row_h = ui_scale::metric(26.0);
+                    let hover_bg = surface_hover(&this.theme);
+                    let row_h = ui_scale::metric(chrome::SIDEBAR_ROW_H);
                     let mut items: Vec<AnyElement> =
                         Vec::with_capacity(range.end.saturating_sub(range.start));
 
@@ -255,7 +277,7 @@ impl ZeroViewApp {
                                     div()
                                         .w_full()
                                         .h(row_h)
-                                        .px_1()
+                                        .px_2()
                                         .flex()
                                         .items_center()
                                         .child(
@@ -274,7 +296,7 @@ impl ZeroViewApp {
                                     && this.sidebar.selected_tree_dir.as_ref() == Some(&node.path);
                                 let is_hovered =
                                     this.sidebar.hovered_tree_path.as_ref() == Some(&node.path);
-                                let indent = px((node.depth as f32) * 14.0 + 10.0);
+                                let indent = px((node.depth as f32) * 16.0 + 8.0);
                                 let path_click = node.path.clone();
                                 let path_hover = node.path.clone();
                                 let path_ctx = node.path.clone();
@@ -291,23 +313,36 @@ impl ZeroViewApp {
 
                                 let mut row = div()
                                     .id(("sb-node", ix))
+                                    .relative()
                                     .w_full()
                                     .h_full()
                                     .pl(indent)
-                                    .pr_1p5()
-                                    .rounded(px(4.0))
+                                    .pr_2()
+                                    .rounded(px(radius::CONTROL))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap(px(6.0))
                                     .text_xs()
                                     .cursor_pointer()
                                     .bg(if selected {
-                                        c.border_subtle.gpui()
+                                        accent_soft
                                     } else if is_selected_dir {
-                                        c.accent_soft.gpui().opacity(0.45)
+                                        accent_soft.opacity(0.55)
                                     } else {
                                         gpui::transparent_black()
+                                    })
+                                    .when(selected, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(4.0))
+                                                .bottom(px(4.0))
+                                                .w(px(2.0))
+                                                .rounded_full()
+                                                .bg(c.accent.gpui()),
+                                        )
                                     })
                                     .when(selected || is_selected_dir, |d| {
                                         d.font_weight(FontWeight::MEDIUM)
@@ -319,7 +354,7 @@ impl ZeroViewApp {
                                     } else {
                                         c.text_secondary.gpui()
                                     })
-                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                         if *hovered {
                                             if this.sidebar.hovered_tree_path.as_ref()
@@ -412,7 +447,7 @@ impl ZeroViewApp {
                                             } else {
                                                 UiIcon::ChevronRight
                                             },
-                                            11.0,
+                                            icon::SM,
                                             c.text_muted.gpui(),
                                         ))
                                         .child(ui_icon(
@@ -421,14 +456,14 @@ impl ZeroViewApp {
                                             } else {
                                                 UiIcon::Folder
                                             },
-                                            13.0,
+                                            icon::MD,
                                             icon_col,
                                         ))
                                     })
                                     .when(!is_dir, |d| {
-                                        d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                                        d.child(div().w(px(12.0)).flex_shrink_0()).child(ui_icon(
                                             UiIcon::FileText,
-                                            13.0,
+                                            icon::MD,
                                             icon_col,
                                         ))
                                     })
@@ -440,7 +475,7 @@ impl ZeroViewApp {
                                             .child(node.name.clone()),
                                     )
                                     .when(cloud_offline && !is_dir && !is_hovered, |d| {
-                                        d.child(ui_icon(UiIcon::Cloud, 12.5, c.text_muted.gpui()))
+                                        d.child(ui_icon(UiIcon::Cloud, icon::SM, c.text_muted.gpui()))
                                     });
 
                                 if is_hovered {
@@ -526,8 +561,8 @@ impl ZeroViewApp {
                                     div()
                                         .w_full()
                                         .h(row_h)
-                                        .px_1()
-                                        .py(px(0.5))
+                                        .px_2()
+                                        .py(px(1.0))
                                         .child(row)
                                         .into_any_element(),
                                 );
@@ -602,25 +637,26 @@ impl ZeroViewApp {
                         .child(file_list),
                 )
                 .child({
+                    let hover_bg = surface_hover(&self.theme);
                     let footer_icon_btn =
                         |id: &'static str,
                          tooltip_text: String,
-                         icon: UiIcon,
+                         ic: UiIcon,
                          on_click: SidebarFooterClickHandler| {
                             div()
                                 .id(id)
                                 .group(id)
                                 .w(ui_scale::metric(24.0))
-                                .h(ui_scale::metric(22.0))
-                                .rounded(px(4.0))
+                                .h(ui_scale::metric(24.0))
+                                .rounded(px(radius::CONTROL))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .tooltip(self.build_tooltip(tooltip_text))
                                 .child(
-                                    ui_icon(icon, 13.5, c.text_secondary.gpui())
+                                    ui_icon(ic, icon::MD, c.text_secondary.gpui())
                                         .group_hover(id, |s| s.text_color(c.text_primary.gpui())),
                                 )
                                 .on_click(cx.listener(move |this, ev, window, cx| {
@@ -635,15 +671,14 @@ impl ZeroViewApp {
                     let footer_accent_soft = c.accent_soft.gpui();
 
                     div()
-                        .h(ui_scale::metric(32.0))
-                        .px_2p5()
-                        .border_t_1()
-                        .border_color(c.border_subtle.gpui())
+                        .h(ui_scale::metric(chrome::SIDEBAR_FOOTER_H))
+                        .px_1()
+                        .pt(px(4.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_1()
                         .text_xs()
                         .text_color(c.text_muted.gpui())
                         .child(
@@ -651,14 +686,15 @@ impl ZeroViewApp {
                                 .id("sb-ft-root-label")
                                 .flex_1()
                                 .min_w_0()
-                                .px_1()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .h(ui_scale::metric(24.0))
+                                .px(px(6.0))
+                                .rounded(px(radius::CONTROL))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(6.0))
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .tooltip(self.build_tooltip(format!(
                                     "选中根目录“{folder_name}”（可拖放文件至此）"
                                 )))
@@ -704,7 +740,7 @@ impl ZeroViewApp {
                                         }
                                     }),
                                 )
-                                .child(ui_icon(UiIcon::FolderOpen, 13.0, c.text_muted.gpui()))
+                                .child(ui_icon(UiIcon::FolderOpen, icon::MD, c.text_muted.gpui()))
                                 .child(div().flex_1().truncate().child(folder_name)),
                         )
                         .child(
@@ -766,7 +802,7 @@ impl ZeroViewApp {
         &self,
         id: (&'static str, usize),
         tooltip_text: &'static str,
-        icon: UiIcon,
+        ic: UiIcon,
         danger: bool,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -782,9 +818,9 @@ impl ZeroViewApp {
         div()
             .id(id)
             .group(grp.clone())
-            .w(px(19.0))
-            .h(px(19.0))
-            .rounded(px(3.0))
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(radius::KEYCAP))
             .flex()
             .items_center()
             .justify_center()
@@ -796,7 +832,7 @@ impl ZeroViewApp {
                 cx.stop_propagation();
                 handler(this, window, cx);
             }))
-            .child(ui_icon(icon, 11.5, base_fg).group_hover(grp, move |s| s.text_color(hover_fg)))
+            .child(ui_icon(ic, icon::SM, base_fg).group_hover(grp, move |s| s.text_color(hover_fg)))
     }
 
     fn render_sidebar_inline_row(
@@ -807,7 +843,8 @@ impl ZeroViewApp {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let indent = px((depth as f32) * 14.0 + 10.0);
+        let hover_bg = surface_hover(&self.theme);
+        let indent = px((depth as f32) * 16.0 + 8.0);
         let inline_bounds_ref = self.sidebar.inline_bounds.clone();
         div()
             .w_full()
@@ -819,24 +856,24 @@ impl ZeroViewApp {
                     .id(id)
                     .w_full()
                     .pl(indent)
-                    .pr_1p5()
-                    .py(px(3.0))
+                    .pr_1()
+                    .py(px(2.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(is_dir, |d| {
-                        d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                        d.child(div().w(px(12.0)).flex_shrink_0()).child(ui_icon(
                             UiIcon::Folder,
-                            13.0,
+                            icon::MD,
                             c.accent.gpui(),
                         ))
                     })
                     .when(!is_dir, |d| {
-                        d.child(div().w(px(11.0)).flex_shrink_0()).child(ui_icon(
+                        d.child(div().w(px(12.0)).flex_shrink_0()).child(ui_icon(
                             UiIcon::FileText,
-                            13.0,
+                            icon::MD,
                             c.accent.gpui(),
                         ))
                     })
@@ -844,9 +881,9 @@ impl ZeroViewApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .px_1p5()
+                            .px(px(6.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded(px(radius::CONTROL))
                             .bg(c.editor_bg.gpui())
                             .border_1()
                             .border_color(c.accent.gpui())
@@ -855,9 +892,9 @@ impl ZeroViewApp {
                     .child(
                         div()
                             .id("sb-inline-ok")
-                            .w(ui_scale::metric(18.0))
-                            .h(ui_scale::metric(18.0))
-                            .rounded(px(3.0))
+                            .w(ui_scale::metric(20.0))
+                            .h(ui_scale::metric(20.0))
+                            .rounded(px(radius::KEYCAP))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -869,26 +906,26 @@ impl ZeroViewApp {
                                 cx.stop_propagation();
                                 this.commit_sidebar_inline_edit_with_window(Some(window), cx);
                             }))
-                            .child(ui_icon(UiIcon::Check, 11.5, c.accent.gpui())),
+                            .child(ui_icon(UiIcon::Check, icon::SM, c.accent.gpui())),
                     )
                     .child(
                         div()
                             .id("sb-inline-cancel")
-                            .w(ui_scale::metric(18.0))
-                            .h(ui_scale::metric(18.0))
-                            .rounded(px(3.0))
+                            .w(ui_scale::metric(20.0))
+                            .h(ui_scale::metric(20.0))
+                            .rounded(px(radius::KEYCAP))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                            .hover(move |s| s.bg(hover_bg))
                             .tooltip(self.build_tooltip("取消 (Esc)"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.cancel_sidebar_inline_edit(Some(window), cx);
                             }))
-                            .child(ui_icon(UiIcon::Close, 10.5, c.text_muted.gpui())),
+                            .child(ui_icon(UiIcon::Close, icon::SM, c.text_muted.gpui())),
                     ),
             )
     }

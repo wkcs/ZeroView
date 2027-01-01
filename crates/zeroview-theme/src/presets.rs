@@ -2,6 +2,8 @@ use crate::schema::Theme;
 use std::fs;
 use std::path::Path;
 
+const ZEROVIEW_LIGHT_TOML: &str = include_str!("../../../assets/themes/zeroview-light.toml");
+const ZEROVIEW_DARK_TOML: &str = include_str!("../../../assets/themes/zeroview-dark.toml");
 const GITHUB_TOML: &str = include_str!("../../../assets/themes/github.toml");
 const NIGHT_TOML: &str = include_str!("../../../assets/themes/night.toml");
 const NEWSPRINT_TOML: &str = include_str!("../../../assets/themes/newsprint.toml");
@@ -14,12 +16,13 @@ const SOLARIZED_DARK_TOML: &str = include_str!("../../../assets/themes/solarized
 const NORD_TOML: &str = include_str!("../../../assets/themes/nord.toml");
 const COBALT_TOML: &str = include_str!("../../../assets/themes/cobalt.toml");
 
-/// Returns all built-in Typora-inspired themes shipped inside the binary.
+/// Returns all built-in themes shipped inside the binary.
 ///
-/// Light themes come first, dark themes afterwards, so the theme pickers render
-/// a stable and readable order.
+/// Flagship ZeroView Light & Dark themes lead their respective light/dark groups,
+/// keeping a stable, scannable order in all theme pickers.
 pub fn builtin_themes() -> Vec<Theme> {
     [
+        ZEROVIEW_LIGHT_TOML,
         GITHUB_TOML,
         VUE_TOML,
         NEWSPRINT_TOML,
@@ -27,6 +30,7 @@ pub fn builtin_themes() -> Vec<Theme> {
         PIXYLL_TOML,
         WHITEY_TOML,
         SOLARIZED_LIGHT_TOML,
+        ZEROVIEW_DARK_TOML,
         NIGHT_TOML,
         SOLARIZED_DARK_TOML,
         NORD_TOML,
@@ -59,12 +63,14 @@ pub fn all_themes(custom_dir: Option<&Path>) -> Vec<Theme> {
     themes
 }
 
-/// Finds a built-in or custom theme by id, falling back to `github`.
+/// Finds a built-in or custom theme by id, falling back to `zeroview-light`.
 pub fn find_theme(id: &str, custom_dir: Option<&Path>) -> Theme {
     all_themes(custom_dir)
         .into_iter()
         .find(|t| t.id.eq_ignore_ascii_case(id))
-        .unwrap_or_else(|| Theme::from_toml_str(GITHUB_TOML).expect("github theme valid"))
+        .unwrap_or_else(|| {
+            Theme::from_toml_str(ZEROVIEW_LIGHT_TOML).expect("zeroview-light theme valid")
+        })
 }
 
 #[cfg(test)]
@@ -74,8 +80,9 @@ mod tests {
     #[test]
     fn builtin_themes_parse_cleanly() {
         let themes = builtin_themes();
-        assert_eq!(themes[0].id, "github");
+        assert_eq!(themes[0].id, "zeroview-light");
         for id in [
+            "zeroview-light",
             "github",
             "vue",
             "newsprint",
@@ -83,6 +90,7 @@ mod tests {
             "pixyll",
             "whitey",
             "solarized-light",
+            "zeroview-dark",
             "night",
             "solarized-dark",
             "nord",
@@ -93,6 +101,7 @@ mod tests {
                 "missing built-in theme `{id}`"
             );
         }
+        assert!(themes.iter().any(|t| t.id == "zeroview-dark" && t.is_dark));
         assert!(themes.iter().any(|t| t.id == "night" && t.is_dark));
         assert!(themes.iter().any(|t| t.id == "vue" && !t.is_dark));
         assert!(themes.iter().any(|t| t.id == "newsprint" && !t.is_dark));

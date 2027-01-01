@@ -63,6 +63,15 @@ pub enum FontPickTarget {
     Code,
 }
 
+/// 偏好设置左侧分类页签（固定弹窗尺寸内切换，避免长列表与布局跳动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefsTab {
+    #[default]
+    Typography,
+    Editing,
+    Media,
+}
+
 /// 窗口级顶层弹出浮层（右键菜单、选择器、主题/字数气泡与非 macOS 顶栏菜单）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
@@ -192,6 +201,7 @@ pub enum ActiveModal {
     CloseConfirm(CloseConfirm),
     DeleteConfirm(DeleteConfirm),
     About,
+    Shortcuts,
     Preferences {
         /// 偏好设置内展开的字体选择器；随偏好设置关闭自动销毁，杜绝残留。
         font_picker: Option<FontPickTarget>,
@@ -646,6 +656,7 @@ impl OverlayCore {
         is_preferences_open => ActiveModal::Preferences { .. },
         is_quick_open => ActiveModal::QuickOpen,
         is_about_open => ActiveModal::About,
+        is_shortcuts_open => ActiveModal::Shortcuts,
         is_close_confirm_open => ActiveModal::CloseConfirm(_),
     );
     impl_modal_helpers!(
@@ -659,6 +670,8 @@ impl OverlayCore {
 /// 域子状态 6：顶层浮层、互斥模态弹窗、焦点挂起与选择器输入控件状态。
 pub(crate) struct OverlayState {
     pub(crate) core: OverlayCore,
+    pub(crate) prefs_tab: PrefsTab,
+    pub(crate) about_tab: usize,
     pub(crate) font_filter_input: Entity<SimpleTextInput>,
     pub(crate) image_folder_input: Entity<SimpleTextInput>,
     pub(crate) image_upload_endpoint_input: Entity<SimpleTextInput>,
@@ -683,6 +696,8 @@ impl OverlayState {
     ) -> Self {
         Self {
             core: OverlayCore::default(),
+            prefs_tab: PrefsTab::Typography,
+            about_tab: 0,
             font_filter_input,
             image_folder_input,
             image_upload_endpoint_input,
@@ -799,6 +814,7 @@ mod tests {
 
         let non_confirm_variants = [
             ActiveModal::About,
+            ActiveModal::Shortcuts,
             ActiveModal::Preferences { font_picker: None },
             ActiveModal::Preferences {
                 font_picker: Some(FontPickTarget::Body),
@@ -963,7 +979,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn sample_modal(ix: usize) -> ActiveModal {
-        match ix % 7 {
+        match ix % 8 {
             0 => ActiveModal::ReloadConfirm(ReloadConfirm {
                 doc_id: 7,
                 title: "doc.md".into(),
@@ -985,7 +1001,8 @@ mod tests {
             5 => ActiveModal::Preferences {
                 font_picker: Some(FontPickTarget::Body),
             },
-            _ => ActiveModal::QuickOpen,
+            6 => ActiveModal::QuickOpen,
+            _ => ActiveModal::Shortcuts,
         }
     }
 
@@ -1000,6 +1017,7 @@ mod tests {
                 font_picker: Some(_),
             } => Some(5),
             ActiveModal::QuickOpen => Some(6),
+            ActiveModal::Shortcuts => Some(7),
         }
     }
 

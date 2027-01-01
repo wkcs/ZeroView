@@ -12,7 +12,11 @@ pub(crate) use pickers::{
     HEADING_PICKER_ITEMS, build_code_lang_picker_items, build_highlighted_styled_text,
 };
 
-use crate::app_state::{ActiveModal, ActivePopover, ToastNotice, ZeroViewApp};
+use crate::app_state::{ActiveModal, ActivePopover, FontPickTarget, ToastNotice, ZeroViewApp};
+use crate::design_tokens::{
+    chrome as dt_chrome, icon, popover_shadow, radius, render_menu_shortcut, render_theme_swatch,
+    surface_hover,
+};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
 use crate::ui_scale;
@@ -72,7 +76,11 @@ impl ZeroViewApp {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .top(if is_top_menu { px(32.0) } else { px(0.0) })
+                        .top(if is_top_menu {
+                            px(dt_chrome::TITLEBAR_H)
+                        } else {
+                            px(0.0)
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
@@ -127,6 +135,9 @@ impl ZeroViewApp {
                         .into_any_element(),
                 ),
                 Some(ActiveModal::About) => Some(self.render_about_modal(cx).into_any_element()),
+                Some(ActiveModal::Shortcuts) => {
+                    Some(self.render_shortcuts_modal(cx).into_any_element())
+                }
                 Some(ActiveModal::DeleteConfirm(confirm)) => Some(
                     self.render_delete_confirm_modal(confirm, cx)
                         .into_any_element(),
@@ -145,20 +156,21 @@ impl ZeroViewApp {
 
     fn render_themes_popover(&self, cx: &Context<Self>) -> AnyElement {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
         div()
             .id("theme-popover")
             .occlude()
             .absolute()
-            .bottom(px(28.0))
-            .right(px(90.0))
-            .w(px(196.0))
-            .max_h(px(360.0))
-            .p_1p5()
-            .rounded(px(6.0))
+            .bottom(px(dt_chrome::STATUSBAR_H + 8.0))
+            .right(px(96.0))
+            .w(px(236.0))
+            .max_h(px(400.0))
+            .p(px(6.0))
+            .rounded(px(radius::POPOVER))
             .bg(c.popup_bg.gpui())
             .border_1()
             .border_color(c.border.gpui())
-            .shadow_lg()
+            .shadow(popover_shadow(&self.theme))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -167,31 +179,33 @@ impl ZeroViewApp {
             .child(
                 div()
                     .px_2()
-                    .py_1()
+                    .py(px(4.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(6.0))
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_muted.gpui())
-                    .child(ui_icon(UiIcon::Palette, 12.5, c.text_muted.gpui()))
-                    .child("主题"),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text_secondary.gpui())
+                    .child(ui_icon(UiIcon::Palette, icon::MD, c.text_muted.gpui()))
+                    .child("阅读主题"),
             )
             .children({
                 let mut group: Option<bool> = None;
                 let mut rows: Vec<AnyElement> = Vec::new();
                 for (ix, t) in self.available_themes.iter().enumerate() {
                     if group != Some(t.is_dark) {
+                        let is_second = group.is_some();
                         group = Some(t.is_dark);
                         rows.push(
                             div()
                                 .px_2()
-                                .py(px(2.0))
+                                .pt(px(if is_second { 10.0 } else { 4.0 }))
+                                .pb(px(4.0))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text_muted.gpui())
-                                .child(if t.is_dark { "暗色" } else { "亮色" })
+                                .child(if t.is_dark { "暗色主题" } else { "亮色主题" })
                                 .into_any_element(),
                         );
                     }
@@ -200,13 +214,14 @@ impl ZeroViewApp {
                     rows.push(
                         div()
                             .id(("theme-item", ix))
+                            .h(ui_scale::metric(dt_chrome::MENU_ROW_H))
                             .px_2()
-                            .py(px(5.0))
-                            .rounded(px(4.0))
+                            .rounded(px(radius::CONTROL))
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .text_color(if is_cur {
                                 c.accent.gpui()
@@ -214,17 +229,26 @@ impl ZeroViewApp {
                                 c.text_primary.gpui()
                             })
                             .when(is_cur, |d| {
-                                d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
+                                d.bg(c.accent_soft.gpui()).font_weight(FontWeight::MEDIUM)
                             })
-                            .hover(|s| s.bg(c.border_subtle.gpui()))
+                            .when(!is_cur, |d| d.hover(move |s| s.bg(hover_bg)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_theme_by_id(&tid, cx);
                                 this.dismiss_active_popover(cx);
                             }))
-                            .child(t.name.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w_0()
+                                    .child(render_theme_swatch(t, &self.theme))
+                                    .child(div().truncate().child(t.name.clone())),
+                            )
                             .when(is_cur, |d| {
-                                d.child(ui_icon(UiIcon::Check, 12.5, c.accent.gpui()))
+                                d.child(ui_icon(UiIcon::Check, icon::SM, c.accent.gpui()))
                             })
                             .into_any_element(),
                     );
@@ -236,6 +260,7 @@ impl ZeroViewApp {
 
     fn render_word_count_popover(&self, cx: &Context<Self>) -> AnyElement {
         let c = &self.theme.colors;
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         let stats = self
             .active_editor()
             .map(|e| e.read(cx).doc.stats)
@@ -244,76 +269,95 @@ impl ZeroViewApp {
             .id("wc-popover")
             .occlude()
             .absolute()
-            .bottom(px(28.0))
+            .bottom(px(dt_chrome::STATUSBAR_H + 8.0))
             .right(px(12.0))
-            .w(px(220.0))
-            .p_3()
-            .rounded(px(6.0))
+            .w(px(236.0))
+            .p_4()
+            .rounded(px(radius::POPOVER))
             .bg(c.popup_bg.gpui())
             .border_1()
             .border_color(c.border.gpui())
-            .shadow_lg()
+            .shadow(popover_shadow(&self.theme))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(8.0))
             .text_xs()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .pb_1()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .pb(px(4.0))
+                    .border_b_1()
+                    .border_color(c.border_subtle.gpui())
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text_primary.gpui())
-                    .child("字数统计"),
+                    .child("文档统计"),
             )
             .child(stat_row(
-                "词数 (Words)",
-                stats.words,
+                "词数",
+                stats.words.to_string(),
+                &mono_font,
                 c.text_muted.gpui(),
                 c.text_primary.gpui(),
             ))
             .child(stat_row(
-                "字符 (含空格)",
-                stats.chars_with_spaces,
+                "字符（含空格）",
+                stats.chars_with_spaces.to_string(),
+                &mono_font,
                 c.text_muted.gpui(),
                 c.text_primary.gpui(),
             ))
             .child(stat_row(
-                "字符 (不含空格)",
-                stats.chars_no_spaces,
+                "字符（不含空格）",
+                stats.chars_no_spaces.to_string(),
+                &mono_font,
                 c.text_muted.gpui(),
                 c.text_primary.gpui(),
             ))
             .child(stat_row(
                 "行数",
-                stats.lines,
+                stats.lines.to_string(),
+                &mono_font,
                 c.text_muted.gpui(),
                 c.text_primary.gpui(),
             ))
             .child(stat_row(
                 "段落",
-                stats.paragraphs,
+                stats.paragraphs.to_string(),
+                &mono_font,
                 c.text_muted.gpui(),
                 c.text_primary.gpui(),
             ))
-            .child(stat_row(
-                "预计阅读 (分钟)",
-                stats.reading_minutes,
-                c.text_muted.gpui(),
-                c.text_primary.gpui(),
-            ))
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(c.border_subtle.gpui())
+                    .child(stat_row(
+                        "预计阅读",
+                        format!("{} 分钟", stats.reading_minutes),
+                        &mono_font,
+                        c.text_muted.gpui(),
+                        c.accent.gpui(),
+                    )),
+            )
             .into_any_element()
     }
 
     pub fn render_toast(&self, notice: &ToastNotice, cx: &Context<Self>) -> impl IntoElement {
         let c = &self.theme.colors;
-        let border_col = if notice.is_error {
+        let dot_col = if notice.is_error {
             c.danger.gpui()
+        } else {
+            c.accent.gpui()
+        };
+        let border_col = if notice.is_error {
+            c.danger.gpui_alpha(120)
         } else {
             c.border.gpui()
         };
         div()
             .absolute()
-            .bottom(px(34.0))
+            .bottom(px(dt_chrome::STATUSBAR_H + 12.0))
             .left_0()
             .right_0()
             .px_6()
@@ -322,14 +366,18 @@ impl ZeroViewApp {
             .child(
                 div()
                     .id("toast-banner")
-                    .max_w(px(720.0))
-                    .px_3()
-                    .py_1p5()
-                    .rounded(px(6.0))
+                    .max_w(px(680.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::BUTTON))
                     .bg(c.popup_bg.gpui())
                     .border_1()
                     .border_color(border_col)
-                    .shadow_md()
+                    .shadow(popover_shadow(&self.theme))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
                     .text_xs()
                     .text_color(if notice.is_error {
                         c.danger.gpui()
@@ -341,6 +389,14 @@ impl ZeroViewApp {
                         this.overlays.toast = None;
                         cx.notify();
                     }))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_col),
+                    )
                     .child(notice.text.clone()),
             )
     }
@@ -351,15 +407,15 @@ impl ZeroViewApp {
             .id(id)
             .occlude()
             .w(px(width))
-            .p_1p5()
-            .rounded(px(6.0))
+            .p(px(6.0))
+            .rounded(px(radius::POPOVER))
             .bg(c.popup_bg.gpui())
             .border_1()
             .border_color(c.border.gpui())
-            .shadow_lg()
+            .shadow(popover_shadow(&self.theme))
             .flex()
             .flex_col()
-            .gap(px(1.0))
+            .gap(px(2.0))
             .text_xs()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -369,7 +425,8 @@ impl ZeroViewApp {
         div()
             .flex_shrink_0()
             .h(px(1.0))
-            .my_1()
+            .my(px(4.0))
+            .mx(px(4.0))
             .bg(self.theme.colors.border_subtle.gpui())
     }
 
@@ -426,18 +483,19 @@ impl ZeroViewApp {
     pub(super) fn menu_entry_disabled(
         &self,
         id: &'static str,
-        icon: Option<UiIcon>,
+        ic: Option<UiIcon>,
         label: &'static str,
         shortcut: &'static str,
     ) -> impl IntoElement {
         let c = &self.theme.colors;
-        let disabled_col = c.text_muted.gpui().opacity(0.55);
+        let disabled_col = c.text_muted.gpui().opacity(0.50);
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         div()
             .id(id)
             .flex_shrink_0()
-            .px_2p5()
-            .py(px(5.0))
-            .rounded(px(4.0))
+            .h(ui_scale::metric(dt_chrome::MENU_ROW_H))
+            .px_2()
+            .rounded(px(radius::CONTROL))
             .flex()
             .flex_row()
             .items_center()
@@ -449,14 +507,14 @@ impl ZeroViewApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .w(ui_scale::metric(15.0))
+                            .w(ui_scale::metric(16.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(icon, |d, ic| d.child(ui_icon(ic, 13.5, disabled_col))),
+                            .when_some(ic, |d, item| d.child(ui_icon(item, icon::MD, disabled_col))),
                     )
                     .child(label),
             )
@@ -465,9 +523,14 @@ impl ZeroViewApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(6.0))
                     .when(!shortcut.is_empty(), |d| {
-                        d.child(div().text_color(disabled_col).child(shortcut))
+                        d.child(
+                            div()
+                                .font_family(mono_font)
+                                .text_color(disabled_col)
+                                .child(shortcut),
+                        )
                     }),
             )
     }
@@ -480,13 +543,15 @@ impl ZeroViewApp {
     ) -> impl IntoElement {
         let MenuEntrySpec {
             id,
-            icon,
+            icon: ic,
             label,
             shortcut,
             checked,
             danger,
         } = spec;
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
+        let mono_font = self.current_font_family(FontPickTarget::Code);
         let text_col = if danger {
             c.danger.gpui()
         } else {
@@ -500,20 +565,20 @@ impl ZeroViewApp {
         div()
             .id(id)
             .flex_shrink_0()
-            .px_2p5()
-            .py(px(5.0))
-            .rounded(px(4.0))
+            .h(ui_scale::metric(dt_chrome::MENU_ROW_H))
+            .px_2()
+            .rounded(px(radius::CONTROL))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_3()
             .text_color(text_col)
             .hover(move |s| {
                 if danger {
-                    s.bg(c.border_subtle.gpui())
+                    s.bg(c.danger.gpui_alpha(20))
                 } else {
-                    s.bg(c.accent_soft.gpui())
+                    s.bg(hover_bg)
                 }
             })
             .cursor_pointer()
@@ -526,14 +591,14 @@ impl ZeroViewApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .w(ui_scale::metric(15.0))
+                            .w(ui_scale::metric(16.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(icon, |d, ic| d.child(ui_icon(ic, 13.5, icon_col))),
+                            .when_some(ic, |d, item| d.child(ui_icon(item, icon::MD, icon_col))),
                     )
                     .child(label),
             )
@@ -542,12 +607,12 @@ impl ZeroViewApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(6.0))
                     .when(checked, |d| {
-                        d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                        d.child(ui_icon(UiIcon::Check, icon::SM, c.accent.gpui()))
                     })
                     .when(!shortcut.is_empty(), |d| {
-                        d.child(div().text_color(c.text_muted.gpui()).child(shortcut))
+                        d.child(render_menu_shortcut(shortcut, &self.theme, &mono_font))
                     }),
             )
     }
@@ -555,40 +620,47 @@ impl ZeroViewApp {
     pub(super) fn icon_btn(
         &self,
         id: &'static str,
-        icon: UiIcon,
+        ic: UiIcon,
         icon_size: f32,
         cx: &Context<Self>,
         handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let c = &self.theme.colors;
+        let hover_bg = surface_hover(&self.theme);
         div()
             .id(id)
-            .w(px(24.0))
-            .h(px(24.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(c.border.gpui())
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(radius::CONTROL))
             .flex()
             .items_center()
             .justify_center()
-            .hover(|s| s.bg(c.accent_soft.gpui()))
+            .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
-            .child(ui_icon(icon, icon_size, c.text_secondary.gpui()))
+            .child(ui_icon(ic, icon_size, c.text_secondary.gpui()))
     }
 }
 
-fn stat_row(label: &'static str, val: usize, k_col: Hsla, v_col: Hsla) -> impl IntoElement {
+fn stat_row(
+    label: &'static str,
+    val: String,
+    mono_font: &str,
+    k_col: Hsla,
+    v_col: Hsla,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
+        .items_center()
         .justify_between()
         .child(div().text_color(k_col).child(label))
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(mono_font.to_string())
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(v_col)
-                .child(val.to_string()),
+                .child(val),
         )
 }
 

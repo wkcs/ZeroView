@@ -3,8 +3,10 @@
 use super::MenuEntrySpec;
 use crate::actions::*;
 use crate::app_state::{ActiveModal, TopMenuKind, ZeroViewApp};
+use crate::design_tokens::{chrome, icon, radius, render_theme_swatch, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
+use crate::ui_scale;
 use gpui::{AnyElement, Context, FontWeight, anchored, div, point, prelude::*, px};
 use zeroview_core::ViewMode;
 use zeroview_export::PandocFormat;
@@ -26,8 +28,8 @@ impl ZeroViewApp {
             .borrow()
             .get(idx)
             .filter(|b| f32::from(b.size.width) > 0.5)
-            .map(|b| point(b.left(), b.bottom() + px(3.0)))
-            .unwrap_or_else(|| point(px(42.0 + (idx as f32) * 40.0), px(34.0)));
+            .map(|b| point(b.left(), b.bottom() + px(4.0)))
+            .unwrap_or_else(|| point(px(40.0 + (idx as f32) * 44.0), px(chrome::TITLEBAR_H + 4.0)));
 
         let has_active_file = self
             .active_editor()
@@ -229,25 +231,26 @@ impl ZeroViewApp {
                             sub = sub.child(
                                 div()
                                     .id(("tm-rec", ix))
-                                    .px_2p5()
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
+                                    .h(ui_scale::metric(chrome::MENU_ROW_H))
+                                    .px_2()
+                                    .rounded(px(radius::CONTROL))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(px(8.0))
                                     .text_color(c.text_secondary.gpui())
-                                    .hover(|s| {
-                                        s.bg(c.accent_soft.gpui()).text_color(c.text_primary.gpui())
+                                    .hover({
+                                        let hover_bg = surface_hover(&self.theme);
+                                        move |s| s.bg(hover_bg).text_color(c.text_primary.gpui())
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.dismiss_active_popover(cx);
                                         this.open_path(path.clone(), w, cx);
                                     }))
-                                    .child(ui_icon(UiIcon::FileText, 13.5, c.text_muted.gpui()))
+                                    .child(ui_icon(UiIcon::FileText, icon::MD, c.text_muted.gpui()))
                                     .child(
-                                        div().flex_1().truncate().child(format!("最近: {name}")),
+                                        div().flex_1().truncate().child(format!("最近：{name}")),
                                     ),
                             );
                         }
@@ -783,22 +786,25 @@ impl ZeroViewApp {
                 )),
             TopMenuKind::Theme => {
                 let c = &self.theme.colors;
-                self.popup_menu_box("tm-theme-box", 210.0)
-                    .max_h(px(420.0))
+                let hover_bg = surface_hover(&self.theme);
+                self.popup_menu_box("tm-theme-box", 232.0)
+                    .max_h(px(440.0))
                     .overflow_y_scroll()
                     .children({
                         let mut group: Option<bool> = None;
                         let mut rows: Vec<AnyElement> = Vec::new();
                         for (ix, t) in self.available_themes.iter().enumerate() {
                             if group != Some(t.is_dark) {
+                                let is_second = group.is_some();
                                 group = Some(t.is_dark);
                                 rows.push(
                                     div()
-                                        .px_2p5()
-                                        .py(px(2.0))
+                                        .px_2()
+                                        .pt(px(if is_second { 10.0 } else { 4.0 }))
+                                        .pb(px(4.0))
                                         .text_color(c.text_muted.gpui())
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(if t.is_dark { "暗色" } else { "亮色" })
+                                        .child(if t.is_dark { "暗色主题" } else { "亮色主题" })
                                         .into_any_element(),
                                 );
                             }
@@ -807,9 +813,9 @@ impl ZeroViewApp {
                             rows.push(
                                 div()
                                     .id(("tm-theme-item", ix))
-                                    .px_2p5()
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
+                                    .h(ui_scale::metric(chrome::MENU_ROW_H))
+                                    .px_2()
+                                    .rounded(px(radius::CONTROL))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -822,9 +828,9 @@ impl ZeroViewApp {
                                         c.text_primary.gpui()
                                     })
                                     .when(is_cur, |d| {
-                                        d.bg(c.accent_soft.gpui()).font_weight(FontWeight::SEMIBOLD)
+                                        d.bg(c.accent_soft.gpui()).font_weight(FontWeight::MEDIUM)
                                     })
-                                    .hover(|s| s.bg(c.border_subtle.gpui()))
+                                    .when(!is_cur, |d| d.hover(move |s| s.bg(hover_bg)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_theme_by_id(&tid, cx);
                                         this.dismiss_active_popover(cx);
@@ -834,20 +840,13 @@ impl ZeroViewApp {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_2()
-                                            .child(ui_icon(
-                                                UiIcon::Palette,
-                                                13.0,
-                                                if is_cur {
-                                                    c.accent.gpui()
-                                                } else {
-                                                    c.text_secondary.gpui()
-                                                },
-                                            ))
-                                            .child(t.name.clone()),
+                                            .gap(px(8.0))
+                                            .min_w_0()
+                                            .child(render_theme_swatch(t, &self.theme))
+                                            .child(div().truncate().child(t.name.clone())),
                                     )
                                     .when(is_cur, |d| {
-                                        d.child(ui_icon(UiIcon::Check, 12.0, c.accent.gpui()))
+                                        d.child(ui_icon(UiIcon::Check, icon::SM, c.accent.gpui()))
                                     })
                                     .into_any_element(),
                             );
@@ -856,17 +855,19 @@ impl ZeroViewApp {
                     })
             }
             TopMenuKind::Help => self
-                .popup_menu_box("tm-help-box", 232.0)
+                .popup_menu_box("tm-help-box", 216.0)
                 .child(self.render_menu_entry(
-                    MenuEntrySpec::new(
-                        "tm-readme",
-                        Some(UiIcon::FileText),
-                        "打开内置说明文档 (README)",
-                        "",
-                    ),
+                    MenuEntrySpec::new("tm-readme", Some(UiIcon::FileText), "打开说明文档", ""),
                     cx,
                     |this, w, cx| {
                         this.open_builtin_readme(w, cx);
+                    },
+                ))
+                .child(self.render_menu_entry(
+                    MenuEntrySpec::new("tm-shortcuts", Some(UiIcon::Outline), "快捷键...", ""),
+                    cx,
+                    |this, _, cx| {
+                        this.open_modal(ActiveModal::Shortcuts, cx);
                     },
                 ))
                 .child(self.render_menu_entry(
@@ -876,13 +877,9 @@ impl ZeroViewApp {
                         this.on_open_logs_directory(&crate::actions::OpenLogsDirectory, w, cx);
                     },
                 ))
+                .child(self.menu_sep())
                 .child(self.render_menu_entry(
-                    MenuEntrySpec::new(
-                        "tm-about",
-                        Some(UiIcon::Info),
-                        "快捷键与关于 ZeroView...",
-                        "",
-                    ),
+                    MenuEntrySpec::new("tm-about", Some(UiIcon::Info), "关于 ZeroView...", ""),
                     cx,
                     |this, _, cx| {
                         this.open_modal(ActiveModal::About, cx);

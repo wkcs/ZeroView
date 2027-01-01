@@ -3,6 +3,7 @@
 use super::MenuEntrySpec;
 use crate::actions::*;
 use crate::app_state::ZeroViewApp;
+use crate::design_tokens::icon;
 use crate::editor_view::EditorContextMenuRequest;
 use crate::icons::{UiIcon, ui_icon};
 use crate::theme_ext::RgbaExt;
@@ -491,17 +492,17 @@ impl ZeroViewApp {
             .position(position)
             .snap_to_window_with_margin(px(6.0))
             .child(
-                self.popup_menu_box("tab-ctx-menu", 216.0)
+                self.popup_menu_box("tab-ctx-menu", 224.0)
                     .child(
                         div()
-                            .px_2p5()
-                            .py(px(3.0))
+                            .px_2()
+                            .py(px(6.0))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(8.0))
                             .text_color(c.text_muted.gpui())
-                            .child(ui_icon(UiIcon::FileText, 12.5, c.text_muted.gpui()))
+                            .child(ui_icon(UiIcon::FileText, icon::SM, c.text_muted.gpui()))
                             .child(div().flex_1().min_w_0().truncate().child(file_name)),
                     )
                     .child(self.menu_sep())

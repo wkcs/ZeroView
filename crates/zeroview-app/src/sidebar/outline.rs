@@ -1,6 +1,7 @@
 //! 侧边栏「大纲」页签：标题树构建、筛选高亮与整行拖动重排几何纯函数及渲染。
 
 use crate::app_state::ZeroViewApp;
+use crate::design_tokens::{chrome, icon, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::panels::build_highlighted_styled_text;
 use crate::theme_ext::RgbaExt;
@@ -23,8 +24,8 @@ pub(crate) struct VisibleOutlineRow {
     pub show_toggle: bool,
 }
 
-/// 侧边栏大纲单行基础高度（经 `ui_scale::metric` 缩放后与 `uniform_list` 行高严格一致）。
-pub(crate) const OUTLINE_ROW_BASE_HEIGHT: f32 = 25.0;
+/// 侧边栏大纲单行基础高度（经 `ui_scale::metric` 缩放后与 `uniform_list` 行高严格一致，对齐全站 28px 导航行高）。
+pub(crate) const OUTLINE_ROW_BASE_HEIGHT: f32 = chrome::SIDEBAR_ROW_H;
 /// 侧边栏大纲外层上下留白（放置在 `uniform_list` 外层容器上，避免 GPUI 0.2.2 双重叠加内边距）。
 pub(super) const OUTLINE_LIST_PAD_Y: f32 = 8.0;
 /// 整行抓取启动拖动的最小指针移动距离（px）：小于该阈值视为轻点跳转，达到后切入拖动挤压态。
@@ -429,7 +430,7 @@ impl ZeroViewApp {
         let text_primary = c.text_primary.gpui();
         let text_secondary = c.text_secondary.gpui();
         let text_muted = c.text_muted.gpui();
-        let border_subtle = c.border_subtle.gpui();
+        let hover_bg = surface_hover(&self.theme);
         let row_group = SharedString::from(format!("{id_prefix}-{ix}"));
         let indent = if drag_state.is_some() {
             px((level.saturating_sub(1) as f32) * 12.0 + 2.0)
@@ -446,7 +447,7 @@ impl ZeroViewApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(3.0));
+                .rounded(px(radius::KEYCAP));
             if show_grip {
                 slot = slot
                     .cursor(CursorStyle::OpenHand)
@@ -473,34 +474,48 @@ impl ZeroViewApp {
                     .when(shift_y.abs() >= 0.05, |d| d.top(px(shift_y)))
                     .w_full()
                     .h(row_h)
-                    .px_1p5()
-                    .py(px(0.5))
+                    .px_2()
+                    .py(px(1.0))
                     .child(
                         div()
                             .id((id_prefix, ix))
                             .group(row_group)
+                            .relative()
                             .w_full()
                             .h_full()
                             .flex()
                             .flex_row()
                             .items_center()
                             .pr_2()
-                            .rounded(px(4.0))
+                            .rounded(px(radius::CONTROL))
                             .when(!any_drag_active, |d| d.cursor_pointer())
                             .text_xs()
                             .when(drop_inside_level.is_some(), |d| {
                                 d.bg(accent_soft).border_1().border_color(accent)
                             })
-                            .when(drop_inside_level.is_none() && settle_glow > 0.01, |d| {
-                                d.bg(accent_soft.opacity(0.55 * settle_glow))
+                            .when(drop_inside_level.is_none() && active, |d| {
+                                d.bg(accent_soft.opacity(0.55))
                             })
+                            .when(
+                                drop_inside_level.is_none() && !active && settle_glow > 0.01,
+                                |d| d.bg(accent_soft.opacity(0.55 * settle_glow)),
+                            )
                             .font_weight(if is_direct && (active || level == 1) {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
                             .when(active && drop_inside_level.is_none(), |d| {
-                                d.border_l_2().border_color(accent)
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(4.0))
+                                        .bottom(px(4.0))
+                                        .w(px(2.0))
+                                        .rounded_full()
+                                        .bg(accent),
+                                )
                             })
                             .text_color(if active || drop_inside_level.is_some() {
                                 accent
@@ -509,8 +524,8 @@ impl ZeroViewApp {
                             } else {
                                 text_muted
                             })
-                            .when(!any_drag_active, |d| {
-                                d.hover(move |s| s.bg(border_subtle).text_color(text_primary))
+                            .when(!any_drag_active && !active, |d| {
+                                d.hover(move |s| s.bg(hover_bg).text_color(text_primary))
                             })
                             .when(can_grab_row, |d| {
                                 d.on_mouse_down(
@@ -574,31 +589,30 @@ impl ZeroViewApp {
         let filter_trimmed = filter_raw.trim().to_string();
         let is_filtering = !filter_trimmed.is_empty();
 
+        let hover_bg = surface_hover(&self.theme);
         let toolbar = div()
             .w_full()
-            .px_2()
-            .py_1p5()
-            .border_b_1()
-            .border_color(c.border_subtle.gpui())
+            .px_1()
+            .pb(px(6.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap(px(4.0))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(ui_scale::metric(22.0))
-                    .px_1p5()
-                    .rounded(px(4.0))
+                    .h(ui_scale::metric(24.0))
+                    .px_2()
+                    .rounded(px(radius::CONTROL))
                     .bg(c.editor_bg.gpui())
                     .border_1()
                     .border_color(c.border.gpui())
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
-                    .child(ui_icon(UiIcon::Search, 11.5, c.text_muted.gpui()))
+                    .gap(px(6.0))
+                    .child(ui_icon(UiIcon::Search, icon::SM, c.text_muted.gpui()))
                     .child(
                         div()
                             .flex_1()
@@ -609,15 +623,15 @@ impl ZeroViewApp {
                         d.child(
                             div()
                                 .id("sb-outline-filter-clear")
-                                .w(ui_scale::metric(14.0))
-                                .h(ui_scale::metric(14.0))
+                                .w(ui_scale::metric(16.0))
+                                .h(ui_scale::metric(16.0))
                                 .flex_shrink_0()
-                                .rounded(px(3.0))
+                                .rounded(px(radius::KEYCAP))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(c.border_subtle.gpui()))
+                                .hover(move |s| s.bg(hover_bg))
                                 .tooltip(self.build_tooltip("清空筛选"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar
@@ -629,7 +643,7 @@ impl ZeroViewApp {
                                     this.scroll_outline_to_active(cx);
                                     cx.notify();
                                 }))
-                                .child(ui_icon(UiIcon::Close, 10.0, c.text_muted.gpui())),
+                                .child(ui_icon(UiIcon::Close, icon::SM, c.text_muted.gpui())),
                         )
                     }),
             )
@@ -1011,7 +1025,7 @@ impl ZeroViewApp {
                                                     } else {
                                                         UiIcon::ChevronDown
                                                     },
-                                                    11.0,
+                                                    icon::SM,
                                                     text_muted,
                                                 )
                                                 .into_any_element()

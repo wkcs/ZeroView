@@ -1,0 +1,37 @@
+id = "zeroview-dark"
+name = "ZeroView Dark"
+is_dark = true
+sans_font = "Microsoft YaHei UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.7
+max_content_width = 820.0
+
+[colors]
+window_bg = "#111113"
+editor_bg = "#17171A"
+sidebar_bg = "#111113"
+titlebar_bg = "#111113"
+statusbar_bg = "#111113"
+popup_bg = "#1C1C1F"
+text_primary = "#ECEBE8"
+text_secondary = "#A1A09C"
+text_muted = "#787773"
+accent = "#6BA4D9"
+accent_soft = "#1D2B38"
+link = "#7CB2E3"
+border = "#2D2D32"
+border_subtle = "#222226"
+code_bg = "#1B1B1E"
+code_inline_bg = "#242428"
+quote_border = "#6BA4D9"
+quote_text = "#A1A09C"
+selection_bg = "#6BA4D938"
+active_line_bg = "#1F1F2399"
+table_header_bg = "#1B1B1E"
+table_stripe_bg = "#1A1A1D"
+syntax_marker = "#686763"
+highlight_bg = "#D6A24938"
+danger = "#E06262"
+success = "#4CC38A"
+syntax_theme = "base16-ocean.dark"

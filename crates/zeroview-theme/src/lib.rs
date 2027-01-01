@@ -11,7 +11,7 @@ mod tests {
     #[test]
     fn builtin_themes_roundtrip_toml() {
         let themes = builtin_themes();
-        assert_eq!(themes.len(), 11);
+        assert_eq!(themes.len(), 13);
         for theme in themes {
             let serialized = theme.to_toml_string().unwrap();
             let parsed = Theme::from_toml_str(&serialized).unwrap();

@@ -70,12 +70,12 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme_id: "github".to_string(),
+            theme_id: "zeroview-light".to_string(),
             body_font: None,
             code_font: None,
             font_size: 16.0,
-            line_height: 1.65,
-            content_max_width: 860.0,
+            line_height: 1.68,
+            content_max_width: 820.0,
             // 默认手动保存，以保证标签页能显示未保存标记并在关闭时提示保存。
             auto_save: false,
             focus_mode: false,

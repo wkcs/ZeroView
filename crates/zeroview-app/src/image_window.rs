@@ -19,9 +19,11 @@ use gpui::{
 };
 use zeroview_theme::Theme;
 
+use crate::design_tokens::{accent_on_color, icon, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{PreviewImageSource, load_preview_image_blocking};
 use crate::theme_ext::RgbaExt;
+use gpui::{BoxShadow, FontWeight, hsla, point};
 
 /// 独立预览窗口允许的缩放范围（10% ~ 1600%）。
 pub const MIN_PREVIEW_ZOOM: f32 = 0.1;
@@ -39,21 +41,34 @@ pub struct ImagePreviewColors {
     pub fg_muted: Hsla,
     pub hover_bg: Hsla,
     pub accent: Hsla,
+    pub on_accent: Hsla,
     pub danger: Hsla,
+    pub is_dark: bool,
 }
 
 impl ImagePreviewColors {
     pub fn from_theme(theme: &Theme) -> Self {
         Self {
             bg: theme.colors.editor_bg.gpui(),
-            toolbar_bg: theme.colors.popup_bg.with_alpha(232).gpui(),
+            toolbar_bg: theme.colors.popup_bg.with_alpha(244).gpui(),
             toolbar_border: theme.colors.border.gpui(),
             fg: theme.colors.text_primary.gpui(),
             fg_muted: theme.colors.text_muted.gpui(),
-            hover_bg: theme.colors.active_line_bg.gpui(),
+            hover_bg: surface_hover(theme),
             accent: theme.colors.accent.gpui(),
+            on_accent: accent_on_color(theme.colors.accent),
             danger: theme.colors.danger.gpui(),
+            is_dark: theme.is_dark,
         }
+    }
+
+    fn shadow(self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, if self.is_dark { 0.42 } else { 0.10 }),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }]
     }
 }
 
@@ -450,12 +465,12 @@ impl ImagePreview {
             .flex()
             .items_center()
             .gap(px(4.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(999.0))
+            .p(px(6.0))
+            .rounded(px(radius::POPOVER))
             .bg(colors.toolbar_bg)
             .border_1()
             .border_color(colors.toolbar_border)
+            .shadow(colors.shadow())
             .cursor(CursorStyle::Arrow)
             // 阻止工具条区域上的鼠标与滚轮事件冒泡到画布，避免误触拖动或缩放。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -463,9 +478,12 @@ impl ImagePreview {
             .child(
                 div()
                     .id("img-preview-zoom-out")
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(colors.hover_bg))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -476,16 +494,21 @@ impl ImagePreview {
                             cx,
                         );
                     }))
-                    .child(ui_icon(UiIcon::ZoomOut, 14.0, colors.fg)),
+                    .child(ui_icon(UiIcon::ZoomOut, icon::MD, colors.fg)),
             )
             .child(
                 div()
                     .id("img-preview-zoom-100")
+                    .h(px(28.0))
+                    .min_w(px(48.0))
                     .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.fg)
                     .hover(move |s| s.bg(colors.hover_bg))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -496,9 +519,12 @@ impl ImagePreview {
             .child(
                 div()
                     .id("img-preview-zoom-in")
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(colors.hover_bg))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -509,24 +535,24 @@ impl ImagePreview {
                             cx,
                         );
                     }))
-                    .child(ui_icon(UiIcon::ZoomIn, 14.0, colors.fg)),
+                    .child(ui_icon(UiIcon::ZoomIn, icon::MD, colors.fg)),
             )
             .child(
                 div()
                     .w(px(1.0))
-                    .h(px(14.0))
-                    .mx(px(2.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
                     .bg(colors.toolbar_border),
             )
             .child(
                 div()
                     .id("img-preview-fit")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(radius::CONTROL))
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
+                    .gap(px(6.0))
                     .cursor_pointer()
                     .text_xs()
                     .text_color(colors.fg)
@@ -535,19 +561,19 @@ impl ImagePreview {
                         let vp = window.viewport_size();
                         this.reset_to_fit((f32::from(vp.width), f32::from(vp.height)), cx);
                     }))
-                    .child(ui_icon(UiIcon::Reset, 13.0, colors.fg))
+                    .child(ui_icon(UiIcon::Reset, icon::MD, colors.fg))
                     .child("适配"),
             )
             .child(
                 div()
                     .w(px(1.0))
-                    .h(px(14.0))
-                    .mx(px(2.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
                     .bg(colors.toolbar_border),
             )
             .child(
                 div()
-                    .px(px(4.0))
+                    .px(px(8.0))
                     .text_xs()
                     .text_color(colors.fg_muted)
                     .child(info),
@@ -597,12 +623,15 @@ impl Render for ImagePreview {
                 .child(
                     div()
                         .id("img-preview-retry")
+                        .h(px(28.0))
                         .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
+                        .rounded(px(radius::CONTROL))
                         .bg(colors.accent)
+                        .flex()
+                        .items_center()
                         .text_xs()
-                        .text_color(colors.bg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.on_accent)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.loading = true;

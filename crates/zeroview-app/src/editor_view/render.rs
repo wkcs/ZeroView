@@ -542,24 +542,35 @@ impl Render for MarkdownEditor {
             Some(
                 div()
                     .absolute()
-                    .top(px(10.0))
+                    .top(px(12.0))
                     .left_0()
                     .right_0()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded(px(999.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(crate::design_tokens::radius::BUTTON))
                             .bg(self.theme.colors.popup_bg.gpui())
                             .border_1()
-                            .border_color(self.theme.colors.accent.gpui())
-                            .shadow_md()
+                            .border_color(self.theme.colors.border.gpui())
+                            .shadow(crate::design_tokens::popover_shadow(&self.theme))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
                             .text_xs()
                             .text_color(self.theme.colors.text_primary.gpui())
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(self.theme.colors.accent.gpui()),
+                            )
                             .child(format!(
-                                "首屏极速预览中（文件共 {size_mb}），正在后台加载全文并构建完整索引..."
+                                "首屏预览中（共 {size_mb}），正在后台加载全文与索引…"
                             )),
                     ),
             )

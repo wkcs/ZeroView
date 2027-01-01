@@ -1,4 +1,4 @@
-//! Minimal Win32 FFI bindings and safe wrappers for the ZeroView native installer.
+//! Minimal Win32 FFI bindings and safe wrappers for the ZeroView Modern UI native installer.
 //! Links only standard Windows system DLLs (zero external crates).
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
@@ -12,6 +12,8 @@ pub type HINSTANCE = *mut c_void;
 pub type HICON = *mut c_void;
 pub type HCURSOR = *mut c_void;
 pub type HBRUSH = *mut c_void;
+pub type HPEN = *mut c_void;
+pub type HBITMAP = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HFONT = *mut c_void;
 pub type HDC = *mut c_void;
@@ -20,6 +22,7 @@ pub type LRESULT = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type HRESULT = i32;
+pub type COLORREF = u32;
 
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
@@ -32,52 +35,82 @@ pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_DISABLED: u32 = 0x0800_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 
 pub const ES_AUTOHSCROLL: u32 = 0x0080;
-pub const BS_PUSHBUTTON: u32 = 0x0000_0000;
-pub const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
-pub const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
-pub const SS_LEFT: u32 = 0x0000_0000;
-pub const SS_ICON: u32 = 0x0000_0003;
-pub const SS_ETCHEDHORZ: u32 = 0x0000_0010;
-
-pub const BM_GETCHECK: u32 = 0x00F0;
-pub const BM_SETCHECK: u32 = 0x00F1;
-pub const BST_CHECKED: usize = 1;
-pub const BST_UNCHECKED: usize = 0;
 
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
-pub const WM_SETFONT: u32 = 0x0030;
-pub const WM_COMMAND: u32 = 0x0111;
-pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
-pub const WM_APP: u32 = 0x8000;
+pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_SETFONT: u32 = 0x0030;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_APP: u32 = 0x8000;
 
-pub const PBM_SETRANGE32: u32 = 0x0406;
-pub const PBM_SETPOS: u32 = 0x0402;
+pub const VK_RETURN: usize = 0x0D;
+pub const VK_ESCAPE: usize = 0x1B;
 
 pub const SW_SHOW: i32 = 5;
 pub const SW_HIDE: i32 = 0;
 
 pub const MB_OK: u32 = 0x0000_0000;
-pub const MB_YESNO: u32 = 0x0000_0004;
 pub const MB_ICONERROR: u32 = 0x0000_0010;
-pub const MB_ICONQUESTION: u32 = 0x0000_0020;
-pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
-pub const IDYES: i32 = 6;
+
+pub const TRANSPARENT: i32 = 1;
+pub const PS_SOLID: i32 = 0;
+pub const PS_NULL: i32 = 5;
+pub const NULL_BRUSH: i32 = 5;
+pub const NULL_PEN: i32 = 8;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const DI_NORMAL: u32 = 0x0003;
+
+pub const DT_LEFT: u32 = 0x0000_0000;
+pub const DT_CENTER: u32 = 0x0000_0001;
+pub const DT_RIGHT: u32 = 0x0000_0002;
+pub const DT_VCENTER: u32 = 0x0000_0004;
+pub const DT_WORDBREAK: u32 = 0x0000_0010;
+pub const DT_SINGLELINE: u32 = 0x0000_0020;
+pub const DT_NOPREFIX: u32 = 0x0000_0800;
+pub const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+pub const DT_PATH_ELLIPSIS: u32 = 0x0000_4000;
+
+pub const TME_LEAVE: u32 = 0x0000_0002;
+pub const IMAGE_ICON: u32 = 1;
+pub const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
+pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+pub const DWMWA_BORDER_COLOR: u32 = 34;
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const DWMWA_TEXT_COLOR: u32 = 36;
+pub const DWMWCP_ROUND: u32 = 2;
 
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as usize as HKEY;
 pub const KEY_READ: u32 = 0x20019;
 pub const KEY_WRITE: u32 = 0x20006;
-pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub const REG_SZ: u32 = 1;
 pub const REG_EXPAND_SZ: u32 = 2;
 pub const REG_DWORD: u32 = 4;
 
 pub const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
+
+#[inline]
+pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
 
 #[repr(C)]
 pub struct WNDCLASSEXW {
@@ -96,6 +129,7 @@ pub struct WNDCLASSEXW {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Default)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
@@ -112,6 +146,7 @@ pub struct MSG {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Default)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -119,10 +154,45 @@ pub struct RECT {
     pub bottom: i32,
 }
 
+impl RECT {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    pub const fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.left && px < self.right && py >= self.top && py < self.bottom
+    }
+
+    pub const fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub const fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
 #[repr(C)]
-pub struct INITCOMMONCONTROLSEX {
-    pub dwSize: u32,
-    pub dwICC: u32,
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: i32,
+    pub rcPaint: RECT,
+    pub fRestore: i32,
+    pub fIncUpdate: i32,
+    pub rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+pub struct TRACKMOUSEEVENT {
+    pub cbSize: u32,
+    pub dwFlags: u32,
+    pub hwndTrack: HWND,
+    pub dwHoverTime: u32,
 }
 
 #[repr(C)]
@@ -155,6 +225,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+    pub fn UnregisterClassW(lpClassName: *const u16, hInstance: HINSTANCE) -> i32;
     pub fn CreateWindowExW(
         dwExStyle: u32,
         lpClassName: *const u16,
@@ -169,10 +240,41 @@ unsafe extern "system" {
         hInstance: HINSTANCE,
         lpParam: *mut c_void,
     ) -> HWND;
+    pub fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
     pub fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn DestroyWindow(hWnd: HWND) -> i32;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
     pub fn UpdateWindow(hWnd: HWND) -> i32;
+    pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
+    pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
+    pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
+    pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
+    pub fn DrawIconEx(
+        hdc: HDC,
+        xLeft: i32,
+        yTop: i32,
+        hIcon: HICON,
+        cxWidth: i32,
+        cyWidth: i32,
+        istepIfAniCur: u32,
+        hbrFlickerFreeDraw: HBRUSH,
+        diFlags: u32,
+    ) -> i32;
+    pub fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        uType: u32,
+        cx: i32,
+        cy: i32,
+        fuLoad: u32,
+    ) -> *mut c_void;
+    pub fn DestroyIcon(hIcon: HICON) -> i32;
+    pub fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> i32;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> i32;
+    pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
     pub fn TranslateMessage(lpMsg: *const MSG) -> i32;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
@@ -200,7 +302,8 @@ unsafe extern "system" {
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    pub fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
+    pub fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
+    pub fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
 }
 
 #[link(name = "gdi32")]
@@ -221,13 +324,47 @@ unsafe extern "system" {
         iPitchAndFamily: u32,
         pszFaceName: *const u16,
     ) -> HFONT;
+    pub fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
+    pub fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
+    pub fn GetStockObject(i: i32) -> *mut c_void;
+    pub fn SelectObject(hdc: HDC, h: *mut c_void) -> *mut c_void;
     pub fn DeleteObject(ho: *mut c_void) -> i32;
+    pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    pub fn DeleteDC(hdc: HDC) -> i32;
+    pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    pub fn BitBlt(
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdcSrc: HDC,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    pub fn RoundRect(
+        hdc: HDC,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
+    pub fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
+    pub fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     pub fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
 }
 
-#[link(name = "comctl32")]
+#[link(name = "dwmapi")]
 unsafe extern "system" {
-    pub fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> i32;
+    pub fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: u32,
+        pvAttribute: *const c_void,
+        cbAttribute: u32,
+    ) -> HRESULT;
 }
 
 #[link(name = "shell32")]
@@ -316,6 +453,60 @@ pub fn is_chinese_ui() -> bool {
     (lang & 0x3FF) == 0x04
 }
 
+/// 读取 Windows 系统深浅色设置：`AppsUseLightTheme == 0` 时返回 `true`（暗色模式）。
+pub fn is_system_dark_mode() -> bool {
+    reg_query_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .map(|v| v == 0)
+    .unwrap_or(false)
+}
+
+/// 应用 Windows 11 现代窗口外观属性：暗色标题栏模式、圆角窗口与统一标题栏色值。
+pub fn apply_modern_window_chrome(
+    hwnd: HWND,
+    is_dark: bool,
+    caption_bg: COLORREF,
+    caption_fg: COLORREF,
+    border_col: COLORREF,
+) {
+    unsafe {
+        let dark_val: u32 = if is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner: u32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_bg as *const COLORREF as *const c_void,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &caption_fg as *const COLORREF as *const c_void,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const COLORREF as *const c_void,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+    }
+}
+
 pub fn get_dpi() -> i32 {
     unsafe {
         SetProcessDPIAware();
@@ -328,6 +519,87 @@ pub fn get_dpi() -> i32 {
             96
         };
         dpi
+    }
+}
+
+pub fn draw_round_rect(
+    hdc: HDC,
+    rc: RECT,
+    radius_px: i32,
+    fill: Option<COLORREF>,
+    stroke: Option<COLORREF>,
+    stroke_w: i32,
+) {
+    unsafe {
+        let brush = match fill {
+            Some(c) => CreateSolidBrush(c),
+            None => GetStockObject(NULL_BRUSH),
+        };
+        let pen = match stroke {
+            Some(c) => CreatePen(PS_SOLID, stroke_w.max(1), c),
+            None => GetStockObject(NULL_PEN),
+        };
+        let old_b = SelectObject(hdc, brush);
+        let old_p = SelectObject(hdc, pen);
+        let d = (radius_px * 2).max(0);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, d, d);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+        if fill.is_some() {
+            DeleteObject(brush);
+        }
+        if stroke.is_some() {
+            DeleteObject(pen);
+        }
+    }
+}
+
+pub fn draw_text_line(
+    hdc: HDC,
+    text: &str,
+    mut rc: RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: u32,
+) {
+    let w = to_wide(text);
+    unsafe {
+        let old_f = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, w.as_ptr(), -1, &mut rc, flags | DT_NOPREFIX);
+        SelectObject(hdc, old_f);
+    }
+}
+
+pub fn draw_checkmark(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let w = rc.width();
+    let h = rc.height();
+    let x1 = rc.left + (w * 24) / 100;
+    let y1 = rc.top + (h * 52) / 100;
+    let x2 = rc.left + (w * 43) / 100;
+    let y2 = rc.top + (h * 71) / 100;
+    let x3 = rc.left + (w * 77) / 100;
+    let y3 = rc.top + (h * 31) / 100;
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke_w.max(2), color);
+        let old_p = SelectObject(hdc, pen);
+        MoveToEx(hdc, x1, y1, null_mut());
+        LineTo(hdc, x2, y2);
+        LineTo(hdc, x3, y3);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen);
+    }
+}
+
+pub fn draw_hline(hdc: HDC, x1: i32, x2: i32, y: i32, color: COLORREF) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_p = SelectObject(hdc, pen);
+        MoveToEx(hdc, x1, y, null_mut());
+        LineTo(hdc, x2, y);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen);
     }
 }
 
@@ -402,9 +674,8 @@ fn reg_set_string_impl(
     let wsk = to_wide(subkey);
     let wname = name.map(to_wide);
     let wval = to_wide(value);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(wval.as_ptr() as *const u8, wval.len() * 2)
-    };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(wval.as_ptr() as *const u8, wval.len() * 2) };
     let mut hkey: HKEY = null_mut();
     let rc = unsafe {
         RegCreateKeyExW(
@@ -475,6 +746,34 @@ pub fn reg_set_dword(subkey: &str, name: &str, value: u32) -> Result<(), String>
         return Err(format!("RegSetValueExW({subkey}\\{name}) failed with {set_rc}"));
     }
     Ok(())
+}
+
+pub fn reg_query_dword(subkey: &str, name: &str) -> Option<u32> {
+    let wsk = to_wide(subkey);
+    let wname = to_wide(name);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wsk.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut reg_type: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            &mut data as *mut u32 as *mut u8,
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if rc == 0 && reg_type == REG_DWORD {
+        Some(data)
+    } else {
+        None
+    }
 }
 
 pub fn reg_query_sz(subkey: &str, name: Option<&str>) -> Option<String> {
@@ -562,9 +861,7 @@ pub fn broadcast_env_changed() {
 pub fn launch_exe(exe_path: &Path) {
     let op = to_wide("open");
     let file = to_wide(&exe_path.to_string_lossy());
-    let dir = exe_path
-        .parent()
-        .map(|p| to_wide(&p.to_string_lossy()));
+    let dir = exe_path.parent().map(|p| to_wide(&p.to_string_lossy()));
     unsafe {
         ShellExecuteW(
             null_mut(),

@@ -3,6 +3,7 @@
 use super::{
     HtmlRenderer, is_rendered_as_block, parse_shields_badge_fallback, render_shields_badge_pill,
 };
+use crate::design_tokens::{icon, radius};
 use crate::icons::{UiIcon, ui_icon};
 use crate::image_fast::{
     LocalImageState, PreviewImageSource, RemoteOrDataImageState, fast_local_img,
@@ -70,8 +71,8 @@ impl<'a> HtmlRenderer<'a> {
                     .top(px(6.0))
                     .right(px(6.0))
                     .w(px(24.0))
-                    .h(px(22.0))
-                    .rounded(px(5.0))
+                    .h(px(24.0))
+                    .rounded(px(radius::CONTROL))
                     .bg(pop_bg)
                     .border_1()
                     .border_color(pop_border)
@@ -93,7 +94,7 @@ impl<'a> HtmlRenderer<'a> {
                             cx,
                         );
                     })
-                    .child(ui_icon(UiIcon::PopOut, 13.0, pop_fg)),
+                    .child(ui_icon(UiIcon::PopOut, icon::MD, pop_fg)),
             )
             .into_any_element()
     }

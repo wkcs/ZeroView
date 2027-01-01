@@ -62,20 +62,35 @@ pub fn resolve_body_font(theme: &Theme, config: &AppConfig) -> Font {
         return user_font(family, platform_body_fallbacks());
     }
     #[cfg(target_os = "windows")]
-    let family = theme.sans_font.clone();
+    {
+        if theme.sans_font == "Segoe UI" {
+            // 西文字体优先 Segoe UI 时显式挂接 Microsoft YaHei UI 回退链，保证中英混排字重与基线一致。
+            return user_font("Segoe UI", platform_body_fallbacks());
+        }
+        gpui::font(theme.sans_font.clone())
+    }
     #[cfg(target_os = "macos")]
-    let family = if theme.sans_font == "Microsoft YaHei UI" {
-        "PingFang SC".to_string()
-    } else {
-        theme.sans_font.clone()
-    };
+    {
+        let is_windows_default_sans =
+            theme.sans_font == "Microsoft YaHei UI" || theme.sans_font == "Segoe UI";
+        let family = if is_windows_default_sans {
+            "PingFang SC".to_string()
+        } else {
+            theme.sans_font.clone()
+        };
+        gpui::font(family)
+    }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = if theme.sans_font == "Microsoft YaHei UI" {
-        "Noto Sans CJK SC".to_string()
-    } else {
-        theme.sans_font.clone()
-    };
-    gpui::font(family)
+    {
+        let is_windows_default_sans =
+            theme.sans_font == "Microsoft YaHei UI" || theme.sans_font == "Segoe UI";
+        let family = if is_windows_default_sans {
+            "Noto Sans CJK SC".to_string()
+        } else {
+            theme.sans_font.clone()
+        };
+        gpui::font(family)
+    }
 }
 
 /// 根据主题与用户配置解析代码等宽字体；自选字族附加平台等宽回退链，默认主题字族按平台映射。
@@ -83,20 +98,23 @@ pub fn resolve_mono_font(theme: &Theme, config: &AppConfig) -> Font {
     if let Some(family) = config.code_font.as_deref().filter(|f| !f.is_empty()) {
         return user_font(family, platform_mono_fallbacks());
     }
+    let is_windows_default_mono =
+        theme.mono_font == "Consolas" || theme.mono_font == "Cascadia Mono";
     #[cfg(target_os = "windows")]
     let family = theme.mono_font.clone();
     #[cfg(target_os = "macos")]
-    let family = if theme.mono_font == "Consolas" {
+    let family = if is_windows_default_mono {
         "Menlo".to_string()
     } else {
         theme.mono_font.clone()
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let family = if theme.mono_font == "Consolas" {
+    let family = if is_windows_default_mono {
         "monospace".to_string()
     } else {
         theme.mono_font.clone()
     };
+    let _ = is_windows_default_mono;
     gpui::font(family)
 }
 

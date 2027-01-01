@@ -470,15 +470,15 @@ fn inject_inline_style(raw_tag: &str, extra_css: &str) -> String {
 
 fn callout_clipboard_colors(classes: &str) -> Option<(&'static str, &'static str)> {
     if classes.contains("zv-callout-tip") {
-        Some(("#1a7f37", "#f0fdf4"))
+        Some(("#237a57", "#f2f8f5"))
     } else if classes.contains("zv-callout-important") {
-        Some(("#8250df", "#f5f3ff"))
+        Some(("#5e4fa2", "#f5f4fa"))
     } else if classes.contains("zv-callout-warning") {
-        Some(("#9a6700", "#fefce8"))
+        Some(("#a16614", "#fbf8f1"))
     } else if classes.contains("zv-callout-caution") {
-        Some(("#cf222e", "#fef2f2"))
+        Some(("#c83e3b", "#fcf4f4"))
     } else if classes.contains("zv-callout-note") || classes.contains("zv-callout") {
-        Some(("#0969da", "#f0f7ff"))
+        Some(("#2b5b84", "#f2f6fa"))
     } else {
         None
     }

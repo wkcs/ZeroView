@@ -7,6 +7,7 @@ use super::super::{
     link_modifier_held,
 };
 use super::BlockRenderCtx;
+use crate::design_tokens::{icon, radius, surface_hover};
 use crate::icons::{UiIcon, ui_icon};
 use crate::io_pool::run_compute;
 use crate::mermaid::{MermaidCacheState, RASTER_SCALE, lookup_cached_mermaid, render_mermaid};
@@ -204,8 +205,8 @@ impl MarkdownEditor {
         } else {
             current_lang
         };
-        let lang_hover_bg = self.theme.colors.border_subtle.gpui();
-        let chevron_color = self.theme.colors.syntax_marker.gpui();
+        let lang_hover_bg = surface_hover(&self.theme);
+        let chevron_color = self.theme.colors.text_muted.gpui();
         let lang_control = if self.doc.is_loading_full {
             div()
                 .min_w_0()
@@ -221,12 +222,13 @@ impl MarkdownEditor {
                 .id(("code-lang-btn", block_ix))
                 .min_w_0()
                 .overflow_hidden()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(radius::CONTROL))
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(lang_hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -237,7 +239,7 @@ impl MarkdownEditor {
                     }),
                 )
                 .child(div().min_w_0().truncate().child(lang_display))
-                .child(div().flex_shrink_0().text_color(chevron_color).child(" ▾"))
+                .child(ui_icon(UiIcon::ChevronDown, icon::SM, chevron_color))
                 .into_any_element()
         };
 
@@ -246,7 +248,7 @@ impl MarkdownEditor {
             .min_w_0()
             .flex_shrink_0()
             .my_3()
-            .rounded(px(6.0))
+            .rounded(px(radius::BUTTON))
             .bg(self.theme.colors.code_bg.gpui())
             .border_1()
             .border_color(self.theme.colors.border_subtle.gpui())
@@ -257,8 +259,8 @@ impl MarkdownEditor {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px_3p5()
-                    .py_1p5()
+                    .px_3()
+                    .py(px(6.0))
                     .border_b_1()
                     .border_color(self.theme.colors.border_subtle.gpui())
                     .flex()
@@ -295,9 +297,7 @@ impl MarkdownEditor {
                                         };
                                         let source =
                                             this.doc.buffer.slice_string(range_pop.clone());
-                                        let colors = PreviewColors {
-                                            bg: this.theme.colors.editor_bg.gpui(),
-                                        };
+                                        let colors = PreviewColors::from_theme(&this.theme);
                                         if open_mermaid_window(
                                             source,
                                             diagram.clone(),
@@ -758,7 +758,7 @@ impl MarkdownEditor {
     fn card_tool_button_tinted(
         &self,
         id: (&'static str, usize),
-        icon: UiIcon,
+        ic: UiIcon,
         selected: bool,
         cx: &Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -768,12 +768,12 @@ impl MarkdownEditor {
         } else {
             self.theme.colors.text_muted.gpui()
         };
-        let hover_bg = self.theme.colors.border_subtle.gpui();
+        let hover_bg = surface_hover(&self.theme);
         div()
             .id(id)
-            .px(px(4.0))
-            .py(px(3.0))
-            .rounded(px(4.0))
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(radius::CONTROL))
             .flex()
             .items_center()
             .justify_center()
@@ -781,7 +781,7 @@ impl MarkdownEditor {
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
-            .child(ui_icon(icon, 13.0, fg))
+            .child(ui_icon(ic, icon::MD, fg))
     }
 
     /// 改缩放并排队后台重栅格化：滚轮与卡片头按钮共用，主线程不跑 resvg。

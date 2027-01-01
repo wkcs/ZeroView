@@ -1,0 +1,37 @@
+id = "zeroview-light"
+name = "ZeroView Light"
+is_dark = false
+sans_font = "Microsoft YaHei UI"
+mono_font = "Consolas"
+base_font_size = 16.0
+line_height = 1.68
+max_content_width = 820.0
+
+[colors]
+window_bg = "#F3F2EE"
+editor_bg = "#FCFBF9"
+sidebar_bg = "#F3F2EE"
+titlebar_bg = "#F3F2EE"
+statusbar_bg = "#F3F2EE"
+popup_bg = "#FFFFFF"
+text_primary = "#1C1B19"
+text_secondary = "#57534E"
+text_muted = "#78716C"
+accent = "#2B5B84"
+accent_soft = "#E6EEF5"
+link = "#2B5B84"
+border = "#DDDAD3"
+border_subtle = "#E9E7E1"
+code_bg = "#F4F3EF"
+code_inline_bg = "#ECEAE4"
+quote_border = "#2B5B84"
+quote_text = "#57534E"
+selection_bg = "#2B5B8428"
+active_line_bg = "#F3F2EE88"
+table_header_bg = "#F4F3EF"
+table_stripe_bg = "#F8F7F4"
+syntax_marker = "#9A958E"
+highlight_bg = "#FBE7A1"
+danger = "#C83E3B"
+success = "#237A57"
+syntax_theme = "InspiredGitHub"

@@ -1,6 +1,10 @@
 use anyhow::Result;
-use gpui::{AssetSource, Hsla, SharedString, Svg, prelude::*, svg};
+use gpui::{AssetSource, Hsla, Img, SharedString, Svg, img, prelude::*, px, svg};
 use std::borrow::Cow;
+
+/// 应用内嵌原版 ZeroView 品牌图标（128×128 PNG，用于标题栏、空状态与关于弹窗）。
+pub const BRAND_LOGO_ASSET_PATH: &str = "icons/zeroview.png";
+const BRAND_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/icons/png/128x128.png");
 
 /// Embedded monochrome line-art icon bundle resolved at compile time so
 /// portable builds and installers never depend on external asset files.
@@ -8,6 +12,7 @@ pub struct ZeroViewAssets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiIcon {
+    BrandMark,
     Menu,
     SidebarOpen,
     SidebarClose,
@@ -56,6 +61,7 @@ pub enum UiIcon {
 
 impl UiIcon {
     pub const ALL: &'static [Self] = &[
+        Self::BrandMark,
         Self::Menu,
         Self::SidebarOpen,
         Self::SidebarClose,
@@ -104,6 +110,7 @@ impl UiIcon {
 
     pub const fn asset_path(self) -> &'static str {
         match self {
+            Self::BrandMark => "icons/ui/brand-mark.svg",
             Self::Menu => "icons/ui/menu.svg",
             Self::SidebarOpen => "icons/ui/sidebar-open.svg",
             Self::SidebarClose => "icons/ui/sidebar-close.svg",
@@ -153,6 +160,7 @@ impl UiIcon {
 
     const fn svg_bytes(self) -> &'static [u8] {
         match self {
+            Self::BrandMark => include_bytes!("../../../assets/icons/ui/brand-mark.svg"),
             Self::Menu => include_bytes!("../../../assets/icons/ui/menu.svg"),
             Self::SidebarOpen => include_bytes!("../../../assets/icons/ui/sidebar-open.svg"),
             Self::SidebarClose => include_bytes!("../../../assets/icons/ui/sidebar-close.svg"),
@@ -204,6 +212,9 @@ impl UiIcon {
 impl AssetSource for ZeroViewAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let normalized = path.trim_start_matches('/');
+        if normalized == BRAND_LOGO_ASSET_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_LOGO_PNG_BYTES)));
+        }
         for icon in UiIcon::ALL {
             if icon.asset_path() == normalized {
                 return Ok(Some(Cow::Borrowed(icon.svg_bytes())));
@@ -233,6 +244,14 @@ pub fn ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// Renders the original full-color ZeroView brand mark embedded inside the binary.
+pub fn brand_logo(size_px: f32) -> Img {
+    img(BRAND_LOGO_ASSET_PATH)
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+}
+
 /// Renders the sidebar state toggle icon in the unified line-art style.
 pub fn sidebar_toggle_icon(open: bool, fg: Hsla) -> Svg {
     let icon = if open {
@@ -241,11 +260,6 @@ pub fn sidebar_toggle_icon(open: bool, fg: Hsla) -> Svg {
         UiIcon::SidebarOpen
     };
     ui_icon(icon, 14.0, fg)
-}
-
-/// Renders the sidebar header collapse icon matching the unified line-art set.
-pub fn sidebar_collapse_icon(fg: Hsla) -> Svg {
-    ui_icon(UiIcon::SidebarClose, 14.5, fg)
 }
 
 #[cfg(test)]

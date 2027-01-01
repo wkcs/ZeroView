@@ -1,6 +1,6 @@
 //! 面板子模块（外框、查找条、右键菜单、选择器与模态弹窗）单元测试。
 
-use super::chrome::{format_tab_tooltip, should_show_conflict_banner};
+use super::chrome::{format_tab_tooltip, shorten_recent_parent_dir, should_show_conflict_banner};
 use super::context_menus::EditorContextMenuSections;
 use super::find_bar::{FIND_BAR_RIGHT_INSET_PX, FIND_BAR_TOP_INSET_PX};
 use super::modals::{
@@ -25,6 +25,18 @@ fn formats_tab_tooltip_for_normal_missing_and_unnamed_tabs() {
         "/tmp/notes/demo.md（磁盘文件已删除或移动）"
     );
     assert_eq!(format_tab_tooltip(None, false), "尚未保存到磁盘");
+}
+
+#[test]
+fn shortens_long_recent_parent_dirs_preserving_prefix_and_tail() {
+    let short = Path::new(r"E:\codes\ai\OpenSpace");
+    assert_eq!(shorten_recent_parent_dir(short, 38), r"E:\codes\ai\OpenSpace");
+
+    let long = Path::new(r"F:\projects\wk-os\.zeroflow\flows\20261206-1939\02-design\design");
+    let shortened = shorten_recent_parent_dir(long, 38);
+    assert!(shortened.chars().count() <= 38);
+    assert!(shortened.starts_with(r"F:\…\"));
+    assert!(shortened.ends_with(r"02-design\design"));
 }
 
 #[test]

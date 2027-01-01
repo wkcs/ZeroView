@@ -12,8 +12,8 @@ use crate::actions::{
     NewTab, NewWorkspaceDoc, NewWorkspaceFolder, OpenFile, OpenFolder, OpenLogsDirectory,
     OpenReadme, OpenRecentFile, Quit, RenameActiveDocument, SaveAs, SaveFile, SelectTheme,
     ShowFilesTab, ShowOutlineTab, ShowSearchTab, ToggleAbout, ToggleFocusMode, TogglePreferences,
-    ToggleSourceMode, ToggleTypewriterMode, UploadLocalImages, ZoomIn, ZoomOut, ZoomReset,
-    ZoomWindow,
+    ToggleShortcuts, ToggleSourceMode, ToggleTypewriterMode, UploadLocalImages, ZoomIn, ZoomOut,
+    ZoomReset, ZoomWindow,
 };
 use crate::editor_view::{CodeLangPickerRequest, HeadingLevelPickerRequest};
 use crate::io_pool::{run_background_io, run_blocking_io};
@@ -858,6 +858,22 @@ impl ZeroViewApp {
             self.close_modal(Some(window), cx);
         } else {
             self.open_modal(ActiveModal::About, cx);
+        }
+    }
+
+    pub(super) fn on_toggle_shortcuts(
+        &mut self,
+        _: &ToggleShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.core.is_confirm_modal() {
+            return;
+        }
+        if self.overlays.is_shortcuts_open() {
+            self.close_modal(Some(window), cx);
+        } else {
+            self.open_modal(ActiveModal::Shortcuts, cx);
         }
     }
 

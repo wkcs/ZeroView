@@ -8,6 +8,7 @@ use super::super::{
     clamp_offset_out_of_hidden_prefix, line_has_inline_image_hint,
 };
 use super::BlockRenderCtx;
+use crate::design_tokens::{icon, popover_shadow, radius, surface_hover, text_size};
 use crate::html_render::{
     DimHint, HtmlRenderer, HtmlSelectionContext, HtmlTableHScrollContext, HtmlTextLayoutReport,
     ImagePopOutHandler, ImgStyleHints, ShieldsBadgeFallback, compute_html_img_display_size,
@@ -246,8 +247,8 @@ impl MarkdownEditor {
         let pill_fg = self.theme.colors.text_secondary.gpui();
         let accent = self.theme.colors.accent.gpui();
         let accent_soft = self.theme.colors.accent_soft.gpui();
-        let pill_hover = self.theme.colors.accent_soft.gpui();
-        let mut row = div().flex().flex_row().items_center().gap(px(1.0));
+        let pill_hover = surface_hover(&self.theme);
+        let mut row = div().flex().flex_row().items_center().gap(px(2.0));
         for pct in [25u16, 50, 75, 100] {
             let is_active = active_zoom.unwrap_or(100) == pct;
             let r = block_range.clone();
@@ -255,13 +256,13 @@ impl MarkdownEditor {
             row = row.child(
                 div()
                     .id(btn_id)
-                    .px(px(4.0))
-                    .h(px(22.0))
-                    .rounded(px(4.0))
+                    .px(px(6.0))
+                    .h(px(24.0))
+                    .rounded(px(radius::KEYCAP))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .text_size(px(text_size::MICRO))
                     .text_color(if is_active { accent } else { pill_fg })
                     .when(is_active, |d| d.bg(accent_soft))
                     .cursor_pointer()
@@ -293,10 +294,10 @@ impl MarkdownEditor {
         upload_local: Option<(Range<usize>, PathBuf)>,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let pill_bg = self.theme.colors.popup_bg.with_alpha(232).gpui();
+        let pill_bg = self.theme.colors.popup_bg.with_alpha(240).gpui();
         let pill_border = self.theme.colors.border.gpui();
-        let pill_fg = self.theme.colors.text_primary.gpui();
-        let pill_hover = self.theme.colors.accent_soft.gpui();
+        let pill_fg = self.theme.colors.text_secondary.gpui();
+        let pill_hover = surface_hover(&self.theme);
 
         let pop_id = ElementId::Name(format!("{id_prefix}-pop-{id_ix}").into());
         let src_id = ElementId::Name(format!("{id_prefix}-src-{id_ix}").into());
@@ -305,17 +306,18 @@ impl MarkdownEditor {
 
         div()
             .absolute()
-            .top(px(6.0))
-            .right(px(6.0))
+            .top(px(8.0))
+            .right(px(8.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .p(px(3.0))
-            .rounded(px(6.0))
+            .p(px(4.0))
+            .rounded(px(radius::BUTTON))
             .bg(pill_bg)
             .border_1()
             .border_color(pill_border)
+            .shadow(popover_shadow(&self.theme))
             .opacity(0.0)
             .group_hover(group_name, |s| s.opacity(1.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -336,8 +338,8 @@ impl MarkdownEditor {
                         div()
                             .id(up_id)
                             .w(px(24.0))
-                            .h(px(22.0))
-                            .rounded(px(4.0))
+                            .h(px(24.0))
+                            .rounded(px(radius::KEYCAP))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -352,7 +354,7 @@ impl MarkdownEditor {
                                     cx,
                                 );
                             }))
-                            .child(ui_icon(UiIcon::Cloud, 13.0, pill_fg)),
+                            .child(ui_icon(UiIcon::Cloud, icon::MD, pill_fg)),
                     )
                 },
             )
@@ -360,8 +362,8 @@ impl MarkdownEditor {
                 div()
                     .id(pop_id)
                     .w(px(24.0))
-                    .h(px(22.0))
-                    .rounded(px(4.0))
+                    .h(px(24.0))
+                    .rounded(px(radius::KEYCAP))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -378,15 +380,15 @@ impl MarkdownEditor {
                             cx,
                         );
                     }))
-                    .child(ui_icon(UiIcon::PopOut, 13.0, pill_fg)),
+                    .child(ui_icon(UiIcon::PopOut, icon::MD, pill_fg)),
             )
             .when_some(jump_offset, |d, offset| {
                 d.child(
                     div()
                         .id(src_id)
                         .w(px(24.0))
-                        .h(px(22.0))
-                        .rounded(px(4.0))
+                        .h(px(24.0))
+                        .rounded(px(radius::KEYCAP))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -396,7 +398,7 @@ impl MarkdownEditor {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_image_source_at(offset, window, cx);
                         }))
-                        .child(ui_icon(UiIcon::SourceCode, 13.0, pill_fg)),
+                        .child(ui_icon(UiIcon::SourceCode, icon::MD, pill_fg)),
                 )
             })
             .into_any_element()
@@ -1000,7 +1002,7 @@ impl MarkdownEditor {
                                 }))
                                 .child(ui_icon(
                                     UiIcon::ArrowLeft,
-                                    11.5,
+                                    icon::SM,
                                     self.theme.colors.text_muted.gpui(),
                                 ))
                                 .child("渲染视图"),
@@ -1305,8 +1307,8 @@ impl MarkdownEditor {
                     .id(("link-def-popout", block_ix))
                     .flex_shrink_0()
                     .w(px(24.0))
-                    .h(px(22.0))
-                    .rounded(px(4.0))
+                    .h(px(24.0))
+                    .rounded(px(radius::CONTROL))
                     .border_1()
                     .border_color(self.theme.colors.border.gpui())
                     .bg(self.theme.colors.editor_bg.gpui())
@@ -1326,7 +1328,7 @@ impl MarkdownEditor {
                             cx,
                         );
                     }))
-                    .child(ui_icon(UiIcon::PopOut, 12.5, fg))
+                    .child(ui_icon(UiIcon::PopOut, icon::SM, fg))
                     .into_any_element();
                 (Some(thumb), Some(btn))
             }
